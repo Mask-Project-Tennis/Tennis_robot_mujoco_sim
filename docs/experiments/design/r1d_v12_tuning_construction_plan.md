@@ -1,6 +1,6 @@
 # R1D V12 T7 调参施工方案（规划稿）
 
-> 状态：**规划稿，未实现；D4=B 已确认，2026-11-20 起进入 T0/T2/T3 新文件准备**。本文只冻结“怎么做”，不包含任何实验启动或结果。
+> 状态：**规划稿；T0/T2/T3 已实现并提交（`57a880f` / `03c6b86` / `8c85c8a`），T1/T4 等重构 F0，campaign 未启动**。本文只冻结“怎么做”，不包含任何实验启动或结果。
 >
 > 依据：[`r1d_v12_parallel_tuning.md`](r1d_v12_parallel_tuning.md)（2026-11-20，设计存档）。
 > 关联：[`r1d_v12_parity_matrix.md`](r1d_v12_parity_matrix.md)、[`../reports/2026-11-18-r1d-v12-parity.md`](../reports/2026-11-18-r1d-v12-parity.md)、[`../../architecture/2026-11-20-sim-experiment-construction-plan.md`](../../architecture/2026-11-20-sim-experiment-construction-plan.md)。
@@ -17,7 +17,7 @@
    - 真正的 campaign（P0–P4）必须在重构 F0 之后：否则代码身份不稳定、P0 吞吐被重构 pytest 污染、重构的“行为/签名/数值不变”门禁会被 T1 的行为扩展破坏。
 2. **选定顺序（D4=B）**：重构 F0 前做 T0/T2/T3 新文件准备（独立 worktree）；F0 后做 T1/T4 + T2 接线；然后 P0 gate；再 P1–P4。
 3. **已冻结**：候选空间 48 组/模式（第 0 组基线 + 47 组随机，按有效配置去重）；评价协议 v1（500 步、触后 ≥100 步、末段 20 步、全程无终段豁免、恢复保持只在正常结束后执行）。
-4. **当前状态**：D4=B 已确认；先做 T0/T2/T3 新文件准备（独立 worktree，不碰重构写集），T1/T4 等 F0，campaign 等 F0+T0–T4+P0 gate。科学协议仍按 D2/D3 冻结。
+4. **当前状态**：D4=B 已确认；T0/T2/T3 已在 `sim-exp/tuning-prep` 实现并提交（T0 `57a880f`、T2 `03c6b86`、T3 `8c85c8a`；T0+T2+T3 共 44 passed），T1/T4 等 F0，campaign 等 F0+T0–T4+P0 gate。科学协议仍按 D2/D3 冻结。
 
 ---
 
@@ -68,7 +68,7 @@ torque、position 分别选参、分别报告；模型真实物理参数与控�
 
 ### 3.1 冲突矩阵
 
-重构方案当前状态：`sim-exp/baseline @ 399e568`，P0 全量 pytest 在跑；文档第 29 行估“9.5 施工日，三槽并行后墙钟约 6–7 个工作日”；第 31 行明确“当前不做……批量调参”。
+重构方案当前状态：`sim-exp/baseline @ 399e568`；`sim-exp/integration @ 7cee586`，R1 的 A1/B1/C1 已合并，F0 尚未开始；文档第 29 行估“9.5 施工日，三槽并行后墙钟约 6–7 个工作日”；第 31 行明确“当前不做……批量调参”。
 
 | 重构任务 | 涉及文件 | 与调参的关系 | 冲突等级 | 处理 |
 |---|---|---|---|---|
@@ -452,6 +452,8 @@ physics_override: PhysicsOverride | None = None
 
 ### T0：协议与输入（约 1.5 施工日）
 
+> 状态：**已完成**（`57a880f`；`tests/test_r1d_tuning_schema.py` 19 passed）。
+
 **文件**
 
 - `scripts/exp/r1d_tuning_schema.py`
@@ -504,6 +506,8 @@ physics_override: PhysicsOverride | None = None
 
 ### T2：多 worker 调度（约 2 施工日）
 
+> 状态：**已完成**（`03c6b86`；`tests/test_r1d_tuning_scheduler.py` 10 passed）。
+
 **文件**
 
 - `scripts/exp/run_r1d_tuning.py`
@@ -529,6 +533,8 @@ physics_override: PhysicsOverride | None = None
 
 ### T3：提取与统计（约 1.5 施工日）
 
+> 状态：**已完成**（`8c85c8a`；`tests/test_r1d_tuning_results.py` 15 passed）。
+
 **文件**
 
 - `scripts/extract/extract_r1d_tuning_results.py`
@@ -550,6 +556,8 @@ physics_override: PhysicsOverride | None = None
 - 不把 `status=ok` 当完整成功。
 
 ### T4：接线、文档与端到端验收（约 0.5 施工日）
+
+> 状态：**待 F0 后执行**；T0/T2/T3 已就绪，T1 尚未实现。
 
 **工作**
 
