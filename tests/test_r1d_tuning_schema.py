@@ -1,0 +1,429 @@
+"""T0 冻结协议、候选/case/task 生成与预检测试。"""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from scripts.exp.r1d_tuning_cases import (
+    PreflightError,
+    assert_preflight,
+    build_cases,
+    build_tasks,
+    generate_candidates,
+    materialize_campaign,
+    preflight,
+)
+from scripts.exp.r1d_tuning_schema import (
+    ATTEMPT_SCHEMA_VERSION,
+    CANDIDATE_SCHEMA_VERSION,
+    CASE_SCHEMA_VERSION,
+    TASK_SCHEMA_VERSION,
+    AttemptResult,
+    EvaluationProtocol,
+    PhysicalCondition,
+    build_task_identity,
+    canonical_json,
+    code_identity_digest,
+    compute_candidate_id,
+    compute_physics_model_hash,
+    compute_task_id,
+    load_campaign,
+    load_task,
+    read_tasks,
+    sha256_payload,
+    validate_payload,
+    write_tasks,
+)
+
+CONFIG_PATH = REPO_ROOT / "configs/experiments/r1d_v12_tuning.yaml"
+
+
+@pytest.fixture(scope="module")
+def campaign():
+    """加载冻结 campaign 配置。"""
+    return load_campaign(CONFIG_PATH)
+
+
+@pytest.fixture(scope="module")
+def generated(campaign):
+    """生成两模式候选（只生成一次）。"""
+    return generate_candidates(campaign)
+
+
+def _canonical(items) -> str:
+    """把 dataclass 列表转成规范 JSON，便于字节级比较。"""
+    return canonical_json([item.to_dict() for item in items])
+
+
+def test_campaign_load_is_stable(campaign):
+    """同一 YAML 在同一代码状态加载两次必须得到相同身份。"""
+    again = load_campaign(CONFIG_PATH)
+    assert again.campaign_id == campaign.campaign_id
+    assert again.design_hash == campaign.design_hash
+    assert code_identity_digest(again.code_identity) == code_identity_digest(
+        campaign.code_identity
+    )
+    assert campaign.campaign_id.startswith("r1d-t7-")
+    assert len(campaign.physical_conditions) == 10
+    assert campaign.evaluation_protocol.total_steps == 500
+    assert campaign.timeout_s == 900.0
+    assert campaign.noise_protocol == "none"
+
+
+def test_evaluation_protocol_hash_roundtrip():
+    """评价协议任一字段变化都会改变摘要。"""
+    protocol = EvaluationProtocol()
+    assert protocol.hash == EvaluationProtocol.from_dict(
+        protocol.to_dict()
+    ).hash
+    changed = dataclasses.replace(protocol, total_steps=501)
+    assert changed.hash != protocol.hash
+    with pytest.raises(ValueError):
+        EvaluationProtocol(total_steps=400, contact_deadline_step=400)
+    with pytest.raises(ValueError):
+        EvaluationProtocol(timeout_s=0)
+
+
+def test_physical_conditions_cover_p3_grid(campaign):
+    """P3 的十个条件必须且只能出现一次。"""
+    ids = [condition.condition_id for condition in campaign.physical_conditions]
+    assert len(ids) == len(set(ids)) == 10
+    assert ids[0] == "nominal"
+    combined = next(
+        condition
+        for condition in campaign.physical_conditions
+        if condition.condition_id == "combined_hardest"
+    )
+    assert combined.damping_scale == 0.5
+    assert combined.armature_scale == 2.0
+    assert combined.racket_mass_scale == 1.1
+    assert combined.restitution == 0.85
+    assert combined.actual_restitution(0.75) == 0.85
+
+
+def test_candidate_generation_counts_baseline_and_uniqueness(generated):
+    """每模式 48 组、第 0 组基线、ID 唯一、身份字段完整。"""
+    for mode in ("torque", "position"):
+        candidates = generated[mode]
+        assert len(candidates) == 48
+        assert candidates[0].ordinal == 0
+        assert candidates[0].is_baseline
+        assert candidates[0].overrides == {}
+        ids = [candidate.candidate_id for candidate in candidates]
+        assert len(ids) == len(set(ids)) == 48
+        for candidate in candidates:
+            assert candidate.schema_version == CANDIDATE_SCHEMA_VERSION
+            assert candidate.candidate_id.startswith(f"{mode}-")
+            assert candidate.control_identity
+            assert candidate.generator_version == "r1d_tuning_candidate_v1"
+
+
+def test_candidate_generation_is_deterministic(campaign, generated):
+    """候选生成不得依赖时间/哈希随机化。"""
+    again = generate_candidates(campaign)
+    assert _canonical(generated["torque"]) == _canonical(again["torque"])
+    assert _canonical(generated["position"]) == _canonical(again["position"])
+
+
+def test_candidate_overrides_are_absolute_not_multipliers(generated):
+    """候选文件保存绝对值；R/Q_du 不保存 0.5/1/2/4 这类乘数。"""
+    for mode in ("torque", "position"):
+        for candidate in generated[mode][1:]:
+            assert candidate.overrides["cost.R"] > 0.0
+            assert candidate.overrides["cost.Q_du"] > 0.0
+            assert candidate.overrides["cost.R"] not in (0.5, 1.0, 2.0, 4.0)
+
+
+def test_torque_follow_candidate_has_frozen_follow_fields(generated):
+    """torque 开启随挥时 steps=80、v_terminal=0、trigger=planned。"""
+    follow_candidates = [
+        candidate
+        for candidate in generated["torque"]
+        if candidate.follow_enabled
+    ]
+    assert follow_candidates, "48 组 torque 候选应至少包含一个随挥开启"
+    for candidate in follow_candidates:
+        assert candidate.overrides["mpc.no_follow_through"] is False
+        assert candidate.overrides["mpc.follow_through_steps"] == 80
+        assert candidate.overrides["mpc.follow_through_v_terminal"] == 0.0
+        assert candidate.overrides["mpc.follow_trigger"] == "planned"
+        assert candidate.control_identity["follow_through_steps"] == 80
+
+
+def test_position_candidate_kp_kd_are_seven_dimensional(generated):
+    """position 候选必须保存完整 7 维 kp/kd，且腕阻尼比属于设计集合。"""
+    for candidate in generated["position"][1:]:
+        kp = candidate.control_identity["kp"]
+        kd = candidate.control_identity["kd"]
+        assert len(kp) == len(kd) == 7
+        assert all(value > 0 for value in kp)
+        assert all(value > 0 for value in kd)
+        # 基线腕 kd[4]=2.5，候选按 1/1.5/2 的比例缩放，故此处除 2.5。
+        wrist_ratio = kd[4] / 2.5
+        assert wrist_ratio in (1.0, 1.5, 2.0)
+
+
+def test_case_generation_is_deterministic_and_geometry_is_r1d(campaign):
+    """P0 50 个 case 可复现；R1D 发球中心/半尺寸必须正确。"""
+    cases_a = build_cases(campaign, "P0")
+    cases_b = build_cases(campaign, "P0")
+    assert _canonical(cases_a) == _canonical(cases_b)
+    assert len(cases_a) == 50
+    assert [case.seed for case in cases_a] == list(range(10000, 10050))
+    assert len({case.case_id for case in cases_a}) == 50
+    geometry = cases_a[0].generator
+    assert np.allclose(geometry["serve_box_center"], [-3.75, -0.9, 1.2])
+    assert np.allclose(geometry["serve_box_halfsize"], [0.1, 4.0, 0.15])
+    assert geometry["shoulder_pos_source"] == "workspace_center_proxy"
+    for case in cases_a:
+        assert case.schema_version == CASE_SCHEMA_VERSION
+        assert case.case_id.startswith("case-")
+        assert all(np.isfinite(item) for item in (*case.p0, *case.v0))
+
+
+def test_task_id_sensitive_to_all_scientific_identity_fields(campaign):
+    """候选/case/物理/评价/代码/模型任一变化都必须改变 task_id。"""
+    condition = campaign.physical_conditions[0]
+    protocol_hash = campaign.evaluation_protocol.hash
+    code_hash = code_identity_digest(campaign.code_identity)
+    model_hash = "0" * 64
+    base = build_task_identity(
+        code_identity_hash=code_hash,
+        physics_model_hash=model_hash,
+        mode="torque",
+        candidate_id="torque-0000000000000000",
+        case_id="case-0000000000000000",
+        physics_condition=condition,
+        evaluation_protocol_hash=protocol_hash,
+    )
+    base_hash = compute_task_id(base)
+    assert len(base_hash) == 64
+    assert "phase" not in base
+    assert "output" not in base
+
+    variants = [
+        build_task_identity(
+            code_identity_hash="1" * 64,
+            physics_model_hash=model_hash,
+            mode="torque",
+            candidate_id="torque-0000000000000000",
+            case_id="case-0000000000000000",
+            physics_condition=condition,
+            evaluation_protocol_hash=protocol_hash,
+        ),
+        build_task_identity(
+            code_identity_hash=code_hash,
+            physics_model_hash="2" * 64,
+            mode="torque",
+            candidate_id="torque-0000000000000000",
+            case_id="case-0000000000000000",
+            physics_condition=condition,
+            evaluation_protocol_hash=protocol_hash,
+        ),
+        build_task_identity(
+            code_identity_hash=code_hash,
+            physics_model_hash=model_hash,
+            mode="position",
+            candidate_id="torque-0000000000000000",
+            case_id="case-0000000000000000",
+            physics_condition=condition,
+            evaluation_protocol_hash=protocol_hash,
+        ),
+        build_task_identity(
+            code_identity_hash=code_hash,
+            physics_model_hash=model_hash,
+            mode="torque",
+            candidate_id="torque-1111111111111111",
+            case_id="case-0000000000000000",
+            physics_condition=condition,
+            evaluation_protocol_hash=protocol_hash,
+        ),
+        build_task_identity(
+            code_identity_hash=code_hash,
+            physics_model_hash=model_hash,
+            mode="torque",
+            candidate_id="torque-0000000000000000",
+            case_id="case-1111111111111111",
+            physics_condition=condition,
+            evaluation_protocol_hash=protocol_hash,
+        ),
+        build_task_identity(
+            code_identity_hash=code_hash,
+            physics_model_hash=model_hash,
+            mode="torque",
+            candidate_id="torque-0000000000000000",
+            case_id="case-0000000000000000",
+            physics_condition=PhysicalCondition(
+                "damping_x0p5", 0.5, 1.0, 1.0, None
+            ),
+            evaluation_protocol_hash=protocol_hash,
+        ),
+        build_task_identity(
+            code_identity_hash=code_hash,
+            physics_model_hash=model_hash,
+            mode="torque",
+            candidate_id="torque-0000000000000000",
+            case_id="case-0000000000000000",
+            physics_condition=condition,
+            evaluation_protocol_hash="3" * 64,
+        ),
+    ]
+    hashes = {compute_task_id(item) for item in variants}
+    assert len(hashes) == len(variants)
+    assert base_hash not in hashes
+
+
+def test_build_p0_tasks_counts_and_identity(campaign):
+    """P0 共 100 个任务，两模式各 50，ID 唯一，argv 与覆盖完整。"""
+    tasks = build_tasks(campaign, "P0")
+    assert len(tasks) == 100
+    assert len({task.task_id for task in tasks}) == 100
+    assert sum(task.mode == "torque" for task in tasks) == 50
+    assert sum(task.mode == "position" for task in tasks) == 50
+    for task in tasks:
+        assert task.schema_version == TASK_SCHEMA_VERSION
+        assert task.phase == "P0"
+        assert task.physics_condition_id == "nominal"
+        assert "--robot-config" in task.argv
+        assert "--runtime-config" in task.argv
+        assert "--racket-config" in task.argv
+        assert "--output" in task.argv
+        assert "attempt-{attempt:04d}" in task.argv[task.argv.index("--output") + 1]
+        assert task.task_overrides["mpc.total_horizon"] == 270
+        assert task.effective_config["mpc"]["total_horizon"] == 270
+        validate_payload("task", task.to_dict())
+        assert task.attempt_dir(Path("/tmp/campaign"), 1).name == "attempt-0001"
+
+
+def test_build_p1_tasks_count(campaign):
+    """P1 共 48×40×2 = 3,840 个任务。"""
+    tasks = build_tasks(campaign, "P1")
+    assert len(tasks) == 3840
+    assert len({task.task_id for task in tasks}) == 3840
+    assert {task.case_id for task in tasks} == {
+        case.case_id for case in build_cases(campaign, "P1")
+    }
+
+
+def test_task_manifest_roundtrip_and_duplicate_rejection(tmp_path):
+    """JSONL 清单可读写；重复 task_id 必须失败。"""
+    campaign = load_campaign(CONFIG_PATH)
+    tasks = build_tasks(campaign, "P0")[:3]
+    path = tmp_path / "tasks.jsonl"
+    assert write_tasks(path, tasks) == 3
+    loaded = read_tasks(path)
+    assert [task.task_id for task in loaded] == [task.task_id for task in tasks]
+    found = load_task(path, tasks[1].task_id)
+    assert found.to_dict() == tasks[1].to_dict()
+    duplicate = dataclasses.replace(tasks[0], phase="P1")
+    with pytest.raises(ValueError, match="重复 task_id"):
+        write_tasks(path, [tasks[0], duplicate])
+
+
+def test_attempt_result_roundtrip(tmp_path):
+    """completion 结果可原子写/读，interrupted 不是终态。"""
+    result = AttemptResult(
+        schema_version=ATTEMPT_SCHEMA_VERSION,
+        task_id="0" * 64,
+        attempt_id="attempt-0001",
+        status="ok",
+        failure_reason=None,
+        metrics={"safe_complete_success": True},
+        artifacts={"trajectory": "trajectory.npz"},
+        wall_time_s=12.5,
+        started_utc="2026-11-20T00:00:00Z",
+        finished_utc="2026-11-20T00:00:13Z",
+        execution_metadata={"workers": 4},
+    )
+    path = tmp_path / "completion.json"
+    result.save(path)
+    loaded = AttemptResult.load(path)
+    assert loaded.to_dict() == result.to_dict()
+    assert loaded.is_terminal
+    interrupted = dataclasses.replace(result, status="interrupted")
+    assert not interrupted.is_terminal
+
+
+def test_preflight_ok(campaign):
+    """冻结配置必须通过预检。"""
+    report = preflight(campaign)
+    assert report["ok"], report["errors"]
+    assert report["summary"]["candidate_count"] == {
+        "torque": 48,
+        "position": 48,
+    }
+    assert report["summary"]["case_count_P0"] == 50
+    assert assert_preflight(campaign)["ok"]
+
+
+def test_preflight_rejects_zero_baseline_cost(campaign):
+    """基线 R/Q_du 为 0 时乘法候选失效，预检必须报错。"""
+    baseline = {mode: dict(values) for mode, values in campaign.baseline.items()}
+    baseline["torque"]["cost.R"] = 0.0
+    broken = dataclasses.replace(campaign, baseline=baseline)
+    report = preflight(broken)
+    assert not report["ok"]
+    assert any("cost.R" in error for error in report["errors"])
+    with pytest.raises(PreflightError):
+        assert_preflight(broken)
+
+
+def test_materialize_campaign_writes_manifest(campaign, tmp_path):
+    """物化 P0 写入候选/case/协议/任务/manifest，且不写共享 CSV。"""
+    local = dataclasses.replace(
+        campaign,
+        paths={**campaign.paths, "root": str(tmp_path)},
+    )
+    result = materialize_campaign(local, "P0")
+    root = Path(result["root"])
+    assert result["task_count"] == 100
+    assert (root / "tasks/P0.jsonl").is_file()
+    assert (root / "manifest.json").is_file()
+    assert (root / "protocol.json").is_file()
+    assert len(list((root / "candidates").glob("*.json"))) == 96
+    assert len(list((root / "cases").glob("*.json"))) == 50
+    assert len(list((root / "physics").glob("*.json"))) == 10
+    manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["task_count"] == 100
+    assert manifest["candidate_count"] == {"torque": 48, "position": 48}
+    assert not (root / "results.csv").exists()
+
+
+def test_physics_model_hash_changes_with_estimates(campaign):
+    """物理模型哈希必须覆盖估计参数，而不只是文件路径。"""
+    files = {
+        "robot": REPO_ROOT / campaign.robot_profile_path,
+        "runtime": REPO_ROOT / campaign.runtime_path,
+        "racket": REPO_ROOT / campaign.racket_path,
+        "task": REPO_ROOT / campaign.task_config_path,
+        "model": REPO_ROOT / campaign.robot_model_path,
+    }
+    hash_a = compute_physics_model_hash(
+        file_paths=files, estimates=campaign.physics_estimates
+    )
+    changed = dict(campaign.physics_estimates)
+    changed["dof_damping"] = list(changed["dof_damping"])
+    changed["dof_damping"][0] = 2.5
+    hash_b = compute_physics_model_hash(file_paths=files, estimates=changed)
+    assert hash_a != hash_b
+
+
+def test_candidate_id_depends_only_on_mode_and_control():
+    """candidate_id 不包含路径/生成序号，同一控制配置必须同 ID。"""
+    control = {"speed": 3.0, "R": 0.0001}
+    first = compute_candidate_id("torque", control)
+    second = compute_candidate_id("torque", dict(control))
+    assert first == second
+    assert first != compute_candidate_id("position", control)
+    assert compute_candidate_id("torque", {**control, "R": 0.0002}) != first
+    assert sha256_payload(control) != first
