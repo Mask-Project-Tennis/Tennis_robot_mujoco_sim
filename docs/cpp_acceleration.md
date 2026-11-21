@@ -54,19 +54,26 @@ pip install -e .
 python setup.py build_ext --inplace
 ```
 
-编译成功后将生成 `src/cpp/iLQR_Core.cp310-win_amd64.pyd`（或对应平台的 `.so`）。
+编译成功后将生成 `src/cpp/iLQR_Core.<python-abi>-<platform>.pyd`（Windows，仓库当前产物为 `cp313-win_amd64`）或对应平台的 `.so`；扩展模块名为 `src.cpp.iLQR_Core`。
+
+`setup.py` 的构建事实（改构建前先核对源码）：
+
+- pybind11 + Unity Build：`sources=["src/cpp/core_ext.cpp"]`，由 `core_ext.cpp` include `linearize.cpp`/`forward_pass.cpp`/`backward_pass.cpp`；
+- C++17：Windows MSVC `/O2 /EHsc /utf-8`（缺少 `mujoco.lib` 时 delayload `mujoco.dll`），Linux `-O3 -march=native -fopenmp`（含 OpenMP 链接），macOS `-O3`；
+- 构建命令：`python setup.py build_ext --inplace`（或 `pip install -e .`），产物落在 `src/cpp/`，文件名随 Python ABI/平台变化，勿硬编码。
 
 ## 四、使用方式
 
 ### 4.1 自动集成（无需改代码）
 
-`rm65_mpc_v11.py` 已自动支持 C++ 加速：
+`scripts/rm65_mpc_v11.py` 是 29 行薄壳（`from rm65_mpc_v12 import main`），C++ 加速随 V12 主脚本生效：
 
 ```bash
 python scripts/rm65_mpc_v11.py --serve-box --ball-speed 7
+python scripts/rm65_mpc_v12.py --serve-box --ball-speed 7
 ```
 
-脚本启动时会打印：
+日志由 `src/cpp/solver_cpp.py` 输出（`logger.info`，约 45/48 行）：
 - `iLQR C++ 加速模块已加载` — C++ 加速生效
 - `C++ 加速模块未找到，使用纯 Python iLQR` — 自动回退
 
@@ -91,9 +98,17 @@ if is_available():
     print("C++ 加速已启用")
 ```
 
-## 五、性能对比
+命令行快速检查：
 
-> 基准: N=60 horizon, max_iter=20, fast_lin=True（V11 生产路径），RM-65B 单臂
+```bash
+python -c "from src.cpp import is_available; print(is_available())"
+```
+
+## 五、性能对比（2026-06-16 历史基准）
+
+> 基准: N=60 horizon, max_iter=20, fast_lin=True（V11 生产路径），RM-65B 单臂；
+> 2026-06-16 记录于 Windows 本机。这些数字只代表该日期/平台/6-DOF 口径，不是当前机器或其他
+> 平台的承诺值；复测时须重新记录日期、平台与命令。
 
 | 操作 | Python | C++ 加速后 | 说明 |
 |------|--------|-----------|------|
@@ -120,7 +135,7 @@ if is_available():
 ## 六、注意事项
 
 1. **仅加速解析线性化**：有限差分模式（`--fd`）不走 C++，保持原速
-2. **仅加速右臂 6-DOF**：关节数固定为 6
+2. **仅加速右臂 6-DOF**：`src/cpp/types.h` 固定 `constexpr int kNQ = 6; constexpr int kNU = 6;`；R1D 7-DOF 不走 C++ 后端（R1D 路径拒绝 `--solver-backend cpp`，产物 `backend.effective=python-fd`）
 3. **MuJoCo 版本**：需 `mujoco>=3.0.0`，推荐 `>=3.2.0`
 4. **回退安全**：C++ 编译失败只影响性能，不影响功能
 5. **后向传递已 C++ 化**：纯代数 Riccati（`backward_pass.cpp`），栈上 6×6 高斯消元，无 MuJoCo 依赖

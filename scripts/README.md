@@ -6,11 +6,11 @@
 - **按功能分类入子目录**（sim/exp/extract/plot/tools/test）
 - **旧脚本归档至 `archive/`**（V6-V10 + tube + 旧实验，详见 `archive/README.md`）
 
-## 目录说明
+## 脚本索引
 
 | 目录 | 数量 | 内容 | 运行方式 |
 |------|------|------|---------|
- | `scripts/` (根) | 7 | 活跃核心脚本 | `python scripts/xxx.py --args` |
+ | `scripts/` (根) | 8 | 活跃核心脚本 | `python scripts/xxx.py --args` |
 | `sim/` | 5 | 独立仿真（MPC/iLQR/Training/工具） | `python scripts/sim/xxx.py --args` |
 | `exp/` | ~21 + 子包 | 活跃实验基础设施（exp9-15 + R1D 论文 smoke `paper_smoke/`） | `python scripts/exp/xxx.py --args` |
 | `extract/` | 10 + 子包 | 结果提取：日志/产物 → CSV/JSON（含 `paired_analysis/`） | `python scripts/extract/xxx.py` |
@@ -29,19 +29,64 @@
 
 - 新代码优先 import 新包；兼容入口必须转发同一对象，禁止第二份实现。
 - `scripts/` 不得被 `src/` 反向 import；`batch_runner.py`/`run_catalog.py` 属主代理独占。
-- 详细说明见各子包 `README.md`。
+- 详细说明见各子包 README：[exp/](exp/README.md#深子包与兼容-facade)、[extract/](extract/README.md#深子包与兼容-facade)、[plot/](plot/README.md#深子包与兼容-facade)；论文 smoke 链路见 [exp/README.md §论文 smoke 链路](exp/README.md#论文-smoke-链路)。
 
-## 根目录（7 个）
+## 常用命令
+
+下列命令在仓库根目录执行；仿真/真机命令的边界与前置条件见各专题文档，未通过的验收能力不得当作已验收。
+
+```bash
+# 仿真（力矩模式，默认）
+python scripts/rm65_mpc_v12.py --serve-box --ball-speed 7
+# 位置模式仿真
+python scripts/rm65_mpc_v12.py --serve-box --ball-speed 7 --position-mode
+# 离线测试
+python scripts/rm65_mpc_v12.py --serve-box --ball-speed 9
+# 真机限位部署（追加到上述命令；TCP 1.0 m/s，默认仿真为 1.8）
+#   --limits-config configs/real_robot.yaml
+# 真机机器人描述（追加；默认即 configs/robots/rm65.yaml，阶段 1 仅支持 RM65）
+#   --robot-config configs/robots/rm65.yaml
+# TCP 软惩罚实验（追加；默认 0 禁用）
+#   --Q-tcp-soft 5000
+# 关节安全扫描
+python scripts/tools/scan_joint_safety.py
+# R1D 右臂闭环仿真（阶段 3 旧路径，离线；完整参数与产物见上方 R1D 小节）
+python scripts/rm65_mpc_v12.py --robot-config configs/robots/r1d_right.yaml \
+  --runtime-config configs/robots/r1d_sim_runtime_right.yaml \
+  --sim-task-config configs/r1d_sim_right.yaml \
+  --output results/r1d_episode_right --seed 42 --no-plot
+# R1D×V12 固定案例 / 论文 smoke：见上方 R1D×V12 小节与 docs/r1d_v12_usage.md §0
+# 多机器人关节查看器（默认 RM65；R1D 加 --robot-config configs/robots/r1d_right.yaml --racket-config configs/rackets/blade100_v9_reference.yaml）
+python scripts/tools/rm65_joint_viewer.py
+# 代码检查
+ruff check src/ tests/ scripts/
+```
+
+## 核心算法脚本
+
+| 脚本 | 用途 | 关键特性 |
+|------|------|---------|
+| `rm65_mpc_v12.py` | ★ 最新版本（V12） | EpisodeRunner 管线架构 + MPCController 策略化 + 可组合组件；力矩模式命中率（200 seeds）：7 m/s 85.4%（[2026-09-10 exp13 重跑报告](../docs/experiments/reports/2026-09-10_exp13_v12_arch_rerun.md)）、9 m/s 94.4%（[2026-09-10 exp15 重跑报告](../docs/experiments/reports/2026-09-10_exp15_v12_speed_sweep_rerun.md)） |
+| `rm65_mpc_v11.py` | V11 薄壳（29 行） | 委托到 V12 main()，行为一致 |
+| `rm65_mpc_ilqr_5_5.py` | Tube/iLQR 基线 | 工具脚本依赖基类 |
+| `sim/rm65_mpc_ilqt.py` | 简化 MPC+iLQR | 无 Tube，基础两阶段 iLQR |
+| `sim/train_ilqt.py` | 离线 iLQR 优化演示（随机来球，无持久产物） | 默认两阶段优化（位置预热 + 位置/速度精调，`--single-phase` 跳过预热）+ `plot_results` 绘图 + 可选 `--viewer`；CLI 仅 `--viewer`/`--seed`/`--single-phase`，不保存轨迹文件。需要持久产物请走 V12 主流程（`v12_episode_v2` JSON/NPZ，见 [docs/r1d_v12_usage.md §7](../docs/r1d_v12_usage.md#7-产物与回放) 与 [src/sim/artifacts/README.md](../src/sim/artifacts/README.md#v2-产物快照与回放)） |
+| `tools/rm65_joint_viewer.py` | 关节调节查看器 | position 执行器，拖动滑条控制关节角 |
+
+> V6-V10 + tube 变体 + 旧实验脚本已归档至 `archive/`（详见 `archive/README.md`）。
+
+## 根目录（8 个）
 
 | 文件 | 用途 |
 |------|------|
-| `rm65_mpc_v12.py` | ★ V12：EpisodeRunner 管线架构 + MPCController 策略化（命中率 85.7%）；阶段 3 起支持 R1D 单臂仿真入口（`--robot-config`/`--runtime-config`/`--sim-task-config`，见下方 R1D 小节） |
+| `rm65_mpc_v12.py` | ★ V12：EpisodeRunner 管线架构 + MPCController 策略化（力矩模式 7 m/s 命中率 85.4%，200 seeds，[2026-09-10 exp13 重跑报告](../docs/experiments/reports/2026-09-10_exp13_v12_arch_rerun.md)）；阶段 3 起支持 R1D 单臂仿真入口（`--robot-config`/`--runtime-config`/`--sim-task-config`，见下方 R1D 小节） |
 | `rm65_mpc_v11.py` | V11 薄壳（29 行，委托到 V12 main） |
 | `rm65_mpc_ilqr_5_5.py` | Tube/iLQR 基线（工具脚本依赖） |
-| `rm65_evaluate.py` | 评估脚本 |
+| `rm65_evaluate.py` | 评估脚本（用法见 [docs/rm65_evaluate_usage.md](../docs/rm65_evaluate_usage.md)） |
 | `run_20hits_video.py` | 连续 20 次击打视频生成 |
-| `run_real_robot.py` | 真机入口（--robot-config 可选机器人描述，默认 configs/robots/rm65.yaml；描述加载/校验失败以日志+退出码 2 呈现） |
-| `replay_trajectory.py` | 轨迹回放（含 --speed 安全检查） |
+| `run_real_robot.py` | 真机入口（--robot-config 可选机器人描述，默认 configs/robots/rm65.yaml；描述加载/校验失败以日志+退出码 2 呈现）。真机边界与 RealRunner 生命周期见 [src/real/README.md](../src/real/README.md)，逐 API 测试见 [tools/test_real_robot/README.md](tools/test_real_robot/README.md) |
+| `replay_trajectory.py` | 轨迹回放（含 --speed 安全检查）；字段语义与真机重演见 [src/real/README.md §轨迹重演](../src/real/README.md#轨迹重演字段语义与真机重演) |
+| `trajectory_studio.py` | 轨迹交互式查看/编辑工具（CLI/TUI，可用 print 输出界面；用途与参数见脚本 docstring） |
 
 ## R1D 单臂控制 + 双侧渲染入口（阶段 3 旧路径，保留兼容）
 
@@ -107,7 +152,7 @@ python scripts/exp/run_r1d_paper_smoke.py \
 | `rm65_mpc_ilqr_5_7_python.py` | 纯 Python iLQR benchmark |
 | `rm65_mpc_fast.py` | 快速模式 |
 | `train_mpc.py` | MPC Rolling Planner 训练 |
-| `train_ilqt.py` | 单次 iLQR 优化 + 可视化 |
+| `train_ilqt.py` | 两阶段 iLQR 优化 + 可视化（`--single-phase` 可跳过位置预热，不保存轨迹） |
 
 > 已归档至 `archive/sim/`：`rm65_constrained_fast.py`、`rm65_joint_limit.py`、
 > `rm65_mpc_fast_workspace.py`（HittingCost 子类，随组合化重构归档）、
@@ -122,14 +167,13 @@ python scripts/exp/run_r1d_paper_smoke.py \
 
 ## tools/ — 独立工具（阶段 2 新增 3 个，阶段 4 新增 2 个）
 
-- `joint_tracking_test.py`：RM65 六关节波形/扫频工具（sim/fake/real）；历史实现含安全预检、指标和产物问题，尚未真机验收，不作为 R1D 七关节诊断入口。
-
 | 文件 | 用途 |
 |------|------|
+| `joint_tracking_test.py` | RM65 六关节波形/扫频工具（sim/fake/real）；历史实现含安全预检、指标和产物问题，尚未真机验收，不作为 R1D 七关节诊断入口 |
 | `inspect_robot_model.py` | R1D 模型预览与可追溯参数导出（`--robot-config` r1d_left/right.yaml + `--runtime-config` 必传，输出 JSON 报告 + front/side/oblique 三视图，`--render` 可选；异常配置退出 2） |
 | `build_r1d_model.py` | R1D 官方整机 URDF → 双侧裸臂/环境/资产片段导出（字节确定，勿手改产物） |
 | `build_d2_model.py` | D2 历史资产构建（型号更正后保留，不作 R1-A7-D 验收） |
-| `test_unitree_r1d.py` | R1D 只读/低速诊断工具（阶段 4；四基础强制参数 `--robot-config`/`--hardware-config`/`--output-dir`/`--acquire-timeout-s`，`--mode read_only|tracking` 缺省 read_only；tracking 另强制 `--tracking-error-limit-rad` 与 `--stop-latency-limit-s` 验收阈值，且需 G4 冻结的 motion 档配置否则如实失败退出非 0；产物 JSON verdict + provenance 可追踪指标。**实机诊断入口：G3 通过前不得连接硬件，见 `docs/experiments/reports/2026-11-17-r1d-field-standby-protocol.md`**） |
+| `test_unitree_r1d.py` | R1D 只读/低速诊断工具（阶段 4；四基础强制参数 `--robot-config`/`--hardware-config`/`--output-dir`/`--acquire-timeout-s`，`--mode read_only/tracking` 缺省 read_only；tracking 另强制 `--tracking-error-limit-rad` 与 `--stop-latency-limit-s` 验收阈值，且需 G4 冻结的 motion 档配置否则如实失败退出非 0；产物 JSON verdict + provenance 可追踪指标。**实机诊断入口：G3 通过前不得连接硬件，见 `docs/experiments/reports/2026-11-17-r1d-field-standby-protocol.md`；真机边界与 R1-A7-D 阶段 4 契约见 [src/real/README.md](../src/real/README.md)**） |
 | `bench_r1d_transport_publish.py` | R1D 传输层发布路径基准（离线 fake SDK，不加载 unitree_sdk2py/cyclonedds）：对照冻结基线 `9a5b3f7` 旧无锁 publish/close 与当前 `SdkR1DTransport`，测发布 p50/p99、组包+CRC、RLock 开销与 close 在途 Write 等待；强制自检 `write_in_flight_at_close` 基线与当前实现分别为 True/False，失败非零退出。`--pairs/--rounds/--build-iterations/--lock-iterations/--close-block-ms/--json`，非性能门禁、不外推实机 DDS 时序） |
 
 其余 17 个既有工具（查看器·扫描·诊断·可视化·轨迹残影渲染）完整清单见 `scripts/tools/` 目录。

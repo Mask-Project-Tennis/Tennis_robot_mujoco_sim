@@ -1,7 +1,7 @@
 # 实验设计索引
 
-> 所有实验的可执行参数存放在 `experiment_data/expN/config.yaml`，本文档仅记录设计意图。
-> 实验结果存放在 `experiment_data/expN/results.csv`。
+> 本文档只记录实验索引与设计意图。可执行参数与结果 CSV 在 `experiment_data/expN_<name>/`
+>（该目录被 `.gitignore` 忽略，仅部分批次入库；当前事实见下方「数据与报告位置」）。
 
 ## 目录结构
 
@@ -16,6 +16,17 @@ docs/experiments/
     ├── 2026-06-02_exp2_strict_joint.md
     └── ...
 ```
+
+## 数据与报告位置
+
+- 设计文档：`docs/experiments/design/expN_<name>.md`（“做什么”：目的/假设/参数矩阵）。
+- 带日期报告：`docs/experiments/reports/YYYY-MM-DD_<topic>.md`（“结果如何”：统计/分析/结论）。
+  **历史测试数量与实验数字只以这些带日期报告为准**，本索引不复述为当前事实。
+- 可执行参数与结果 CSV：`experiment_data/expN_<name>/`（`config.yaml` + `results.csv` + `raw/`）。
+  该目录被 `.gitignore` 忽略，仅部分批次入库；仓库当前编号已到 `exp27`，早期 exp1–exp12
+  数据多以带日期报告留档，新检出仓库不保证有对应 CSV。
+- 运行产物（`results/`、`experiment_data/` 下新批次）不纳入版本控制，复现时按报告中的
+  命令/配置重建，不要把未跟踪目录当作长期证据源。
 
 ## 实验矩阵
 
@@ -48,6 +59,19 @@ docs/experiments/
 | exp17i | 限速×机制消融配对（Q5 主张证伪） | [design](design/exp17i_limits_ablation.md) | [2026-09-12](reports/2026-09-12_exp17i_limits_ablation.md) | ✅ |
 | exp18 | 图资产（计时 + NPZ） | — | [2026-09-11](reports/2026-09-11_exp18_fig_assets.md) | ✅ |
 
+### exp8 噪声×KF（测试入口）
+
+噪声注入与 6D 卡尔曼滤波的回归入口在单元/端到端测试，而非 CSV：
+
+- 报告：[2026-06-10 exp8 KF 恢复](reports/2026-06-10_exp8_estimator_recovery_v2.md)
+  （10,000 runs 的恢复率、性能税与限制以该带日期报告为准）；
+- `tests/test_ball_estimator.py`：BallEstimator 单元+集成测试；
+- `tests/test_estimator_pipeline.py`：噪声→KF→规划端到端 pipeline 测试。
+
+> 历史口径（2026-06 报告期）记为 16 + 7 个测试；2026-11-21 实际
+> `pytest --collect-only` 为 44 个测试（新增 per-axis R、dt 时序等回归）。
+> 引用测试数量时请带日期，或只给文件路径。
+
 ## 工程阶段报告（R1-A7-D）
 
 | 阶段 | 报告 | 状态 |
@@ -64,7 +88,7 @@ docs/experiments/
 |------|------|------|------|------|
 | ext-rm65-joint-tracking（历史 exp17） | RM65 单关节跟踪带宽工具 | [历史设计与结果](design/exp17_joint_bandwidth.md) | — | 已接收历史实现；安全预检、指标与产物技术债待修复，未真机验收 |
 | ext-r1d-v12-tuning | R1D×V12 多 worker 调参与完整安全恢复 | [设计](design/r1d_v12_parallel_tuning.md)；[前置修复计划](../r1d_v12_parallel_repair_plan.md) | — | 设计存档，未实施 / 未运行 |
-| ext-r1d-v12 | R1D×V12 parity（T0–T9） | [设计](../superpowers/specs/2026-11-18-r1d-v12-parity-design.md) / [计划](../superpowers/plans/2026-11-18-r1d-v12-parity-implementation.md) | [2026-11-18](reports/2026-11-18-r1d-v12-parity.md) | ✅ 固定案例两模式 active；留出集泛化限制如实报告；论文仍 RM-65B |
+| ext-r1d-v12 | R1D×V12 parity（T0–T9） | [设计/验收矩阵](design/r1d_v12_parity_matrix.md)；[使用与限制](../r1d_v12_usage.md) | [2026-11-18](reports/2026-11-18-r1d-v12-parity.md) | ✅ 固定案例两模式 active；留出集泛化限制如实报告；论文仍 RM-65B |
 
 ## 文档类型说明
 

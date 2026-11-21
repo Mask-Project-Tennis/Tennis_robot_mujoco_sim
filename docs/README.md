@@ -2,8 +2,10 @@
 
 ## 模块结构与入口
 
-- 模型、仿真和控制模块的职责与依赖见[源码索引](../src/README.md)。
+- 模型、算法、仿真和真机模块的职责与依赖见[源码索引](../src/README.md)。
 - 实验、统计、绘图和工具入口见[脚本索引](../scripts/README.md)。
+- 按领域深入：[模型与资产](../src/robot/README.md)、[仿真栈](../src/sim/README.md)、[算法与管线](../src/ilqt/README.md)、[真机边界层](../src/real/README.md)。
+- 常用命令与核心算法脚本：[脚本索引 §常用命令](../scripts/README.md#常用命令)、[§核心算法脚本](../scripts/README.md#核心算法脚本)。
 
 ## 目录结构
 
@@ -30,10 +32,10 @@ docs/
 | 文档 | 内容 | 适合谁读 |
 |------|------|---------|
 | `rm65_tennis_report.md` | 项目总览：MPC+iLQR+Tube 框架、硬件、方法 | 新人入门 |
-| `architecture_and_algorithm.md` | 实时架构：far/near 分阶段、异步重规划、安全滤波 | 理解系统设计 |
+| [architecture_and_algorithm.md](architecture_and_algorithm.md) | V12 EpisodeRunner 当前架构（§0）+ 历史架构存档与勘误（§1–§13） | 理解系统设计与历史口径 |
 | `rm65_mpc_ilqr_pipeline.md` | Pipeline：从球感知到挥拍的完整数据流 | 理解代码流程 |
-| `rm65_mpc_ilqr_core.md` | 核心机制：iLQR 后向/前向、代价函数、R 退火 | 深入算法细节 |
-| `cpp_acceleration.md` | C++ 扩展：编译、pybind11 绑定、线性化加速 | 性能优化 |
+| [rm65_mpc_ilqr_core.md](rm65_mpc_ilqr_core.md) | 核心机制：三层框架、代价、Tube/softmin、正则化、安全滤波、双模式执行器、历史勘误（源码核对点） | 深入算法细节 |
+| [cpp_acceleration.md](cpp_acceleration.md) | C++ 扩展：编译、pybind11 绑定、线性化加速 | 性能优化 |
 | `rm65_evaluate_usage.md` | 评估脚本：反弹球模式、图表生成 | 运行评估 |
 | `rm65_mpc_fast_group_report.md` | 快速版方法框架，面向组会汇报 | 组会准备 |
 | `r1d_v12_usage.md` | R1D×V12：两模式固定案例、配置分层、v2 产物/回放、论文 smoke、留出集限制 | 复现 / 验收 / 维护 |
@@ -41,6 +43,10 @@ docs/
 | [r1d_v12_parallel_tuning.md](experiments/design/r1d_v12_parallel_tuning.md) | 多 worker 隔离、续跑与单写入者、9,940 回合预算、完整安全恢复指标；设计存档，未运行 | 调参实验 / 数据与算力规划 |
 | `experiments/reports/2026-11-16-unitree-stage3.md` | Unitree R1-A7-D 单臂适配（阶段 3）工程验收：右臂固定案例、双侧渲染、与论文 RM-65B 的边界 | 工程验收 / 后续维护 |
 | `experiments/reports/2026-11-18-r1d-v12-parity.md` | R1D×V12 parity（T7）：两模式真实 active、20 回合留出集、估计阻尼/非实时等限制 | 验收 / 论文边界 |
+
+- 实验数据与报告位置：[experiments/README.md §数据与报告位置](experiments/README.md#数据与报告位置)。
+- R1D×V12 使用/复现/限制的快速导航：[r1d_v12_usage.md §0. 快速导航](r1d_v12_usage.md#0-快速导航)。
+- C++ 加速的编译与使用：[cpp_acceleration.md §三、编译](cpp_acceleration.md#三编译)。
 
 ## 实验文档
 

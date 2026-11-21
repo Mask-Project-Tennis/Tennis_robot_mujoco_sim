@@ -1,635 +1,248 @@
 # RM-65 实时 MPC 击球系统：架构与算法详解
 
-## 0. V12 EpisodeRunner 管线架构（当前版本）
+> 本文分两部分：**第 1 部分（§0）是现行 V12 架构**（`EpisodeRunner` 管线 +
+> `MPCController` 策略化 + 可组合组件）；**第 2 部分（§1–§12）是旧版
+> `rm65_mpc_tube_constraint_realtime.py` 的历史参考**，仅用于理解演进而非现状。
+> 现行核心机制（代价/求解器/Tube/安全滤波/执行器模式）以
+> [MPC+iLQR 核心机制](rm65_mpc_ilqr_core.md) 与
+> [src/ilqt/README.md](../src/ilqt/README.md) 为准。
+>
+> 阅读前请先看 §13「历史描述勘误（未实现项）」：旧文档中「不确定性管道」与
+> 「Tube 三项走廊代价」等说法**当前代码未实现**，不要在新的写作/文档中引用。
 
-> 本节描述 V12（`scripts/rm65_mpc_v12.py`）的当前架构。
-> 下方 §1-§12 描述旧版 `rm65_mpc_tube_constraint_realtime.py` 的架构，保留作历史参考。
+## 何时读
 
-### 四层抽象架构
-
-```
-┌─────────────────────────────────────────────────────────────────┐
-│                     EpisodeRunner（管线编排器）                    │
-│  每 5ms 一步，循环驱动：感知 → 规划 → 安全 → 执行                    │
-│  src/ilqt/episode_runner.py                                      │
-│  4 个可组合组件 + 5 个 hook 插入点                                  │
-└──────┬──────────┬──────────────┬──────────────┬─────────────────┘
-       │          │              │              │
-       ▼          ▼              ▼              ▼
-┌──────────┐ ┌──────────┐ ┌────────────┐ ┌──────────────┐
-│ 感知组件  │ │ 规划组件  │ │ 安全滤波器  │ │ 仿真执行器    │
-│Perception│ │   MPC    │ │  Safety    │ │  Executor    │
-│          │ │Controller│ │  Filter    │ │  (SimComp)   │
-└──────────┘ └───┬──────┘ └────────────┘ └──────────────┘
-                 │
-                 ▼
-┌─────────────────────────────────────────────────────────────────┐
-│                    MPCController（MPC 外循环）                     │
-│  每 replan_interval 步（默认 20 步 = 100ms）触发一次重规划           │
-│  src/ilqt/mpc_controller.py                                      │
-│                                                                  │
-│  职责：                                                          │
-│  1. 判断阶段（far/mid/near）→ PhaseSchedule                       │
-│  2. 精化击球点 → HitPointRefiner                                 │
-│  3. 触发随挥 → FollowThroughPolicy                               │
-│  4. 调度重规划 → ReplanMode（同步/异步）                           │
-└──────────────────────┬──────────────────────────────────────────┘
-                       │ 每 100ms
-                       ▼
-┌─────────────────────────────────────────────────────────────────┐
-│                    do_replan（重规划核心）                         │
-│  src/ilqt/replan_core.py                                         │
-│                                                                  │
-│  步骤：                                                          │
-│  ① 预测球轨迹 → BallPredictor（解析抛物线）                        │
-│  ② 搜索候选击球窗口 → search_hit_window                           │
-│  ③ 构建击打走廊 → build_hitting_tube                             │
-│  ④ 构建代价函数 → CompositeCost / TubeHittingCostWrapper（每次新建）│
-│  ⑤ warm-start 控制序列 → U_prev shift + JT init                  │
-│  ⑥ iLQR 求解 → solve_few_iters（3-30 次迭代）                     │
-│  ⑦ 构建 buffer → U_buffer（供下 20 步执行）                        │
-└──────────────────────┬──────────────────────────────────────────┘
-                       │
-                       ▼
-┌─────────────────────────────────────────────────────────────────┐
-│                ILQTSolver（iLQR 内循环）                           │
-│  src/ilqt/solver.py（Python）/ src/cpp/（C++ 加速 1.50×）          │
-│                                                                  │
-│  每次迭代：                                                      │
-│  ① 线性化动力学：A_k, B_k = ∂f/∂x, ∂f/∂u                        │
-│     - 力矩模式：B = dt·M⁻¹                                     │
-│     - 位置模式：B = dt·M⁻¹·diag(Kp)  ← Kp 在这里进入            │
-│  ② 计算代价导数：l_x, l_u, l_xx, l_ux, l_uu                     │
-│  ③ 后向传递（Riccati）：→ 增益 K_k, k_k                         │
-│  ④ 前向传递（alpha=0.5）：→ 更新 X, U                            │
-└─────────────────────────────────────────────────────────────────┘
-```
-
-### 核心模块职责矩阵
-
-| 模块（领域名） | 文件 | 调用者 | 职责 |
-|---------------|------|--------|------|
-| **EpisodeRunner** | `ilqt/episode_runner.py` | V12 main() | 管线编排：感知→规划→安全→执行，4 组件 + 5 hook |
-| **MPCController** | `ilqt/mpc_controller.py` | EpisodeRunner | MPC 外循环：阶段调度 / 击球点精化 / 随挥 / 重规划调度 |
-| **do_replan** | `ilqt/replan_core.py` | MPCController.step() | 单次重规划：球预测→代价构建→iLQR→buffer |
-| **ILQTSolver** | `ilqt/solver.py` / `cpp/` | do_replan | iLQR 内循环：线性化→代价导数→Riccati→线搜索 |
-| **CompositeCost** | `ilqt/cost.py` + `cost_terms.py` | do_replan | 组合代价：FKContext + 独立惩罚项（ControlEffort/Smoothness/TerminalHit 等） |
-| **TubeHittingCostWrapper** | `ilqt/tube_cost.py` | do_replan | 走廊代价：在候选窗口施加空间约束 |
-| **PlanningEnv** | `ilqt/planning_env.py` | do_replan | MuJoCo 纯计算环境（FK / Jacobian / 前向仿真） |
-| **RobotLimits** | `ilqt/robot_limits.py` | do_replan, SafetyFilter | 关节约束 + 安全滤波（beta 递降） |
-| **BallPredictor** | `ilqt/ball_predictor.py` | do_replan | 解析抛物线轨迹预测（无 MuJoCo 依赖） |
-
-### 可插拔策略（5 个 Protocol）
-
-| 策略 | 接口文件 | 默认实现 | 可替换场景 |
-|------|---------|---------|-----------|
-| PhaseSchedule | `strategies/phase_schedule.py` | DefaultPhaseSchedule | 自定义 far/mid/near 阶段边界 |
-| DirectionPolicy | `strategies/direction.py` | ReflectDirection | 自定义击球方向计算 |
-| FollowThroughPolicy | `strategies/follow_through.py` | PlannedFollowThrough | 自定义随挥轨迹生成 |
-| HitPointRefiner | `strategies/hit_point_refiner.py` | HybridRefiner | 自定义击球点安全过滤 |
-| ReplanMode | `strategies/replan_mode.py` | SyncReplanMode | 异步重规划模式 |
-
-### 数据流（单步 5ms）
-
-```
-1. Perception.get_ball_state() → (ball_pos, ball_vel)
-2. MPCController.step(ball_pos, ball_vel, arm_state)
-   ├── [每 20 步] do_replan() → U_buffer（20 步控制序列）
-   └── U_buffer[buffer_idx] → u_cmd（单步控制）
-3. SafetyFilter.execute(u_cmd, arm_state) → u_safe（安全滤波后控制）
-4. Executor.execute(u_safe) → env.step()（MuJoCo 前进一步）
-```
-
-### 与旧版架构的关键差异
-
-| 维度 | 旧版（realtime 脚本） | V12（EpisodeRunner） |
-|------|---------------------|---------------------|
-| 主循环 | 脚本内联 2000+ 行 | EpisodeRunner.run() ~100 行 |
-| 代价函数 | 跨 replan 复用（**stale cost bug**） | 每次 replan 新建（无状态泄漏） |
-| 安全滤波 | 内联 beta 循环 | PredictiveSafetyFilter 组件 |
-| 策略 | 硬编码 | 5 个可插拔 Protocol |
-| 可测试性 | 单体脚本 | 332 个单元测试 |
+- 想了解 V12 仿真链路的整体分层、模块职责与单步数据流；
+- 对比 V11 与旧版脚本的设计差异，或查找旧算法（远段 JT、近段 iLQR、旧安全三层）的出处；
+- 排障时判断问题属于管线编排（本文件 §0）、规划算法（核心机制文档）还是执行/配置层。
 
 ---
 
-## 概述（旧版架构 — 历史参考）
+# 第 1 部分：现行 V12 管线架构（§0）
 
-`rm65_mpc_tube_constraint_realtime.py` 是一个基于 **iLQR（迭代线性二次调节器）** 的模型预测控制（MPC）系统，用于控制 RM-65B 六自由度机械臂在网球飞来时自动挥拍击球。系统采用**混合实时策略**：远段使用 Jacobian 转矩控制（快速粗略），近段使用 iLQR 精细规划，满足 200Hz 控制频率下的实时约束。
+## §0 V12 EpisodeRunner 管线架构（当前版本）
+
+现行入口：`scripts/rm65_mpc_v12.py`（同时是 RM65 与 R1D 的仿真入口）。
+四层结构：
+
+```
+脚本/配置层     scripts/rm65_mpc_v12.py
+                → src/sim/configuration/（解析 default→v5→mpc→CLI/V12 字面量）
+                → src/sim/episode/（preparation → assembly → execution → results）
+编排层          src/ilqt/episode_runner.py::EpisodeRunner
+                （4 组件 + 5 hook 插入点；每 5 ms 一步）
+规划层          src/ilqt/mpc_controller.py::MPCController（策略注入）
+                → src/ilqt/replan_core.py::do_replan → ILQTSolver
+计算/执行层     PlanningEnv / RM65Env / ProfileSimEnv + SimComponent + 安全滤波
+```
+
+### §0.1 模块职责矩阵
+
+| 层 | 模块 | 职责 |
+|----|------|------|
+| 管线 | `src/ilqt/episode_runner.py` | 通用回合管线：感知→规划→安全→执行，hook 插入点 |
+| 管线 | `src/ilqt/mpc_controller.py` | MPC 控制器：方向/阶段/重规划模式/随挥等策略注入，单步 `step()` |
+| 重规划 | `src/ilqt/replan_core.py` | `do_replan`：击打点、权重调度、迭代策略、求解、结果封装 |
+| 求解 | `src/ilqt/solver.py` + `src/cpp/solver_cpp.py` | iLQR 后向/前向；C++ 热路径（等价实现，`build_solver` 选择） |
+| 代价 | `src/ilqt/cost.py` + `src/ilqt/cost_terms.py` | `CompositeCost` 聚合 + 终端/运行代价项 |
+| Tube | `src/ilqt/tube_cost.py` | 走廊代价包装 + softmin 终端聚合 |
+| 环境 | `src/ilqt/planning_env.py` | MPC 纯计算环境（FK/Jacobian/step_from_state/solve_ik） |
+| 限位 | `src/ilqt/robot_limits.py` | 四重约束与安全滤波 |
+| 预测 | `src/ilqt/ball_predictor.py` | 解析抛物线球轨迹 |
+| 策略 | `src/ilqt/strategies/` | 5 个 Protocol：阶段调度/方向/随挥/击球点精修/重规划模式 |
+| 组件 | `src/ilqt/components/` | 感知/执行/安全 3 个 Protocol + 仿真实现 |
+| 编排 | `src/sim/episode/` | 准备/装配/执行/产物（V12 共享管线） |
+| 配置 | `src/sim/configuration/` | 类型/校验/选择/缺省/覆盖/解析 |
+| 产物 | `src/sim/artifacts/` | v2 产物、快照、回放 |
+
+### §0.2 可插拔策略（5 个 Protocol）
+
+| Protocol | 默认实现 | 作用 |
+|---|---|---|
+| `PhaseSchedule` | `DefaultPhaseSchedule` | far/mid/near 阶段划分 |
+| `DirectionPolicy` | `ReflectDirection` | 由来球速度给击球方向 `d_hat`、`v_hit_desired` |
+| `FollowThroughPolicy` | `PlannedFollowThrough` | 击球后随挥（位置模式 IK / 力矩模式 PD） |
+| `HitPointRefiner` | `HybridRefiner` | 击球点精修与锁定（窗口/阈值可配） |
+| `ReplanMode` | `SyncReplanMode` / `AsyncReplanMode` | 同步/异步重规划 |
+
+策略通过 `StrategyConfig` 注入，`None` → 使用默认实现；`MPCController` 不感知具体策略。
+
+### §0.3 单步数据流（5 ms）
+
+```
+SimPerception.get_ball_state(step)         # 球位置/速度（可经 BallObservationGate/KF）
+SimComponent.get_arm_state()               # 关节状态
+pre_plan_hooks                             # 注入扰动/诊断
+MPCController.step(ball_pos, ball_vel, arm_state)  # 重规划 + 控制指令
+post_plan_hooks
+PredictiveSafetyFilter.filter(...)         # beta 递降安全滤波
+SimComponent.execute(u)                    # MuJoCo step / 接触事件
+post_exec_hooks                            # 记录/诊断/产物
+```
+
+结束条件：`mpc_done / max_steps / no_ball / unsafe`。失败回合同样落盘（v2 产物）。
+
+### §0.4 相对旧版的关键差异
+
+| 维度 | 旧版 `rm65_mpc_tube_constraint_realtime.py` | V12 |
+|---|---|---|
+| 主循环 | 单文件内联 2000+ 行 | `EpisodeRunner` + `MPCController` + `do_replan` 分层 |
+| 代价复用 | 跨 replan 复用旧 cost，存在 stale cost bug | 每次重规划重建/更新 cost，target 显式 `update_target` |
+| 可测试性 | 旧文档口径「332 单元测试」（历史，未复核） | 测试数按日期报告记录；组件/策略可单独测 |
+| 配置 | 大量硬编码 + 命令行 | 解析层统一：default→v5→mpc→V12 字面量→serve-box 自动值→R1D overlay→`--task-overrides`→显式 CLI，带来源追踪 |
+| 多机器人 | 无 | RM65/R1D 共用管线（环境维数与绑定差异隔离） |
+| Tube | 仅评估/监控（旧文档说法） | 走廊 + softmin 终端**实际注入代价**（见 §6 勘误） |
+
+> §0.4 的「332 单元测试」等数字属历史口径，引用测试基线请指向
+> `docs/experiments/reports/` 中带日期的报告，不要写无日期的固定总数。
 
 ---
 
-## 1. 系统架构总览
+# 第 2 部分：旧版算法的历史参考（§1–§12）
 
-```
-┌─────────────────────────────────────────────────────────┐
-│                    主循环 (200Hz)                         │
-│                                                          │
-│  ┌──────────┐    ┌───────────┐    ┌───────────────────┐  │
-│  │ 球状态感知 │───>│ 击打点计算  │───>│ 控制策略选择       │  │
-│  └──────────┘    └───────────┘    │                     │  │
-│                                    │ k_hit > 50: JT控制 │  │
-│                                    │ k_hit ≤ 50: iLQR   │  │
-│                                    └─────────┬─────────┘  │
-│                                              │            │
-│                                    ┌─────────▼─────────┐  │
-│                                    │  安全滤波器        │  │
-│                                    │  ① X平面墙约束     │  │
-│                                    │  ② 关节速度/力矩限制│  │
-│                                    └─────────┬─────────┘  │
-│                                              │            │
-│                                    ┌─────────▼─────────┐  │
-│                                    │  MuJoCo 物理仿真    │  │
-│                                    │  env.step_full(u)   │  │
-│                                    └───────────────────┘  │
-└─────────────────────────────────────────────────────────┘
-```
+> 以下内容描述旧版 `rm65_mpc_tube_constraint_realtime.py`（已归档到
+> `scripts/archive/`）。它与现行 V12 的差别包括状态维度（旧版单臂 6 DOF）、
+> 安全滤波层次、碰撞处理与 Tube 接法。**不要把本节数值当作现行默认值**；
+> 现行链路的对应机制见 [MPC+iLQR 核心机制](rm65_mpc_ilqr_core.md) 与
+> [旧版 Pipeline 文档](rm65_mpc_ilqr_pipeline.md)。
 
-### 1.1 状态向量
+## §1 系统概览（历史）
 
-| 符号 | 维度 | 含义 |
-|------|------|------|
-| `x` | 12 | 状态向量 = [q(6), qdot(6)]，关节角度 + 关节角速度 |
-| `u` | 6 | 控制向量 = τ(6)，6 个关节的力矩 |
-| `k_hit` | 1 | 剩余击球步数（距球到达击打点的仿真步数） |
-| `p_hit` | 3 | 击打点位置（笛卡尔坐标） |
-| `v_ball_hit` | 3 | 球到达击打点时的速度 |
+- 单臂 6 DOF：状态 `x = [q(6), qdot(6)] ∈ R¹²`，控制 `u = τ(6)`；主循环 200 Hz
+  （`dt = 5 ms`）。
+- 目标：给定来球抛物线，规划右臂挥拍轨迹，使拍面在击球时刻到达击球点并具备期望速度/法向。
+- 旧主循环分「远段 JT 接近 + 近段 iLQR 精修」两段，末端接安全滤波与仿真执行。
 
-### 1.2 关键参数
+## §2 关键参数（历史）
 
-| 参数 | 默认值 | 含义 |
-|------|--------|------|
-| `dt` | 5ms | 仿真步长（200Hz） |
-| `replan_interval` | 20（实时）/ 10（离线） | 每隔多少步触发一次重规划 |
-| `far_threshold` | 50 | k_hit > 50 时使用 JT 控制 |
-| `near_threshold` | max(50, k_hit_total/3) | 近段阈值 |
-| `horizon` | 120 | iLQR 规划时域长度 |
-| `first_plan_iters` | 30 | 首次冷启动 iLQR 迭代次数 |
-| `max_iter_per_plan` | 10 | 稳态重规划 iLQR 迭代次数 |
+| 参数 | 旧版值 |
+|---|---|
+| `dt` | 5 ms（200 Hz） |
+| `replan_interval` | 实时 10 / 离线 20 |
+| `far_threshold` | 50 |
+| `near_threshold` | `max(50, k_hit_total/3)`（旧版派生） |
+| `horizon` | 120 |
+| `first_plan_iters` | 30 |
+| `max_iter_per_plan` | 10 |
+| `mu_init/mu_min/mu_max` | 1e-2 / 1e-6 / 1e10 |
+| `delta_0` | 1.6 |
 
----
+## §3 初始化与主循环（历史）
 
-## 2. 完整执行流程
+1. 加载配置 → 构建 MuJoCo 环境 → 生成来球轨迹 → 搜索击球点；
+2. 初始化控制序列（JT/后摆）→ 首次完整 iLQR；
+3. 每步：读球态 → 更新击打点与 `k_hit` → 判断远/近段 → 重规划 → 安全滤波 → 执行 →
+   碰撞/击打判定 → 记录。
 
-### 2.1 初始化阶段（球到达前完成，不计入实时预算）
+## §4 击打点搜索（历史）
 
-```
-1. 加载配置 → 创建 MuJoCo 环境 → 设置机器人硬约束
-2. 随机生成发球（位置、速度、方向）
-3. 预测球轨迹 → 寻找击打点（find_hitting_point_physics）
-   → 输出：k_hit_total（击球步数），p_hit（击球位置），v_ball_hit（球到达时速度）
-4. IK 可达性后过滤：若击球点关节超限，搜索附近可行替代点
-5. 构建 Tube 空间走廊（若启用）
-6. 计算初始控制序列（Jacobian 转矩 或 引拍轨迹）
-7. 首次 iLQR 规划（30 次迭代，~1300ms）→ 保存 U_prev
-```
+- 工作空间中心/半径（旧版 0.85 m）与高度窗口（0.3–1.5 m）内遍历候选；
+- `refine_hit_point` 用裕度（约 3°）与方向约束修正候选，`HIT_SWAP`/`HIT_LOCK`
+  （`k≤60`）控制跨 replan 的稳定性。
 
-### 2.2 MPC 主循环（每步 5ms）
+## §5 混合控制策略（历史）
 
-```
-for step in range(total_horizon):
-    ┌─ 1. 读取球状态，计算末端-球距离
-    │
-    ├─ 2. 判断是否需要重规划
-    │     触发条件：step % replan_interval == 0 或 buffer 耗尽
-    │
-    ├─ 3. 【若需重规划】
-    │     ├─ 重新预测击打点（基于当前球状态）
-    │     ├─ 击球点可执行性过滤
-    │     ├─ 分支选择：
-    │     │   ├─ k_hit > 50（远段）：JT 控制，0ms
-    │     │   └─ k_hit ≤ 50（近段）：iLQR 求解，50-80ms
-    │     │      ├─ Warm-start 选择（U_prev 重用 / JT 初始化）
-    │     │      ├─ solver.solve_few_iters(10 次迭代)
-    │     │      └─ 保存 U_prev（尾部控制，供下次 warm-start）
-    │     └─ 更新 U_buffer（控制指令缓冲）
-    │
-    ├─ 4. 从 U_buffer 取控制指令
-    │     若 buffer 空 → JT 后备控制
-    │
-    ├─ 5. 硬约束层1：X 平面墙（防止手臂越过身体中线 X=0）
-    │     试探 beta ∈ {1.0, 0.6, 0.3, 0.0}，选不越界的最大 beta
-    │
-    ├─ 6. 硬约束层2：安全滤波器（关节速度/力矩检查）
-    │     check_one_step_feasibility → 若不通过，beta 缩放直到安全
-    │
-    ├─ 7. 物理仿真：env.step_full(u_final)
-    │
-    ├─ 8. 碰撞检测（k_hit ≤ 30 且距离 < 0.35m 时启用）
-    │     检测到物理接触 → 计算弹性反弹
-    │
-    └─ 9. 实时节奏：sleep(dt - step_time)
-```
+- 远段：JT 控制 `u = gain·Jᵀ(p_target - p_ee) - kd·qdot`（不调用 iLQR）；
+- 近段：iLQR 迭代（后向 Riccati + 前向线搜索/固定 alpha）；
+- warm-start 三级：上一轮 U 重采样 / 后摆 IK 轨迹 / JT 初值。
 
----
+## §6 代价与 Tube（历史，含勘误）
 
-## 3. 核心算法详解
+- 终端代价：位置/速度/法向（与现行 `TerminalHitTerm` 同构）；
+- 运行代价：控制力矩、关节加速度、控制变化率、法向/平滑项（旧版口径）；
+- R 退火：末段 `(1-decay)^10` 型关节 1 额外衰减（现行实现见核心机制 §2.3）；
+- **旧文档称「Tube 在当前配置中仅用于评估和监控，不注入 iLQR 代价（已解耦）」**：
+  该陈述已过时。现行 `src/ilqt/tube_cost.py::TubeHittingCostWrapper` 在
+  `replan_core.do_replan` 中作为叠加代价注入（走廊位置 hinge + softmin 终端聚合）。
+  历史版本的「三项走廊代价」只存在于 `scripts/archive/`（见 §13）。
 
-### 3.1 击打点计算（find_hitting_point_physics）
+## §7 碰撞与击打处理（历史）
 
-**目标**：在球的预测轨迹上，找到机械臂可达的最佳击球点。
+- 旧版用解析窗口：`(k≤30 且 dist<0.35) 或 k≤10`，弹性系数 `e≈0.8`，
+  `v_new = v_pre - (1+e)·v_rel,n·n`；
+- 现行 V12 的命中判定由 MuJoCo 真实接触 + `ContactEvent`/`hit_detection` 完成；
+  但**解析反弹响应仍在使用**：首次命中后 `sim_component.py:414-425` 调用
+  `compute_rebound_velocity(..., e=0.8)` 并 `set_ball_vel`（`src/sim/replay.py` 共享），
+  所以不能写成“不再用解析反弹”。
 
-```python
-# 伪代码
-for k in range(1, total_horizon):
-    ball_pos_k = predict_ball(ball_pos_0, ball_vel_0, k * dt)
-    dist_to_shoulder = norm(ball_pos_k - shoulder_pos)
-    height_diff = ball_pos_k[2] - shoulder_pos[2]
-    if dist_to_shoulder < workspace_radius and 0.3 < ball_pos_k[2] < 1.5:
-        return (k, ball_pos_k, ball_vel_k)  # (步数, 位置, 球速)
-```
+## §8 异步重规划（历史）
 
-每次重规划时重新计算，因为实际球轨迹可能与预测有偏差。
+- 旧版实验性后台线程重规划，未作为默认路径；
+- 现行 `AsyncReplanner` 已模块化（`src/ilqt/async_replanner.py`），V12 默认
+  `async_mode=False`；R1D 启用异步需 `async_mode=True` 且注入 `planning_env_factory`
+  （`src/sim/episode/assembly.py:271-279` 已注入 bundle 工厂，未注入时 `MPCController`
+  显式 `ValueError`，见 `tests/test_r1d_async_replanner.py`）。
 
-### 3.2 击球点可执行性过滤（refine_hit_point）
+## §9 数据流（历史）
 
-即使物理上可达，某些击球点的 IK 解可能接近关节限位边缘。过滤逻辑：
+配置 → 场景/模型 → 来球轨迹 → 击打点 → 规划（JT/iLQR）→ 安全滤波 → 执行 →
+接触/击打判定 → 日志/产物；与现行 §0.3 的差别主要在分层与配置来源。
 
-1. 计算击球点的 IK 解
-2. 检查所有关节到限位的最小裕度
-3. 若裕度 < 3°，在 Tube 窗口内搜索更安全的替代击球时刻
-4. 替换为裕度最大的候选点
+## §10 设计决策（历史）
 
-此外还有一个动态过滤机制（HIT_SWAP / HIT_LOCK）：
-- **HIT_SWAP**：运行中发现当前击球点的关节裕度不足 → 替换为更安全的时刻
-- **HIT_LOCK**：k_hit ≤ 60 后锁定击球点不再替换，确保末端有足够时间收敛
+- 远段 JT + 近段 iLQR：用少量 iLQR 迭代换取末端精度；
+- 安全滤波在控制层做 beta 缩放，避免改规划结果；
+- 解析线性化优先、有限差分为兜底；
+- 代价跨 replan 复用曾是性能优化，后因 stale cost 被废弃（V12 修复）。
 
-### 3.3 混合控制策略
+## §11 旧文件依赖（历史）
 
-#### 远段（k_hit > 50）：Jacobian 转矩控制（JT）
+旧主脚本依赖 `rm65_env`、`planning_env`、`solver`、`cost`、`robot_limits`、
+`tube_*`、`tennis/*`；V6–V10/tube 变体均已归档到 `scripts/archive/`，
+当前入口与依赖见 [scripts/README.md](../scripts/README.md)。
 
-```
-u = gain × Jᵀ × (p_target - p_ee) - kd × qdot
-```
+## §12 旧性能指标（历史，勿当现状）
 
-- **不需要 iLQR 迭代**，只做一次矩阵乘法（<1ms）
-- 效果：末端朝击球点方向粗略移动
-- 足够好：球还远着，不需要精细轨迹
-
-#### 近段（k_hit ≤ 50）：iLQR 求解
-
-完整的后向-前向迭代优化：
-
-```
-后向传递（k = N → 0）:
-  Q_x, Q_u, Q_xx, Q_ux, Q_uu = 展开的代价函数二阶导
-  V_x, V_xx = 价值函数梯度/海森矩阵
-  K_k = -Q_uu^{-1} × Q_ux   （反馈增益矩阵）
-  k_k = -Q_uu^{-1} × Q_u     （前馈增益向量）
-
-前向传递（k = 0 → N）:
-  δu_k = K_k × δx_k + k_k × alpha  （alpha 为线搜索步长）
-  x_{k+1} = dynamics(x_k, u_k + δu_k)
-```
-
-迭代策略根据 k_hit 和是否实时模式动态调整：
-
-| 条件 | 迭代次数 | fast_lin | fp_limits |
-|------|---------|----------|-----------|
-| 首次规划 | 30 | False | None |
-| k_hit > 30（近段外） | 10 | True | None |
-| k_hit ≤ 30，实时 | 10 | False | robot_limits |
-| k_hit ≤ 30，离线 | 20 | False | robot_limits |
-
-### 3.4 Warm-start 机制
-
-每次 iLQR 求解需要一个初始控制序列 `U_warm`，质量直接影响收敛速度。
-
-**三级 warm-start 策略**（优先级从高到低）：
-
-1. **上一次规划的尾部重用**（最优）
-   - 条件：`len(U_prev) >= horizon_full // 3`
-   - 方法：`resample_control_sequence(U_prev, new_horizon)`
-   - 效果：上次轨迹形状基本正确，只需微调，10 次迭代即收敛
-
-2. **Jacobian 转矩初始化**（次优）
-   - 条件：U_prev 不足 1/3 时域
-   - 方法：`compute_jacobian_init_control(env, x0, p_target, horizon, gain=30)`
-   - 效果：从零生成粗略轨迹，需要更多迭代
-
-3. **引拍 warm-start**（backswing 模式专用）
-   - 条件：启用 `--backswing` 且 U_prev 不足
-   - 方法：`generate_backswing_warm_start(...)` 生成含引拍-前挥的五次多项式轨迹
-
-**U_prev 传递链路**：
-
-```
-首次规划(iter=30, JT初始化) → 保存 U_mpc[replan_interval:] 作为 U_prev
-  ↓
-远段 JT 控制 → U_prev 保留（不重置，保持热启动连续性）
-  ↓
-近段 iLQR(iter=10, U_prev warm-start) → 保存新 U_prev
-  ↓
-下次近段 iLQR(iter=10, U_prev warm-start) → ...
-```
-
-### 3.5 代价函数设计
-
-```
-总代价 = 位置代价 + 速度代价 + 控制代价 + 法向对齐代价 + 平滑代价
-```
-
-#### 位置代价（终端）
-
-```python
-l_terminal_p = Q_p_scale × ||p_ee(x_N) - p_target||²
-```
-
-- `p_target = p_hit + hit_shift × d_hat`（击打点 + 随挥偏移）
-- `Q_p_scale` 动态调度：距击球点远时 = 5.0，近时线性增加到 8.0
-
-#### 速度代价（终端）
-
-```python
-l_terminal_v = Q_v_scale × ||v_ee(x_N) - v_hit_desired||²
-```
-
-- `v_hit_desired = compute_desired_hit_velocity(hit_direction, racket_speed)`
-- `Q_v_scale` 动态调度：远时 = 3.0，近时 = 120.0
-
-#### 控制代价（运行）
-
-```python
-l_control = Σ_k R_schedule[k] × ||u_k||²
-```
-
-- R 退火：接近击球时 R 衰减到 0，允许更大控制力矩全力挥拍
-- J0（肩偏航）额外衰减 ×10，允许更大范围的挥拍动作
-
-#### 法向对齐代价（终端）
-
-```python
-l_normal = Q_n × ||n_racket - n_des||²
-```
-
-- `n_des = -v_ball_hit / ||v_ball_hit||`（球拍面法向应对准球来方向）
-- 权重 `Q_n` 可通过 `--normal-weight` 调节
-
-#### 平滑代价（运行）
-
-```python
-l_smooth = Q_qdot × ||qdot||² + Q_qddot × ||qddot||² + Q_du × ||u_k - u_{k-1}||²
-```
-
-分阶段调度：
-- 远段（k_hit > 50）：满权重，保持轨迹平滑
-- 中段（k_hit 20-50）：2× 权重，更严格的平滑
-- 近段（k_hit ≤ 20）：权重归零，不压制挥拍速度
-
-### 3.6 R 退火调度
-
-接近击球时刻，控制代价 R 逐渐衰减到 0：
-
-```python
-R_schedule[k] = R_base × (1 - decay_progress)  # decay_progress: 0→1
-
-# J0（肩偏航）额外加速衰减
-R_schedule[k, 0] = R_base × (1 - decay_progress)^10
-```
-
-效果：远处保持控制量小（省力、平滑），击球前释放全部力矩预算（全力挥拍）。
+旧文档记录 12 m/s 下 19/20=95% 命中、击球点误差约 60 mm、远段约 30 ms、
+近段约 55 ms 等；这些来自旧脚本/旧配置，**不是现行 V12 指标**。
+现行命中率、规划耗时与限制请引用：`docs/experiments/reports/` 的带日期报告、
+[exp16 限位重跑报告](experiments/reports/2026-09-10_exp16_v12_limits_rerun.md)、
+[R1D×V12 使用文档](r1d_v12_usage.md)。规划耗时属离线仿真量级，不得称实时。
 
 ---
 
-## 4. 安全约束系统（三层防护）
+## §13 历史描述勘误（未实现项）
 
-### 4.1 层1：X 平面墙（硬约束）
+本节是冻结根文档中「历史文档曾描述不确定性管道/三项代价但当前代码未实现」的落地位置，
+写作与文档引用时以本节为准：
 
-**目的**：防止右臂越过身体中线（X=0），避免与左臂/躯干碰撞。
-
-```python
-for beta in [1.0, 0.6, 0.3, 0.0]:
-    u_try = beta × u_cmd
-    x_pred = step_from_state(x_current, u_try)
-    if all(body_xpos[bid, 0] <= -0.1 for body_id in right_arm_bodies):
-        u_xsafe = u_try
-        break
-```
-
-遍历 4 个 beta 值，选不越界的最大值。极端情况下 beta=0.0（零控制）。
-
-### 4.2 层2：关节安全滤波器（硬约束）
-
-**目的**：防止单步执行后关节速度超限。
-
-```python
-x_next = step_from_state(x_current, u_try)
-strict_braking_check(x_current, x_next, u_try, limits)
-```
-
-检查规则（`strict_braking_check`）：
-
-| k_hit 范围 | 检查行为 |
-|-----------|---------|
-| > 40 | 严格 1.0× 限制，超速即拒绝 |
-| 20-40 | 放宽到 1.0-1.3× 限制（线性过渡） |
-| ≤ 20 | **豁免**（击球前 100ms 需要全力加速） |
-
-对于 k_hit > 20：
-- 未超速关节 → 不允许新进入超速（hard reject）
-- 已超速关节 → 不允许继续加速（必须减速，hard reject）
-
-不通过时，尝试 beta 缩放：`[0.8, 0.6, 0.4, 0.2, 0.0]`，选第一个安全的。
-全部不安全 → 紧急制动（阻尼制动 `u = -20 × qdot`）。
-
-### 4.3 层3：执行后检查 + PD 推回
-
-每步执行后，检查所有右臂 body 的 X 坐标。若越界：
-
-```python
-u_push = 300.0 × (init_q - q_now) - 20.0 × qdot_now  # PD 推回初始位形
-```
-
-这是最后一道保险。
+1. **不确定性管道 `σ(t) = σ₀ + σᵥ·t + σₐ·t²`：未实现。**
+   - `src/ilqt` 中没有任何不确定性半径字段/传播计算；`BallTrajectoryTube`
+     仅有 `positions/velocities/times` 三个字段（`src/ilqt/tube_types.py`），
+     其类 docstring 的「带不确定性半径」是过时描述，没有对应实现。
+   - 现有不确定性处理只体现在 softmin 终端聚合（容忍候选时刻选择）与鲁棒权重，
+     不存在随预测时间增长的 σ(t) 管道。
+2. **Tube 走廊「三项代价」（位置 + 速度 + 法向）：未实现。**
+   - 现行 v8 只保留位置 hinge：
+     `½·Q_p_tube·max(0, ‖P_⊥(p_ee - p_ball,ref)‖ - r_corridor)²`
+     （`src/ilqt/tube_cost.py::_compute_tube_cost_at_k`；`p_ball,ref = p_ball[best_k]`
+     为窗口共享参考点，`r_corridor = config.corridor_radius` 默认 0.12 m）；
+     速度/法向由终端代价承担（源码 docstring 明示），走廊不惩罚它们。
+   - `TubeConfig.Q_v_tube/Q_n_tube` 字段仍存在但无消费点（`tube_cost.py:88-89`
+     仅赋值保存）；三项代价实现只存在于 `scripts/archive/` 的
+     `rm65_mpc_v6/v7/v10`、`rm65_mpc_tube_constraint*` 等旧脚本。
+3. **旧引用 `paper/discussion/2026-09-11 §9` 不可达。**
+   - `paper/` 目录被 `.gitignore` 忽略，`paper/discussion/` 未纳入版本库；
+     该链接在 worktree 中不存在，文档中改用本文件与核心机制文档的源码证据。
+4. **其他历史不准确陈述（已在本文件相应位置修正）：**
+   - 安全滤波「越界 PD 推回」并非仅历史：规划侧现行是 beta 递降 + 紧急制动
+     （`src/ilqt/components/predictive_safety.py`）；RM65 仿真执行组件 `SimComponent`
+     仍在 POST-step 对越过 X 墙的 body 施加 PD 推回（`sim_component.py:345-363`，
+     仅 `hard_x_body_ids` 非空时；`assembly.py:291-299`），R1D 不触发 X 墙。
+   - 运行代价「控制力矩 + 关节加速度 + 控制变化率」方向正确但不完整：现行生产代价为
+     `ControlEffort + Smoothness(Q_qdot/Q_qddot/Q_du) + QdotLimit + TcpSoft + TerminalHit`
+     （`src/ilqt/cost.py::build_production_cost`），其中 qddot 用 `qdot/dt` 近似，
+     平滑项还乘 `stage_weights` 的 far/mid/near 系数。
+   - 线性化「mj_jac + mj_rne」：A/B 组装实际用 `mj_fullM` + `mj_rne` +
+     `mj_forward`（`src/dynamics/linearize.py`），`mj_jac` 用于末端雅可比。
+   - 「Tube 仅评估/监控、不注入代价」：现行已注入（见 §6 与第 1 部分 §0.4）。
 
 ---
 
-## 5. 动力学线性化
+## 相关文档
 
-iLQR 需要动力学方程的一阶线性化：`x_{k+1} ≈ A_k δx + B_k δu + ...`
-
-### 5.1 解析线性化（默认）
-
-通过 MuJoCo 的内部函数直接计算雅可比矩阵：
-
-```python
-A = ∂f/∂x  # 12×12 状态转移矩阵
-B = ∂f/∂u  # 12×6  控制输入矩阵
-```
-
-计算速度快（~2ms per step），精度高。
-
-### 5.2 快速线性化（fast_lin，k_hit > 30 时启用）
-
-跳过部分二阶项的精确计算，用近似方法加速：
-- 适用于远段和近段中段，轨迹不太激进时误差可接受
-- 速度提升约 2-3×
-
-### 5.3 有限差分线性化（--fd，调试用）
-
-```python
-A[i,j] = (f(x + ε*e_j, u) - f(x - ε*e_j, u)) / (2ε)
-B[i,j] = (f(x, u + ε*e_j) - f(x, u - ε*e_j)) / (2ε)
-```
-
-精度低、速度慢（~15ms per step），仅用于验证。
-
----
-
-## 6. Tube 空间走廊（可选增强）
-
-Tube 是一条围绕球预测轨迹的空间走廊，提供：
-- 多个候选击球时刻（时间窗口）
-- 法向量对齐要求
-- 空间覆盖范围评估
-
-当前配置中，Tube **仅用于评估和监控**，不注入 iLQR 代价函数（已解耦）。解耦原因：tube 的软投影矩阵 `P_soft` 会沿球来方向降低位置代价权重，与最优击球方向冲突。
-
----
-
-## 7. 碰撞检测与弹性反弹
-
-### 7.1 碰撞检测窗口
-
-```python
-enable_collision = (k_hit ≤ 30 and dist < 0.35m) or (k_hit ≤ 10)
-```
-
-只在击球前后启用碰撞检测（减少计算开销）。启用时，MuJoCo 的接触检测（`ncon > 0`）检查球与球拍的几何体是否接触。
-
-### 7.2 弹性反弹
-
-检测到球-拍接触时，应用弹性碰撞模型：
-
-```python
-v_ball_after = v_ball_before - (1 + e) × (v_ball · n) × n  # 简化模型
-```
-
-其中 `e ≈ 0.8`（恢复系数），`n` 为碰撞法向量。反弹后球速度增加约 2-4 m/s。
-
----
-
-## 8. 异步重规划（实验性，当前未使用）
-
-代码中保留了 `AsyncReplanner` 基础设施（`--async-replan` 标志），但实测发现异步模式存在**过时计划问题**：
-
-- 后台线程完成 iLQR 时，主线程已经前进了 30-50 步
-- 将旧计划 shift 到当前时刻，但轨迹已经与实际臂状态偏离
-- 误差从 0.03m（同步）涨到 0.25m（异步）
-
-当前主循环走同步路径，异步代码保留供未来研究。
-
----
-
-## 9. 数据流图
-
-```
-               球初始状态 (p0, v0)
-                      │
-                      ▼
-            ┌─────────────────────┐
-            │ predict_ball_trajectory │  预测球在每一步的位置
-            └─────────┬───────────┘
-                      │
-                      ▼
-            ┌─────────────────────┐
-            │ find_hitting_point    │  找到机械臂可达的击球时刻
-            │ → k_hit, p_hit       │
-            └─────────┬───────────┘
-                      │
-         ┌────────────┼────────────┐
-         │            │            │
-         ▼            ▼            ▼
-   ┌──────────┐ ┌──────────┐ ┌──────────────┐
-   │ JT 初始化 │ │ Tube 构建 │ │ IK 可达性检查 │
-   │ U_init    │ │ (可选)    │ │ + 替代搜索    │
-   └────┬─────┘ └──────────┘ └──────────────┘
-        │
-        ▼
-   ┌─────────────────────────────────┐
-   │ 首次 iLQR (30 iters, ~1300ms)    │
-   │ → U_mpc, X_mpc, U_prev          │
-   └──────────────┬──────────────────┘
-                  │
-    ┌─────────────┼─────────────────┐
-    │             │                 │
-    ▼ (k>50)      ▼ (k≤50)          │
- ┌──────┐   ┌───────────────┐       │
- │ JT控制│   │ iLQR (10 iters)│      │
- │ 0ms   │   │ 50-80ms       │      │
- └──┬───┘   └──────┬────────┘      │
-    │              │                │
-    └──────┬───────┘                │
-           ▼                        │
-    ┌──────────────┐                │
-    │ U_buffer 缓冲 │◄──── 保存尾部 ──┘
-    └──────┬───────┘         (U_prev)
-           │
-           ▼
-    ┌──────────────┐
-    │ 取 u_cmd      │  buffer_idx++
-    └──────┬───────┘
-           │
-           ▼
-    ┌──────────────┐
-    │ X 平面墙约束  │  beta ∈ {1.0, 0.6, 0.3, 0.0}
-    └──────┬───────┘
-           │
-           ▼
-    ┌──────────────┐
-    │ 安全滤波器    │  beta ∈ {0.8, 0.6, 0.4, 0.2, 0.0}
-    └──────┬───────┘
-           │
-           ▼
-    ┌──────────────┐
-    │ env.step_full │  MuJoCo 物理仿真
-    │ → x_current   │
-    └──────────────┘
-```
-
----
-
-## 10. 关键设计决策与理由
-
-| 决策 | 理由 |
-|------|------|
-| Tube 代价与 solver 解耦 | Tube 的 `P_soft` 矩阵降低位置代价权重，与最优击球方向冲突。解耦后命中率从 17/20 提升到 19/20 |
-| 远段 JT + 近段 iLQR 混合 | 远段 iLQR 耗时 200ms（超 100ms 预算），JT 仅 <1ms。近段 iLQR 50-80ms 在预算内 |
-| Warm-start 尾部重用 | 上次规划的后半段轨迹形状正确，重采样到新时域后只需 10 次迭代微调 |
-| k_hit ≤ 20 豁免速度检查 | 击球前 100ms 需要全力加速到 3-5 m/s，此时限制速度会严重降低击球精度 |
-| U_history 存 u_final | 安全滤波后的控制，确保回放与实际执行一致 |
-| 误差指标用球实际位置 | `‖p_ee - ball_actual‖` 而非 `‖p_ee - p_hit‖`，正确反映是否击中球 |
-
----
-
-## 11. 文件依赖关系
-
-```
-rm65_mpc_tube_constraint_realtime.py
-├── src/sim/rm65_env.py           # MuJoCo 环境封装（正运动学、仿真步进、球状态）
-├── src/tennis/ball.py             # 球轨迹生成（发球、抛物线预测）
-├── src/tennis/hitting.py          # 击打点计算、期望击球速度
-├── src/ilqt/cost.py               # 代价函数（CompositeCost + cost_terms 惩罚项, TubeHittingCostWrapper）
-├── src/ilqt/solver.py             # iLQR 求解器（后向-前向迭代）
-├── src/cpp/solver_cpp.py          # C++ 加速版求解器（优先使用）
-├── src/ilqt/robot_limits.py       # 关节约束检查、安全滤波器
-├── src/ilqt/async_replanner.py    # 异步重规划器（实验性）
-├── src/dynamics/linearize.py      # 动力学线性化（解析/有限差分/快速）
-├── src/robot/rm65_model.xml       # MuJoCo XML 模型定义
-└── configs/default.yaml           # 默认参数配置
-```
-
----
-
-## 12. 性能指标（12 m/s 球速，--realtime 模式）
-
-| 指标 | 数值 |
-|------|------|
-| 命中率 | 19/20 (95%) |
-| 平均球-拍最近距离 | 60mm |
-| 远段重规划耗时 | avg 30ms, max 45ms（预算 100ms） |
-| 近段重规划耗时 | avg 55ms, max 87ms（预算 200ms） |
-| 非重规划步耗时 | avg 0.8ms |
-| 每步平均总耗时 | 3.6ms |
-| iLQR 总迭代次数 | ~70 次（首次 30 + 稳态 4×10） |
-| 最大关节速度倍率 | 2.5-3.5×（超 RM-65B 规格） |
-| 最大 TCP 速度 | 4-5 m/s |
+- [MPC+iLQR 核心机制](rm65_mpc_ilqr_core.md) — 代价/求解器/Tube/安全滤波/双模式参数与源码位置
+- [src/ilqt/README.md](../src/ilqt/README.md) — 规划层模块索引、公开入口、依赖与限制
+- [旧版 MPC+iLQR Pipeline](rm65_mpc_ilqr_pipeline.md) — 旧脚本端到端流程（历史）
+- [R1D×V12 使用/复现/限制](r1d_v12_usage.md) — 多机器人链路与固定案例
+- [源码索引](../src/README.md) / [脚本索引](../scripts/README.md) — 全仓入口

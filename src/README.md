@@ -11,9 +11,18 @@
 | `cpp/` | C++ 加速模块（pybind11：线性化、前向传递、约束检查） | `solver_cpp.py`, `mujoco_utils.h`, `cost_params.h` | 91 |
 | `perception/` | 球状态估计（6D 卡尔曼滤波 + 观测门控） | `ball_estimator.py`, `ball_obs_gate.py` | 31 |
 | `tennis/` | 网球抛物线预测 + 击打点计算 + 球拍接触判断 | `ball.py`, `hitting.py` | 24 |
-| `real/` | 真机部署模块（SDK 封装、安全监控、球感知 + R1-A7-D 单臂驱动栈，不接触 MuJoCo） | `robot_interface.py`, `config.py`, `safety_monitor.py`, `ball_sensor.py`, `r1d_types.py`, `unitree_r1d_interface.py`, `r1d_factory.py` | 35（阶段 4 前口径；新增 9 个 `r1d_*` 驱动模块未计入） |
+| `real/` | 真机边界层（RM65 真机路径 + R1D 阶段 4 单臂驱动栈；不含 MuJoCo 仿真；边界见 [real/README.md](real/README.md)） | `robot_interface.py`, `config.py`, `safety_monitor.py`, `ball_sensor.py`, `r1d_types.py`, `unitree_r1d_interface.py`, `r1d_factory.py` | 35（阶段 4 前口径；新增 9 个 `r1d_*` 驱动模块未计入） |
 | `joint_test/` | RM65 六关节跟踪实验（历史实现；安全预检、指标与产物技术债待修复） | `experiment.py`, `robot_adapter.py`, `safety.py`, `analyzer.py`, `recorder.py` | — |
 | `utils/` | 通用工具（跨平台模型加载、噪声注入、数学） | `mujoco_loader.py`, `noise.py`, `math_utils.py` | 32 |
+
+### 各模块深入阅读（单一维护位置）
+
+本文件只维护模块级索引；职责边界、依赖不变量、测试入口与最小用例以各模块 README 为准：
+
+- 模型描述/装配/资产/关节布局：[robot/README.md](robot/README.md)；文件级依赖闭包与模型装配：[model_assets/README.md](robot/model_assets/README.md)、[model_building/README.md](robot/model_building/README.md)。
+- 仿真环境/配置解析/回合编排/产物回放：[sim/README.md](sim/README.md)；子包 [configuration/](sim/configuration/README.md)、[episode/](sim/episode/README.md)、[artifacts/](sim/artifacts/README.md)。
+- 算法、MPC/iLQR/Tube、策略/组件、感知与噪声、PlanningEnv：[ilqt/README.md](ilqt/README.md)；机制细节 [docs/rm65_mpc_ilqr_core.md](../docs/rm65_mpc_ilqr_core.md)。
+- 真机边界层、RealRunner 生命周期、轨迹重演、R1-A7-D 阶段 4 契约：[real/README.md](real/README.md)。
 
 ## 依赖方向
 
@@ -112,6 +121,8 @@ from src.real.r1d_factory import build_r1d_arm              # R1D 单臂驱动�
 
 ### ilqt/ — iLQR 核心 + 管线架构
 
+> 完整清单、调用链、感知/噪声输入、PlanningEnv 边界与限制见 [ilqt/README.md](ilqt/README.md)；本节只保留索引要点。
+
 - `solver.py`：纯 Python iLQR 求解器（后向 Riccati + 前向线搜索）+ `build_solver` 工厂函数
 - `cost.py`：`CompositeCost` 组合代价聚合器 + `FKContext` FK 缓存 + `build_production_cost` 工厂
 - `cost_terms.py`：8 个独立代价项（ControlEffort/Smoothness/QdotLimit/TcpSoft/TerminalHit/JointLimit/BodyAvoidance/XWall）
@@ -167,7 +178,7 @@ from src.real.r1d_factory import build_r1d_arm              # R1D 单臂驱动�
 
 ### real/ — 真机部署模块
 
-纯真机接口模块，不含 MuJoCo 仿真。规划计算由 `ilqt/planning_env.py` 提供。
+纯真机接口模块，不含 MuJoCo 仿真。规划计算由 `ilqt/planning_env.py` 提供。**完整模块边界、安全红线、RealRunner 生命周期、轨迹重演与 R1-A7-D 阶段 4 契约见 [real/README.md](real/README.md)；本节只保留索引要点。** 两条路径需区分：RM65 真机路径（现役，`configs/real_robot.yaml` + `src/real/`）与 R1D 阶段 4 单臂驱动路径（软件层完成、待实机验收，G3–G5 未启动）。
 
 - `config.py`：`RealRobotConfig` 配置数据类（从 YAML 加载，含控制器安全参数/PD 增益/感知配置）
 - `robot_interface.py`：`RobotInterface` Realman SDK 封装（角度控制 IP/CANFD 模式 + 连接时自动配置控制器安全参数）

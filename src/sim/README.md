@@ -44,7 +44,19 @@ from src.sim.v12_robot_adapter import build_v12_robot
 - `load_episode_artifacts(output_dir) -> EpisodeArtifacts`
 - `build_replay_bundle(output_dir) -> V12RobotBundle`
 - `replay_episode_artifacts(output_dir, *, speed=1.0, viewer=True, bundle=None) -> EpisodeReplayResult`
-- 旧路径 `src.sim.v12_config` / `v12_episode` / `episode_artifacts` 与新包导出同一对象。
+- 旧路径 `src.sim.v12_config` / `v12_episode` / `episode_artifacts` 的兼容方式见下文「深子包与兼容 facade」。
+
+## 深子包与兼容 facade
+
+| 关注点 | 推荐入口 | 兼容路径（旧） | 兼容方式 |
+|--------|----------|----------------|----------|
+| V12 配置解析 | `src.sim.configuration` | `src.sim.v12_config` | 5 个公开名同名重导出（`is` 相同） |
+| V12 回合编排 | `src.sim.episode` | `src.sim.v12_episode` | 类型/helper 同名重导出；`run_v12_episode` 由 facade 定义并委托 `episode.execution.run_v12_episode_impl` |
+| 产物/快照/回放 | `src.sim.artifacts` | `src.sim.episode_artifacts` | 公开名同名重导出（`is` 相同） |
+
+- 新代码优先 import 推荐入口；改兼容路径时必须转发同一实现，禁止第二份实现（`configuration`/`artifacts` 是对象同一，`episode` 是 facade 稳定入口 + 调用时委托）。
+- `run_v12_episode` 保留精确旧签名（含 `UNSET` 覆盖参数），并在调用时从 facade 模块读取 `build_v12_robot` / `MPCController` / `SimComponent` 注入实现，旧 monkeypatch 语义不变；新增阶段行为落到 `episode` 对应模块，不要写回 facade。
+- 依赖方向：`types ← 实现模块 ← facade`；facade 只做重导出/委托，不承载实现。
 
 ## 允许依赖
 
@@ -80,7 +92,7 @@ result = run_v12_episode(config)
 out = Path("results/example_episode")
 write_episode_artifacts(result, out)
 artifacts = load_episode_artifacts(out)
-print(artifacts.payload["schema_version"])
+print(artifacts.payload["schema"])
 ```
 
 更多细节见 `configuration/README.md`、`episode/README.md`、`artifacts/README.md`。

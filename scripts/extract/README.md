@@ -15,6 +15,19 @@
 | `extract_*.py` | 各实验日志/产物的专用提取器 |
 | `aux_stats.py` | 辅助统计（保留兼容） |
 
+## 深子包与兼容 facade
+
+配对统计已拆为深子包，旧模块路径保留兼容 facade（同一对象，不复制实现）：
+
+| 关注点 | 推荐入口 | 兼容路径 |
+|---|---|---|
+| 配对统计 | `scripts.extract.paired_analysis` | `scripts.extract.paired_stats` |
+
+- `paired_stats.py` 只做显式重导出：`__all__` 145 名 = 子包各模块 `__all__` 并集 123 个 + `PROJECT` + 21 个 stdlib/typing 属性，与子包定义 `is` 相同，不含第二份统计实现。
+- 新代码优先 import `paired_analysis`；改兼容路径必须转发同一对象；`cli.py` 是子包唯一组合根。
+- 依赖方向：`types ← 实现模块 ← facade`；import 期不读文件、不写文件；`src/` 不得反向 import `scripts/`。
+- 完整规则见根 `AGENTS.md`「可维护性子包」，模块职责见 `paired_analysis/README.md`。
+
 ## 稳定入口
 
 ```bash

@@ -6,6 +6,19 @@
 > 本文只描述**已经实现并被测试/产物验证**的命令；超出本文范围的参数组合
 > 视为未验收。
 
+## 0. 快速导航
+
+| 要做什么 | 去哪里 |
+|---|---|
+| 看共享管线入口与 RM65/R1D 分派 | §1「这是什么」 |
+| 跑 R1D×V12 两模式固定案例（硬验收） | §4「R1D 固定案例」 |
+| 跑 R1D 闭环仿真/旧 stage3 兼容入口 | §5「R1D 其他常用入口」§5.1「阶段 3（r1d_runner）兼容入口」 |
+| 跑论文 smoke 链路（runner→统计→图表） | §8「论文实验 smoke 链路」 |
+| 用多机器人关节查看器 | §7 末尾「多机器人关节查看器」 |
+| 查配置分层、球拍来源 | §6「配置分层」§6.2「球拍（RacketProfile）与来源」 |
+| 查留出集、非实时等限制 | §9「留出集与限制」 |
+| 查可版本控制的证据索引 | §10「证据索引」 |
+
 ## 1. 这是什么
 
 原 V12 任务（`scripts/rm65_mpc_v12.py`）已从 RM65 专用流程改造成
@@ -120,6 +133,11 @@ python -m pytest tests/test_r1d_v12_acceptance.py -q
 # 3 passed；会真实跑两模式固定案例（约 2.5–4 分钟）
 ```
 
+带日期证据：上述硬验收数字/耗时、判据与复现命令见
+[2026-11-18 R1D×V12 parity 报告](experiments/reports/2026-11-18-r1d-v12-parity.md) §5.3；
+留出集（seeds 0–9 × 两模式）见同报告 §6。测试入口是 `tests/test_r1d_v12_acceptance.py`；
+全量 `pytest tests/` 的 T0 既有失败口径见 §9 第 5 条。历史数字引用必须带日期。
+
 ## 5. R1D 其他常用入口
 
 ```bash
@@ -151,6 +169,25 @@ python scripts/rm65_mpc_v12.py \
 - R1D 命令不需要也不应再传 `--runtime-config`/`--sim-task-config`（注册表自动
   指向 V12 专用文件）；传旧三件套仍走旧兼容路径。
 - 左臂配置（`r1d_left.yaml`）只作渲染/短回合验证，不承担验收。
+
+### 5.1 阶段 3（r1d_runner）兼容入口
+
+旧 R1D 闭环（非 V12 共享管线）仍保留：`scripts/rm65_mpc_v12.py` 在旧三件套
+（`--runtime-config`/`--sim-task-config`）下经 `src/sim/r1d_runner.py::run_r1d_episode`
+执行「预测 → MPC/iLQR 重规划 → 安全滤波 → 仿真执行 → 物理接触判定」，产物为
+`r1d_episode.json`（schema `r1d_sim_episode_v1`）+ `r1d_episode.npz`
+（`X(N+1,14)`/`U(N,7)`/`ball_pos(N+1,3)`/`ball_vel(N+1,3)`/`t(N+1)`）。
+
+- 模型：单侧主动臂 + 对侧无关节静态渲染臂（`nq/nv/nu=7`）；左臂只作渲染/短回合验证。
+- 配置分层：`configs/robots/r1d_{left,right}.yaml`、
+  `configs/robots/r1d_sim_runtime_{left,right}.yaml`（全部 provisional）、
+  `configs/r1d_sim_{left,right}.yaml`、`configs/scenarios/r1d_stage3_reachable.yaml`
+  （右臂三路径、seed 42、`expected_hit_type: active`）。
+- 历史证据：2026-11-16 阶段 3 初版以左侧固定案例通过，见
+  [2026-11-16 unitree stage3 报告](experiments/reports/2026-11-16-unitree-stage3.md)
+  （含 `pytest tests/test_r1d_closed_loop.py` 4 passed 与规划耗时）。
+- 规划耗时属离线仿真量级（首 plan 秒级、整回合约 8–10 s），**不得称实时**，也不得当作
+  真机能力证据；R1D 真机未验收（见 §9 第 7 条）。
 
 ## 6. 配置分层
 
@@ -200,6 +237,15 @@ court_line_count`，便于回放追溯视觉口径。
 `runtime_path` 重建，因此球线布局一致；但若只审计快照里的 model 文件，会看到
 legacy 布局——白线口径应以 `fixed_scene_params` 的 court 字段为准。
 
+### 6.2 球拍（RacketProfile）与来源
+
+`RacketProfile` 是球拍几何/质量/COM/惯量/安装/来源的唯一物理来源；TCP = 拍面几何中心，
+视觉/碰撞/惯量同源。默认 R1D 使用 `configs/rackets/blade100_v9_reference.yaml`
+（Wilson Blade 100 V9 参考：穿线质量 0.316 kg，惯量与安装为**估计值**，T7 装配标定后
+`provenance` 由 `estimated` 改为 `measured`）；`rm65_legacy.yaml` 为旧球拍对照
+（自 `src/robot/rm65_model.xml` 导出，`provenance=legacy_model`）。不改 XML/URDF；
+替换球拍或标定安装需重跑 T7 验收与留出集。
+
 ## 7. 产物与回放
 
 每个回合输出（`--output DIR`）：
@@ -212,8 +258,12 @@ DIR/
   r1d_episode.json/.npz   # 旧 R1D schema v1 兼容投影（仅 R1D）
 ```
 
-v2 JSON 关键字段：`robot_id/mode/racket_id/joint_names/dt/config_sha256/
-input_sha256/environment/seed/backend/serve/target/hit/metrics`。
+v2 JSON 关键字段（以 `serialization.build_episode_payload` 实际输出为准）：
+`schema/simulation_only/robot_id/mode/racket_id/joint_names/dt/seed/config/input_sha256/
+scene_snapshot/assets/target/workspace_radius/ball_initial/backend/phase_timings/
+wall_time_s/failure_reason/episode/hit/units/control/proximity/note`
+（依赖闭包写入后追加 `dependencies`；无 `config_sha256`，配置整体在 `config` 字典中）。
+字段与回放校验规则见 [src/sim/artifacts/README.md](../src/sim/artifacts/README.md)。
 `hit.contact_events[]` 为真实物理接触事件：
 
 ```
@@ -315,6 +365,9 @@ smoke 规模，未跑完整批量。
 - `position`：3/10 active（seed 0/8/9），其余在接触前安全停止；
 - 全部 20 行为 `status=ok`，0 error/timeout，无删行/重试覆盖；
 - 数据：`experiment_data/r1d_v12_parity/validation/{results.csv,results.jsonl,runs/,logs/,manifest.json}`。
+- 带日期证据：逐 seed 结果、判据与 T7 验收数字见
+  [2026-11-18 R1D×V12 parity 报告](experiments/reports/2026-11-18-r1d-v12-parity.md) §6；
+  报告中的数据以该日期状态为准，后续参数变更需重跑。
 
 限制：
 
@@ -342,13 +395,16 @@ smoke 规模，未跑完整批量。
 
 | 内容 | 路径 |
 |---|---|
-| 设计 | `docs/superpowers/specs/2026-11-18-r1d-v12-parity-design.md` |
-| 实施计划 | `docs/superpowers/plans/2026-11-18-r1d-v12-parity-implementation.md` |
-| 施工方案 | `docs/superpowers/plans/2026-11-19-r1d-v12-parity-construction.md` |
-| 论文矩阵 | `docs/experiments/design/r1d_v12_parity_matrix.md` |
+| 论文矩阵/验收矩阵（设计） | `docs/experiments/design/r1d_v12_parity_matrix.md` |
+| T7 报告（验收数字、留出集、复现命令） | `docs/experiments/reports/2026-11-18-r1d-v12-parity.md` |
+| 阶段 3 历史报告（旧 r1d_runner 口径） | `docs/experiments/reports/2026-11-16-unitree-stage3.md` |
 | T0 基线 | `results/r1d_v12_parity/baseline/`（`platforms/<platform_tag>/` + `manifest.json`）、`experiment_data/r1d_v12_parity/baseline/manifest.json` |
-| T7 报告 | `docs/experiments/reports/2026-11-18-r1d-v12-parity.md` |
 | T7 留出集 | `experiment_data/r1d_v12_parity/validation/` |
 | T8 smoke | `experiment_data/r1d_v12_parity/paper_smoke/`、`results/r1d_v12_parity/paper_smoke/` |
 | T9 预检 | `results/r1d_v12_parity/t9/pretest_full.log` |
-| 施工 ledger | `.superpowers/sdd/2026-11-19-r1d-v12-parity-construction/progress.md` |
+| 施工 ledger | 未跟踪：`.superpowers/` 不纳入版本控制，不作为可引用证据 |
+
+> 表中 `results/`、`experiment_data/` 路径是 git-ignored 运行产物；可版本控制的证据以
+> `docs/experiments/reports/` 下**带日期报告**为准，历史数字引用必须带日期。
+> 原 `docs/superpowers/specs|plans/2026-11-18-r1d-v12-parity-*` 计划文件未随仓库保留，
+> 验收与复现口径以 T7 报告和验收矩阵为准。

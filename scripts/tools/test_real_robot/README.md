@@ -48,6 +48,28 @@ python scripts/tools/test_real_robot/07_emergency_stop.py
 python scripts/tools/test_real_robot/08_full_motion_test.py --joint 1 --amplitude 5
 ```
 
+## 快速验证脚本
+
+最小验证集（真机，按顺序执行；首次上机先完成 01–03 只读链路，确认硬件通信正常后，再执行 04 的微风险零位步骤）：
+
+```bash
+# 连接 + 安全配置 + 读角度 + 读固件版本 + 断开
+python scripts/tools/test_real_robot/01_connect_disconnect.py
+
+# 持续读关节角度（确认编码器/通信正常）
+python scripts/tools/test_real_robot/02_read_joints.py
+
+# 持续读温度/电压/电流（确认供电正常）
+python scripts/tools/test_real_robot/03_read_temperature.py
+
+# 回到零位（微风险，需输入 YES 确认；仅在 01–03 只读链路确认后执行）
+python scripts/tools/test_real_robot/04_send_zero_pose.py
+```
+
+- 完整脚本清单、风险分级与参数说明见本文 [脚本清单](#脚本清单)；
+- 上机前提、三层安全与「未验收不宣称实机能力」红线见 [`src/real/README.md`](../../../src/real/README.md)；
+- 上述命令默认加载 `configs/real_robot_test.yaml`（保守参数），首次上机不得直接使用生产参数。
+
 ## 配置文件
 
 测试脚本默认加载 `configs/real_robot_test.yaml`（保守参数）。

@@ -4,6 +4,14 @@
 围绕 MPC+iLQR+Tube 网球击打框架，系统化设计、执行和管理论文实验数据。
 调用时机：运行批量实验、收集论文数据、分析实验结果、创建新实验时。
 
+## 主 Agent + subagent 分工
+
+新增实验采用「主 Agent 创建脚本 + experiment-runner subagent 启动」的分工：
+
+- **主 Agent**：建目录/设计文档/包装/运行/提取脚本，决定参数矩阵，汇总结果并写带日期报告。
+- **experiment-runner subagent**：只做启动（预检 → `mkdir` → 断点检查 → `tmux new-session`），启动后立即返回，不跑长任务、不改脚本。
+- 权限/审批要求不变：真机、DDS、批量仿真仍按仓库既有授权边界执行；本 Skill 不新增或放宽任何权限。
+
 ## 实验设计索引
 
 实验设计文档（目的/假设/参数矩阵）存放在 `docs/experiments/design/`：
@@ -76,11 +84,12 @@ np.savez_compressed(
 
 ### 三层架构
 
-| 层 | 文件模板 | 职责 |
-|----|---------|------|
-| 包装 | `scripts/exp/_run_expN_*.py` | monkey-patch 约束 → 构建 sys.argv → 调主脚本 |
-| 运行 | `scripts/exp/run_expN_batch.py` | 遍历参数矩阵 → subprocess → UTF-8 日志 |
-| 提取 | `scripts/extract/extract_expN_results.py` | regex 解析日志 → results.csv |
+| 层 | 文件模板 | 谁负责 | 职责 |
+|----|---------|--------|------|
+| 包装 | `scripts/exp/_run_expN_*.py` | 主 Agent | monkey-patch 约束 → 构建 sys.argv → 调主脚本 |
+| 运行 | `scripts/exp/run_expN_batch.py` | 主 Agent | 遍历参数矩阵 → subprocess → UTF-8 日志 |
+| 提取 | `scripts/extract/extract_expN_results.py` | 主 Agent | regex 解析日志 → results.csv + 命中率汇总 |
+| 启动 | tmux 后台 | experiment-runner subagent | `mkdir` → `tmux new-session` → 立即返回 |
 
 ### 参考实现（复制即改）
 
@@ -88,10 +97,19 @@ np.savez_compressed(
 |------|---------|
 | Wrapper（V12 + monkey-patch） | `scripts/exp/_run_exp10_pd_scan.py` |
 | Batch 运行器（多进程并行） | `scripts/exp/run_exp10_batch.py` |
+| 实时批量（有 `__RESULT__`） | `scripts/exp/run_exp11_batch.py` |
 | 独立 Runner（subprocess + CSV） | `scripts/exp/run_exp14_v12_pd.py` |
 | 提取脚本（离线） | `scripts/extract/extract_exp2_v3_results.py` |
 | 提取脚本（实时 V12） | `scripts/extract/extract_exp11_results.py` |
+| 归档旧实现（豁免/严格约束） | `scripts/archive/exp/_run_exp1_v3_exempt.py`、`_run_exp2_v3_strict.py`、`run_exp1_v3_batch.py`、`run_exp2_v3_batch.py` |
 | 默认约束参数 | `configs/default.yaml` |
+
+## 新建实验流程
+
+1. **主 Agent 建目录 + 脚本**：创建 `experiment_data/expN_<name>/raw/` + `config.yaml`，编写设计文档 `docs/experiments/design/expN_<name>.md`，以及包装/运行/提取脚本。
+2. **主 Agent dispatch subagent**：传入 `experiment_id`、`data_dir`、`raw_dir`、`batch_script`、`extract_script`、`workers` 6 个参数。
+3. **subagent 启动 tmux**：执行 4 条 bash 命令（预检 → `mkdir` → 断点检查 → `tmux new-session`），立即返回确认信息。
+4. **主 Agent 后续检查**：`test -f <DATA_DIR>/_.COMPLETE && echo DONE || echo RUNNING`；完成后跑提取并写带日期报告。
 
 ### 包装脚本模板
 
@@ -233,6 +251,8 @@ total_runs: <计算值>
 | 6 | 实时脚本无 `__RESULT__` | 用实时专用提取脚本（匹配 `__RESULT__` JSON 行） |
 | 7 | conda activate 失败 | 直接用 `python`，不 activate |
 | 8 | tmux session 重名 | 先 `tmux kill-session -t <ID> 2>/dev/null` |
+| 9 | 日志 UTF-16LE，regex 匹配不到中文 | 旧 PowerShell `Tee-Object` 编码所致；已迁 Python `subprocess` + `encoding="utf-8"`（V11 batch 脚本），不要回退到 PowerShell tee |
+| 10 | 离线脚本无 `__RESULT__`，提取报 KeyError | 离线脚本只输出 step log；用离线专用提取脚本解析「球拍击球!」行，不要套用实时提取器 |
 
 ## 数据完整性检查
 

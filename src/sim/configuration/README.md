@@ -70,8 +70,15 @@ assert resolve_v12_config is src.sim.configuration.resolve_v12_config
 
 ## 行为红线（迁移期间保持不变）
 
-- 来源顺序：`default.yaml` → `v5_active_hit.yaml` → `mpc.yaml` → V12 字面量
-  默认 → 服务箱自动值 → 显式 CLI；R1D 再叠加 `r1d_v12.yaml` 与任务覆盖；
+- 来源顺序（低 → 高）：`default.yaml` → `v5_active_hit.yaml` → `mpc.yaml`
+  合并 → V12 脚本字面量默认 → 服务箱自动值（仅未显式给出的时间字段）
+  → R1D 覆盖 `configs/r1d_v12.yaml`（仅 R1D）→ 显式 `--task-overrides`
+  → 显式 CLI 旗标；即 R1D 覆盖先于任务覆盖与 CLI，不会盖住显式命令行；
+- 覆盖实现入口：任务覆盖/显式覆盖由 `overrides.py::_apply_overrides` 应用，
+  CLI 命名空间由 `overrides.py::_apply_cli` 处理，二者都由
+  `resolution.py::resolve_v12_config` 调用；禁止在别处另写第二套覆盖逻辑；
+- R1D 任务覆盖文件固定为 `configs/r1d_v12.yaml`
+  （`selection._R1D_TASK_CONFIG_PATH`，相对仓库根）；
 - `False` / `0` / `None` 三分语义，显式值不被 truthiness 吞掉；
 - `sources` 逐字段来源标签、`explicit_options` 仅记录显式项；
 - 异常类型与消息口径不变（含 `_validate_overrides` 的历史路径提示文本）。

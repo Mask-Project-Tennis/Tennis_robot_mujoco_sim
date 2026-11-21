@@ -9,13 +9,13 @@
 | 模块 | 行数 | 职责 |
 |------|------|------|
 | `types.py` | 265 | 异常类（`StatsError`/`ModeSelectionError`/`DuplicateRecordError`/`IdentityError`/`DatasetConflictError`）、数据结构（`StatsContext`/`RecordIdentity`/`PhysicalIndex`/`HitPolicy`）、共享常量（`SCHEMA`/`MODES`/`VALID_MODES`/`HIT_SEMANTICS`/`STATS_FILENAMES`/`MULTI_MODE_*`/`SEED_DIR_RE`/`TIER_LABELS`）、数据根（`DATA`/`DEFAULT_DATA_ROOT`）、纯解析原语（`cfg_of`/`is_error`/`_to_bool_or_none`） |
-| `identity.py` | 433 | 行身份解析：`record_identity`/`tier_of`/`case_of`/`mode_of`/`overrides_of`/`speed_of`/`time_perturb_ms_of`/`space_perturb_of`/`tcp_label_of`/`shared_input_of`、config 指纹与 feedforward/base-tier 判定 |
+| `identity.py` | 419 | 行身份解析：`record_identity`/`tier_of`/`case_of`/`mode_of`/`overrides_of`/`speed_of`/`time_perturb_ms_of`/`space_perturb_of`/`tcp_label_of`/`shared_input_of`、config 指纹与 feedforward/base-tier 判定 |
 | `sources.py` | 501 | 磁盘读取与来源解析：`_read_csv_rows`/`_runs_csv_paths`/catalog 绑定（`make_context`）、physical 列富化、artifact 去重与来源冲突（`_physical_index`/`_resolve_physical_source`）、`load`/`_load_rows` |
 | `dataset.py` | 350 | attempt 收敛与数据集校验：`_group_attempts`/`_check_attempts`/`_final_attempt_rows`/`_validate_dataset`、`_discover_modes`/`resolve_mode` |
 | `metrics.py` | 366 | 统计量：`wilson`/`mcnemar_exact`/`paired_bootstrap`/`sign_test`、`cell_stats`/`physical_stats`/`paired_test`/`paired_test_physical`、`baseline_cell`/`physical_of` |
 | `comparisons.py` | 616 | 各实验对比（`e1_speed_sweep`…`e9_shared_input`、`exclusion_report`）与配对 DiD 内部实现（`_did`/`_did_reason`/`_tier_cell`） |
 | `report.py` | 590 | 报告汇总与写出：`compute_summary`/`build_tables`/`default_output_dir`、`_print_report`/`_write_stats`/`_multi_mode_index`、physical 冲突拒绝与格式化辅助 |
-| `cli.py` | 156 | CLI 契约：`PROJECT`（`parents[3]`）、`build_parser`、`main`；模块 docstring 即 `--help` 描述 |
+| `cli.py` | 160 | CLI 契约：`PROJECT`（`parents[3]`）、`build_parser`、`main`；模块 docstring 即 `--help` 描述 |
 
 ## 允许依赖
 
@@ -53,7 +53,10 @@ cli（唯一组合根，供 facade 调用）
 ## 兼容入口
 
 旧路径 `scripts.extract.paired_stats`（以及 `sys.path` 注入后 `import paired_stats`）
-继续导出全部 122 个原顶格符号、`PROJECT`/`DEFAULT_DATA_ROOT`/`DATA` 与 21 个 stdlib 模块属性，
+`__all__` 共 145 个导出名 = 子包各模块 `__all__` 并集 123 个（其中已含
+`DEFAULT_DATA_ROOT`/`DATA`）+ `PROJECT` + 21 个 stdlib/typing 属性
+（`Any`/`Callable`/`Counter`/`Hashable`/`Mapping`/`Path`/`argparse`/`csv`/`dataclass`/
+`datetime`/`defaultdict`/`field`/`json`/`math`/`mean`/`os`/`random`/`re`/`replace`/`sys`/`timezone`），
 且与子模块中的定义是**同一对象**（`is` 相同），不做包装副本。
 
 `python scripts/extract/paired_stats.py --help` / 直接运行脚本的行为保持不变；

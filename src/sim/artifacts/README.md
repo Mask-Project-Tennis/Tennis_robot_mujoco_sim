@@ -13,8 +13,12 @@ types  ←  serialization  ←  dependencies  ←  snapshot
                 validation  ←  materialization  ←  replay
 ```
 
-依赖是单向的：下层不得 import 上层，任何模块都**禁止**反向 import
+分层约束见上图：下层不得 import 上层，任何模块都**禁止**反向 import
 `src.sim.episode_artifacts`（旧 facade）或 `src.sim.episode.execution`。
+但 `serialization` 与 `dependencies` 在运行时仍是**双向知识依赖**
+（`dependencies.py` 模块级 import `serialization` 的 helper，而
+`serialization.build_episode_payload` 在函数内 import
+`dependencies._assets_section`），上图不表示这两点之间依赖已单向，详见下文第 2 条。
 
 | 模块 | 职责 | 主要符号 |
 |------|------|----------|
@@ -31,10 +35,10 @@ types  ←  serialization  ←  dependencies  ←  snapshot
 1. **仓库根解析**：`serialization._repo_root()` 使用
    `Path(__file__).resolve().parents[3]`（文件从 `sim/` 下移一层到
    `sim/artifacts/`，层级必须加一）。全包统一复用它，禁止按 CWD 猜根。
-2. **循环依赖**：`serialization.build_episode_payload` 需要
-   `dependencies._assets_section`，而 `dependencies` 反向依赖
-   `serialization` 的哈希/角色路径 helper；因此在函数内延迟导入
-   `_assets_section`，模块级依赖方向保持单向。
+2. **循环知识依赖**：`dependencies.py` 在模块级 import `serialization`
+   的哈希/角色路径 helper，`serialization.build_episode_payload` 又需要
+   `dependencies._assets_section`；后者改为函数内延迟导入，只避免
+   **模块初始化期**的循环导入，运行时两模块仍互为依赖，不等于依赖已单向。
 3. **类型导入红线**：`V12EpisodeResult` 只从 `src.sim.episode.types`
    以 `TYPE_CHECKING` 或函数内延迟导入方式获取；`V12RobotBundle` 同理
    （`TYPE_CHECKING`）。不得 import `episode.execution`。
@@ -65,6 +69,17 @@ types  ←  serialization  ←  dependencies  ←  snapshot
    或建议删除别名；`typing` 导入保持原文件风格。另有 3 处拆分前旧代码
    既有的 `BLE001`/`TRY004`/`SIM102` 告警，行为未变，按文件定点抑制
    （详见 `reports/D1.md`）。
+
+## v2 产物、快照与回放
+
+- schema 与文件：`EPISODE_SCHEMA = "v12_episode_v2"`；`write_episode_artifacts` 写出 `v12_episode.json` + `v12_episode.npz` + `snapshot/`（`snapshot/files/` 存源配置/模型快照与依赖副本，另有 `manifest.json`、`resolved_config.json`、`scene.json`）。成功与失败回合都会落盘（失败不阻断旧 CLI 输出/退出码）。
+- JSON 关键字段（`serialization.build_episode_payload`）：`schema`、`simulation_only`、`robot_id`、`mode`、`racket_id`、`joint_names`、`dt`、`seed`、`config`（解析后配置整体字典）、`input_sha256`（按角色 `robot_profile`/`runtime`/`task`/`racket`/`model`，加 `scene_snapshot` 与 `assets` 聚合摘要）、`scene_snapshot`、`assets`、`backend`、`phase_timings`、`wall_time_s`、`failure_reason`、`episode`、`hit`、`units`、`control`、`proximity`、`note`；写入依赖闭包后追加 `dependencies` / `dependency_manifest_version` / `dependency_manifest_source`。
+- NPZ 数组：`X (N+1,2n)`、`U (N,n)`、`ball_pos` / `ball_vel` / `racket_pos`（`N+1,3`）、`time (N+1,)`（一维时间轴，仅校验行数），`n = len(joint_names)`；NPZ 另存 `schema` 与 `simulation_only` 标量。`EpisodeArtifacts.X/U/...` 属性即按这些键读取。
+- 命中口径：`hit.legacy_*` 保留旧「碰撞窗口内首次球—拍接触」口径（`first_ball_racket_contact_in_collision_window`）；`hit.physical_*` 为拍面真实接触口径（`first_physical_face_contact_face_speed_0p3`：拍面接触且拍速 > 0.3 m/s 记 `active`，≤ 0.3 记 `passive`）。`hit.contact_events[]` 记录全部球—拍接触事件，仅 `distance_m <= 0` 时 `physical_contact=true`；正距离 margin 事件也会记录，但**不**升级为物理命中。`proximity` 段只是球/拍半径与 margin 的几何参数，不参与命中判定。
+- 依赖快照：`dependencies` 段给出 `version` / `source`（`result` 为装配过程强证据，`derived` 为按配置推导的弱证据并告警）/ `files`（逐文件 `relative_path`、`sha256`、`size`、`source`、`role`、`snapshot_path` 等）/ `missing`；写入时用快照 sha 覆写对应角色的 `input_sha256`，缺失或被改动的依赖在读取/回放时拒绝。严格模式下 R1D 新结果缺少装配依赖清单时拒绝写入，不能把「未记录闭包」伪装成已验证产物。
+- 兼容：`load_episode_artifacts` / 回放入口只接受 `schema == "v12_episode_v2"`，其余 schema 直接 `ValueError`，**此入口不支持旧 R1D `r1d_sim_episode_v1`**。该 v1 产物（`r1d_episode.json` / `r1d_episode.npz`）由旧 stage3 入口 `src/sim/r1d_runner.py::run_r1d_episode` 产出，另被论文 smoke 与图表资产流程读取（`scripts/exp/paper_smoke/resume.py::_r1d_npz_issues`、`scripts/exp/collect_fig_assets.py::_r1d_artifact_npz`）；新 R1D 链路 `write_v12_r1d_artifacts` 会另写一份 v1 兼容文件，回放仍读 v2。此处的 legacy 兼容专指旧 `v12_episode_v2` payload 缺少 `assets` / 装配依赖清单 / `input_sha256["model"]` 时仅告警并跳过对应校验（`test_replay_accepts_legacy_payload_without_asset_hashes`、`test_replay_warns_when_payload_lacks_model_hash`）。
+- 回放：优先使用 `snapshot/`，外部来源仅作后备；模型角色的快照存在但与 `input_sha256["model"]` 不符时硬拒绝（即使外部模型碰巧匹配也拒绝）；快照缺失且外部哈希不符时同样拒绝；回放不修改已保存产物。
+- 验证入口：`tests/test_episode_artifacts.py`（接触口径、失败落盘、旧 v2 payload 兼容读取（缺 `assets`/模型哈希）、篡改拒绝）、`tests/test_multi_robot_replay.py`（快照优先、模型哈希拒绝、回放不重写产物）、`tests/test_episode_asset_meshdir.py`（资产缺失/篡改、meshdir）。
 
 ## 新增代码放哪里
 
@@ -116,5 +131,5 @@ from src.sim.artifacts import write_episode_artifacts, load_episode_artifacts
 out = Path("results/example_episode")
 write_episode_artifacts(result, out)
 artifacts = load_episode_artifacts(out)
-print(artifacts.payload["schema_version"], sorted(artifacts.arrays)[:3])
+print(artifacts.payload["schema"], sorted(artifacts.arrays)[:3])
 ```

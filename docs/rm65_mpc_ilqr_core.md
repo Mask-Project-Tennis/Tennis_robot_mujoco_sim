@@ -1,825 +1,418 @@
 # RM-65 MPC+iLQR 核心机制详解
 
-> 以 `scripts/rm65_mpc_ilqr_5_5.py` 为基础
-
-本文档聚焦三个核心模块：
-
-1. **代价函数设计**：引导 iLQR 优化的目标；
-2. **iLQR 求解器使用方式**：求解器初始化、调用模式、收敛策略；
-3. **MPC 主循环**：逐步执行流程、重规划逻辑、远近距离分支。
-
----
-
-# 一、代价函数设计（`CompositeCost`）
-
-源码位置：
-
-```text
-src/ilqt/cost.py
-```
+> 本文说明 **MPC 外循环 + iLQR 内循环 + Tube 鲁棒代价** 的核心机制，供修改算法、
+> 阅读实验结论和撰写论文时引用。
+>
+> - **现行实现**：`src/ilqt/`（V12 生产管线，入口 `scripts/rm65_mpc_v12.py`）。
+>   模块索引见 [src/ilqt/README.md](../src/ilqt/README.md)，端到端架构见
+>   [架构与算法详解](architecture_and_algorithm.md)。
+> - **历史参考**：`scripts/rm65_mpc_ilqr_5_5.py` 是 Tube/iLQR 基线工具脚本，
+>   本文旧版曾以它为口径。凡旧脚本与 `src/` 不同的数值，本文以「旧 `5_5` 脚本」
+>   标注，不作为现行默认值；现行默认值以源码与 `configs/*.yaml` 为准。
+> - 本文的公式/参数均可在括号内的源码位置复核；实验数字必须引用带日期的报告。
 
 ---
 
-## 1.1 数学形式
+## 一、三层框架
 
-总代价由运行代价和终端代价组成：
+### 1.1 MPC 外循环
 
-```math
-J(X,U)=\sum_{k=0}^{N-1} l_k(x_k,u_k)+l_N(x_N)
-```
+- 每个 `replan_interval` 步重规划一次。`--serve-box` 命令下 V12 自动参数为
+  `replan_interval=20`、`fixed_horizon=120`、`max_iter_per_plan=10`、
+  `first_plan_iters=30`、`near_plan_iters=5`（`scripts/rm65_mpc_v12.py` 的 serve-box
+  自动参数段；否则 V12 字面量缺省为 30/40/5/15/20，见
+  `src/sim/configuration/defaults.py`）。
+- 阶段由 `src/ilqt/strategies/phase_schedule.py::DefaultPhaseSchedule` 划分：
+  `k_hit > far_threshold(=50)` 为 `far`，`k_hit > near_threshold` 为 `mid`，否则 `near`。
+  `near_threshold` 缺省为 `None`，由候选击打步派生后写回（`src/sim/episode/preparation.py`，
+  `src/sim/configuration/resolution.py` 标记 `deferred(k_hit)`）。
+- 远段（`k_hit > far_threshold` 且非首次规划）只做雅可比转置（JT）初始控制、不调用 iLQR；
+  近段/中段启用 iLQR，迭代数按 `first_plan_iters / near_plan_iters / max_iter_per_plan`
+  分派（`src/ilqt/replan_core.py` 的迭代策略段）。决策结果记录在 `PlanResult.iters_plan`。
+- 每步输出 `MPCStepResult`（`src/ilqt/mpc_controller.py`），由 `EpisodeRunner` 交给
+  安全检查与执行组件。
 
-其中：
+### 1.2 iLQR 内循环
 
-* $X={x_0,x_1,\dots,x_N}$ 为状态轨迹；
-* $U={u_0,u_1,\dots,u_{N-1}}$ 为控制序列。
+- 后向传递：Riccati 递推，从终端时刻到初始时刻计算增益 `K_k, k_k`
+  （`src/ilqt/utils.py` / C++ `backward_pass`）。
+- 前向传递：用线搜索更新轨迹和控制序列（`forward_pass_with_linesearch`）；
+  但 MPC 的 `solve_few_iters` 默认 `skip_linesearch=True`，此时固定
+  `alpha=0.5` 走 `forward_pass_single`（`src/ilqt/solver.py`）。
+- 线性二次子问题在 Gauss-Newton 近似下求解；约束检查失败时按硬约束拒绝并
+  记录 `success=False`（连续失败会提前退出，见 `src/ilqt/solver.py`）。
 
----
+### 1.3 Tube 鲁棒层
 
-## 1.1.1 终端代价 $l_N(x_N)$：击打精度
-
-终端代价约束：
-
-* 球拍位置；
-* 球拍速度；
-* 拍面法向量。
-
-```math
-\begin{aligned}
-l_N(x_N)
-=&\frac{1}{2}
-\left(\mathbf{p}_{ee}-\mathbf{p}_{hit}\right)^{\mathsf T}
-\mathbf{Q}_p
-\left(\mathbf{p}_{ee}-\mathbf{p}_{hit}\right)
-\\
-&+\frac{1}{2}
-\left(\mathbf{v}_{ee}-\mathbf{v}_{hit}^{des}\right)^{\mathsf T}
-\mathbf{Q}_v
-\left(\mathbf{v}_{ee}-\mathbf{v}_{hit}^{des}\right)
-\\
-&+\frac{1}{2}Q_n
-\left\|
-\mathbf{n}-\mathbf{n}_{des}
-\right\|_2^2
-\end{aligned}
-```
+- 候选击球窗口以 `best_k` 为中心，半宽 `window_half_ms` 默认 50 ms
+  （`TubeConfig`，`src/ilqt/tube_types.py`）。
+- 空间走廊代价**不绑定时间-空间对应**：走廊内零代价，只惩罚垂直于球轨迹线的偏离。
+  现行 v8 轻量版只保留位置 hinge（详见第三节）。
+- 窗口内多个候选的终端代价用 softmin 聚合，速度/法向对齐由终端代价承担。
 
 ---
 
-### 变量说明
+## 二、代价函数
 
-| 符号                       | 维度 | 含义       |
-| ------------------------ | -: | -------- |
-| $\mathbf{p}_{ee}$        |  3 | 球拍中心世界坐标 |
-| $\mathbf{p}_{hit}$       |  3 | 目标击打位置   |
-| $\mathbf{v}_{ee}$        |  3 | 球拍中心速度   |
-| $\mathbf{v}_{hit}^{des}$ |  3 | 期望击打速度   |
-| $\mathbf{n}$             |  3 | 拍面法向量    |
-| $\mathbf{n}_{des}$       |  3 | 目标法向量    |
-| $Q_n$                    | 标量 | 法向量权重    |
+### 2.1 终端代价（`TerminalHitTerm`，G-047）
+
+源码：`src/ilqt/cost_terms.py::TerminalHitTerm`（docstring 与 `terminal_cost` 实现）。
+数学形式与文档一致：
+
+```
+l_terminal(x) = ½·‖p_ee(x) - p_hit‖²_{Q_p}
+              + ½·‖v_ee(x) - v_hit‖²_{Q_v}
+              + ½·Q_n·‖n_racket - n_des‖²
+```
+
+- `p_ee` 为末端位置，`p_hit` 为期望击打点；`v_ee` 为末端速度，`v_hit` 为期望击打速度；
+  `n_racket`/`n_des` 为拍面实际/期望法向量。
+- `Q_n = normal_weight`，默认 **5×10⁵**（`MPCConfig.normal_weight`，由
+  `src/sim/configuration/defaults.py` 的 `normal_weight=500000.0` 覆盖）；`Q_n=0`
+  或 `n_des=None` 时法向项禁用（源码条件分支）。
+- 一阶/二阶项用 Gauss-Newton 近似：位置/速度用末端位置雅可比 `J_p`（6×NQ 中取
+  线速度 3 行），法向用 `J_n = skew(-n)·J_ω`（`J_ω` 为角速度雅可比）。
+- 终端权重基底：`Q_p_base = 2 × cost.Q_p`、`Q_v_base = 2 × cost.Q_v`
+  （`src/sim/configuration/resolution.py` 的 V12 语义），默认
+  `Q_p_base = diag(1.0×10⁵, 1.0×10⁵, 1.0×10⁵)`、`Q_v_base = diag(400, 400, 400)`。
+  实际传入 `TerminalHitTerm` 的 `Q_p/Q_v` 还要乘 sigmoid 调度 scale（见 2.3）。
+
+### 2.2 运行代价
+
+现行生产代价由 `src/ilqt/cost.py::build_production_cost` 组装（`cost.py:517-560`），
+活跃项为：
+
+| 代价项 | 作用 | 配置键 |
+|--------|------|--------|
+| `ControlEffortTerm` | 控制力矩二次型 ½uᵀRu | `R` |
+| `SmoothnessTerm` | 关节平滑 ½(Q_qdot·‖qdot‖² + Q_qddot·‖qdot/dt‖² + Q_du·‖Δu‖²) | `Q_qdot_base` / `Q_qddot_base` / `Q_du_base` |
+| `QdotLimitTerm` | 关节速度越限软惩罚 | `Q_qdot_limit` |
+| `TcpSoftTerm` | TCP 速度软惩罚（默认权重 0 禁用） | `Q_tcp_soft` |
+| `TerminalHitTerm` | 终端击打代价 | `Q_p/Q_v/normal_weight` |
+
+注：`JointLimitTerm`（`src/ilqt/cost_terms.py:665`）是存在的普通代价类，但
+`build_production_cost`（`cost.py:517-578`）**未装配**它；生产路径的关节位置
+硬限位由 `RobotLimits` 在求解/执行侧独立执行，不应把 `JointLimitTerm` 当作活跃代价项。
+
+- 关节加速度项用 `qddot ≈ qdot/dt` 近似（`SmoothnessTerm` docstring），默认权重
+  `Q_qdot=0.001`、`Q_qddot=0.0005`、`Q_du=0.001`（`configs/default.yaml` 的 `cost` 节）。
+- 平滑项按 `stage_weights` 再乘 far/mid/near 系数：far=1.0、mid=2.0、near=0.0
+  （near 段不压制挥拍，`configs/default.yaml`）。
+- 因此「运行代价 = 控制力矩 + 关节加速度 + 控制变化率」的旧表述方向正确，但完整
+  生产代价还包括关节速度软平滑、TCP 软惩罚、关节速度越限项与终端代价。
+
+### 2.3 权重调度与 R 退火
+
+- 位置/速度终端权重按当前末端-击打点位置误差做 **sigmoid 调度**
+  （`src/ilqt/replan_core.py:351-355`）：
+
+  ```
+  s = 1 / (1 + exp(-(pos_err - 0.10) / 0.03))
+  Q_p_scale = Q_p_near + (Q_p_far - Q_p_near) * s
+  Q_v_scale = Q_v_near + (Q_v_far - Q_v_near) * s
+  ```
+
+  V12 默认 `Q_p_far=5, Q_v_far=3, Q_p_near=8, Q_v_near=120`
+  （`MPCConfig` / `defaults.py`）。即误差大时用 far 权重、误差小时用 near 权重。
+  旧 `5_5` 脚本/旧文档写的是「pos_err>0.10 → (5,3)，<0.05 → (5,50)，中间线性插值」，
+  属历史口径。
+- **R 退火**（`src/ilqt/mpc_helpers.py::compute_r_schedule`）：
+  `decay_start = ⌊steps_remaining·(1-decay_ratio)⌋`，末段 `ramp = 1 - linspace(0,1,L)`；
+  RM65 上除关节 1 外 `R_j = base_R·ramp`，关节 1 为 `base_R·ramp^10`
+  （`joint1_extra_decay=10.0`，`uniform_decay=False`）；R1D 绑定环境用
+  `uniform_decay=True`（所有关节同一比例，无关节 1 特殊衰减）。
+  V12 默认 `use_r_decay=True`、`r_decay_ratio=0.40`（`defaults.py`）；位置模式被强制
+  关闭（`src/sim/configuration/resolution.py` 的 `position_mode_rule`）。
+  `MPCConfig` dataclass 的字段缺省是 `use_r_decay=False`、`r_decay_ratio=0.40`，
+  V12 解析会覆盖为 True；旧 `5_5` 脚本的 `--r-decay 0.35` 是独立 CLI。
+- 随挥偏移：`p_follow = p_hit + follow_through_length · d_hat`
+  （`replan_core.py` 决策段）。V12 的 `--hit-shift` 映射到 `follow_through_length`
+  （`src/sim/configuration/overrides.py`），默认 0.0 → `p_follow = p_hit`；
+  `configs/v5_active_hit.yaml` 的 0.5 m 是 V5 配置口径，仅在相应配置合并时生效。
+  `--no-follow-through` 会把长度/步数/终端速度全部清零。
+
+### 2.4 Tube 走廊代价（v8 轻量版，G-048）
+
+源码：`src/ilqt/tube_cost.py::TubeHittingCostWrapper._compute_tube_cost_at_k`。
+
+```
+tube_cost_k = ½ · s_k · Q_p_tube · max(0, ‖P_⊥(p_ee - p_ball,ref)‖ - r_corridor)²
+```
+
+- `p_ball,ref = p_ball[best_k]` 是窗口内共享的参考球心（`tube_cost.py:146-148` 的
+  `_p_ball_ref`，各候选 k 复用同一参考点；见 `:405-425` 的逐项计算），不是逐候选
+  k 的 `p_ball,k`。
+- `r_corridor = config.corridor_radius`（`src/ilqt/tube_types.py:48` 默认 0.12 m，
+  可按配置调整）；常量 `TubeHittingCostWrapper.RACKET_RADIUS`（`tube_cost.py:59`）保留为标称半径，
+  但运行时实际半径读取 `config.corridor_radius`。
+- 走廊内（垂直偏离 ≤ `r_corridor`）**零代价**，对应甜区物理松弛；沿球轨迹线方向的
+  超前/滞后**不惩罚**（不绑定时间-空间对应）。
+- v8 重新设计后**不再在走廊项惩罚速度/法向**（源码 docstring 明说这些交给终端代价）；
+  `TubeConfig` 里的 `Q_v_tube` / `Q_n_tube` 字段仍保留，但走廊实现只使用
+  `Q_p_tube`（`tube_cost.py:88-89` 仅存字段，无消费点）。
+- 历史版本（`scripts/archive/` 的 v6/v7/v10/`tube_constraint*`）曾实现
+  「位置 hinge + 速度项 + 法向项」的**三项走廊代价**；现行 `src/ilqt` 不是三项，
+  引用旧论文/旧文档时必须区分（见第七节勘误）。
+
+### 2.5 Softmin 终端聚合（G-049）
+
+- `TubeConfig.softmin_beta` 默认 **5.0**（`src/ilqt/tube_types.py`），
+  `use_softmin_terminal=True`。
+- 候选 i 的终端代价 `c_i = ½[‖p_ee-p_ball,i‖²_Qp + ‖v_ee-v_des,i‖²_Qv
+  + Q_n‖n_rack-n_des,i‖²]`，聚合为
+  `cost = -log(Σ w_i·exp(-β·c_i)) / β`（`tube_cost.py::terminal_cost`）。
+- 速度方向与法向对齐**由终端承担，不在走廊项内**；softmin 让规划器可容忍时间不确定性
+  地「选择」候选击球时刻。
+- 消融变体：`TubeOnlyCost`（关闭 softmin）与 `SoftminOnlyCost`（清空走廊步），
+  由 `ablation_mode` 选择。
 
 ---
 
-### 期望拍面法向量
+## 三、iLQR 求解器与正则化（G-046）
 
-```math
-\mathbf{n}_{des}
-=
--\frac{\mathbf{v}_{ball}^{hit}}
-{\left\|\mathbf{v}_{ball}^{hit}\right\|_2}
-```
-
-即：
-
-* 拍面朝向来球方向；
-* 保证稳定碰撞。
-
----
-
-### Gauss-Newton 雅可比近似
-
-```math
-\mathbf{J}_h
-\approx
-\begin{bmatrix}
-\mathbf{J}_p & \mathbf{0}
-\\
-\mathbf{0} & \mathbf{J}_p
-\end{bmatrix}
-\in \mathbb{R}^{6\times 12}
-```
-
-```math
-\mathbf{J}_n
-=
-\operatorname{skew}(-\mathbf{n})
-\mathbf{J}_{\omega}
-```
-
-其中：
-
-* $\mathbf{J}_p$：位置雅可比；
-* $\mathbf{J}_{\omega}$：角速度雅可比。
+- 入口：`src/ilqt/solver.py::ILQTSolver`（Python 参考实现）与
+  `src/cpp/solver_cpp.py`（C++ 同类实现，同接口）；工厂 `build_solver` 按
+  `backend="auto"|"python"|"cpp"` 选择。C++ 入口为
+  `src/cpp/core_ext.cpp` 的 `linearize_analytical_batch` / `backward_pass` /
+  `forward_pass_single` / `forward_pass_linesearch`。
+- 求解器超参来自 `configs/default.yaml` 的 `ilqt` 节：
+  `max_iter=300`、`tol=1e-4`、`horizon=80`、`mu_min=1e-6`、`mu_max=1e10`、
+  `mu_init=0.01`、`delta_0=1.6`、`alpha_list=[1.0,0.5,0.25,0.1,0.05,0.01]`、
+  `lin_eps=1e-6`。`MPCConfig.solver_config` 可覆盖（R1D 必须透传，RM65 保持缺省）。
+- MPC 调用：`solve_few_iters(env, cost_fn, x0, U_init, max_iter=iters_plan,
+  skip_linesearch=True, limits=..., use_fast_lin=...)`（`replan_core.py:505-524`）。
+  `skip_linesearch=True` → `forward_pass_single(alpha=0.5)`。
+- 正则化：Levenberg-Marquardt 风格，`mu` 在 `[mu_min, mu_max]` 内按 `delta_0` 调整；
+  迭代被硬约束拒绝时增大正则并重试，连续失败置 `success=False`。
+- 终端/运行代价结构见第二节；求解器本身只消费 `CompositeCost` 提供的
+  `cost/derivatives` 与 `RunningCost/TerminalCost/SmoothnessMixin` Protocol
+  （`src/ilqt/components/protocols.py`）。
 
 ---
 
-## 1.1.2 运行代价 $l_k(x_k,u_k)$：控制平滑性
+## 四、动力学线性化（G-057）
 
-运行代价用于：
+- 两种路径（`src/dynamics/linearize.py`）：
+  - **解析线性化**（MPC 默认）：`mj_fullM` 求质量矩阵 `M`，`mj_rne(flq_acc=0)` 多次求
+    `h = C·qdot + g(q)` 及其中心差分偏导 `H_q, H_qdot`，再按执行器模式组装
+    `A_c, B_c`。**不是**直接对 `mj_jac` 做动力学线性化；末端雅可比是代价/FK 侧另取的。
+  - **有限差分**（`linearize_dynamics`，中心差分 `eps=1e-5`）：开发初期路径，较慢但更鲁棒；
+    仅旧 `5_5` 脚本实际消费 `--fd`（`use_analytical = not args.fd`）。V12 CLI 虽仍解析
+    `--fd`（`scripts/rm65_mpc_v12.py`），但未传入求解器，开启前后均走解析线性化，不能
+    用于对照实验。
+- 连续/离散形式（`linearize_analytical` docstring 与实现 `linearize.py:241-257`）：
 
-* 控制输入平滑；
-* 运行过程追球；
-* 后摆关节轨迹跟踪。
+  ```
+  力矩模式:      A_c = [[0, I], [-M⁻¹H_q, -M⁻¹H_qdot]],  B_c = [0; M⁻¹]
+  位置+前馈:     A_c = [[0, I], [-M⁻¹diag(Kp), -M⁻¹diag(Kd)]],  B_c = [0; M⁻¹diag(Kp)]
+  位置无前馈:    A_c 额外含 -M⁻¹H_q, -M⁻¹H_qdot 与 -M⁻¹Kp, -M⁻¹Kd 项
+  A = I + A_c·dt,  B = B_c·dt
+  ```
 
-```math
-\begin{aligned}
-l_k(x_k,u_k)
-=&\frac{1}{2}
-\mathbf{u}_k^{\mathsf T}
-\mathbf{R}_k
-\mathbf{u}_k
-\\
-&+\frac{1}{2}
-\left(
-\mathbf{p}_{ee}-\mathbf{p}_{ball}
-\right)^{\mathsf T}
-\mathbf{Q}_{p}^{run}
-\left(
-\mathbf{p}_{ee}-\mathbf{p}_{ball}
-\right)
-\\
-&+\frac{1}{2}
-\sum_{j=1}^{6}
-Q_{joint,j}
-\left(
-q_j-q_{des,j}
-\right)^2
-\end{aligned}
-```
+  即 `x_{k+1} ≈ f(x_k,u_k)` 的一阶展开 `δx_{k+1} = A_kδx_k + B_kδu_k`。
+- 维度/环境约束：解析路径含 RM65 前缀布局假设（`M_full[:nv,:nv]`、`data.qpos[:nv]`），
+  仅适用于 `RM65Env`/`PlanningEnv`；R1D 等非前缀环境由 `build_solver` 强制走有限差分
+  （`is_cpp_kernel_compatible` 同源规则），不得静默使用解析路径。
+- 旧文档「通过 `mj_jac` 和 `mj_rne` 计算雅可比和动力学偏导」的表述不准确：线性化只用
+  `mj_fullM`/`mj_rne`/`mj_forward`，`mj_jac` 用于末端雅可比（FK 探针）而非 A/B 组装。
 
 ---
 
-## 1.1.3 默认权重配置
+## 五、现行 MPC 主循环
 
-```math
-\mathbf{Q}_p
-=
-2.0\times
-\operatorname{diag}
-(50000,50000,50000)
-=
-\operatorname{diag}
-(100000,100000,100000)
-```
-
-```math
-\mathbf{Q}_v
-=
-2.0\times
-\operatorname{diag}
-(200,200,200)
-=
-\operatorname{diag}
-(400,400,400)
-```
-
-```math
-R=10^{-4}
-```
-
----
-
-# 1.2 $\mathbf{Q}_p/\mathbf{Q}_v$ 权重调度
-
-根据末端位置误差：
-
-```python
-if pos_err > 0.10:
-    Q_p_scale = 5.0
-    Q_v_scale = 3.0
-
-elif pos_err < 0.05:
-    Q_p_scale = 5.0
-    Q_v_scale = 50.0
-
-else:
-    # 线性插值
-```
+- `MPCController.start(ball_pos, ball_vel, arm_state)`：方向策略给出
+  `d_hat / v_hit_desired / d_follow`，构建 `ReplanState(is_first_plan=True)`，
+  首次同步 `do_replan`，日志
+  `REPLAN step=0 k_hit=... iters=... horizon=... t=...ms`。
+- `MPCController.step(...)`：按 `ReplanMode` 同步/异步重规划；同步返回
+  `MPCStepResult`，异步由 `AsyncReplanner` 双缓冲提交并在执行层取用
+  （V12 默认 `async_mode=False`；R1D 开启异步时需要 `async_mode=True` 且由
+  `planning_env_factory` 注入规划环境，`src/sim/episode/assembly.py:271-279` 已为
+  R1D 注入 bundle 工厂；未注入时 `MPCController`（`mpc_controller.py:303-347`）
+  显式 `ValueError`，见 `tests/test_r1d_async_replanner.py`）。
+- `do_replan` 决策顺序（`src/ilqt/replan_core.py`）：
+  1. 由当前球态搜索击打点，更新 `k_hit_new / p_hit_new / v_ball_hit_new / n_des_new`；
+  2. 计算 `horizon_full = k_hit_new`、`horizon_plan = min(horizon_full, fixed_horizon)`；
+  3. 远段（`k_hit_new > far_threshold` 且非首次）→ `iters_plan=0`、只返回 JT 控制；
+  4. 计算 sigmoid 权重 scale 与迭代策略（首次/near/其他），选 warm-start
+     （重采样上一轮 U 或后摆轨迹或 JT）；
+  5. `build_production_cost` 组装代价、设置 R 退火、构建候选窗口与 Tube 代价；
+  6. `solve_few_iters` 求解；
+  7. 成功则 `fix_joint5`/截取 `U_prev = U_mpc[replan_interval:]`，失败则 JT fallback
+     （gain=40）。
+- 控制序列缓存：`U_buffer = U_mpc[:replan_interval]` 交给执行层，
+  `U_prev = U_mpc[replan_interval:]` 作为下一次 warm-start。
+- 终止：`mpc_done`（击打/随挥完成）、`max_steps`、`no_ball`、`unsafe`
+  （`EpisodeRunner.run` 的 `stop_reason`）。
+- 旧 `5_5` 脚本的单步 10 步流程、`k_hit≤10` 解析碰撞窗口属于 **历史脚本口径**；
+  现行 V12 的命中判定由 MuJoCo 真实接触与 `ContactEvent`（`components/sim_component.py`
+  的 `_collect_contact_events`/`_is_ball_racket_contact`）+ `src/sim/hit_detection.py`
+  完成。
+- 但**解析反弹响应仍然存在**：首次命中后 `sim_component.py:414-425` 调用
+  `compute_rebound_velocity(..., e=0.8)` 并 `set_ball_vel`（`src/sim/replay.py` 共享），
+  用于驱动命中后的球速变化；因此不能把 `e=0.8` 反弹整体说成“已废弃/不是解析反弹”。
 
 ---
 
-### 设计意图
+## 六、安全滤波（G-051 / G-052 / G-054 / G-055）
 
-远距离：
+现行实现：`src/ilqt/components/predictive_safety.py::PredictiveSafetyFilter`
+（实现 `SafetyComponent`），约束定义在 `src/ilqt/robot_limits.py::RobotLimits`。
 
-* 优先靠近击打点；
-* 速度不重要。
+### 6.1 两层 beta 递降
 
-近距离：
+1. **X 平面墙层**：臂不越过身体中线，取 `x_wall_limit = -0.1`；按
+   `beta = [1.0, 0.6, 0.3, 0.0]` 递降寻找可行控制，仍越界则交下一层。X 墙 body 名由
+   `X_WALL_BODY_NAMES` 共享常量提供，缺名时显式 `ValueError`，不静默放行。
+2. **关节约束层**：位置/速度/加速度/力矩四重限制，按
+   `beta = [0.8, 0.6, 0.4, 0.2, 0.0]` 递降（该层不含 1.0，因为层 1 已在 beta=1 检查过关节）。
+   力矩模式 `u_try = beta·u`；位置模式 `u_try = q + beta·(u - q)`（beta=0 保持当前角度）。
+   `RobotLimits` 还做逐步 `strict_braking_check` / `check_step_feasibility`
+   （`robot_limits.py:599/460`）。
+3. 注入 `contact_checker`（R1D）时，每个候选终态还要验证无禁止接触；无注入（RM65 旧语义）
+   跳过该验证。
 
-* 速度精度最重要；
-* 强制调准击打速度。
+> 安全滤波按执行路径分两层：**规划侧** `PredictiveSafetyFilter` 为 beta 递降 +
+> 紧急制动（本节 6.1–6.3）；**RM65 仿真执行组件** `SimComponent` 仍在 POST-step 对
+> 越过 X 平面墙的 body 施加 PD 推回（`src/ilqt/components/sim_component.py:345-363`，
+> `x_wall=-0.1`，力矩 `300*(init_q-q)-20*qdot`，位置模式用 `init_q`，推回后再
+> `step_full`）。该推回仅在 `hard_x_body_ids` 非空时触发（`src/sim/episode/assembly.py:291-299`
+> 的 RM65 路径）；R1D 的 `hard_x_body_ids` 为空、不触发 X 墙，由禁止接触检查承担。
+> 旧文档写成“没有 PD 推回分支”是把执行组件推回误当规划滤波的一部分。
 
----
+### 6.2 TCP 速度限制与 exp16 证据（G-052）
 
-# 1.3 $\mathbf{R}$ 退火（控制代价衰减）
+- 仿真默认 `max_tcp_speed = 1.8 m/s`（`configs/default.yaml` 的 `robot_limits` 节）。
+- 真机部署用 `--limits-config configs/real_robot.yaml`，TCP 上限 1.0 m/s。
+- exp16 重跑（200 seeds/配置，7 m/s，serve-box；共 400 runs）：
+  **TCP 1.8 → 命中率 85.4%（168/199）、拍面速度 1.48 m/s、pos_error 99.2 mm；
+  TCP 1.0 → 命中率 36.4%（72/198）、拍面速度 0.87 m/s、pos_error 110.9 mm**。
+  即 TCP 1.0 把挥拍速度压到 0.87 m/s，命中率显著下降。
+  详见 [2026-09-10 exp16 报告](experiments/reports/2026-09-10_exp16_v12_limits_rerun.md)。
 
-时间步：
+### 6.3 终段豁免与紧急制动（G-054 / G-055）
 
-```math
-k=0,1,\dots,N-1
-```
-
-退火起点：
-
-```math
-k_{decay}=0.7N
-```
-
----
-
-### 前 70% 时间
-
-```math
-\mathbf{R}_k=\mathbf{R}_{base}
-```
-
----
-
-### 后 30% 时间
-
-定义归一化进度：
-
-```math
-s=
-\frac{k-k_{decay}}
-{N-k_{decay}}
-,\qquad
-s\in[0,1]
-```
-
-其余关节：
-
-```math
-R_{other,k}
-=
-R_{base}(1-s)
-```
-
-关节 1：
-
-```math
-R_{joint1,k}
-=
-R_{base}(1-s)^{10}
-```
+- `terminal_exempt_steps` 默认 **20** 步（`RobotLimits`）：击球前剩余步数
+  `k_hit_remaining ≤ 20` 时跳过 qdot/TCP 速度检查（`robot_limits.py:649` 的
+  `strict_braking_check`），避免终段加速被安全滤波压掉。
+- 所有 beta 均失败时：
+  - 力矩模式：施加阻尼力矩 `u = -20·qdot`；
+  - 位置模式：保持当前关节角度（hold）。
+  - RM65 旧语义把制动视为安全（`is_safe=True`）；注入 `contact_checker` 的 R1D 路径对
+    未验证制动返回 `is_safe=False` 并停止回合。
+- `PredictiveSafetyFilter.emergency_stop_count` 记录触发次数，供诊断/产物使用。
 
 ---
 
-### 设计意图
+## 七、双模式执行器（G-056）
 
-* 前期控制平滑；
-* 终端允许大扭矩挥拍；
-* shoulder_pan 单独快速释放。
+- **力矩模式（默认）**：`u = tau`，MuJoCo `motor`/`general` 执行器直接输出力矩；
+  B 矩阵下半块 `dt·M⁻¹`（见第四节）。
+- **位置模式（`--position-mode`）**：`u = q_desired`，MuJoCo `general` 执行器内部 PD
+  `tau = Kp·(u - q) - Kd·qdot`；B 矩阵下半块 `dt·M⁻¹·diag(Kp)`，A 矩阵额外含
+  `-M⁻¹Kp`、`-M⁻¹Kd` 项；开启前馈（`mujoco_utils.h` 的 qfrc 管理 / `configure_feedforward`）
+  时 A 不再含重力/科氏项。
+- 参数：`configs/default.yaml` 的 `actuator` 节：`mode="torque"`、`kp=[25.0]×6`、
+  `kd=[2.0]×6`、`feedforward=true`（注释写明 exp12 最优 Kp=25/Kd_ratio=0.08）。
+- 切换 API：环境的 `configure_actuator_mode("position", kp, kd)`（`PlanningEnv`/
+  `RM65Env` 同签名；`PlanningEnv` 另支持 `configure_actuator_mode("torque")` 还原）。
+  V12 由 `src/sim/v12_robot_adapter.py` 在装配阶段调用，规划/执行/回放环境同源。
+- beta 语义差异：力矩模式缩放控制量 `beta·u`；位置模式在 `q` 与 `u` 之间插值
+  `q + beta·(u - q)`，`beta=0` 即保持当前角度（安全滤波/前向传递共用）。
+- 随挥：位置模式用 `env.solve_ik(p_des_follow)`；力矩模式用
+  `J_pᵀ·(Kp·Δp - Kd·v_ee)`（`src/ilqt/strategies/follow_through.py`，kp/kd 默认
+  200/20，可由 `MPCConfig.follow_kp/follow_kd` 覆盖）。
+- 位置模式的 TCP 速度检查用 `step_from_state` 预测 + 位置插值限速（替代力矩模式的直接
+  缩放），见 `robot_limits.py` 与 `predictive_safety.py`。
 
----
-
-# 1.4 随挥偏移（hit_shift）
-
-挥拍方向：
-
-```math
-\hat{\mathbf{d}}
-=
-\frac{
-\begin{bmatrix}
-0\\
--1\\
-0.3
-\end{bmatrix}
-}
-{
-\left\|
-\begin{bmatrix}
-0\\
--1\\
-0.3
-\end{bmatrix}
-\right\|_2
-}
-```
-
-随挥目标：
-
-```math
-\mathbf{p}_{follow}
-=
-\mathbf{p}_{hit}
-+
-0.01\hat{\mathbf{d}}
-```
+> 旧文档标题「Stage -1，已集成至 V11」是阶段性表述；V12 起该能力经
+> `MPCConfig.is_position_mode` 与 `config.actuator_mode` 一等公民化，不再是补丁。
 
 ---
 
-### 设计意图
+## 八、优化策略（G-065）
 
-目标略超过击打点：
-
-* 鼓励随挥；
-* 避免拍面停在球位。
-
----
-
-# 1.5 拍面法向量代价
-
-```math
-\mathbf{n}_{des}
-=
--\frac{\mathbf{v}_{ball}^{hit}}
-{\left\|\mathbf{v}_{ball}^{hit}\right\|_2}
-```
-
-若启用：
-
-```text
---normal-flip
-```
-
-则：
-
-```math
-\mathbf{n}_{des}^{flip}
-=
--\mathbf{n}_{des}
-```
+- **JT warm-start**：`u_k = J_pᵀ·(p_hit - p_ee)·gain·min(‖err‖, 0.5) - 2.0·qdot`
+  （`src/ilqt/mpc_helpers.py::compute_jacobian_init_control`；远段 gain=60，
+  其他 fallback gain=30/40）。显著优于零/常数力矩初值。
+- **分阶段迭代**：far 段仅 JT（`iters_plan=0`，零 iLQR 开销）；near 段
+  `near_plan_iters`；其他段 `max_iter_per_plan`；首次规划 `first_plan_iters`。
+- **R 退火**：见 2.3；V12 默认 `r_decay_ratio=0.40`、关节 1 额外 10 次幂衰减
+  （RM65），位置模式关闭。
+- **后摆 warm-start**：五次多项式后摆轨迹 + PD 跟踪（`generate_backswing_warm_start`，
+  `backswing_offset=-0.6`、`backswing_ratio=0.35`），仅 RM65（NQ=6）可用，绑定环境显式拒绝。
+- **随挥（V5 配置口径）**：`configs/v5_active_hit.yaml` 中 `follow_through_length=0.5 m`、
+  `follow_through_steps=60`（300 ms）、`follow_through_v_terminal=0.3`；V12 的
+  `--hit-shift`/`--no-follow-through` 可覆盖。随挥触发与 PD/IK 见第七节。
+- **权重调度**：far `Q_p×5, Q_v×3`；near `Q_p×8, Q_v×120`（V12 默认，sigmoid 过渡，
+  见 2.3）。
+- **fix_joint5**（RM65 专属）：按固定角度 PD 保持关节 5，`mpc_helpers._fix_joint5_dispatch`。
 
 ---
 
-# 二、iLQR 求解器使用方式
+## 九、历史口径与勘误（引用旧文档必读）
 
-源码位置：
-
-```text
-src/ilqt/solver.py
-```
-
----
-
-# 2.1 初始化
-
-```python
-ilqt_cfg = dict(config["ilqt"])
-solver = ILQTSolver(ilqt_cfg, use_analytical=True)
-```
-
----
-
-## 超参数
-
-| 参数        |    值 |
-| --------- | ---: |
-| `mu_init` | 0.01 |
-| `mu_min`  | 1e-6 |
-| `mu_max`  | 1e10 |
-| `delta_0` |  1.6 |
-| `lin_eps` | 1e-6 |
+1. 旧 `5_5` 脚本口径（**不是现行默认**）：`hit_shift=0.01`、
+   迭代数首次 50/near 15/其他 8、`k_hit≤10` 解析碰撞窗口与 `e=0.8` 反弹、
+   `R 退火 k_decay=0.7N`、`pos_err` 分段权重。现行值见第二、五节，历史命令
+   仍在 `scripts/rm65_mpc_ilqr_5_5.py` 的 `--help`。
+2. 「历史文档曾描述**不确定性管道** `σ(t)=σ₀+σᵥt+σₐt²`」与「Tube **走廊三项代价**」：
+   **当前 `src/ilqt` 均未实现**。证据：
+   - `src/ilqt` 中没有任何 `σ(t)`/不确定性半径字段或使用点；`BallTrajectoryTube`
+     只有 `positions/velocities/times`（`src/ilqt/tube_types.py`），其 docstring 的
+     「带不确定性半径」是过时描述。
+   - 现行走廊仅位置 hinge（`src/ilqt/tube_cost.py::_compute_tube_cost_at_k`）；
+     三项代价只存在于 `scripts/archive/` 的 v6/v7/v10/`tube_constraint*` 旧脚本。
+   - 旧文档指向的 `paper/discussion/2026-09-11 §9` 在版本库中不可达（`paper/` 被
+     `.gitignore` 忽略，discussion 目录未被跟踪）；写作与文档引用不要使用该说法。
+3. 「运行代价」旧表述「控制力矩 + 关节加速度 + 控制变化率」方向正确但**不完整**：
+   现行生产代价见 2.2 表（另有 `Q_qdot` 速度平滑、`QdotLimit`、`TcpSoft` 与终端项），
+   且平滑权重受 `stage_weights` 的 far/mid/near 系数缩放。
+4. 旧文档把安全滤波只写成「X 墙 PD 推回」不完整：规划侧现行是 beta 递降 + 紧急制动，
+   RM65 执行组件另在 POST-step 做 X 墙 PD 推回（第六节末注）；R1D 不触发 X 墙。
 
 ---
 
-# 2.2 MPC 中的调用方式
+## 十、运行命令
 
-```python
-X_mpc, U_mpc, iter_costs = solver.solve_few_iters(
-    env,
-    cost_fn,
-    x_current,
-    U_warm,
-    max_iter=iters_plan,
-    skip_linesearch=False,
-)
-```
-
----
-
-# 2.3 单次 iLQR-MPC 迭代
-
----
-
-## 1）前向 rollout
-
-```math
-X=
-\operatorname{rollout}
-(x_{current},U)
-```
-
----
-
-## 2）线性化动力学
-
-```math
-\delta x_{k+1}
-=
-A_k\delta x_k
-+
-B_k\delta u_k
-```
-
----
-
-## 3）计算代价导数
-
-```math
-l_x,\quad
-l_u,\quad
-l_{xx},\quad
-l_{ux},\quad
-l_{uu}
-```
-
----
-
-## 4）终端导数
-
-```math
-l_{x,N},\quad
-l_{xx,N}
-```
-
----
-
-## 5）后向递推
-
-```math
-\delta u_k
-=
-k_k
-+
-K_k\delta x_k
-```
-
----
-
-## 6）前向更新
-
-```math
-u_k^{new}
-=
-u_k
-+
-\alpha k_k
-+
-K_k(x_k^{new}-x_k)
-```
-
----
-
-# 2.4 动力学线性化
-
-连续时间：
-
-```math
-\delta \dot{x}
-=
-A_c\delta x
-+
-B_c\delta u
-```
-
-其中：
-
-```math
-A_c
-=
-\begin{bmatrix}
-0 & I
-\\
--M^{-1}H_q &
--M^{-1}H_{\dot q}
-\end{bmatrix}
-```
-
-离散化：
-
-```math
-A
-=
-I+A_c\Delta t
-```
-
-```math
-B
-=
-B_c\Delta t
-```
-
----
-
-# 2.5 rollout 期间关闭碰撞
-
-```python
-env.set_arm_collision(False)
-
-for k in range(N):
-    X[k+1] = env.step_from_state(X[k], U[k])
-
-env.set_arm_collision(True)
-```
-
----
-
-# 2.6 输出利用
-
-```python
-U_buffer = U_mpc[:replan_interval]
-U_prev   = U_mpc[replan_interval:]
-```
-
-形成：
-
-```text
-滚动时域 MPC
-```
-
----
-
-# 三、MPC 主循环
-
----
-
-# 3.1 初始化
-
-| 变量                | 含义       |
-| ----------------- | -------- |
-| `total_horizon`   | 总仿真步数    |
-| `replan_interval` | 重规划间隔    |
-| `U_buffer`        | 控制缓存     |
-| `U_prev`          | 上轮剩余控制   |
-| `k_hit_new`       | 当前剩余击打步数 |
-
----
-
-# 3.2 每步流程
-
-```text
-1. 获取球状态
-2. 判断是否重规划
-3. 搜索击打点
-4. 更新击打目标
-5. 判断远距/近距
-6. 远距：Jacobian transpose
-7. 近距：iLQR
-8. 执行一步控制
-9. 碰撞检测
-10. 更新状态
-```
-
----
-
-# 3.3 远距模式
-
-条件：
-
-```math
-k_{hit}^{new}>k_{far}
-```
-
-使用：
-
-```python
-compute_jacobian_init_control()
-```
-
-不调用 iLQR。
-
----
-
-# 3.4 近距模式
-
-条件：
-
-```math
-k_{hit}^{new}\leq k_{far}
-```
-
-启动完整 iLQR。
-
----
-
-## 位置误差
-
-```math
-e_p
-=
-\left\|
-\mathbf{p}_{ee}
--
-\mathbf{p}_{hit}^{new}
-\right\|_2
-```
-
----
-
-## 更新目标
-
-```python
-cost_fn.update_target(
-    p_follow,
-    v_hit_desired,
-    n_des,
-)
-```
-
----
-
-## 迭代次数
-
-| 条件             | 次数 |
-| -------------- | -: |
-| 首次规划           | 50 |
-| near_threshold | 15 |
-| 其他             |  8 |
-
----
-
-# 3.5 碰撞处理
-
-碰撞窗口：
-
-```math
-k_{hit}^{new}\leq10
-```
-
----
-
-## 相对法向速度
-
-```math
-v_{rel,n}
-=
-(
-\mathbf{v}_{ball}^{pre}
--
-\mathbf{v}_{ee}
-)^{\mathsf T}
-\mathbf{n}_{racket}
-```
-
----
-
-## 弹性碰撞
-
-```math
-\mathbf{v}_{ball}^{new}
-=
-\mathbf{v}_{ball}^{pre}
--
-(1+e)
-v_{rel,n}
-\mathbf{n}_{racket}
-```
-
-其中：
-
-```math
-e=0.8
-```
-
-因此：
-
-```math
-\mathbf{v}_{ball}^{new}
-=
-\mathbf{v}_{ball}^{pre}
--
-1.8
-v_{rel,n}
-\mathbf{n}_{racket}
-```
-
----
-
-# 四、Warm-start
-
----
-
-# 4.1 Jacobian transpose
-
-```math
-u_k
-=
-J_p^{\mathsf T}
-(p_{hit}-p_{ee})
-\cdot
-g\min(d,0.5)
--
-2.0\dot q
-```
-
----
-
-# 4.2 后摆 warm-start
-
----
-
-## IK 求解
-
-```math
-q_{hit}
-=
-IK(p_{hit})
-```
-
----
-
-## 击打关节速度
-
-```math
-\dot q_{hit}
-=
-J_p^{+}
-v_{hit}^{des}
-```
-
----
-
-## 线性插值
-
-```math
-q_j(k)
-=
-(1-\lambda_k)q_{j,cur}
-+
-\lambda_k q_{j,hit}
-```
-
----
-
-# 4.3 控制序列重采样
-
-```math
-u_{new,k}
-=
-(1-\beta)u_{old,i}
-+
-\beta u_{old,i+1}
-```
-
----
-
-# 五、运行命令
-
----
-
-## 标准运行
+现行 V12（推荐）：
 
 ```bash
-python scripts/rm65_mpc_ilqr_5_5.py \
-    --seed 42 \
-    --normal-flip \
-    --viewer
+# 力矩模式（默认）
+python scripts/rm65_mpc_v12.py --serve-box --ball-speed 7
+# 位置模式
+python scripts/rm65_mpc_v12.py --serve-box --ball-speed 7 --position-mode
+# 真机限位部署（TCP 1.0）
+python scripts/rm65_mpc_v12.py --serve-box --ball-speed 7 --limits-config configs/real_robot.yaml
+```
+
+> 注：V12 的 `--fd` 仅为兼容参数，未接入求解器；有限差分对照请用下方旧 `5_5` 基线。
+
+旧基线脚本（Tube/iLQR 工具脚本，数值口径见第九节）：
+
+```bash
+python scripts/rm65_mpc_ilqr_5_5.py --seed 42 --normal-flip --viewer
+python scripts/rm65_mpc_ilqr_5_5.py --backswing 0.8 --bs-ratio 0.4 --r-decay 0.35 --hit-shift 0.02
+python scripts/rm65_mpc_ilqr_5_5.py --no-backswing --no-r-decay --fd
 ```
 
 ---
 
-## 调参
+## 十一、源码索引（本文事实核对点）
 
-```bash
-python scripts/rm65_mpc_ilqr_5_5.py \
-    --seed 42 \
-    --normal-flip \
-    --backswing 0.8 \
-    --bs-ratio 0.4 \
-    --r-decay 0.35 \
-    --hit-shift 0.02
-```
+| 主题 | 源码 |
+|------|------|
+| 终端/运行代价 | `src/ilqt/cost.py`、`src/ilqt/cost_terms.py` |
+| Tube 走廊与 softmin | `src/ilqt/tube_cost.py`、`src/ilqt/tube_types.py`、`src/ilqt/tube_builder.py` |
+| 求解器/正则化 | `src/ilqt/solver.py`、`src/cpp/solver_cpp.py`、`src/ilqt/utils.py` |
+| 重规划决策/权重调度 | `src/ilqt/replan_core.py` |
+| MPC 控制器 | `src/ilqt/mpc_controller.py` |
+| 线性化 | `src/dynamics/linearize.py`、`src/cpp/linearize.cpp` |
+| 安全滤波/限位 | `src/ilqt/components/predictive_safety.py`、`src/ilqt/robot_limits.py` |
+| 双模式执行器 | `src/ilqt/planning_env.py`、`src/sim/v12_robot_adapter.py`、`configs/default.yaml` |
+| warm-start/后摆/R 退火 | `src/ilqt/mpc_helpers.py`、`src/ilqt/jt_init.py` |
+| 策略/组件 Protocol | `src/ilqt/strategies/`、`src/ilqt/components/protocols.py` |
+| V12 默认参数 | `src/sim/configuration/defaults.py`、`src/sim/configuration/resolution.py` |
+| 配置事实来源 | `configs/default.yaml`、`configs/v5_active_hit.yaml`、`configs/mpc.yaml` |
 
----
-
-## 无后摆
-
-```bash
-python scripts/rm65_mpc_ilqr_5_5.py \
-    --seed 42 \
-    --no-backswing \
-    --viewer
-```
-
----
-
-## 禁用 R 退火
-
-```bash
-python scripts/rm65_mpc_ilqr_5_5.py \
-    --seed 42 \
-    --no-r-decay
-```
-
----
-
-## 有限差分线性化
-
-```bash
-python scripts/rm65_mpc_ilqr_5_5.py \
-    --seed 42 \
-    --fd
-```
+验证：静态符号与数值均可用 `grep -n`/`read` 在上表文件中复核；不涉及真机/DDS/批量仿真。
