@@ -180,11 +180,13 @@ def resolve_mode_config(
     """
     if mode not in MODES:
         raise ValueError(f"未知模式：{mode!r}")
+    merged = campaign.baseline_overrides(mode)
+    merged.update(overrides)
     namespace = argparse.Namespace(
         robot_config=campaign.robot_profile_path,
         runtime_config=campaign.runtime_path,
         racket_config=campaign.racket_path,
-        task_overrides={str(key): _json_value(value) for key, value in overrides.items()},
+        task_overrides={str(key): _json_value(value) for key, value in merged.items()},
         position_mode=(mode == "position"),
         seed=int(seed),
         output=output,

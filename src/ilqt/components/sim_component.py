@@ -17,9 +17,9 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from src.ilqt.robot_limits import RobotLimits
-from src.ilqt.tube_types import TubeConfig, HittingTube
 from src.ilqt.mpc_controller import MPCController
+from src.ilqt.robot_limits import RobotLimits
+from src.ilqt.tube_types import HittingTube, TubeConfig
 from src.sim.replay import compute_rebound_velocity
 
 if TYPE_CHECKING:
@@ -139,7 +139,7 @@ class SimComponent:
 
     def __init__(
         self,
-        env: "SimExecutionEnv",
+        env: SimExecutionEnv,
         mpc: MPCController,
         robot_limits: RobotLimits,
         init_q: np.ndarray,
@@ -237,6 +237,9 @@ class SimComponent:
         self.ball_near_history: list[bool] = []
         self.tube_ready_history: list[bool] = []
         self.pos_error_history: list[float] = []
+        # 调参评价协议：逐步 TCP 速度与驱动关节力矩（仅记录，不改变控制）。
+        self.tcp_speed_history: list[float] = []
+        self.tau_history: list[np.ndarray] = []
 
         # 执行层指标
         self.max_qdot_ratio: float = 0.0
@@ -265,6 +268,9 @@ class SimComponent:
         self.physical_hit_step: int = -1
 
         self._step_count: int = 0
+        # assemble_episode 会把初始状态放到 X_history[0]；评价时需扣除
+        # 这一帧，避免把 500 个物理步统计成 501 帧。
+        self.history_includes_initial_state: bool = False
 
     # ── ExecutorComponent Protocol ──────────────────────────────────────
 
@@ -308,7 +314,7 @@ class SimComponent:
         # tube_ready
         is_tube_ready = False
         if self._initial_tube is not None and len(self._initial_tube.p_ball) > 0:
-            window_half_steps = int(round(self._tube_cfg.window_half_ms / 1000.0 / self._dt))
+            window_half_steps = round(self._tube_cfg.window_half_ms / 1000.0 / self._dt)
             tube_center = self._initial_tube.best_k
             if abs(step - tube_center) <= window_half_steps:
                 v_ball_mean = np.mean(self._initial_tube.v_ball, axis=0)
@@ -327,13 +333,12 @@ class SimComponent:
         # --always-collision（chat14 验证）：击球前常开，绕过 k_hit/距离窗口
         # 判定，用于核对"窗口外本会发生的接触被屏蔽"是否改变裁决
         enable_collision = False
-        if not self.ball_was_hit:
-            if self._always_collision:
-                enable_collision = True
-            elif k_hit <= 30 and dist_cur < 0.35:
-                enable_collision = True
-            elif k_hit <= 10:
-                enable_collision = True
+        if not self.ball_was_hit and (
+            self._always_collision
+            or (k_hit <= 30 and dist_cur < 0.35)
+            or k_hit <= 10
+        ):
+            enable_collision = True
         env.set_arm_collision(enable_collision)
 
         # 记录碰撞前的球速度（用于弹性反弹计算，get_ball_vel 已返回 copy）
@@ -433,6 +438,17 @@ class SimComponent:
         # ---- 球速度 history（R07：与 ball_pos 同帧，取本逻辑步最终速度）----
         self.ball_vel_history.append(
             np.asarray(ball_vel_new, dtype=np.float64).copy()
+        )
+
+        # ---- 调参评价 history（只记录，不改变上面任何控制/数值）----
+        self.tcp_speed_history.append(
+            float(np.linalg.norm(env.get_ee_vel()))
+        )
+        self.tau_history.append(
+            (
+                np.asarray(env.data.qfrc_actuator[: self._nu], dtype=np.float64)
+                + np.asarray(env.data.qfrc_applied[: self._nu], dtype=np.float64)
+            ).copy()
         )
 
         self._step_count += 1
@@ -627,7 +643,7 @@ class SimComponent:
             实际推进的物理步数。
         """
         env = self._env
-        n_steps = int(round(elapsed_s / self._dt))
+        n_steps = round(elapsed_s / self._dt)
         if n_steps <= 0:
             return 0
         x_current = env.get_arm_state()
@@ -660,6 +676,8 @@ class SimComponent:
             "ball_near_history": self.ball_near_history,
             "tube_ready_history": self.tube_ready_history,
             "pos_error_history": self.pos_error_history,
+            "tcp_speed_history": self.tcp_speed_history,
+            "tau_history": self.tau_history,
             "max_qdot_ratio": self.max_qdot_ratio,
             "max_tcp_speed": self.max_tcp_speed,
             "max_racket_face_speed": self.max_racket_face_speed,

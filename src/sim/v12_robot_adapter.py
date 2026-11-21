@@ -286,7 +286,7 @@ class RM65SimulationEnv(RM65Env):
         )
 
     @property
-    def NV(self) -> int:  # noqa: N802 - 协议属性名固定
+    def NV(self) -> int:
         """模型速度维数（RM65 含左臂与球 = 18）。"""
         return int(self.model.nv)
 
@@ -445,6 +445,10 @@ class V12RobotBundle:
     _qvel_indices: tuple[int, ...] = field(default=(), repr=False)
     _ball_qpos_start: int = field(default=-1, repr=False)
     _ball_qvel_start: int = field(default=-1, repr=False)
+    # 调参评价恢复保持用的冻结 runtime PD 增益（position 模式由 actuator 使用；
+    # torque 模式只用于恢复保持，不参与主控制）。旧构造点保持 None。
+    hold_kp: Array | None = None
+    hold_kd: Array | None = None
 
     def reset(self) -> Array:
         """复位执行环境与规划环境，返回执行环境主动臂状态。
@@ -1090,6 +1094,8 @@ def _build_r1d_v12_robot(config: ResolvedV12Config) -> V12RobotBundle:
         _qvel_indices=tuple(binding.qvel_indices),
         _ball_qpos_start=int(scene.ball_qpos_start),
         _ball_qvel_start=int(scene.ball_qvel_start),
+        hold_kp=np.asarray(filled.kp, dtype=np.float64).copy(),
+        hold_kd=np.asarray(filled.kd, dtype=np.float64).copy(),
     )
 
 

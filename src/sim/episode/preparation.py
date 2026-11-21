@@ -23,6 +23,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, fields
 from pathlib import Path
@@ -34,6 +35,7 @@ from src.ilqt.tube_builder import build_hitting_tube, search_hit_window
 from src.ilqt.tube_types import HittingTube, HitWindow, TubeConfig
 from src.robot.constants import INIT_Q_LEFT
 from src.sim.configuration.types import ResolvedV12Config
+from src.sim.episode.physics import PhysicsOverride, apply_physics_override
 from src.sim.episode_runtime import (
     UNSET,
     UnsetType,
@@ -52,6 +54,8 @@ from src.tennis.hitting import find_hitting_point_physics
 # 且 runtime 与 ``hitting`` 配置都未给出方向时使用；完整优先级见
 # :func:`_resolve_hit_direction`。
 _DEFAULT_HIT_DIRECTION = (0.0, -1.0, 0.3)
+
+logger = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
@@ -497,6 +501,7 @@ class EpisodePreparation:
     p0_real: np.ndarray = field(default_factory=lambda: np.zeros(3))
     v0_real: np.ndarray = field(default_factory=lambda: np.zeros(3))
     x0: np.ndarray = field(default_factory=lambda: np.zeros(0))
+    physics_snapshot: dict[str, Any] | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -516,6 +521,8 @@ def prepare_episode(
     max_tcp: float | None | UnsetType = UNSET,
     terminal_exempt_steps: int | None | UnsetType = UNSET,
     dq_max_fraction: float | None | UnsetType = UNSET,
+    ball_initial_state: tuple[np.ndarray, np.ndarray] | None = None,
+    physics_override: PhysicsOverride | None = None,
     robot_builder: Callable[[ResolvedV12Config], V12RobotBundle] = build_v12_robot,
 ) -> EpisodePreparation:
     """执行 V12 准备阶段并返回不可变快照。
@@ -604,6 +611,27 @@ def prepare_episode(
     g = scene_cfg.get("ball_gravity")
     tube_cfg = _build_tube_config(cost_cfg)
 
+    # P3 物理失配：必须在首次 reset/首步前应用，且只改执行模型。规划
+    # 模型保持标称估计；快照同时记录两套数组供产物审计。
+    physics_snapshot: dict[str, Any] | None = None
+    if physics_override is not None:
+        physics_snapshot = apply_physics_override(
+            bundle,
+            physics_override,
+            nominal_restitution=float(
+                scene_cfg.get("bounce_restitution", 0.75)
+            ),
+        )
+        logger.info(
+            "已应用 P3 物理覆盖 %s：damping×%.3f armature×%.3f mass×%.3f "
+            "restitution=%s",
+            physics_override.condition_id,
+            physics_override.damping_scale,
+            physics_override.armature_scale,
+            physics_override.racket_mass_scale,
+            physics_override.restitution,
+        )
+
     # ── 2. 原发球（RNG 顺序与机器人分支无关）───────────────────────────
     rng = np.random.default_rng(None if config.seed is None else int(config.seed))
     bundle.reset()
@@ -618,7 +646,18 @@ def prepare_episode(
         else f"model:{_shoulder_body_name(bundle)}"
     )
 
-    if str(serve_cfg.get("mode")) == "serve_box":
+    if ball_initial_state is not None:
+        p0 = np.asarray(ball_initial_state[0], dtype=np.float64).copy()
+        v0 = np.asarray(ball_initial_state[1], dtype=np.float64).copy()
+        if p0.shape != (3,) or v0.shape != (3,):
+            raise ValueError(
+                "ball_initial_state 必须是 (p0(3,), v0(3,))，收到 "
+                f"{p0.shape}/{v0.shape}"
+            )
+        if not np.all(np.isfinite(p0)) or not np.all(np.isfinite(v0)):
+            raise ValueError("ball_initial_state 含 NaN/Inf")
+        # 显式 case 注入不消费发球 RNG；后续击打点/IK/Tube 与 serve 路径一致。
+    elif str(serve_cfg.get("mode")) == "serve_box":
         p0, v0, _p_hit_expected = generate_ball_from_serve_box(
             serve_box_center=_resolve_serve_box_center(
                 robot_id, serve_cfg, target_center
@@ -696,6 +735,7 @@ def prepare_episode(
         "shoulder_pos_source": shoulder_pos_source,
         "p0": p0,
         "v0": v0,
+        "physics_snapshot": physics_snapshot,
     }
 
     # ── 3. 击打点 + IK 可达性后过滤（旧 L716-758）───────────────────────

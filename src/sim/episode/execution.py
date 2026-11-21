@@ -28,6 +28,13 @@ from src.ilqt.components.sim_component import SimComponent
 from src.ilqt.mpc_controller import MPCController
 from src.sim.configuration.types import ResolvedV12Config
 from src.sim.episode.assembly import EpisodeAssembly, assemble_episode
+from src.sim.episode.evaluation import (
+    EvaluationProtocol,
+    evaluate_episode,
+    evaluate_unreachable,
+    run_recovery_hold,
+)
+from src.sim.episode.physics import PhysicsOverride
 from src.sim.episode.post_hit import run_post_hit
 from src.sim.episode.preparation import prepare_episode
 from src.sim.episode.results import build_result, build_unreachable_result
@@ -50,6 +57,9 @@ def run_v12_episode_impl(
     max_tcp: float | None | UnsetType = UNSET,
     terminal_exempt_steps: int | None | UnsetType = UNSET,
     dq_max_fraction: float | None | UnsetType = UNSET,
+    ball_initial_state: tuple[np.ndarray, np.ndarray] | None = None,
+    evaluation_protocol: EvaluationProtocol | None = None,
+    physics_override: PhysicsOverride | None = None,
     robot_builder: Callable[[ResolvedV12Config], V12RobotBundle] = build_v12_robot,
     mpc_controller_cls: Callable[..., Any] = MPCController,
     sim_component_cls: Callable[..., Any] = SimComponent,
@@ -74,6 +84,9 @@ def run_v12_episode_impl(
         max_tcp: TCP 速度上限覆盖。
         terminal_exempt_steps: 终段豁免步数覆盖。
         dq_max_fraction: 关节位置增量上限分数覆盖。
+        ball_initial_state: 显式来球初态 ``(p0, v0)``；提供时跳过发球抽样。
+        evaluation_protocol: 调参评价协议；提供时启用 500 步评价与恢复保持。
+        physics_override: P3 执行侧物理覆盖；规划模型保持标称。
         robot_builder: 机器人构建函数（facade 注入，默认真实实现）。
         mpc_controller_cls: MPC 控制器类（facade 注入）。
         sim_component_cls: SimComponent 类（facade 注入）。
@@ -103,10 +116,20 @@ def run_v12_episode_impl(
         max_tcp=max_tcp,
         terminal_exempt_steps=terminal_exempt_steps,
         dq_max_fraction=dq_max_fraction,
+        ball_initial_state=ball_initial_state,
+        physics_override=physics_override,
         robot_builder=robot_builder,
     )
     if prep.hit_info is None:
-        return build_unreachable_result(prep)
+        unreachable_eval = (
+            evaluate_unreachable(evaluation_protocol)
+            if evaluation_protocol is not None else None
+        )
+        return build_unreachable_result(
+            prep,
+            evaluation=unreachable_eval,
+            physics_snapshot=prep.physics_snapshot,
+        )
 
     assembly: EpisodeAssembly = assemble_episode(
         prep,
@@ -117,19 +140,45 @@ def run_v12_episode_impl(
     )
 
     # ── 9. 运行回合（旧 L984-998）──────────────────────────────────────
+    if evaluation_protocol is not None:
+        # 评价模式：全程 500 步，且显式禁用终段豁免（不改 MPC 内部 _k_hit）。
+        assembly.safety.k_hit_remaining = max(
+            99, int(prep.limits.terminal_exempt_steps) + 1
+        )
+        max_steps = int(evaluation_protocol.total_steps)
+    else:
+        max_steps = int(prep.total_steps)
     t_total_start = time.perf_counter()
     run_metrics = assembly.runner.run(
-        max_steps=prep.total_steps,
+        max_steps=max_steps,
         first_plan_flight=prep.first_plan_flight_value,
     )
     t_mpc_end = time.perf_counter()
 
-    # ── 10. 击打后继续仿真（旧 L1000-1031）──────────────────────────────
-    post_hit_steps, post_hit_skipped_reason = run_post_hit(
-        prep=prep,
-        assembly=assembly,
-        run_metrics=run_metrics,
-    )
+    # ── 10. 击打后阶段 ─────────────────────────────────────────────────
+    evaluation: dict[str, Any] | None = None
+    if evaluation_protocol is not None:
+        recovery = run_recovery_hold(
+            prep=prep,
+            assembly=assembly,
+            protocol=evaluation_protocol,
+            run_metrics=run_metrics,
+        )
+        evaluation = evaluate_episode(
+            prep=prep,
+            assembly=assembly,
+            run_metrics=run_metrics,
+            protocol=evaluation_protocol,
+            recovery=recovery,
+        )
+        post_hit_steps = 0
+        post_hit_skipped_reason = "evaluation_protocol"
+    else:
+        post_hit_steps, post_hit_skipped_reason = run_post_hit(
+            prep=prep,
+            assembly=assembly,
+            run_metrics=run_metrics,
+        )
     x_current = np.asarray(prep.execution.get_arm_state(), dtype=np.float64).copy()
 
     return build_result(
@@ -142,4 +191,6 @@ def run_v12_episode_impl(
         post_hit_steps=post_hit_steps,
         post_hit_skipped_reason=post_hit_skipped_reason,
         dump_trajectory=dump_trajectory,
+        evaluation=evaluation,
+        physics_snapshot=prep.physics_snapshot,
     )

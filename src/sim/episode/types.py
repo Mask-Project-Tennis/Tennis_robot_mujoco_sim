@@ -56,6 +56,8 @@ class V12EpisodeResult:
         metrics: 指标字典（耗时/后端/失败原因/几何/直方图等，JSON 可序列化）。
         model_dependency_manifest: 模型/资产依赖清单（I1 接线；默认空列表，
             保持旧构造点与旧 artifact 兼容）。
+        evaluation: 调参评价协议结果；``None`` 表示旧行为未启用评价模式。
+        physics_snapshot: P3 物理覆盖快照；``None`` 表示未应用物理失配。
     """
 
     config: ResolvedV12Config
@@ -81,3 +83,5 @@ class V12EpisodeResult:
     ball_out_vy: float | None
     metrics: dict[str, Any] = field(default_factory=dict)
     model_dependency_manifest: list[dict[str, Any]] = field(default_factory=list)
+    evaluation: dict[str, Any] | None = None
+    physics_snapshot: dict[str, Any] | None = None
