@@ -4,8 +4,20 @@
 
 * **只改执行模型**（``bundle.execution``）；规划模型（``bundle.planning``）
   始终保持标称估计，不允许把“执行侧真实参数”泄漏进规划器；
+* **共享模型拒绝**：执行/规划必须是独立 ``MjModel`` 实例（``execution is
+  planning`` 或 ``execution.model is planning.model`` 一律 ``ValueError``），
+  且在参数 mutation 之前拒绝，避免污染规划模型或半写入；
 * 每个条件在构造环境后、首次 ``reset``/首步前应用；
-* 保存执行/规划两套实际数组与 SHA256，产物可审计、可还原；
+* **派生常量审计**：快照额外记录 ``dof_M0`` / ``dof_invweight0`` 与球拍
+  ``body_subtreemass`` / ``body_invweight0``（均为 ``mj_setConst`` 派生量）。
+  参数 mutation 全部完成后，只在执行模型上调用一次
+  :func:`src.utils.mujoco_model_state.refresh_model_constants`（内部用 scratch
+  ``MjData`` 调 ``mj_setConst``）；不重建环境、不调用 reset/forward/step，
+  live ``MjData`` 仍由常规 reset/forward 更新；
+* 每个条件的快照保存执行/规划两套实际数组（含派生常量）与 SHA256，产物可
+  审计、可还原；``sha256`` 现在覆盖含新增派生字段的完整状态，因此同参数
+  快照的 sha256 与 S2 修复前不同属预期，旧读者忽略未知字段即可
+  （schema 仍为 ``r1d_tuning_physics_v1``，新增字段为向后兼容增量）；
 * 球拍质量缩放同时缩放质量与主惯量，保持几何/质心不变。
 
 本模块不导入 episode 执行/编排模块，只依赖 ``V12RobotBundle`` 的公开事实
@@ -23,6 +35,8 @@ from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
+
+from src.utils.mujoco_model_state import refresh_model_constants
 
 PHYSICS_SCHEMA = "r1d_tuning_physics_v1"
 
@@ -154,8 +168,26 @@ def _body_id(model: Any, name: str) -> int:
     return bid
 
 
+def _validate_qvel_indices(model: Any, indices: tuple[int, ...], *, label: str) -> None:
+    """校验 qvel 地址落在模型 ``nv`` 范围内。
+
+    该校验在任何 mutation 之前执行，保证坏地址走异常路径时执行模型零半写入。
+    """
+    nv = int(model.nv)
+    for index in indices:
+        if index < 0 or index >= nv:
+            raise ValueError(
+                f"{label}模型 qvel 地址越界：{index!r} 不在 [0, {nv}) 范围内"
+            )
+
+
 def _model_state(model: Any, indices: tuple[int, ...], body_id: int) -> dict[str, Any]:
-    """抓取一个模型的关节阻尼/armature/球拍质量/惯量数组。"""
+    """抓取一个模型的参数数组与 ``mj_setConst`` 派生常量。
+
+    旧字段（``dof_damping`` / ``dof_armature`` / ``racket_body_mass`` /
+    ``racket_body_inertia``）名与含义不变；新增派生字段用于审计刷新是否生效，
+    均为 JSON 原生 float/list。
+    """
     idx = np.asarray(indices, dtype=np.int64)
     return {
         "dof_damping": np.asarray(model.dof_damping[idx], dtype=np.float64).tolist(),
@@ -165,6 +197,14 @@ def _model_state(model: Any, indices: tuple[int, ...], body_id: int) -> dict[str
         "racket_body_mass": float(model.body_mass[body_id]),
         "racket_body_inertia": np.asarray(
             model.body_inertia[body_id], dtype=np.float64
+        ).tolist(),
+        "racket_body_subtreemass": float(model.body_subtreemass[body_id]),
+        "racket_body_invweight0": np.asarray(
+            model.body_invweight0[body_id], dtype=np.float64
+        ).tolist(),
+        "dof_M0": np.asarray(model.dof_M0[idx], dtype=np.float64).tolist(),
+        "dof_invweight0": np.asarray(
+            model.dof_invweight0[idx], dtype=np.float64
         ).tolist(),
     }
 
@@ -195,22 +235,50 @@ def apply_physics_override(
         物理快照字典（schema/condition/execution/planning/nominal）。
 
     Raises:
-        ValueError: 执行/规划环境不是独立模型、缺 qvel 地址或球拍 body。
+        ValueError: 执行/规划不是独立模型（同一环境或共享 ``MjModel``）、
+            缺 qvel 地址/球拍 body、缩放后球拍质量非正。
     """
     execution = bundle.execution
     planning = bundle.planning
-    if execution is planning:
+    # 第一步：在任何读取/mutation 之前拒绝共享模型（含不同环境对象但共享
+    # 同一 MjModel 实例的情况），避免把执行侧参数污染进规划模型。
+    if execution is planning or execution.model is planning.model:
         raise ValueError(
-            "P3 物理覆盖要求执行/规划为独立模型；当前 bundle.execution 与 "
-            "planning 是同一对象，拒绝污染规划模型"
+            "P3 物理覆盖要求执行/规划为独立模型；当前 execution.model 与 "
+            "planning.model 是同一对象（或同一环境），拒绝污染规划模型"
         )
 
     exec_model = execution.model
     plan_model = planning.model
+    # 所有可能失败的读取/校验前置：异常路径保证执行模型零半写入。
     indices = _active_qvel_indices(bundle)
     plan_indices = _planning_qvel_indices(bundle, plan_model)
+    _validate_qvel_indices(exec_model, indices, label="执行")
+    _validate_qvel_indices(plan_model, plan_indices, label="规划")
     body_id = _body_id(exec_model, _R1D_RACKET_BODY)
     plan_body_id = _body_id(plan_model, _R1D_RACKET_BODY)
+    mass = float(exec_model.body_mass[body_id])
+    if not math.isfinite(mass) or mass <= 0.0:
+        raise ValueError(f"球拍 body 质量非正：{mass!r}")
+    scaled_mass = mass * float(override.racket_mass_scale)
+    if not math.isfinite(scaled_mass) or scaled_mass <= 0.0:
+        raise ValueError(
+            f"球拍缩放后质量非正：{scaled_mass!r}（原质量 {mass!r}，"
+            f"乘数 {override.racket_mass_scale!r}）"
+        )
+    scaled_inertia = (
+        np.asarray(exec_model.body_inertia[body_id], dtype=np.float64)
+        * float(override.racket_mass_scale)
+    )
+    # 恢复系数写入仍在刷新之后（保持原语义、只写执行侧），但先在此完成
+    # 校验：非法值在 mutation 前拒绝，保证异常路径同样是零半写入。
+    applied_restitution = float(nominal_restitution)
+    if override.restitution is not None:
+        applied_restitution = float(override.restitution)
+    if not math.isfinite(applied_restitution) or applied_restitution < 0.0:
+        raise ValueError(
+            f"applied restitution 必须为非负有限值，收到 {applied_restitution!r}"
+        )
 
     # 执行侧关节阻尼/armature。
     for index in indices:
@@ -222,19 +290,17 @@ def apply_physics_override(
         )
 
     # 执行侧球拍质量/惯量：按比例缩放，保持质心/几何不变。
-    mass = float(exec_model.body_mass[body_id])
-    if mass <= 0.0:
-        raise ValueError(f"球拍 body 质量非正：{mass!r}")
-    exec_model.body_mass[body_id] = mass * float(override.racket_mass_scale)
-    exec_model.body_inertia[body_id] = (
-        np.asarray(exec_model.body_inertia[body_id], dtype=np.float64)
-        * float(override.racket_mass_scale)
-    )
+    exec_model.body_mass[body_id] = scaled_mass
+    exec_model.body_inertia[body_id] = scaled_inertia
 
-    # 执行侧解析弹跳恢复系数（规划侧 BallPredictor 保持标称）。
-    applied_restitution = float(nominal_restitution)
-    if override.restitution is not None:
-        applied_restitution = float(override.restitution)
+    # 全部参数 mutation 完成后刷新执行模型派生常量恰好一次（即使全 1.0
+    # 标称条件也刷新，修复参数被外部直接改写后的 stale 状态）。刷新只建
+    # scratch MjData 调 mj_setConst：不重建环境、不 reset/forward/step、
+    # 不触碰 live data；规划模型不刷新、不改动。
+    refresh_model_constants(exec_model)
+
+    # 执行侧解析弹跳恢复系数（刷新之后、返回之前；规划侧 BallPredictor
+    # 保持标称，不写恢复系数）；数值已在 mutation 前完成校验。
     if hasattr(execution, "set_bounce_restitution"):
         execution.set_bounce_restitution(applied_restitution)
     else:  # pragma: no cover - 仅非 ProfileSimEnv 的防御路径
@@ -286,19 +352,61 @@ def physics_snapshot_sha256(snapshot: Mapping[str, Any]) -> str:
 
 
 def arrays_equal_snapshot(left: Mapping[str, Any], right: Mapping[str, Any]) -> bool:
-    """比较两份快照的数值数组（供测试验证执行/规划分层）。"""
+    """比较两份物理快照的数值数组（供测试验证执行/规划分层与旧快照兼容）。
+
+    旧四字段（``dof_damping`` / ``dof_armature`` / ``racket_body_mass`` /
+    ``racket_body_inertia``）是必填项，保持原有语义：任一侧缺失都判不等
+    （不会因为另一侧也缺失而被普遍跳过；``np.asarray(None)`` 为 NaN，与自身
+    亦不相等）。
+
+    S2 新增的四派生常量字段（``racket_body_subtreemass`` /
+    ``racket_body_invweight0`` / ``dof_M0`` / ``dof_invweight0``）属于向后兼容
+    增量字段，按“存在性 + 数值”比较：
+
+    * 双方都缺失：跳过该字段（旧 v1 快照缺全部新字段时仍可自比较相等）；
+    * 仅单边缺失：视为旧/新快照混比，直接返回 False（拒绝不完整状态）；
+    * 双方都存在：逐字段比较数值，任一不一致即返回 False。
+
+    Args:
+        left: 一份物理快照字典。
+        right: 另一份物理快照字典。
+
+    Returns:
+        ``execution`` / ``planning`` 两段内全部被比较字段一致时 True。
+    """
+    legacy_keys = (
+        "dof_damping",
+        "dof_armature",
+        "racket_body_mass",
+        "racket_body_inertia",
+    )
+    derived_keys = (
+        "racket_body_subtreemass",
+        "racket_body_invweight0",
+        "dof_M0",
+        "dof_invweight0",
+    )
     for section in ("execution", "planning"):
         left_section = left.get(section, {})
         right_section = right.get(section, {})
-        for key in (
-            "dof_damping",
-            "dof_armature",
-            "racket_body_mass",
-            "racket_body_inertia",
-        ):
+        # 旧四必填字段：行为与 S2 修复前完全一致（缺失即不等，不跳过）。
+        for key in legacy_keys:
             if not np.array_equal(
                 np.asarray(left_section.get(key), dtype=np.float64),
                 np.asarray(right_section.get(key), dtype=np.float64),
+            ):
+                return False
+        # 新增派生字段：向后兼容旧 v1 快照，双方都缺才跳过。
+        for key in derived_keys:
+            left_has = key in left_section
+            right_has = key in right_section
+            if left_has != right_has:
+                return False
+            if not left_has:
+                continue
+            if not np.array_equal(
+                np.asarray(left_section[key], dtype=np.float64),
+                np.asarray(right_section[key], dtype=np.float64),
             ):
                 return False
     return True

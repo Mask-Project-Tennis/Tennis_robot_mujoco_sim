@@ -12,7 +12,7 @@
 | `perception/` | 球状态估计（6D 卡尔曼滤波 + 观测门控） | `ball_estimator.py`, `ball_obs_gate.py` | 31 |
 | `tennis/` | 网球抛物线预测 + 击打点计算 + 球拍接触判断 | `ball.py`, `hitting.py` | 24 |
 | `real/` | 真机部署模块（SDK 封装、安全监控、球感知 + R1-A7-D 单臂驱动栈，不接触 MuJoCo） | `robot_interface.py`, `config.py`, `safety_monitor.py`, `ball_sensor.py`, `r1d_types.py`, `unitree_r1d_interface.py`, `r1d_factory.py` | 35（阶段 4 前口径；新增 9 个 `r1d_*` 驱动模块未计入） |
-| `utils/` | 通用工具（跨平台模型加载、噪声注入、数学） | `mujoco_loader.py`, `noise.py`, `math_utils.py` | 32 |
+| `utils/` | 通用工具（跨平台模型加载、噪声注入、数学、MuJoCo 派生常量刷新） | `mujoco_loader.py`, `noise.py`, `math_utils.py`, `mujoco_model_state.py` | 33 |
 
 ## 依赖方向
 
@@ -202,5 +202,6 @@ from src.real.r1d_factory import build_r1d_arm              # R1D 单臂驱动�
 ### utils/ — 工具
 
 - `mujoco_loader.py`：跨平台安全模型加载（Windows 中文路径自动复制到临时 ASCII 目录）
+- `mujoco_model_state.py`：MuJoCo 派生常量刷新唯一入口——`refresh_model_constants(model)` 用 scratch `MjData` 调 `mj_setConst`，重算 `dof_M0`/`dof_invweight0`/`body_subtreemass`/`body_invweight0` 等派生量；只改 model 派生字段，不重建模型、不推进物理步、不读改写 live `MjData`，幂等且 import 零副作用
 - `noise.py`：噪声注入（观测/力矩/初始关节，per-axis std + Z clamp）
 - `math_utils.py`：通用数学工具

@@ -15,7 +15,7 @@ L703-1480）。B2 把它拆成下列阶段模块；旧路径只保留 facade：
 | `execution.py` | 五段式编排：prepare → assemble → run → post_hit → result；T1 评价/恢复分支 | `run_v12_episode_impl(...)` |
 | `evaluation_protocol.py` | 唯一评价协议定义：字段校验、规范 JSON/hash helper（旧路径同对象转发） | `EvaluationProtocol`、`canonical_json`、`sha256_text` |
 | `evaluation.py` | T7 评价：接触判定、v2 索引/有限性输出、恢复保持、safe_complete_success、指标汇总 | `EvaluationProtocol`（转发）、`contact_success`、`run_recovery_hold`、`evaluate_episode` |
-| `physics.py` | T7 物理失配覆盖：只改执行模型 damping/armature/球拍质量/restitution，并保存双环境快照 | `PhysicsOverride`、`apply_physics_override`、`capture_physics_snapshot` |
+| `physics.py` | T7 物理失配覆盖：先拒绝共享执行/规划模型；只改执行模型 damping/armature/球拍质量/restitution，刷新派生常量并保存双环境快照（含派生字段） | `PhysicsOverride`、`apply_physics_override`、`capture_physics_snapshot` |
 | `types.py` | 共享结果类型（B1/P1 迁入，唯一类定义） | `V12EpisodeResult` |
 
 ## T1 评价协议（`evaluation.py` / `physics.py`）
@@ -52,8 +52,24 @@ L703-1480）。B2 把它拆成下列阶段模块；旧路径只保留 facade：
 - `EvaluationProtocol`（唯一实现见 `evaluation_protocol.py`）默认 500 步、触后
   ≥100 步、接触 deadline 为完成步 400（事件 step 399 合格、400 不合格）、末段
   20 步 qdot/TCP 稳定、全程无终段豁免；`safe_complete_success` 与 `status=ok` 分离。
-- `physics.py` 只改 `bundle.execution`，`bundle.planning` 保持标称；快照同时记录
-  两套数组与 SHA256，供 P3 失配压力实验审计。
+- `physics.py` 只改 `bundle.execution`，`bundle.planning` 保持标称。应用前先做
+  **共享模型拒绝**：`execution is planning` 或 `execution.model is planning.model`
+  一律 `ValueError`（消息明确要求执行/规划为独立模型），且在参数 mutation 之前
+  拒绝，异常路径零半写入。
+- 参数 mutation（damping/armature/球拍质量+惯量）全部完成后，只在执行模型上调用
+  一次 `refresh_model_constants`（`src/utils/mujoco_model_state.py`，内部 scratch
+  `MjData` + `mj_setConst`）；全 1.0 标称条件也刷新，可修复外部直接改参数后的
+  stale 派生常量。规划模型不刷新；不重建环境、不调用 reset/forward/step、不触碰
+  live data；恢复系数仍只写执行侧（`set_bounce_restitution`/属性），在刷新之后。
+- 快照同时记录执行/规划两套数组与 SHA256，`execution`/`planning` 两段除原有
+  `dof_damping`/`dof_armature`/`racket_body_mass`/`racket_body_inertia` 外，新增
+  JSON 可序列化派生常量审计字段 `dof_M0`、`dof_invweight0`、
+  `racket_body_subtreemass`、`racket_body_invweight0`；`arrays_equal_snapshot`
+  比较全部新字段。兼容旧 v1 快照：双方均缺新派生字段时跳过比较（旧快照可自
+  比较相等），新派生字段仅单边缺失时视为不等；旧四字段缺失仍按不等处理（不跳过）。
+  schema 仍为 `r1d_tuning_physics_v1`（向后兼容增量），但
+  `sha256` 现在覆盖含新字段的完整状态：同参数快照的 sha256 与 S2 修复前不同属
+  预期，旧读者忽略未知字段即可。
 - 结果新增 `V12EpisodeResult.evaluation` 与 `.physics_snapshot`，默认 `None`。
 
 ## E2a 异常清理契约（`EpisodeRunner.run`）
@@ -296,7 +312,8 @@ L703-1480）。B2 把它拆成下列阶段模块；旧路径只保留 facade：
 ## 允许依赖
 
 - 标准库、`numpy`、`src.ilqt.*` 组件、`src.sim.episode_runtime`、
-  `src.sim.configuration.types`、`src.sim.v12_robot_adapter`、`src.robot.constants`。
+  `src.sim.configuration.types`、`src.sim.v12_robot_adapter`、`src.robot.constants`、
+  `src.utils.mujoco_model_state`（`physics.py` 的纯派生常量刷新）。
 - 不依赖 `src.sim.v12_episode`（防循环）；`import src.sim.episode` **只**导出
   `V12EpisodeResult`，不急切导入任何阶段实现（`tests/test_refactor_shared_types.py`
   的干净子进程契约），也不构建模型、不启动仿真、不写文件。需要阶段 API 时
