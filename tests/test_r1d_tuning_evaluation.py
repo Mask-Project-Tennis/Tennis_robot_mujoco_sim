@@ -332,6 +332,30 @@ def test_run_recovery_hold_stops_before_unsafe_physical_step() -> None:
     assert sim.execute_calls == 0
 
 
+def test_history_initial_state_is_not_counted_as_physics_step() -> None:
+    """assemble 播种的初始状态不应把 500 步统计成 501 帧。"""
+    protocol = EvaluationProtocol()
+    assembly = _assembly(500, contact_step=239)
+    initial = np.zeros(2 * _NQ, dtype=np.float64)
+    assembly.sim_component.X_history = [initial] + _states(500)
+    assembly.sim_component.history_includes_initial_state = True
+    assembly.sim_component.tcp_speed_history = [0.0] * 500
+    assembly.sim_component.tau_history = [np.zeros(_NU) for _ in range(500)]
+    recovery = RecoveryOutcome(
+        start_step=500, end_step=500, steps=0, failed=False, failure_reason=None
+    )
+    evaluation = evaluate_episode(
+        prep=_prep(),
+        assembly=assembly,
+        run_metrics=_metrics(302),
+        protocol=protocol,
+        recovery=recovery,
+    )
+    assert evaluation["evaluated_steps"] == 500
+    assert evaluation["post_contact_steps"] == 261
+    assert evaluation["safe_complete_success"] is True
+
+
 def test_run_recovery_hold_refuses_unsafe_main_stop() -> None:
     """主控制安全停止后不得执行恢复保持。"""
     protocol = EvaluationProtocol(total_steps=5, min_post_contact_steps=1, contact_deadline_step=4)
