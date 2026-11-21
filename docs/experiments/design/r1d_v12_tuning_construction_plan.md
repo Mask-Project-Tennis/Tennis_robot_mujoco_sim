@@ -1,6 +1,6 @@
 # R1D V12 T7 调参施工方案（规划稿）
 
-> 状态：**T0/T2/T3 已完成并迁移到 `sim-exp/tuning-integration`（基线 `13b95bf`）；T1/T2 真实接线与 T4 文档已完成；P0 gate 未启动**。本文只冻结“怎么做”，不包含任何实验启动或结果。
+> 状态：**T0/T2/T3/T1/T2 真实接线/T4 已完成；P0 gate 已完成（100/100 终态），P1 未启动**。本文冻结实验协议、执行契约与阶段门禁；P0 结果见 §8.3，仅作 gate 诊断，不改变科学协议。
 >
 > 依据：[`r1d_v12_parallel_tuning.md`](r1d_v12_parallel_tuning.md)（2026-11-20，设计存档）。
 > 关联：[`r1d_v12_parity_matrix.md`](r1d_v12_parity_matrix.md)、[`../reports/2026-11-18-r1d-v12-parity.md`](../reports/2026-11-18-r1d-v12-parity.md)、[`../../architecture/2026-11-20-sim-experiment-construction-plan.md`](../../architecture/2026-11-20-sim-experiment-construction-plan.md)。
@@ -14,7 +14,7 @@
 1. **重构 F0 已完成并合入交付提交 `13b95bf`**；调参分支 `sim-exp/tuning-integration` 直接从该提交起，已包含通过 F0 的交付内容，**不需要先合并 `main`**。原“T1 与重构争同一批文件”的冲突已解除。
 2. **选定顺序（D4=B 的接续）**：先固定接续基线并迁移 T0/T2/T3；再做 T1 真实闭环；然后 T2 真实单回合接线 + T4 端到端；最后 P0 gate，再 P1–P4。
 3. **已冻结**：候选空间 48 组/模式（第 0 组基线 + 47 组随机，按有效配置去重）；评价协议 v1（500 步、触后 ≥100 步、末段 20 步、全程无终段豁免、恢复保持只在正常结束后执行）。
-4. **当前状态**：T0/T2/T3 已从 `tuning-prep` cherry-pick 到 `sim-exp/tuning-integration`（`8ac37a0` / `4a7f484` / `83bae9d` / `efdca25`）；T1 已落 `src/sim/episode/evaluation.py` + `physics.py` 并通过真实两模式冒烟，提交 `4283f73` + `43982a1`；T2 真实单回合接线已完成（`run_campaign` 1 torque + 1 position，`completion → journal/CSV/catalog → T3` 全链路通过），T3 嵌套指标读取修复 `e4696b1`；T4 文档/索引已更新。T0–T4 合并 57 项测试通过。campaign 等 P0 gate + 代码身份冻结。科学协议仍按 D2/D3 冻结。
+4. **当前状态**：T0/T2/T3 已从 `tuning-prep` cherry-pick 到 `sim-exp/tuning-integration`（`8ac37a0` / `4a7f484` / `83bae9d` / `efdca25`）；T1 已落 `src/sim/episode/evaluation.py` + `physics.py` 并通过真实两模式冒烟，提交 `4283f73` + `43982a1`；T2 真实单回合接线已完成（`run_campaign` 1 torque + 1 position，`completion → journal/CSV/catalog → T3` 全链路通过），T3 嵌套指标读取修复 `e4696b1`，触后安全停只统计合格接触的修复 `3d327de`；T4 文档/索引已更新。P0 gate 已完成（2026-11-21 15:51–15:57 CST，commit `e98c4c7`，campaign `r1d-t7-0f7f27ce3dd4`，100/100 终态，W=8，wall 338.44s）。T0–T4 合并 59 项测试通过。P1 等代码身份冻结后启动。科学协议仍按 D2/D3 冻结。
 
 ---
 
@@ -25,9 +25,9 @@
 | D1 | 本轮范围 | 只出方案，暂不实现 | 已确认 |
 | D2 | 候选空间 | 按设计冻结：每模式 48 组 | 已确认 |
 | D3 | 评价协议 | 按设计 v1 冻结 | 已确认 |
-| D4 | 排期 | **B 方案（已进入后半段）**：T0/T2/T3 已迁移到 `13b95bf`；T1/T2 真实接线与 T4 已完成；campaign 等 P0 gate | 已确认（2026-11-20）；F0/T1/T4 已完成 |
-| D5 | 首期实施范围 | T0–T4 全量 + P0 gate（按 B 方案分两段实施） | 已完成（随 D4=B）；P0 待启动 |
-| D6 | campaign 启动 | 必须等 T1–T4 验收 + P0 gate + 代码身份冻结 | 待启动时确认 |
+| D4 | 排期 | **B 方案（已完成）**：T0/T2/T3 迁移、T1/T2 真实接线、T4、P0 gate 均已完成 | 已确认（2026-11-20）；2026-11-21 P0 完成 |
+| D5 | 首期实施范围 | T0–T4 全量 + P0 gate（按 B 方案分两段实施） | 已完成；P1 待启动 |
+| D6 | campaign 启动 | 必须等 T1–T4 验收 + P0 gate + 代码身份冻结 | P0 已通过；P1 启动时确认 |
 
 > D2/D3 冻结后，任何修改都必须升设计版本、重算协议哈希和 `campaign_id`，不能在 campaign 中途改。
 
@@ -72,11 +72,11 @@ torque、position 分别选参、分别报告；模型真实物理参数与控�
 | P1 公共类型 | `src/sim/episode/{types.py,...}` | T1 评价模块直接落在新包 | 已解除 | T1 写入 `src/sim/episode/evaluation.py` |
 | A1/B1/C1 | `src/sim/configuration/`、`src/sim/episode/`、`src/sim/artifacts/` | 迁移 `v12_episode.py`、`v12_robot_adapter.py`、`episode_artifacts.py` | 已解除 | 旧 facade 保留，T1 只改阶段模块和可选参数 |
 | A2/B2/C2、D1/E1 | 继续拆分/收敛 | 可能改 `episode_runner.py`、`sim_component.py` | 已解除 | F0 已完成，T1 可直接追加记录/分支 |
-| F0 | 全链路 parity | 要求行为/签名/数值/产物不变 | 已通过 | campaign 等 T1–T4 + P0 gate + 身份冻结 |
+| F0 | 全链路 parity | 要求行为/签名/数值/产物不变 | 已通过 | P0 gate 已通过，P1 待启动 |
 | T0 | `scripts/exp/r1d_tuning_schema.py` 等 | 全新文件 | 无 | 已迁移，19 项测试通过 |
 | T2 | `scripts/exp/run_r1d_tuning.py` 等 | 全新文件 | 无 | 已迁移；真实 1 torque + 1 position 接线通过 |
 | T3 | `scripts/extract/extract_r1d_tuning_results.py` | 全新文件 | 无 | 已迁移；真实 completion 嵌套指标读取已修复 |
-| T4 | `scripts/README.md`、`src/README.md`、`AGENTS.md` | 改索引文档 | 低 | 已完成；P0 gate 待启动 |
+| T4 | `scripts/README.md`、`src/README.md`、`AGENTS.md` | 改索引文档 | 低 | 已完成；P0 已通过 |
 
 ### 3.2 F0 完成后的接续结论
 
@@ -91,12 +91,13 @@ F0 已完成并合入 `13b95bf`，上一版 §3.2 的四条“不能在 F0 前�
         ├─► T1 评价协议 + 单回合真实闭环（src/sim/episode/）  ✅ 4283f73
         ├─► T2 真实单回合接线（两模式小规模）                  ✅ 1 torque + 1 position
         ├─► T4 文档/索引/端到端                                ✅ 本次
-        ├─► P0 gate（100 正式任务 + 固定诊断样本测 W=1/2/4/8/16）  ⏳
-        └─► P1 → P2 → P3 → P4（阶段屏障，不自动连跑）
+        ├─► P0 gate（100 正式任务 + 固定诊断样本测 W=1/2/4/8/16）  ✅ 100/100 终态
+        └─► P1 → P2 → P3 → P4（阶段屏障，不自动连跑；P1 未启动）
 ```
 
-- 当前只推进 T1 的真实闭环正确性，不扩大并发、不直接开始搜索参数。
-- T2/T3 的 44 项测试和 fake episode 验证不能替代真实单回合；T4 已打通 1 torque + 1 position 的真实端到端，P0 仍需 100 个正式任务。
+- P0 已完成：commit `e98c4c7`，campaign `r1d-t7-0f7f27ce3dd4`，100 个任务全部终态，W=8，wall 338.44s；结果见 §8.3。
+- 当前只推进到 P0 gate 结束；P1 尚未启动，等待用户确认与代码身份冻结。
+- T2/T3 的 44 项测试和 fake episode 验证不能替代真实单回合；T4 已打通 1 torque + 1 position 的真实端到端，P0 已完成 100 个正式任务。
 - P0 通过后才允许 P1；阶段间不自动连跑。
 
 ### 3.4 worktree 与迁移边界
@@ -554,7 +555,7 @@ physics_override: PhysicsOverride | None = None
 
 ### T4：接线、文档与端到端验收（约 0.5 施工日）
 
-> 状态：**已完成**（文档/索引已更新；真实 2-task 端到端通过；P0 gate 待启动）。
+> 状态：**已完成**（文档/索引已更新；真实 2-task 端到端通过；P0 gate 已完成）。
 
 **工作**
 
@@ -606,15 +607,21 @@ physics_override: PhysicsOverride | None = None
 - 候选 kp/kd 与实际模型一致；
 - torque 随挥开启分支实际执行非零步数。
 
-### 8.3 P0 gate
+### 8.3 P0 gate（已完成）
 
-- 100 回合（冻结基线 × 50 case × 2 模式）全部终态；
-- completion 全部可验证；
-- 评价协议 500 步可完整跑通；
-- W=1/2/4/8/16 吞吐测量完成，选出 W 和统一超时；
-- 无新增异常/崩溃/残留进程；
-- 记录版本、CPU、内存、线程环境、吞吐、wall p50/p95/p99；
-- P0 不改变科学指标；不达标也保存诊断，不进入 P1。
+- **运行**：2026-11-21 15:51:59–15:57:37 CST；代码身份 `e98c4c7`；campaign `r1d-t7-0f7f27ce3dd4`；数据目录 `experiment_data/r1d_v12_tuning/r1d-t7-0f7f27ce3dd4/`；100 个任务（50 case × 2 模式）。
+- **终态**：100/100 完成，`failed=72`、`ok=28`，0 error / 0 timeout / 0 interrupted；completion 全部通过校验；无残留子进程；无 forbidden / numerical failure / EMERGENCY。
+- **W 选择**（10-task 固定样本，同一批任务）：W=1 255.93s、W=2 136.76s、W=4 71.88s、W=8 39.01s、W=16 44.20s；峰值 RSS 分别 605 / 1168 / 2266 / 4692 / 5876 MB。20-task 复核：W=8 71.10s、W=16 66.59s（W=16 快 6.3%，峰值 RSS 9431 MB vs 4657 MB）。选择 **W=8**：吞吐膝点、内存约为 W=16 的一半；6.3% 偏离 5% 指南已记录在案。
+- **正式 P0**：W=8，wall 338.44s；单回合 wall p50=30.89s、p95=36.15s、p99=36.98s（mean 26.00s，min 17.0s，max 37.5s）；有效吞吐约 17.7 任务/分钟。
+- **结果**：
+
+| 模式 | 计划 | 合格接触 | 完整安全成功 | 成功率 | 触后安全停 | 无合格接触 | 备注 |
+|---|---:|---:|---:|---:|---:|---:|---|
+| torque | 50 | 50 | 0 | 0.0% | 50 | 0 | 全部接触后 joint5 安全停；Wilson 上限 7.1% |
+| position | 50 | 27 | 27 | 54.0% | 0 | 22 | 22 个无物理接触、1 个拍速过低；Wilson 95% 40.4–67.0% |
+
+- **口径说明**：本批 P0 数据生成于 `e98c4c7`，早于 `3d327de` 的“无接触回合不计触后安全停”修复；T3 提取已按 `contact_success` 过滤，修正后的 position 触后安全停为 0，成功率不受影响。后续 P1 必须使用修复后的代码身份重新物化。
+- **gate 结论**：P0 通过（完整评价可跑、终态齐全、W=8 稳定、无基础设施失败）。P1 尚未启动。
 
 ### 8.4 T1 回归测试清单
 
@@ -637,23 +644,21 @@ physics_override: PhysicsOverride | None = None
 
 ### 9.2 墙钟估算
 
-- T7 单回合墙钟 59–164s（平均约 110s）；500 步评价增加触后恢复段，按 100–160s/回合估。
-- 16 workers：约 17–27h；8 workers：约 34–55h；24 workers：约 12–18h（若内存/CPU 允许）。
-- P0 必须实测后按“无新增异常、吞吐距最大值 ≤5% 的最小 W”选择，不能现在承诺固定小时数。
-- 注意：`run_r1d_paper_smoke.py` 历史上强制 `workers=1`（多进程 MuJoCo 段错误）；P0 若 W>1 出现新增崩溃，先定位，不把 16 workers 当既定事实。
+- P0 实测（W=8，100 回合）：wall 338.44s；单回合 wall p50=30.89s、p95=36.15s、p99=36.98s；有效吞吐约 17.7 任务/分钟（0.295 任务/s）。
+- 按该吞吐外推剩余 9,840 回合：约 9.3h 纯仿真；加 20% 启动/恢复/分析开销约 11h。P1–P4 不再按旧的 20–25h 估。
+- 统一超时仍冻结为 **900s**：p99 仅 37s，900s 足以覆盖调度抖动；不在 P1 中途改。
+- `run_r1d_paper_smoke.py` 历史上强制 `workers=1`（多进程 MuJoCo 段错误）；P0 的 W=8/16 实测 100+20 任务无新增崩溃，采用 W=8。
 - 磁盘：单回合约 0.2–0.3MB，总计约 2–3GB；`/data` 656GB 可用，不是约束。
-- 资源：24 物理核、62GB 内存、约 49GB available；W=16 内存可行；W=8 更保守。
+- 资源：24 物理核、62GB 内存；W=8 峰值 RSS 约 4.7GB，W=16 约 9.4GB；选 W=8 留出内存余量。
 
 ### 9.3 总工期（推荐顺序）
 
 | 阶段 | 估算 |
 |---|---:|
-| 已完成：重构 F0 + T0/T2/T3 迁移 | — |
-| T1 + T2 接线 + T4 | 约 4.5 天 |
-| P0 | 0.5–1 天 |
-| P1–P4 仿真 | 16 workers 约 20–25h |
+| 已完成：重构 F0 + T0/T2/T3 迁移 + T1 + T2 真实接线 + T4 + P0 | — |
+| P1–P4 仿真（9,840 回合，W=8 实测吞吐外推） | 约 9–11h |
 | 分析与报告 | 2–3 天 |
-| **合计** | **约 2 周**（从当前接续点起） |
+| **合计（从当前接续点起）** | **约 4 天** |
 
 ---
 
@@ -682,18 +687,19 @@ physics_override: PhysicsOverride | None = None
 
 - [x] D4=B 已确认（2026-11-20）；F0 已完成并合入 `13b95bf`。
 - [x] T0/T2/T3 已迁移到 `sim-exp/tuning-integration`（`8ac37a0`/`4a7f484`/`83bae9d`/`efdca25`），44 项测试通过。
-- [x] T1 评价/恢复已接入（`4283f73`/`43982a1`），T2 真实 1+1 接线、T3 真实提取、T4 文档完成；57 项调参测试通过。
-- [ ] P0 gate（100 正式任务 + 固定诊断样本测 W=1/2/4/8/16）尚未启动。
-- [ ] T1 代码完成并提交；T1 回归清单全绿。
-- [ ] 代码身份：干净提交或已保存 tracked diff + 新增文件清单/hash；记录 `BASELINE_SHA`。
-- [ ] 设计版本、评价协议哈希、候选列表哈希、case 生成器版本已冻结并写入 `config.yaml`。
-- [ ] T0–T4 测试全绿；T1 回归清单全绿。
-- [ ] P0 dry-run 清单 = 100 回合；JSON schema 校验通过。
-- [ ] 磁盘 ≥100GB 可用；内存/CPU 满足 W 预算；无其他 campaign 持锁。
-- [ ] 关闭 viewer/绘图/async replanner；确认 `first_plan_flight=False`。
-- [ ] 记录 Python/MuJoCo/NumPy/BLAS 版本、CPU、物理核、内存、线程环境。
-- [ ] 用户确认启动 P0；P0 通过后才允许 P1。
-- [ ] 确认不修改 `experiment_data/exp*`、T7 冻结配置、paper。
+- [x] T1 评价/恢复已接入（`4283f73`/`43982a1`），T2 真实 1+1 接线、T3 真实提取、T4 文档完成；59 项调参测试通过。
+- [x] P0 gate 已完成：100/100 终态，W=8，wall 338.44s；commit `e98c4c7`，campaign `r1d-t7-0f7f27ce3dd4`。
+- [x] T1 代码完成并提交；T1 回归清单（termination/shared pipeline/acceptance）40 passed, 2 skipped。
+- [x] 代码身份：P0 使用干净提交 `e98c4c7`；P1 启动前需在最终修复提交上重新冻结代码身份并重算 `campaign_id`。
+- [x] 设计版本、评价协议哈希、候选列表哈希、case 生成器版本已冻结并写入 `config.yaml`。
+- [x] T0–T4 测试全绿；T1 回归清单全绿（40 passed, 2 skipped）。
+- [x] P0 dry-run 清单 = 100 回合；JSON schema 校验通过。
+- [x] 磁盘 ≥100GB 可用；内存/CPU 满足 W 预算；无其他 campaign 持锁。
+- [x] 关闭 viewer/绘图/async replanner；确认 `first_plan_flight=False`。
+- [x] 记录 Python/MuJoCo/NumPy/BLAS 版本、CPU、物理核、内存、线程环境。
+- [x] 用户确认启动 P0；P0 已通过。
+- [ ] P1 启动需用户确认；阶段间不自动连跑。
+- [x] 确认不修改 `experiment_data/exp*`、T7 冻结配置、paper。
 
 ---
 
