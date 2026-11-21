@@ -1,6 +1,6 @@
 # R1D V12 T7 调参施工方案（规划稿）
 
-> 状态：**规划稿；T0/T2/T3 已实现并提交（`57a880f` / `03c6b86` / `8c85c8a`），T1/T4 等重构 F0，campaign 未启动**。本文只冻结“怎么做”，不包含任何实验启动或结果。
+> 状态：**T0/T2/T3 已完成并迁移到 `sim-exp/tuning-integration`（基线 `13b95bf`）；T1/T2 真实接线与 T4 文档已完成；P0 gate 未启动**。本文只冻结“怎么做”，不包含任何实验启动或结果。
 >
 > 依据：[`r1d_v12_parallel_tuning.md`](r1d_v12_parallel_tuning.md)（2026-11-20，设计存档）。
 > 关联：[`r1d_v12_parity_matrix.md`](r1d_v12_parity_matrix.md)、[`../reports/2026-11-18-r1d-v12-parity.md`](../reports/2026-11-18-r1d-v12-parity.md)、[`../../architecture/2026-11-20-sim-experiment-construction-plan.md`](../../architecture/2026-11-20-sim-experiment-construction-plan.md)。
@@ -11,13 +11,10 @@
 
 ## 0. 一页结论
 
-1. **调参工作和重构施工方案有冲突，但冲突是局部的、可控的。**
-   - 冲突集中在 T1（评价协议接入）和 T4（文档/索引）：它们要改 `src/sim/v12_episode.py`、`v12_robot_adapter.py`、`episode_artifacts.py`、`src/ilqt/episode_runner.py`、`sim_component.py`，而这些正是重构 P1/A1/B1/C1/F0 要迁移和校验的文件。
-   - T0（schema/cases/config）、T2（调度器）、T3（提取统计）是**全新文件**，不碰重构写集，可以在独立 worktree 里并行准备。
-   - 真正的 campaign（P0–P4）必须在重构 F0 之后：否则代码身份不稳定、P0 吞吐被重构 pytest 污染、重构的“行为/签名/数值不变”门禁会被 T1 的行为扩展破坏。
-2. **选定顺序（D4=B）**：重构 F0 前做 T0/T2/T3 新文件准备（独立 worktree）；F0 后做 T1/T4 + T2 接线；然后 P0 gate；再 P1–P4。
+1. **重构 F0 已完成并合入交付提交 `13b95bf`**；调参分支 `sim-exp/tuning-integration` 直接从该提交起，已包含通过 F0 的交付内容，**不需要先合并 `main`**。原“T1 与重构争同一批文件”的冲突已解除。
+2. **选定顺序（D4=B 的接续）**：先固定接续基线并迁移 T0/T2/T3；再做 T1 真实闭环；然后 T2 真实单回合接线 + T4 端到端；最后 P0 gate，再 P1–P4。
 3. **已冻结**：候选空间 48 组/模式（第 0 组基线 + 47 组随机，按有效配置去重）；评价协议 v1（500 步、触后 ≥100 步、末段 20 步、全程无终段豁免、恢复保持只在正常结束后执行）。
-4. **当前状态**：D4=B 已确认；T0/T2/T3 已在 `sim-exp/tuning-prep` 实现并提交（T0 `57a880f`、T2 `03c6b86`、T3 `8c85c8a`；T0+T2+T3 共 44 passed），T1/T4 等 F0，campaign 等 F0+T0–T4+P0 gate。科学协议仍按 D2/D3 冻结。
+4. **当前状态**：T0/T2/T3 已从 `tuning-prep` cherry-pick 到 `sim-exp/tuning-integration`（`8ac37a0` / `4a7f484` / `83bae9d` / `efdca25`）；T1 已落 `src/sim/episode/evaluation.py` + `physics.py` 并通过真实两模式冒烟，提交 `4283f73` + `43982a1`；T2 真实单回合接线已完成（`run_campaign` 1 torque + 1 position，`completion → journal/CSV/catalog → T3` 全链路通过），T3 嵌套指标读取修复 `e4696b1`；T4 文档/索引已更新。T0–T4 合并 57 项测试通过。campaign 等 P0 gate + 代码身份冻结。科学协议仍按 D2/D3 冻结。
 
 ---
 
@@ -28,8 +25,8 @@
 | D1 | 本轮范围 | 只出方案，暂不实现 | 已确认 |
 | D2 | 候选空间 | 按设计冻结：每模式 48 组 | 已确认 |
 | D3 | 评价协议 | 按设计 v1 冻结 | 已确认 |
-| D4 | 排期 | **B 方案**：重构主线 + T0/T2/T3 新文件并行准备；T1/T4 等 F0；campaign 等 F0+T0–T4+P0 gate | 已确认（2026-11-20） |
-| D5 | 首期实施范围 | T0–T4 全量 + P0 gate（按 B 方案分两段实施） | 已确认（随 D4=B） |
+| D4 | 排期 | **B 方案（已进入后半段）**：T0/T2/T3 已迁移到 `13b95bf`；T1/T2 真实接线与 T4 已完成；campaign 等 P0 gate | 已确认（2026-11-20）；F0/T1/T4 已完成 |
+| D5 | 首期实施范围 | T0–T4 全量 + P0 gate（按 B 方案分两段实施） | 已完成（随 D4=B）；P0 待启动 |
 | D6 | campaign 启动 | 必须等 T1–T4 验收 + P0 gate + 代码身份冻结 | 待启动时确认 |
 
 > D2/D3 冻结后，任何修改都必须升设计版本、重算协议哈希和 `campaign_id`，不能在 campaign 中途改。
@@ -68,50 +65,46 @@ torque、position 分别选参、分别报告；模型真实物理参数与控�
 
 ### 3.1 冲突矩阵
 
-重构方案当前状态：`sim-exp/baseline @ 399e568`；`sim-exp/integration @ 7cee586`，R1 的 A1/B1/C1 已合并，F0 尚未开始；文档第 29 行估“9.5 施工日，三槽并行后墙钟约 6–7 个工作日”；第 31 行明确“当前不做……批量调参”。
+重构方案当前状态：**F0 已完成并合入 `13b95bf`（approved / 可交付）**；`main` 与 `sim-exp/integration` 均在该提交，工作树干净。调参分支 `sim-exp/tuning-integration` 直接以 `13b95bf` 为基线，不再等待 F0，也不需要先合并 `main`。
 
 | 重构任务 | 涉及文件 | 与调参的关系 | 冲突等级 | 处理 |
 |---|---|---|---|---|
-| P1 公共类型 | `src/sim/episode/{types.py,...}` | T1 的评价模块要落在 `src/sim/episode/` | 高 | T1 等 P1/F0 |
-| A1/B1/C1 | `src/sim/configuration/`、`src/sim/episode/`、`src/sim/artifacts/` | 迁移 `v12_episode.py`、`v12_robot_adapter.py`、`episode_artifacts.py` | 高 | T1 等 F0 |
-| A2/B2/C2、D1/E1 | 继续拆分/收敛 | 可能改 `episode_runner.py`、`sim_component.py` | 高 | T1 等 F0 |
-| F0 | 全链路 parity | 要求行为/签名/数值/产物不变 | 高 | campaign 等 F0 |
-| T0 | `scripts/exp/r1d_tuning_schema.py` 等 | 全新文件 | 无 | 可在独立 worktree 准备 |
-| T2 | `scripts/exp/run_r1d_tuning.py` 等 | 全新文件 | 无 | 可在独立 worktree 准备（mock T1 接口） |
-| T3 | `scripts/extract/extract_r1d_tuning_results.py` | 全新文件 | 无 | 可在独立 worktree 准备（合成数据） |
-| T4 | `scripts/README.md`、`src/README.md`、`AGENTS.md` | 改索引文档 | 中 | 等 F0 后做，避免和重构文档改动冲突 |
+| P1 公共类型 | `src/sim/episode/{types.py,...}` | T1 评价模块直接落在新包 | 已解除 | T1 写入 `src/sim/episode/evaluation.py` |
+| A1/B1/C1 | `src/sim/configuration/`、`src/sim/episode/`、`src/sim/artifacts/` | 迁移 `v12_episode.py`、`v12_robot_adapter.py`、`episode_artifacts.py` | 已解除 | 旧 facade 保留，T1 只改阶段模块和可选参数 |
+| A2/B2/C2、D1/E1 | 继续拆分/收敛 | 可能改 `episode_runner.py`、`sim_component.py` | 已解除 | F0 已完成，T1 可直接追加记录/分支 |
+| F0 | 全链路 parity | 要求行为/签名/数值/产物不变 | 已通过 | campaign 等 T1–T4 + P0 gate + 身份冻结 |
+| T0 | `scripts/exp/r1d_tuning_schema.py` 等 | 全新文件 | 无 | 已迁移，19 项测试通过 |
+| T2 | `scripts/exp/run_r1d_tuning.py` 等 | 全新文件 | 无 | 已迁移；真实 1 torque + 1 position 接线通过 |
+| T3 | `scripts/extract/extract_r1d_tuning_results.py` | 全新文件 | 无 | 已迁移；真实 completion 嵌套指标读取已修复 |
+| T4 | `scripts/README.md`、`src/README.md`、`AGENTS.md` | 改索引文档 | 低 | 已完成；P0 gate 待启动 |
 
-### 3.2 为什么不能在 F0 前落 T1
+### 3.2 F0 完成后的接续结论
 
-1. **文件级冲突**：T1 要在 `run_v12_episode` 里加 `ball_initial_state`、`evaluation_protocol`、`physics_override` 和恢复保持分支；重构正在把同一个函数拆成阶段函数，双方改同一批行，合并成本高。
-2. **门禁级冲突**：重构 F0 要求“无新增失败/错误/跳过；数值/产物/schema 不变”。T1 即使默认 `None` 保持 legacy，也新增了字段、历史数组和产物文件；如果同树先落 T1，F0 的 parity 对照会变复杂，容易被误判为回归。
-3. **资源级冲突**：P0 要测 W=1/2/4/8/16 的吞吐；重构全量 pytest 和三个 worktree 的测试会争 CPU。两者同时跑，P0 选出的 W 和超时不可信。
-4. **身份级冲突**：campaign 的 `task_id` 含代码内容身份。如果 campaign 跨重构提交运行，同一 `task_id` 会对应不同代码，复现和审计都会失真。
+F0 已完成并合入 `13b95bf`，上一版 §3.2 的四条“不能在 F0 前落 T1”理由（同文件、parity 门禁、CPU 竞争、代码身份）均已不再适用。T1 现在直接写新包：球初态注入接 `src/sim/episode/preparation.py`，评价/恢复接 `execution.py`/`post_hit.py`，指标接 `sim_component.py`/`results.py`，产物接 `src/sim/artifacts/`；旧 `src/sim/v12_episode.py` facade 只转发新增可选参数，保持对外签名和 legacy 默认行为。campaign 仍须在 T1–T4 验收、P0 gate 和代码身份冻结之后启动，避免任务身份跨提交漂移。
 
-### 3.3 推荐顺序
+### 3.3 当前接续顺序
 
 ```text
-现在 ──► 重构 P0/P1 … F0（6–7 个工作日，用户已确认）
-          │
-          ├─（可选，独立 worktree）T0 schema/cases/config
-          ├─（可选，独立 worktree）T2 调度器骨架（mock run_episode_task）
-          └─（可选，独立 worktree）T3 提取/统计（合成数据）
-          │
-F0 ──► T1 评价协议 + 单回合（接新 src/sim/episode/）
-      ──► T2 接线 + T4 文档/端到端验收
-      ──► P0 gate（100 回合，测 W/超时）
-      ──► P1 → P2 → P3 → P4（阶段屏障，不自动连跑）
+13b95bf（F0 交付，approved）
+  └─► sim-exp/tuning-integration
+        ├─► 已迁移 T0/T2/T3（8ac37a0 / 4a7f484 / 83bae9d / efdca25），44 passed
+        ├─► T1 评价协议 + 单回合真实闭环（src/sim/episode/）  ✅ 4283f73
+        ├─► T2 真实单回合接线（两模式小规模）                  ✅ 1 torque + 1 position
+        ├─► T4 文档/索引/端到端                                ✅ 本次
+        ├─► P0 gate（100 正式任务 + 固定诊断样本测 W=1/2/4/8/16）  ⏳
+        └─► P1 → P2 → P3 → P4（阶段屏障，不自动连跑）
 ```
 
-- 如果希望更稳：T0/T3/T2 也等 F0 后再做，总工期约多 4 天。
-- 如果希望更早拿调参数据：只能“调参先行”，但必须显式修改重构计划、暂停 F0 前共享文件迁移，并接受 T1 之后二次移植/rebase，约多 2–3 天返工；不推荐。
-- 不建议在重构 worktree 里同时开调参全量开发：同文件冲突 + CPU 竞争。
+- 当前只推进 T1 的真实闭环正确性，不扩大并发、不直接开始搜索参数。
+- T2/T3 的 44 项测试和 fake episode 验证不能替代真实单回合；T4 已打通 1 torque + 1 position 的真实端到端，P0 仍需 100 个正式任务。
+- P0 通过后才允许 P1；阶段间不自动连跑。
 
-### 3.4 独立 worktree 的边界（若采用并行准备）
+### 3.4 worktree 与迁移边界
 
-- 分支：`sim-exp/tuning-prep`，基线 `399e568`；只允许新增 T0/T2/T3 文件、测试和配置，**不得修改**重构写集文件。
-- 测试：T0 纯 Python；T2 用 mock；T3 用合成 completion/journal；不跑 MuJoCo 全回合，不占 P0 吞吐测量窗口。
-- 合并：F0 后 rebase 到 `sim-exp/integration`，再落 T1/T4；T4 的 README 索引在合并时统一改。
+- 历史准备分支：`sim-exp/tuning-prep @ 359cf4e`（基线 `399e568`），保留不动。
+- 当前工作分支：`sim-exp/tuning-integration`，worktree `/data/fxy/research/Tennis_robot_mujoco_sim_worktrees/tuning-integration`，基线 `13b95bf`。
+- T0/T2/T3 已 cherry-pick 到当前分支；T1 只允许改 `src/sim/episode/`、`src/sim/artifacts/`、`src/sim/v12_episode.py` facade、`src/sim/v12_robot_adapter.py`、`src/sim/profile_sim_env.py`、`src/ilqt/components/sim_component.py`等服务代码，并为改动补测试。
+- `main` 暂不合并；交付前如需合并，由协调者另开合并步骤，不阻塞 T1。
 
 ### 3.5 既有批量设施复用结论（2026-11-20 复核）
 
@@ -121,7 +114,7 @@ F0 ──► T1 评价协议 + 单回合（接新 src/sim/episode/）
    - 复用 `RunIdentity`、`ResumeKey`、`make_config_id`、`compute_config_hash`、`parse_result_line`、`CSV_FIELDS`、`build_command`。
    - `batch_runner.run_batch` 用 `ProcessPoolExecutor + subprocess.run(capture_output=True, timeout=...)`，默认 60s，且超时只杀子进程；不满足本方案要求的“有界 ThreadPoolExecutor + Popen + 进程组/Job Object + 原子 completion”。T2 只借原语，不改造 `run_batch`。
 2. **`catalog.json` 直接对齐 `RunCatalog v1`**（`scripts/exp/run_catalog.py`）：`schema_version=1`、`robot_id/run_root/data_root/runs_csv/manifest_path/source_sets` 必填、`path_base=run_root`；T3 用 `load_catalog`/`resolve_run_path`，不再另造 catalog schema。
-3. **T0 的 TaskSpec 必须保存完整 argv 与有效配置**，不能学 `run_validation.py` 只传 `--robot-config` 而依赖默认值。`--runtime-config`、`--racket-config`、`--task-overrides` 与解析后的有效配置全部显式写入 TaskSpec 并参与 `task_id`；发球几何必须按 **R1D 分支**取有效值：`resolve_v12_config` 的 `serve_box_halfsize` 是 RM65 语义 `[4.0,0.1,0.15]`，`src/sim/v12_episode.py::_resolve_serve_box_halfsize` 会交换 X/Y 得到 R1D 的 `[0.1,4.0,0.15]`；`_resolve_serve_box_center` 会把中心从 `[0,-8,1.2]` 改为 `target_center + (serve_distance,0,0)`，基线为 `[-3.75,-0.9,1.2]`。T0 必须以这两个 R1D 有效值生成 case，不能直接读 `serve_config` 的 RM65 语义值。
+3. **T0 的 TaskSpec 必须保存完整 argv 与有效配置**，不能学 `run_validation.py` 只传 `--robot-config` 而依赖默认值。`--runtime-config`、`--racket-config`、`--task-overrides` 与解析后的有效配置全部显式写入 TaskSpec 并参与 `task_id`；发球几何必须按 **R1D 分支**取有效值：`resolve_v12_config` 的 `serve_box_halfsize` 是 RM65 语义 `[4.0,0.1,0.15]`，`src/sim/episode/preparation.py::_resolve_serve_box_halfsize` 会交换 X/Y 得到 R1D 的 `[0.1,4.0,0.15]`；`_resolve_serve_box_center` 会把中心从 `[0,-8,1.2]` 改为 `target_center + (serve_distance,0,0)`，基线为 `[-3.75,-0.9,1.2]`。T0 必须以这两个 R1D 有效值生成 case，不能直接读 `serve_config` 的 RM65 语义值。
 4. **超时与并发按既有事实修正**：`batch_runner` 默认 60s 太短；`run_validation.py` 用 1800s；`r1d_paper_smoke` 默认 900s。T0/T2 初始冻结 900s，P0 实测 p99 后再统一修订。`run_r1d_paper_smoke.py` 因历史多进程 MuJoCo 段错误强制 `workers=1`；P0 必须实测 W=1/2/4/8/16，若 W>1 出现新增崩溃则先定位，不能假设 16 worker 可用。
 
 另：`run_r1d_paper_smoke.py` 的 `_validate_completed_artifacts`（JSON+NPZ 键+身份校验）、`_collect_runs`（路径相对化）、`_catalog_payload`（catalog 落盘）比 `run_validation.py` 更完整，T2/T3 应复用这些模式；`scripts/exp/run_r1d_paper_smoke.py` 是比通用 skill 更贴近 R1D 的参考。
@@ -365,7 +358,7 @@ safe_complete_success =
 | T0 协议/输入 | `scripts/exp/r1d_tuning_schema.py` | `TaskSpec`/`AttemptResult`/`CampaignConfig`、schema、加载/保存、哈希 |
 | T0 输入生成 | `scripts/exp/r1d_tuning_cases.py` | 候选、cases、tasks、seed 分区、去重、预检 |
 | T0 配置 | `configs/experiments/r1d_v12_tuning.yaml` | campaign 配置、协议、阶段、候选、物理条件、路径 |
-| T1 评价 | `src/sim/episode_evaluation.py`（重构后 `src/sim/episode/evaluation.py`） | 接触/完整成功判定、恢复保持、指标 |
+| T1 评价 | `src/sim/episode/evaluation.py` | 接触/完整成功判定、恢复保持、指标 |
 | T1 单回合 | `scripts/exp/_run_r1d_tuning_episode.py` | 应用物理覆盖、注入球、跑 `run_v12_episode`、写 attempt |
 | T2 调度 | `scripts/exp/run_r1d_tuning.py`、`episode_process.py` | 有界 worker、单写入者、超时、进程组、锁、resume；复用 `batch_runner` 身份原语 |
 | T3 提取 | `scripts/extract/extract_r1d_tuning_results.py` | 读 `RunCatalog v1` catalog/journal/completion、生成 results.csv、统计/阶段选择 |
@@ -384,9 +377,9 @@ def summarize_campaign(catalog_path: Path) -> dict[str, Any]: ...
 
 T0 定义不可变 `TaskSpec`（第 4.7 节全部身份及 config/case/physics/evaluation 输入路径）、`AttemptResult`（`task_id`、`attempt_id`、`status`、`failure_reason`、各指标、artifact manifest）、`CampaignConfig`。接口变更由协调者一次性更新。
 
-### 6.3 T1 接入点（当前代码 → 重构后）
+### 6.3 T1 接入点（F0 后新包）
 
-当前 `run_v12_episode`（`src/sim/v12_episode.py:755`）需要新增**可选**参数：
+稳定入口仍是 `src/sim/v12_episode.py` 的 `run_v12_episode` facade；它委托 `src/sim/episode/execution.py::run_v12_episode_impl`。T1 在 facade 和 impl 上新增**可选**参数，默认 `None` 时完全保持 legacy：
 
 ```python
 ball_initial_state: tuple[np.ndarray, np.ndarray] | None = None
@@ -405,10 +398,10 @@ physics_override: PhysicsOverride | None = None
 1. 在第一次 `bundle.reset()` 前注入 p0/v0，跳过 serve 抽样，但继续用 p0/v0 走击打点/IK/Tube 计算；
 2. 第二次 reset 后 `execution.set_ball_state(p0_real, v0_real)`；
 3. 构造 `PredictiveSafetyFilter` 后显式设 `k_hit_remaining = max(99, terminal_exempt_steps + 1)`；
-4. 正常结束后不调用 `_apply_post_hit_phase` 的旧 20 步，而由 `episode_evaluation.run_recovery_hold(...)` 执行到 500 步；
+4. 正常结束后不调用 `src/sim/episode/post_hit.py` 的旧 20 步，而由 `src/sim/episode/evaluation.py::run_recovery_hold(...)` 执行到 500 步；
 5. 汇总 `evaluation`、`physics_snapshot`，写 attempt 产物。
 
-重构后若 `run_v12_episode` 被拆成阶段函数，上述语义按阶段函数接入，**对外签名保持**；T1 的写集以 F0 后的 `src/sim/episode/` 为准。
+实现位置按新包阶段函数接入：球初态在 `src/sim/episode/preparation.py` 的 serve_box 分支之前替换；评价分支在 `src/sim/episode/execution.py` 的 `run_post_hit` 之前分叉；结果字段在 `src/sim/episode/types.py::V12EpisodeResult` 末尾追加默认值；产物写到 `src/sim/artifacts/` 的 attempt 目录。
 
 ### 6.4 物理覆盖
 
@@ -478,11 +471,15 @@ physics_override: PhysicsOverride | None = None
 - 修改候选/协议/物理任一字段 → 相关 `task_id` 必变；
 - 不依赖 MuJoCo 仿真即可运行。
 
-### T1：单回合与恢复（约 3 施工日，F0 后）
+### T1：单回合与恢复（约 3 施工日，F0 已完成）
+
+> 状态：**已完成**（`4283f73`；`tests/test_r1d_tuning_evaluation.py` 12 passed；真实 torque/position 各 1 回合通过）。
 
 **文件**
 
-- `src/sim/episode_evaluation.py`（重构后 `src/sim/episode/evaluation.py`）
+- `src/sim/episode/evaluation.py`
+- 修改 `src/sim/episode/preparation.py`、`execution.py`、`post_hit.py`、`types.py`、`results.py`
+- 修改 `src/sim/v12_episode.py` facade、`src/sim/v12_robot_adapter.py`、`src/sim/profile_sim_env.py`、`src/ilqt/components/sim_component.py`
 - `scripts/exp/_run_r1d_tuning_episode.py`
 - `tests/test_r1d_tuning_evaluation.py`
 
@@ -506,7 +503,7 @@ physics_override: PhysicsOverride | None = None
 
 ### T2：多 worker 调度（约 2 施工日）
 
-> 状态：**已完成**（`03c6b86`；`tests/test_r1d_tuning_scheduler.py` 10 passed）。
+> 状态：**已完成**（`03c6b86`；10 passed；真实 `run_campaign` 1 torque + 1 position 通过）。
 
 **文件**
 
@@ -533,7 +530,7 @@ physics_override: PhysicsOverride | None = None
 
 ### T3：提取与统计（约 1.5 施工日）
 
-> 状态：**已完成**（`8c85c8a`；`tests/test_r1d_tuning_results.py` 15 passed）。
+> 状态：**已完成**（`8c85c8a` + `e4696b1`；15 passed；真实 campaign 提取验证通过）。
 
 **文件**
 
@@ -557,7 +554,7 @@ physics_override: PhysicsOverride | None = None
 
 ### T4：接线、文档与端到端验收（约 0.5 施工日）
 
-> 状态：**待 F0 后执行**；T0/T2/T3 已就绪，T1 尚未实现。
+> 状态：**已完成**（文档/索引已更新；真实 2-task 端到端通过；P0 gate 待启动）。
 
 **工作**
 
@@ -576,11 +573,8 @@ physics_override: PhysicsOverride | None = None
 ### 依赖图
 
 ```text
-T0 ──► T2 骨架（mock）
- │
- ├──► T3（合成数据）
- │
- └──►（F0 后）T1 ──► T2 接线 ──► T4 ──► P0 gate ──► P1...
+13b95bf ──► T0/T2/T3（已迁移，44 passed）
+                └──► T1（4283f73）──► T2 真实接线（1+1）──► T3 真实提取（e4696b1）──► T4（文档）──► P0 gate ──► P1...
 ```
 
 ---
@@ -654,13 +648,12 @@ T0 ──► T2 骨架（mock）
 
 | 阶段 | 估算 |
 |---|---:|
-| 重构 F0 | 6–7 个工作日（文档估） |
-| T0/T3/T2 并行准备 | 约 4 天，落在重构窗口内 |
-| F0 后 T1 + T2 接线 + T4 | 约 4.5 天 |
+| 已完成：重构 F0 + T0/T2/T3 迁移 | — |
+| T1 + T2 接线 + T4 | 约 4.5 天 |
 | P0 | 0.5–1 天 |
 | P1–P4 仿真 | 16 workers 约 20–25h |
 | 分析与报告 | 2–3 天 |
-| **合计** | **约 3.5 周**（若全部后置约 4 周） |
+| **合计** | **约 2 周**（从当前接续点起） |
 
 ---
 
@@ -668,7 +661,7 @@ T0 ──► T2 骨架（mock）
 
 | 风险 | 触发 | 影响 | 对策 |
 |---|---|---|---|
-| 与重构同文件冲突 | F0 前落 T1 | 合并冲突、parity 门禁失败 | T1/T4 等 F0；T0/T2/T3 只用新文件 |
+| 迁移冲突 | T0/T2/T3 基于 `399e568`，F0 已重构包路径 | 文档/路径冲突 | 已在 `13b95bf` 上 cherry-pick 并 44 passed；T1 冲突单独处理 |
 | 物理覆盖泄漏到 planning | 覆盖函数作用域错误 | 科学结论失真 | execution-only；保存双环境快照/哈希；测试断言 planning 不变 |
 | position kp/kd 未进规划 | 只改 execution 执行器 | 候选无效 | `configure_actuator_mode` 同时作用于 execution/planning；测试检查两者一致 |
 | torque 随挥未触发 | 配置字段未生效 | 候选等价 | 断言 follow 步数 >0；检查 `follow_trigger` |
@@ -678,7 +671,7 @@ T0 ──► T2 骨架（mock）
 | 超时口径不一致 | batch_runner 60s / run_validation 1800s / smoke 900s | 误杀或挂死 | T0/T2 统一 900s；P0 实测 p99 后冻结 |
 | 多 worker MuJoCo 崩溃 | W>1 出现新 segfault | 并发退回 W=1、吞吐下降 | P0 实测 W=1/2/4/8/16；新增崩溃先定位，不掩盖 |
 | completion 损坏 | 半写/摘要不符 | 误判成功 | 临时文件 + 原子替换；主进程验证 schema/摘要；隔离报错 |
-| CPU 竞争 | campaign 与重构测试并行 | P0 W/超时不可信 | campaign 等 F0；P0 独占测量窗口 |
+| CPU 竞争 | campaign 与测试/其他任务并行 | P0 W/超时不可信 | campaign 等 T1–T4 + P0；P0 独占测量窗口 |
 | 统计过度声明 | 多重比较/可选停止 | 假阳性 | P4 预注册、Holm、报告区间；P1 不做结论 |
 | 基线全 miss | torque 触后必停 | 无法估计成功率 | 报告 0 成功 + 二项区间；退化推断 null + all_miss |
 | 只提高接触率 | 恢复控制不足 | 主指标不升 | 结论写“接触优化有效、恢复控制仍不足”，另开控制策略设计 |
@@ -687,9 +680,11 @@ T0 ──► T2 骨架（mock）
 
 ## 11. 启动检查清单
 
-- [x] D4=B 已确认（2026-11-20）：T0/T2/T3 新文件并行准备，T1/T4 等 F0。
-- [ ] `sim-exp/tuning-prep` worktree 已创建，基线 `399e568`；只新增 T0/T2/T3 文件。
-- [ ] F0 已完成并合并（T1/T4 开工前）。
+- [x] D4=B 已确认（2026-11-20）；F0 已完成并合入 `13b95bf`。
+- [x] T0/T2/T3 已迁移到 `sim-exp/tuning-integration`（`8ac37a0`/`4a7f484`/`83bae9d`/`efdca25`），44 项测试通过。
+- [x] T1 评价/恢复已接入（`4283f73`/`43982a1`），T2 真实 1+1 接线、T3 真实提取、T4 文档完成；57 项调参测试通过。
+- [ ] P0 gate（100 正式任务 + 固定诊断样本测 W=1/2/4/8/16）尚未启动。
+- [ ] T1 代码完成并提交；T1 回归清单全绿。
 - [ ] 代码身份：干净提交或已保存 tracked diff + 新增文件清单/hash；记录 `BASELINE_SHA`。
 - [ ] 设计版本、评价协议哈希、候选列表哈希、case 生成器版本已冻结并写入 `config.yaml`。
 - [ ] T0–T4 测试全绿；T1 回归清单全绿。
@@ -721,7 +716,7 @@ T0 ──► T2 骨架（mock）
 
 **已确认（2026-11-20 追加）**
 
-- D4：B 方案（重构主线 + T0/T2/T3 并行准备；T1/T4 等 F0）。
+- D4：B 方案（前半段 T0/T2/T3 已完成并迁移到 F0 交付 `13b95bf`；后半段 T1/T4 直接接续）。
 - D5：T0–T4 全量 + P0 gate（按 B 方案分两段）。
 
 **待确认**

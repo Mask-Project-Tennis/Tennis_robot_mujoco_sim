@@ -158,7 +158,7 @@ mujoco_sim/
 │   ├── sim/                           # MuJoCo 仿真封装 + 回放 + 击打检测
 │   │   ├── __init__.py
 │   │   ├── configuration/             # V12 配置解析（types/validation/selection/defaults/overrides/resolution）
-│   │   ├── episode/                   # V12 回合阶段函数（types/preparation/assembly/hooks/post_hit/results/execution）
+│   │   ├── episode/                   # V12 回合阶段函数（types/preparation/assembly/hooks/post_hit/results/execution + T1 evaluation/physics）
 │   │   ├── artifacts/                 # v2 产物/快照/回放（types/serialization/dependencies/snapshot/validation/materialization/replay）
 │   │   ├── env.py                     # MujocoEnv 基类
 │   │   ├── rm65_env.py                # RM65Env 双臂环境封装
@@ -247,7 +247,7 @@ mujoco_sim/
 │   ├── run_real_robot.py                         # 真机入口
 │   ├── replay_trajectory.py                      # 轨迹回放脚本（含 --speed 安全检查）
 │   ├── sim/            # 独立仿真（fast/ilqt/train 等工具）
-│   ├── exp/            # 实验设施（exp9-15 包装/批量/运行器；含 paper_smoke/ 子包与 run_r1d_paper_smoke.py facade）
+│   ├── exp/            # 实验设施（exp9-15 包装/批量/运行器；含 paper_smoke/ 子包、run_r1d_paper_smoke.py facade、R1D T7 调参 T0–T2：r1d_tuning_schema.py / r1d_tuning_cases.py / _run_r1d_tuning_episode.py / run_r1d_tuning.py / episode_process.py）
 │   ├── extract/        # 结果提取（日志/产物→CSV/JSON；含 paired_analysis/ 子包与 paired_stats.py facade）
 │   ├── plot/           # 论文图表（含 paper/ 子包与 paper_figs.py facade；plot_r1d_smoke_stats.py）
 │   ├── tools/          # 独立工具 22 个（查看器·扫描·诊断·可视化·R1D 模型构建/预览/R1D 只读低速诊断/R1D 传输发布基准）
@@ -519,6 +519,11 @@ mujoco_sim/
 - R1D 固定可达案例（阶段 3 验收，右臂）: `configs/scenarios/r1d_stage3_reachable.yaml`（右臂三路径、seed 42、expected_hit_type: active）
 - R1D×V12 固定案例（2026-11-19 硬验收，右臂，两模式真实拍面 active）: 见 `docs/r1d_v12_usage.md` §4；torque/position 均需 `--robot-config configs/robots/r1d_right.yaml --seed 42 --no-plot --serve-box --ball-speed 7` 加 `--task-overrides`（h270/fixed260 等）
 - R1D×V12 论文 smoke: `python scripts/exp/run_r1d_paper_smoke.py --manifest configs/experiments/r1d_paper_smoke.yaml --output experiment_data/r1d_v12_parity/paper_smoke`（详见 usage 文档 §8）
+- R1D T7 调参（T0–T4，仿真参数研究；不替代 T7/paper 证据）:
+  - 生成/校验阶段任务: `python scripts/exp/run_r1d_tuning.py --config configs/experiments/r1d_v12_tuning.yaml --phase P0 --workers 1 --dry-run`
+  - 单机真实运行: `python scripts/exp/run_r1d_tuning.py --config configs/experiments/r1d_v12_tuning.yaml --phase P0 --workers 1 --limit 2`
+  - 提取统计: `python scripts/extract/extract_r1d_tuning_results.py --catalog experiment_data/r1d_v12_tuning/<campaign_id>/catalog.json --phase P0`
+  - 详见 `docs/experiments/design/r1d_v12_tuning_construction_plan.md`；P0 gate 前不要启动正式 campaign。
 - 多机器人关节查看器: `python scripts/tools/rm65_joint_viewer.py`（默认 RM65；加 `--robot-config configs/robots/r1d_right.yaml --racket-config configs/rackets/blade100_v9_reference.yaml` 查看 R1D 7 滑条）
 - 运行测试: `pytest tests/`
 - 代码检查: `ruff check src/ tests/ scripts/`

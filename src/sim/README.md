@@ -11,7 +11,7 @@
 | 路径 | 职责 |
 |------|------|
 | `configuration/` | V12 配置：类型、校验、选择、默认值、覆盖、解析 |
-| `episode/` | V12 闭环阶段函数：preparation / assembly / hooks / post_hit / results / execution |
+| `episode/` | V12 闭环阶段函数：preparation / assembly / hooks / post_hit / results / execution + T1 评价/恢复与物理覆盖 |
 | `artifacts/` | v2 产物：序列化、依赖快照、校验、物化、回放 |
 | `v12_config.py` | 配置解析兼容 facade |
 | `v12_episode.py` | `run_v12_episode` 兼容 facade |
@@ -27,6 +27,8 @@
 ```python
 from src.sim.configuration import resolve_v12_config
 from src.sim.episode import V12EpisodeResult
+from src.sim.episode.evaluation import EvaluationProtocol
+from src.sim.episode.physics import PhysicsOverride
 from src.sim.v12_episode import run_v12_episode
 from src.sim.artifacts import (
     EpisodeArtifacts,
@@ -39,7 +41,8 @@ from src.sim.v12_robot_adapter import build_v12_robot
 ```
 
 - `resolve_v12_config(args=None, explicit_options=None) -> ResolvedV12Config`
-- `run_v12_episode(config, ...) -> V12EpisodeResult`
+- `run_v12_episode(config, ...) -> V12EpisodeResult`（可选
+  `ball_initial_state` / `evaluation_protocol` / `physics_override`，默认 None 保持 legacy）
 - `write_episode_artifacts(result, output_dir) -> dict[str, Any]`
 - `load_episode_artifacts(output_dir) -> EpisodeArtifacts`
 - `build_replay_bundle(output_dir) -> V12RobotBundle`

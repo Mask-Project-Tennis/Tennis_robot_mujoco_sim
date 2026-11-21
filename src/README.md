@@ -60,6 +60,8 @@ from src.sim.configuration import resolve_v12_config          # V12 配置解析
 from src.sim.v12_robot_adapter import build_v12_robot      # V12RobotBundle/SimulationEnv 双机器人适配（T4）
 from src.sim.episode import V12EpisodeResult  # 结果类型（轻量）
 from src.sim.v12_episode import run_v12_episode  # 兼容 facade（实现已拆到 episode/）
+from src.sim.episode.evaluation import EvaluationProtocol, evaluate_episode  # T1 评价/恢复
+from src.sim.episode.physics import PhysicsOverride, apply_physics_override  # T1 执行侧物理覆盖
 from src.sim.artifacts import write_episode_artifacts  # v2 产物/快照/回放（新入口）
 from src.ilqt.profile_planning_env import ProfilePlanningEnv  # R1D 规划侧环境（虚拟球，阶段 3）
 from src.real.r1d_factory import build_r1d_arm              # R1D 单臂驱动构造工厂（阶段 4，待实机验收）

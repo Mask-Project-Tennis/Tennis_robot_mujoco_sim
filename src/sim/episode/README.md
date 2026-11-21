@@ -12,8 +12,23 @@ L703-1480）。B2 把它拆成下列阶段模块；旧路径只保留 facade：
 | `hooks.py` | `TrajectoryRecorder` 构造与 `post_exec_hooks` 合并、球初态 history 播种 | `build_post_exec_hooks(...)`、`_seed_ball_history(...)` |
 | `post_hit.py` | 击打后 20 步保持（stop_reason 门控 + 逐帧 append） | `run_post_hit(prep=, assembly=, run_metrics=)`、`_apply_post_hit_phase`、`_run_post_hit_hold` |
 | `results.py` | 指标汇总、R1D 产物元数据、`V12EpisodeResult` 构造、dump_trajectory | `build_result(...)`、`build_unreachable_result(prep)` |
-| `execution.py` | 五段式编排：prepare → assemble → run → post_hit → result | `run_v12_episode_impl(...)` |
+| `execution.py` | 五段式编排：prepare → assemble → run → post_hit → result；T1 评价/恢复分支 | `run_v12_episode_impl(...)` |
+| `evaluation.py` | T7 评价协议：接触判定、500 步评价、恢复保持、safe_complete_success、指标汇总 | `EvaluationProtocol`、`contact_success`、`run_recovery_hold`、`evaluate_episode` |
+| `physics.py` | T7 物理失配覆盖：只改执行模型 damping/armature/球拍质量/restitution，并保存双环境快照 | `PhysicsOverride`、`apply_physics_override`、`capture_physics_snapshot` |
 | `types.py` | 共享结果类型（B1/P1 迁入，唯一类定义） | `V12EpisodeResult` |
+
+## T1 评价协议（`evaluation.py` / `physics.py`）
+
+- `run_v12_episode` 新增 `ball_initial_state`、`evaluation_protocol`、`physics_override`
+  三个可选参数；全部为 `None` 时保持 legacy 行为。
+- 评价模式：`runner.run(max_steps=500)`；安全拒绝后不再推进物理步；只有正常
+  `mpc_done`/`max_steps` 才进入 `run_recovery_hold`；恢复段每步过同一
+  `PredictiveSafetyFilter`，不使用旧 `post_hit` 20 步未滤波保持。
+- `EvaluationProtocol` 默认 500 步、触后 ≥100 步、接触 deadline 400、末段 20 步
+  qdot/TCP 稳定、全程无终段豁免；`safe_complete_success` 与 `status=ok` 分离。
+- `physics.py` 只改 `bundle.execution`，`bundle.planning` 保持标称；快照同时记录
+  两套数组与 SHA256，供 P3 失配压力实验审计。
+- 结果新增 `V12EpisodeResult.evaluation` 与 `.physics_snapshot`，默认 `None`。
 
 ## 状态所有权（单一所有者）
 
