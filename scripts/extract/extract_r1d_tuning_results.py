@@ -292,6 +292,26 @@ def _normalise_row(
     status = str(row.get("status") or "").strip().lower()
     if not status and completion is not None:
         status = str(completion.get("status") or "").strip().lower()
+    # T1 的 completion.metrics 把细分结果放在 safety/settle/contact 子字典中；
+    # CSV/journal 行只有扁平字段。这里统一取值，兼容两种产物。
+    safety = metrics.get("safety")
+    safety = safety if isinstance(safety, Mapping) else {}
+    settle = metrics.get("settle")
+    settle = settle if isinstance(settle, Mapping) else {}
+    contact = metrics.get("contact")
+    contact = contact if isinstance(contact, Mapping) else {}
+
+    def _flat_or_nested(
+        name: str, nested: Mapping[str, Any], nested_name: str | None = None
+    ) -> Any:
+        value = row.get(name)
+        if str(value if value is not None else "").strip() != "":
+            return value
+        value = metrics.get(name)
+        if value is not None:
+            return value
+        return nested.get(nested_name or name)
+
     return {
         "task_id": str(row.get("task_id") or ""),
         "attempt_id": str(row.get("attempt_id") or ""),
@@ -307,35 +327,19 @@ def _normalise_row(
             if str(row.get("safe_complete_success", "")).strip() != ""
             else metrics.get("safe_complete_success")
         ),
-        "forbidden_contact": _as_bool(
-            row.get("forbidden_contact")
-            if str(row.get("forbidden_contact", "")).strip() != ""
-            else metrics.get("forbidden_contact")
-        ),
+        "forbidden_contact": _as_bool(_flat_or_nested("forbidden_contact", safety)),
         "post_contact_safety_stop": _as_bool(
-            row.get("post_contact_safety_stop")
-            if str(row.get("post_contact_safety_stop", "")).strip() != ""
-            else metrics.get("post_contact_safety_stop")
+            _flat_or_nested(
+                "post_contact_safety_stop", safety, "stop_after_contact"
+            )
         ),
-        "contact_success": _as_bool(
-            row.get("contact_success")
-            if str(row.get("contact_success", "")).strip() != ""
-            else metrics.get("contact_success")
-        ),
+        "contact_success": _as_bool(_flat_or_nested("contact_success", contact)),
         "post_contact_steps": _as_optional_int(
-            row.get("post_contact_steps")
-            if str(row.get("post_contact_steps", "")).strip() != ""
-            else metrics.get("post_contact_steps")
+            _flat_or_nested("post_contact_steps", {})
         ),
-        "settle_ok": _as_bool(
-            row.get("settle_ok")
-            if str(row.get("settle_ok", "")).strip() != ""
-            else metrics.get("settle_ok")
-        ),
+        "settle_ok": _as_bool(_flat_or_nested("settle_ok", settle, "ok")),
         "numerical_failure": _as_bool(
-            row.get("numerical_failure")
-            if str(row.get("numerical_failure", "")).strip() != ""
-            else metrics.get("numerical_failure")
+            _flat_or_nested("numerical_failure", safety)
         ),
         "error": str(row.get("error") or ""),
         "attempt_dir": str(row.get("attempt_dir") or ""),
