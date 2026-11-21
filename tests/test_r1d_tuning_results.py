@@ -468,6 +468,44 @@ def test_all_miss_degrades_to_null_inference(tmp_path: Path) -> None:
     assert overall["unavailable_reason"] == "all_miss"
 
 
+def test_no_contact_completion_stop_after_contact_is_ignored(tmp_path: Path) -> None:
+    """旧 completion 把无接触回合写成 stop_after_contact 时，T3 必须忽略。"""
+    task = _make_task(
+        phase="P0",
+        mode="position",
+        candidate_id="position-base",
+        case_id="case-x",
+    )
+    row = _row(task, contact=False, post_stop=False, failure="no_qualified_contact")
+    row["post_contact_safety_stop"] = ""
+    row["contact_success"] = "0"
+    catalog_path = _write_campaign(
+        tmp_path,
+        phase="P0",
+        tasks=[task],
+        rows=[row],
+        candidate_modes={"position-base": "position"},
+        baselines={"position-base"},
+    )
+    attempt = tmp_path / "raw" / task.task_id / "attempt-0001"
+    attempt.mkdir(parents=True)
+    (attempt / "completion.json").write_text(
+        json.dumps(
+            {
+                "metrics": {
+                    "contact": {"contact_success": False},
+                    "safety": {"stop_after_contact": True},
+                    "safe_complete_success": False,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    data = load_campaign_data(catalog_path)
+    assert data.rows[0]["contact_success"] is False
+    assert data.rows[0]["post_contact_safety_stop"] is False
+
+
 def test_bad_journal_is_reported(tmp_path: Path) -> None:
     tasks = [
         _make_task(

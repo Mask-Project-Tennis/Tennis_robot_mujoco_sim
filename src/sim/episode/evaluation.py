@@ -487,9 +487,12 @@ def evaluate_episode(
     stop_reason = str(run_metrics.get("stop_reason") or "")
     unsafe_stop = bool(run_metrics.get("unsafe")) or stop_reason == "unsafe"
     recovery_failed = bool(recovery.failed)
-    safety_stop_before_contact = bool(unsafe_stop and contact_step < 0)
+    contact_ok = bool(contact["contact_success"])
+    # 触后安全停只对“已发生合格接触”的回合有意义；无接触回合即使
+    # 在安全停后 recovery 被拒绝，也不能计入触后停止率。
+    safety_stop_before_contact = bool(unsafe_stop and not contact_ok)
     safety_stop_after_contact = bool(
-        (unsafe_stop and contact_step >= 0) or recovery_failed
+        (unsafe_stop or recovery_failed) and contact_ok and contact_step >= 0
     )
 
     last_reason = str(getattr(safety, "last_stop_reason", "") or "")

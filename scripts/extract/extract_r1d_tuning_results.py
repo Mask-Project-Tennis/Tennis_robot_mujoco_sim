@@ -312,6 +312,10 @@ def _normalise_row(
             return value
         return nested.get(nested_name or name)
 
+    contact_success = _as_bool(_flat_or_nested("contact_success", contact))
+    post_contact_stop = _as_bool(
+        _flat_or_nested("post_contact_safety_stop", safety, "stop_after_contact")
+    )
     return {
         "task_id": str(row.get("task_id") or ""),
         "attempt_id": str(row.get("attempt_id") or ""),
@@ -328,12 +332,10 @@ def _normalise_row(
             else metrics.get("safe_complete_success")
         ),
         "forbidden_contact": _as_bool(_flat_or_nested("forbidden_contact", safety)),
-        "post_contact_safety_stop": _as_bool(
-            _flat_or_nested(
-                "post_contact_safety_stop", safety, "stop_after_contact"
-            )
-        ),
-        "contact_success": _as_bool(_flat_or_nested("contact_success", contact)),
+        # 无合格接触的回合不能计入触后安全停；旧 completion 可能把
+        # “安全停后 recovery 被拒绝”误写成 stop_after_contact。
+        "post_contact_safety_stop": bool(post_contact_stop and contact_success),
+        "contact_success": contact_success,
         "post_contact_steps": _as_optional_int(
             _flat_or_nested("post_contact_steps", {})
         ),

@@ -240,6 +240,30 @@ def test_evaluate_safety_stop_after_contact_fails() -> None:
     assert result["status"] == "failed"
 
 
+def test_no_contact_safety_stop_is_not_post_contact() -> None:
+    """无合格接触的安全停不能计入触后安全停。"""
+    protocol = EvaluationProtocol()
+    assembly = _assembly(120, contact_step=None, unsafe=True, last_stop_reason="forbidden_contact")
+    recovery = RecoveryOutcome(
+        start_step=120,
+        end_step=120,
+        steps=0,
+        failed=True,
+        failure_reason="main_stop_unsafe",
+    )
+    evaluation = evaluate_episode(
+        prep=_prep(),
+        assembly=assembly,
+        run_metrics=_metrics(120, stop_reason="unsafe", unsafe=True),
+        protocol=protocol,
+        recovery=recovery,
+    )
+    assert evaluation["contact_success"] is False
+    assert evaluation["safety"]["stop_before_contact"] is True
+    assert evaluation["safety"]["stop_after_contact"] is False
+    assert evaluation["failure_reason"].startswith("no_qualified_contact")
+
+
 def test_evaluate_forbidden_contact_is_reported() -> None:
     """禁止接触进入评价字典，不能静默当作普通安全停。"""
     protocol = EvaluationProtocol()
