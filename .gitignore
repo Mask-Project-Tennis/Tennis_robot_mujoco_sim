@@ -36,6 +36,7 @@ MUJOCO_LOG.TXT
 /reference/
 plans/
 docs/superpowers/
+/docs/architecture/
 
 # IDE / Agent 工具
 .marscode/

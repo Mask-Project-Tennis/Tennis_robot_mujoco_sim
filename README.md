@@ -466,7 +466,7 @@ module paths as compatibility facades (same objects, no second implementation):
 | Paired statistics | `scripts.extract.paired_analysis` | `scripts.extract.paired_stats` |
 | Paper figures/tables | `scripts.plot.paper` | `scripts.plot.paper_figs` |
 
-Design/acceptance record: [`docs/architecture/2026-11-20-sim-experiment-decomposition-result.md`](docs/architecture/2026-11-20-sim-experiment-decomposition-result.md).
+Module responsibilities and entry points: [source index](src/README.md) and [script index](scripts/README.md).
 
 ---
 

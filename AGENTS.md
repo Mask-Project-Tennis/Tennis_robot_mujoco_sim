@@ -362,7 +362,8 @@ mujoco_sim/
 
 - 新代码优先 import 新包；改兼容路径时必须转发到同一对象，禁止第二份实现。
 - 依赖方向：`types ← 实现模块 ← facade`；`src/` 不得 import `scripts/`；`artifacts` 不反向依赖 `episode`；import 期不得加载模型/启动仿真/写文件。
-- 设计/验收记录见 `docs/architecture/2026-11-20-sim-experiment-decomposition-result.md`。
+- 模块职责与入口见 [源码索引](src/README.md) 和 [脚本索引](scripts/README.md)。
+- `docs/architecture/` 仅保存本地工程过程资料，不纳入版本控制；长期有效的模块约束维护在本文件和对应模块 README 中。
 
 ## Skills 参考
 

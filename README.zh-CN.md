@@ -447,7 +447,7 @@ mujoco_sim/
 | 配对统计 | `scripts.extract.paired_analysis` | `scripts.extract.paired_stats` |
 | 论文图表 | `scripts.plot.paper` | `scripts.plot.paper_figs` |
 
-完整设计/验收记录见 [`docs/architecture/2026-11-20-sim-experiment-decomposition-result.md`](docs/architecture/2026-11-20-sim-experiment-decomposition-result.md)。
+模块职责与入口见[源码索引](src/README.md)和[脚本索引](scripts/README.md)。
 
 ---
 
