@@ -34,6 +34,8 @@ from typing import Any
 import numpy as np
 import yaml
 
+from src.sim.episode.evaluation_protocol import EvaluationProtocol
+
 # ---------------------------------------------------------------------------
 # Schema 版本
 # ---------------------------------------------------------------------------
@@ -55,18 +57,6 @@ ATTEMPT_STATUSES: tuple[str, ...] = (
     "error",
     "interrupted",
 )
-
-#: 评价协议 v1 的默认值（冻结设计 `docs/experiments/design/r1d_v12_parallel_tuning.md` §3）。
-EVALUATION_TOTAL_STEPS = 500
-EVALUATION_MIN_POST_CONTACT_STEPS = 100
-EVALUATION_CONTACT_DEADLINE_STEP = 400
-EVALUATION_SETTLE_WINDOW_STEPS = 20
-EVALUATION_QDOT_LIMIT_RAD_S = 0.5
-EVALUATION_QDOT_RATIO_LIMIT = 0.1
-EVALUATION_TCP_LIMIT_M_S = 0.1
-EVALUATION_K_HIT_REMAINING = 99
-EVALUATION_TIMEOUT_S = 900.0
-EVALUATION_CONTACT_MIN_FACE_SPEED_M_S = 0.3
 
 #: 物理失配条件（设计 §4.5）；``restitution=None`` 表示沿用标称值。
 DEFAULT_PHYSICAL_CONDITIONS: tuple[PhysicalCondition, ...] = (
@@ -216,73 +206,6 @@ def _as_float_tuple(values: Sequence[float], *, name: str) -> tuple[float, float
     if not all(math.isfinite(item) for item in result):
         raise ValueError(f"{name} 含 NaN/Inf：{result}")
     return result  # type: ignore[return-value]
-
-
-# ---------------------------------------------------------------------------
-# 评价协议
-# ---------------------------------------------------------------------------
-
-
-@dataclass(frozen=True)
-class EvaluationProtocol:
-    """评价协议 v1 的不可变参数。
-
-    时序固定为 2.5s/500 步；合格接触后至少观察 100 步；末段 20 步要求
-    关节速度和 TCP 速度稳定。安全过滤全程不使用终段豁免。
-    """
-
-    protocol_version: str = "v1"
-    total_steps: int = EVALUATION_TOTAL_STEPS
-    min_post_contact_steps: int = EVALUATION_MIN_POST_CONTACT_STEPS
-    contact_deadline_step: int = EVALUATION_CONTACT_DEADLINE_STEP
-    settle_window_steps: int = EVALUATION_SETTLE_WINDOW_STEPS
-    qdot_limit_rad_s: float = EVALUATION_QDOT_LIMIT_RAD_S
-    qdot_ratio_limit: float = EVALUATION_QDOT_RATIO_LIMIT
-    tcp_limit_m_s: float = EVALUATION_TCP_LIMIT_M_S
-    k_hit_remaining: int = EVALUATION_K_HIT_REMAINING
-    timeout_s: float = EVALUATION_TIMEOUT_S
-    contact_min_face_speed_m_s: float = EVALUATION_CONTACT_MIN_FACE_SPEED_M_S
-    recovery_hold: bool = True
-    legacy_post_hit_hold_steps: int = 20
-
-    def __post_init__(self) -> None:
-        """校验时间轴与阈值；错误在设计期暴露。"""
-        if self.total_steps <= 0:
-            raise ValueError("total_steps 必须为正")
-        if self.min_post_contact_steps < 0:
-            raise ValueError("min_post_contact_steps 不能为负")
-        if self.contact_deadline_step <= 0:
-            raise ValueError("contact_deadline_step 必须为正")
-        if self.contact_deadline_step + self.min_post_contact_steps > self.total_steps:
-            raise ValueError(
-                "contact_deadline_step + min_post_contact_steps 不能超过 total_steps"
-            )
-        if self.settle_window_steps <= 0:
-            raise ValueError("settle_window_steps 必须为正")
-        if self.qdot_limit_rad_s <= 0 or self.qdot_ratio_limit <= 0:
-            raise ValueError("qdot 限值必须为正")
-        if self.tcp_limit_m_s <= 0:
-            raise ValueError("tcp 限值必须为正")
-        if self.k_hit_remaining < 0:
-            raise ValueError("k_hit_remaining 不能为负")
-        if self.timeout_s <= 0:
-            raise ValueError("timeout_s 必须为正")
-        if self.contact_min_face_speed_m_s < 0:
-            raise ValueError("contact_min_face_speed_m_s 不能为负")
-
-    def to_dict(self) -> dict[str, Any]:
-        """转换为 JSON 原生字典。"""
-        return dataclasses.asdict(self)
-
-    @classmethod
-    def from_dict(cls, payload: Mapping[str, Any]) -> EvaluationProtocol:
-        """从 JSON 字典恢复。"""
-        return cls(**dict(payload))
-
-    @property
-    def hash(self) -> str:
-        """评价协议摘要；任何字段变化都会改变它。"""
-        return sha256_payload(self.to_dict())
 
 
 # ---------------------------------------------------------------------------

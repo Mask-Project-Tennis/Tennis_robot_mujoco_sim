@@ -427,3 +427,174 @@ def test_candidate_id_depends_only_on_mode_and_control():
     assert first != compute_candidate_id("position", control)
     assert compute_candidate_id("torque", {**control, "R": 0.0002}) != first
     assert sha256_payload(control) != first
+
+
+# ────────────────────────────────────────────────────────────────────────
+# E2b/S1：唯一评价协议、冻结摘要与校验矩阵
+# ────────────────────────────────────────────────────────────────────────
+
+#: 冻结评价协议 v1 的完整默认字典（13 字段逐字段写定，禁止从实现反推）。
+_FROZEN_DEFAULT_DICT: dict[str, object] = {
+    "protocol_version": "v1",
+    "total_steps": 500,
+    "min_post_contact_steps": 100,
+    "contact_deadline_step": 400,
+    "settle_window_steps": 20,
+    "qdot_limit_rad_s": 0.5,
+    "qdot_ratio_limit": 0.1,
+    "tcp_limit_m_s": 0.1,
+    "k_hit_remaining": 99,
+    "timeout_s": 900.0,
+    "contact_min_face_speed_m_s": 0.3,
+    "recovery_hold": True,
+    "legacy_post_hit_hold_steps": 20,
+}
+
+#: 冻结默认摘要：排序键 + 紧凑分隔 + UTF-8 + 拒绝 NaN 后的 SHA256。
+_FROZEN_DEFAULT_HASH = (
+    "1757ba7e7a442a5d677f175d024a06aa98dbfdc84967da0ad376230f94ec6e6a"
+)
+
+
+def _protocol_class() -> type[EvaluationProtocol]:
+    """返回协议唯一定义类（延迟导入，使缺模块时按用例名单独报错）。"""
+    from src.sim.episode.evaluation_protocol import EvaluationProtocol
+
+    return EvaluationProtocol
+
+
+def test_evaluation_protocol_is_single_object() -> None:
+    """唯一协议定义在 evaluation_protocol，两个旧路径必须转发同一对象。"""
+    from scripts.exp.r1d_tuning_schema import EvaluationProtocol as T0
+    from src.sim.episode.evaluation import EvaluationProtocol as Src
+    from src.sim.episode.evaluation_protocol import EvaluationProtocol as Canonical
+
+    assert Canonical is Src
+    assert Src is T0
+
+
+def test_protocol_default_hash_frozen() -> None:
+    """默认 to_dict 逐字段等于冻结字典，默认 hash 等于冻结摘要。"""
+    from scripts.exp.r1d_tuning_schema import EvaluationProtocol as T0
+    from src.sim.episode.evaluation import EvaluationProtocol as Src
+    from src.sim.episode.evaluation_protocol import EvaluationProtocol as Canonical
+
+    assert _FROZEN_DEFAULT_DICT.keys() == {
+        field.name for field in dataclasses.fields(Canonical)
+    }
+    for cls in (Canonical, Src, T0):
+        protocol = cls()
+        assert protocol.to_dict() == _FROZEN_DEFAULT_DICT
+        for name, expected in _FROZEN_DEFAULT_DICT.items():
+            assert getattr(protocol, name) == expected
+            assert protocol.to_dict()[name] == expected
+        assert protocol.hash == _FROZEN_DEFAULT_HASH
+
+
+#: 校验矩阵：``(字段覆盖, 是否应抛 ValueError)``。
+#: 冻结契约见 `.workflow/episode-evaluation-correctness/plan.md` L51-69。
+_PROTOCOL_VALIDATION_MATRIX: list[tuple[dict[str, object], bool]] = [
+    # —— 接受：默认、零阈值、整数边界、有限最小 timeout ——
+    pytest.param({}, False, id="default"),
+    pytest.param({"contact_deadline_step": 0}, False, id="deadline-zero"),
+    pytest.param(
+        {"contact_deadline_step": 0, "min_post_contact_steps": 0},
+        False,
+        id="deadline-and-min-post-zero",
+    ),
+    pytest.param(
+        {
+            "qdot_limit_rad_s": 0,
+            "qdot_ratio_limit": 0,
+            "tcp_limit_m_s": 0,
+            "contact_min_face_speed_m_s": 0,
+        },
+        False,
+        id="zero-thresholds-as-int",
+    ),
+    pytest.param({"timeout_s": 1}, False, id="timeout-one-int"),
+    pytest.param({"timeout_s": 1.0}, False, id="timeout-one-float"),
+    pytest.param(
+        {"total_steps": 500, "min_post_contact_steps": 0, "contact_deadline_step": 500},
+        False,
+        id="deadline-at-total",
+    ),
+    pytest.param(
+        {"total_steps": 1, "min_post_contact_steps": 0, "contact_deadline_step": 0},
+        False,
+        id="total-steps-minimum",
+    ),
+    pytest.param(
+        {"settle_window_steps": 1, "k_hit_remaining": 1},
+        False,
+        id="positive-int-minimums",
+    ),
+    pytest.param(
+        {
+            "min_post_contact_steps": 0,
+            "contact_deadline_step": 0,
+            "legacy_post_hit_hold_steps": 0,
+        },
+        False,
+        id="non-negative-int-zero",
+    ),
+    pytest.param({"recovery_hold": False}, False, id="recovery-hold-false"),
+    # —— 拒绝：版本/原生 int/有限数值/bool/字符串/窗口关系 ——
+    pytest.param({"protocol_version": "v2"}, True, id="version-v2"),
+    pytest.param({"total_steps": 0}, True, id="total-steps-zero"),
+    pytest.param({"total_steps": True}, True, id="total-steps-bool"),
+    pytest.param({"total_steps": 500.0}, True, id="total-steps-float"),
+    pytest.param({"settle_window_steps": 0}, True, id="settle-window-zero"),
+    pytest.param({"settle_window_steps": True}, True, id="settle-window-bool"),
+    pytest.param({"min_post_contact_steps": 100.0}, True, id="min-post-float"),
+    pytest.param({"k_hit_remaining": 0}, True, id="k-hit-zero"),
+    pytest.param({"legacy_post_hit_hold_steps": -1}, True, id="legacy-negative"),
+    pytest.param(
+        {"total_steps": 499, "contact_deadline_step": 400, "min_post_contact_steps": 100},
+        True,
+        id="window-exceeds-total",
+    ),
+    pytest.param({"qdot_limit_rad_s": float("nan")}, True, id="qdot-nan"),
+    pytest.param({"tcp_limit_m_s": float("inf")}, True, id="tcp-inf"),
+    pytest.param(
+        {"contact_min_face_speed_m_s": float("-inf")}, True, id="face-min-speed-negative-inf"
+    ),
+    pytest.param({"qdot_limit_rad_s": -0.1}, True, id="qdot-negative"),
+    pytest.param({"qdot_limit_rad_s": True}, True, id="qdot-bool"),
+    pytest.param({"qdot_limit_rad_s": "0.5"}, True, id="qdot-numeric-string"),
+    pytest.param({"timeout_s": 0}, True, id="timeout-zero"),
+    pytest.param({"timeout_s": "900"}, True, id="timeout-numeric-string"),
+    pytest.param({"recovery_hold": 1}, True, id="recovery-hold-int"),
+    pytest.param({"recovery_hold": "yes"}, True, id="recovery-hold-string"),
+]
+
+
+@pytest.mark.parametrize(("overrides", "should_raise"), _PROTOCOL_VALIDATION_MATRIX)
+def test_protocol_validation_matrix(
+    overrides: dict[str, object], should_raise: bool
+) -> None:
+    """直接构造与冻结矩阵逐条一致：接受清单不抛错，拒绝清单抛 ValueError。"""
+    protocol_cls = _protocol_class()
+    payload = {**_FROZEN_DEFAULT_DICT, **overrides}
+    if should_raise:
+        with pytest.raises(ValueError):
+            protocol_cls(**payload)
+        return
+    protocol = protocol_cls(**payload)
+    assert protocol.to_dict() == payload
+
+
+def test_protocol_from_dict_ignores_unknown_keys() -> None:
+    """from_dict 忽略未知扩展键、缺失键用默认，且往返摘要不变。"""
+    protocol_cls = _protocol_class()
+    default = protocol_cls()
+    extended = protocol_cls.from_dict(
+        {**_FROZEN_DEFAULT_DICT, "future_extension_key": {"nested": 1}}
+    )
+    assert extended == default
+    assert extended.to_dict() == _FROZEN_DEFAULT_DICT
+    assert extended.hash == _FROZEN_DEFAULT_HASH
+    assert protocol_cls.from_dict({"total_steps": 500}) == default
+    assert protocol_cls.from_dict(protocol_cls().to_dict()).hash == default.hash
+    with pytest.raises(ValueError):
+        protocol_cls.from_dict({**_FROZEN_DEFAULT_DICT, "protocol_version": "v2"})

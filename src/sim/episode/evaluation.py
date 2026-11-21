@@ -1,10 +1,9 @@
-"""R1D 调参评价协议 v1 与恢复保持（T1）。
+"""R1D 调参评价（输出 schema v2）与恢复保持（T1）。
 
 本模块只负责“如何判定一次回合是否完整安全成功”，不构造 MPC、不写产物、
-不改变执行/规划模型。评价协议字段与
-``docs/experiments/design/r1d_v12_parallel_tuning.md`` §3 及 T0
-``scripts/exp/r1d_tuning_schema.py::EvaluationProtocol`` 同名同值，避免
-“设计一套、实现一套”。
+不改变执行/规划模型。评价协议字段的唯一实现位于
+``src/sim/episode/evaluation_protocol.py``（本模块转发同一对象）；科学协议版本
+仍为 ``v1``，评价实现版本由输出 ``schema="r1d_tuning_evaluation_v2"`` 表达。
 
 评价阶段与原有 V12 主循环不同：
 
@@ -31,10 +30,7 @@
 from __future__ import annotations
 
 import dataclasses
-import hashlib
-import json
 import logging
-import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -42,113 +38,200 @@ from typing import Any
 import mujoco
 import numpy as np
 
+from src.sim.episode.evaluation_protocol import EvaluationProtocol
+
 logger = logging.getLogger(__name__)
 
-# 活跃击球拍速阈值：与 T0/设计 §3 一致，不随协议字段变化。
-ACTIVE_FACE_SPEED_THRESHOLD = 0.3
+EVALUATION_SCHEMA = "r1d_tuning_evaluation_v2"
 
-EVALUATION_SCHEMA = "r1d_tuning_evaluation_v1"
+# 索引约定（plan L73）：事件 step 为零基 POST-step，完成步为一基计数，
+# 触后观察步 = 已执行物理步 - 接触完成步。
+INDEX_CONVENTION: dict[str, str] = {
+    "event_step": "zero_based_post_step",
+    "completed_step": "one_based_count",
+    "post_contact_steps": "executed_minus_contact_completed",
+}
+
+# 数值失败来源的固定输出顺序（plan L87）：先报告输入/report 标记，
+# 最后报告派生指标；排序列表按此顺序过滤命中项，保证有序且不重复。
+_NUMERICAL_FAILURE_SOURCE_ORDER: tuple[str, ...] = (
+    "recovery",
+    "run_metrics.error",
+    "X_history",
+    "U_history",
+    "ball_pos_history",
+    "ball_vel_history",
+    "tcp_speed_history",
+    "tau_history",
+    "contact_events",
+    "metrics",
+)
+
+# 接触事件中需要做有限性检查的浮点字段（缺失键视为未提供）。
+_CONTACT_FLOAT_FIELDS: tuple[str, ...] = ("time_s", "distance_m", "face_speed_m_s")
 
 
-# ---------------------------------------------------------------------------
-# 协议
-# ---------------------------------------------------------------------------
+def _require_evaluation_protocol(protocol: object) -> None:
+    """校验协议必须是唯一 ``EvaluationProtocol`` 实例（禁止鸭子类型绕过）。
+
+    plan ReviewFocus4 要求两条 import 路径、``from_dict`` 与 worker 使用同一
+    协议对象与同一套校验；简单命名空间/替身对象不得跳过 ``__post_init__``
+    的类型与跨字段校验后进入公开评分入口。
+    """
+    if type(protocol) is not EvaluationProtocol:
+        raise TypeError(
+            "评价协议必须是 src.sim.episode.evaluation_protocol.EvaluationProtocol "
+            f"的实例，收到 {type(protocol).__name__}"
+        )
 
 
-def _canonical_json(payload: Any) -> str:
-    """返回排序、紧凑、拒绝 NaN 的规范 JSON 文本。"""
-    return json.dumps(
-        payload,
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=False,
-        allow_nan=False,
+def _native_run_metric_int(value: Any, name: str) -> int:
+    """把合法原生/NumPy 整数指标归一到 int；布尔、浮点与非整数拒绝。"""
+    if isinstance(value, (bool, np.bool_)):
+        raise TypeError(f"run_metrics.{name} 必须是整数，不接受布尔值 {value!r}")
+    if not isinstance(value, (int, np.integer)):
+        raise TypeError(
+            f"run_metrics.{name} 必须是原生整数或 NumPy 整数，收到 "
+            f"{type(value).__name__}"
+        )
+    number = int(value)
+    if number < 0:
+        raise ValueError(f"run_metrics.{name} 不能为负，收到 {number}")
+    return number
+
+
+def _native_run_metric_bool(
+    value: Any,
+    name: str,
+    *,
+    allow_none: bool = False,
+) -> bool | None:
+    """把合法原生/NumPy 布尔指标归一到 bool；``None`` 按参数决定是否允许。"""
+    if value is None:
+        if allow_none:
+            return None
+        raise TypeError(f"run_metrics.{name} 不能为 None")
+    if isinstance(value, (bool, np.bool_)):
+        return bool(value)
+    raise TypeError(
+        f"run_metrics.{name} 必须是布尔值，收到 {type(value).__name__}"
     )
 
 
-def _sha256_text(text: str) -> str:
-    """返回文本的 SHA256 十六进制摘要。"""
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+def _native_run_metric_str(
+    value: Any,
+    name: str,
+    *,
+    allow_none: bool,
+) -> str | None:
+    """把 ``str``/NumPy 字符串指标归一到 str；``None`` 按参数决定是否允许。"""
+    if value is None:
+        if allow_none:
+            return None
+        raise TypeError(f"run_metrics.{name} 不能为 None")
+    if isinstance(value, str):
+        # np.str_ 是 str 子类，str() 返回原生 str，保证严格 JSON 可序列化。
+        return str(value)
+    raise TypeError(
+        f"run_metrics.{name} 必须是字符串，收到 {type(value).__name__}"
+    )
 
 
-@dataclass(frozen=True)
-class EvaluationProtocol:
-    """完整安全击球评价协议 v1（字段与 T0 冻结协议一致）。
+def _validate_run_metrics(
+    run_metrics: Mapping[str, Any],
+) -> tuple[dict[str, Any], str | None]:
+    """校验并归一主控制段指标，返回 ``(JSON 原生字典, error 值)``。
 
-    Attributes:
-        protocol_version: 协议版本。
-        total_steps: 评价期总物理步数。
-        min_post_contact_steps: 合格接触后至少观察的物理步数。
-        contact_deadline_step: 允许判为合格接触的最晚步。
-        settle_window_steps: 末段稳定检查窗口。
-        qdot_limit_rad_s: 末段关节速度绝对上限。
-        qdot_ratio_limit: 末段关节速度相对 ``qdot_max`` 上限。
-        tcp_limit_m_s: 末段 TCP 速度上限。
-        k_hit_remaining: 安全滤波器的击球剩余步（默认 99，禁用终段豁免）。
-        timeout_s: 调度器墙钟超时。
-        contact_min_face_speed_m_s: 合格接触的最小拍面速度。
-        recovery_hold: 是否执行恢复保持。
-        legacy_post_hit_hold_steps: 旧 20 步保持步数（评价模式不得使用）。
+    合法 NumPy 标量（``np.int64``/``np.bool_``/``np.str_`` 等）归一为原生
+    类型；字段缺失、NaN 浮点、布尔冒充整数等明确非法结构抛 ValueError，不把
+    坏值静默填 0，也不伪造成功（plan L91）。
+
+    唯一例外是 ``mpc_done``：真实 ``EpisodeRunner.run`` 的初始 ``no_ball`` 早退
+    （``src/ilqt/episode_runner.py`` 的合法早退字典）没有该键，旧评价输出保持
+    ``None`` 语义；因此缺失或显式 ``None`` 归一为 ``None``，不伪造 ``False``，
+    但实际提供的非布尔值仍明确拒绝（R2-01，继承 R1-04）。
+
+    Args:
+        run_metrics: 主控制段指标映射。
+
+    Returns:
+        ``(normalized, error)``：透传五字段的 JSON 原生字典与数值失败标记。
+
+    Raises:
+        TypeError: ``run_metrics`` 不是映射，或字段类型非法。
+        ValueError: 字段缺失或取值非法。
     """
+    if not isinstance(run_metrics, Mapping):
+        raise TypeError(
+            "run_metrics 必须是 Mapping，收到 "
+            f"{type(run_metrics).__name__}"
+        )
+    normalized: dict[str, Any] = {
+        "total_steps": _native_run_metric_int(
+            run_metrics.get("total_steps"), "total_steps"
+        ),
+        "safe_steps": _native_run_metric_int(
+            run_metrics.get("safe_steps"), "safe_steps"
+        ),
+        # mpc_done 允许缺失/None：真实 Runner 初始 no_ball 早退字典没有该键，
+        # 旧评价输出 None；但实际提供的非法值不能借 None 豁免（R2-01）。
+        "mpc_done": _native_run_metric_bool(
+            run_metrics.get("mpc_done"), "mpc_done", allow_none=True
+        ),
+        "stop_reason": _native_run_metric_str(
+            run_metrics.get("stop_reason"), "stop_reason", allow_none=True
+        ),
+        "unsafe": _native_run_metric_bool(run_metrics.get("unsafe"), "unsafe"),
+    }
+    error = _native_run_metric_str(
+        run_metrics.get("error"), "error", allow_none=True
+    )
+    return normalized, error
 
-    protocol_version: str = "v1"
-    total_steps: int = 500
-    min_post_contact_steps: int = 100
-    contact_deadline_step: int = 400
-    settle_window_steps: int = 20
-    qdot_limit_rad_s: float = 0.5
-    qdot_ratio_limit: float = 0.1
-    tcp_limit_m_s: float = 0.1
-    k_hit_remaining: int = 99
-    timeout_s: float = 900.0
-    contact_min_face_speed_m_s: float = ACTIVE_FACE_SPEED_THRESHOLD
-    recovery_hold: bool = True
-    legacy_post_hit_hold_steps: int = 20
 
-    def __post_init__(self) -> None:
-        """校验协议字段的物理与逻辑约束。"""
-        if self.protocol_version != "v1":
-            raise ValueError(f"不支持的评价协议版本：{self.protocol_version!r}")
-        if self.total_steps <= 0:
-            raise ValueError("total_steps 必须为正整数")
-        if self.min_post_contact_steps < 0:
-            raise ValueError("min_post_contact_steps 不能为负")
-        if self.contact_deadline_step < 0:
-            raise ValueError("contact_deadline_step 不能为负")
-        if self.contact_deadline_step + self.min_post_contact_steps > self.total_steps:
+def _validate_history_shapes(sim_component: Any, nq: int, nu: int) -> None:
+    """校验评价读取的历史数组结构，损坏形状抛 ValueError（R1-02）。
+
+    plan L91 要求结构损坏的类型/形状交给 worker 错误，而不是让 NumPy 广播
+    把错误维度“算成功”。这里只做最小必要校验：逐帧宽度、球三维与 TCP 标量；
+    空 history 与短 ``tau_history`` 仍是合法科学语义（短 tau 不伪造积分）。
+
+    Args:
+        sim_component: 提供各 history 的执行组件。
+        nq: 关节位置维数。
+        nu: 控制维数。
+
+    Raises:
+        ValueError: history 缺失或单帧形状不符合契约。
+    """
+    frame_widths = (
+        ("X_history", 2 * nq),
+        ("U_history", nu),
+        ("tau_history", nu),
+        ("ball_pos_history", 3),
+        ("ball_vel_history", 3),
+    )
+    for name, width in frame_widths:
+        values = getattr(sim_component, name, None)
+        if values is None:
+            raise ValueError(f"评价输入 {name} 缺失，无法给出可信评价")
+        for index, frame in enumerate(values):
+            shape = np.asarray(frame, dtype=np.float64).shape
+            if shape != (width,):
+                raise ValueError(
+                    f"评价输入 {name}[{index}] 形状必须为 ({width},)，"
+                    f"收到 {shape}"
+                )
+    tcp_values = getattr(sim_component, "tcp_speed_history", None)
+    if tcp_values is None:
+        raise ValueError("评价输入 tcp_speed_history 缺失，无法给出可信评价")
+    for index, value in enumerate(tcp_values):
+        shape = np.asarray(value, dtype=np.float64).shape
+        if shape != ():
             raise ValueError(
-                "contact_deadline_step + min_post_contact_steps 不能超过 "
-                "total_steps（否则合格接触后无法完成观察）"
+                f"评价输入 tcp_speed_history[{index}] 必须是标量，收到形状 "
+                f"{shape}"
             )
-        if self.settle_window_steps <= 0:
-            raise ValueError("settle_window_steps 必须为正整数")
-        for name in ("qdot_limit_rad_s", "qdot_ratio_limit", "tcp_limit_m_s"):
-            value = float(getattr(self, name))
-            if not math.isfinite(value) or value < 0.0:
-                raise ValueError(f"{name} 必须为非负有限值")
-        if self.k_hit_remaining <= 0:
-            raise ValueError("k_hit_remaining 必须为正整数")
-        if self.timeout_s <= 0:
-            raise ValueError("timeout_s 必须为正数")
-        if self.contact_min_face_speed_m_s < 0.0:
-            raise ValueError("contact_min_face_speed_m_s 不能为负")
-        if self.legacy_post_hit_hold_steps < 0:
-            raise ValueError("legacy_post_hit_hold_steps 不能为负")
-
-    def to_dict(self) -> dict[str, Any]:
-        """转换为 JSON 原生字典。"""
-        return dataclasses.asdict(self)
-
-    @classmethod
-    def from_dict(cls, payload: Mapping[str, Any]) -> EvaluationProtocol:
-        """从 T0 协议字典恢复；忽略未知扩展键。"""
-        known = {item.name for item in dataclasses.fields(cls)}
-        return cls(**{key: value for key, value in payload.items() if key in known})
-
-    @property
-    def hash(self) -> str:
-        """返回协议规范 JSON 的 SHA256（进入 task 身份）。"""
-        return _sha256_text(_canonical_json(self.to_dict()))
 
 
 # ---------------------------------------------------------------------------
@@ -163,6 +246,27 @@ def _event_field(event: object, name: str, default: Any = None) -> Any:
     return getattr(event, name, default)
 
 
+def _finite_or_none(value: Any) -> float | None:
+    """把数值转为 float；非有限值返回 None，避免 NaN/Inf 泄漏到 JSON。"""
+    number = float(value)
+    return number if np.isfinite(number) else None
+
+
+def _provided_distance(event: object) -> float | None:
+    """读取接触距离；键缺失或非有限时返回 None（缺失不得伪装成 NaN/0）。"""
+    if isinstance(event, Mapping):
+        if "distance_m" not in event:
+            return None
+        raw = event["distance_m"]
+    else:
+        if not hasattr(event, "distance_m"):
+            return None
+        raw = event.distance_m
+    if raw is None:
+        return None
+    return _finite_or_none(raw)
+
+
 def contact_success(
     contact_events: Sequence[object],
     protocol: EvaluationProtocol,
@@ -170,16 +274,20 @@ def contact_success(
     """判定一次回合是否存在合格接触。
 
     合格接触必须同时满足：真实物理接触、拍面、R1D 拍面 geom 名
-    ``racket_face``、同一物理帧拍速大于阈值、命中类型 ``active``、且
-    接触步不晚于 ``contact_deadline_step``。
+    ``racket_face``、同一物理帧拍速严格大于阈值且有限、命中类型
+    ``active``、且完成步（事件 step+1）不晚于 ``contact_deadline_step``
+    （plan L79：deadline 是完成步上限，事件 step 399 合格、400 不合格）。
 
     Args:
         contact_events: ``SimComponent.contact_events``（对象或 dict 均可）。
         protocol: 评价协议。
 
     Returns:
-        接触判定字典（JSON 原生类型）。
+        接触判定字典（JSON 原生类型）。``contact_completed_step`` 对
+        step>=0 的物理拍面事件为 step+1，无事件/负索引为 None；非有限的
+        时间、距离、拍速一律输出 None，且非有限拍速不得判为合格。
     """
+    _require_evaluation_protocol(protocol)
     first_physical_face: dict[str, Any] | None = None
     for event in contact_events:
         if not bool(_event_field(event, "physical_contact", False)):
@@ -191,17 +299,18 @@ def contact_success(
         other_geom = str(_event_field(event, "other_geom_name", ""))
         face_speed = float(_event_field(event, "face_speed_m_s", 0.0))
         hit_type = str(_event_field(event, "hit_type", "miss"))
+        # 完成步是一基计数：事件 step 为零基 POST-step（plan L73）。
+        completed_step = step + 1 if step >= 0 else None
         payload = {
             "contact_success": False,
             "contact_step": step,
-            "contact_time_s": float(_event_field(event, "time_s", 0.0)),
-            "face_speed_m_s": face_speed,
+            "contact_time_s": _finite_or_none(_event_field(event, "time_s", 0.0)),
+            "contact_completed_step": completed_step,
+            "face_speed_m_s": _finite_or_none(face_speed),
             "surface_kind": surface_kind,
             "other_geom_name": other_geom,
             "hit_type": hit_type,
-            "contact_distance_m": float(
-                _event_field(event, "distance_m", float("nan"))
-            ),
+            "contact_distance_m": _provided_distance(event),
             "reason": "",
         }
         if first_physical_face is None:
@@ -209,13 +318,17 @@ def contact_success(
         if other_geom != "racket_face":
             payload["reason"] = "non_racket_face_geom"
             continue
+        if not np.isfinite(face_speed):
+            payload["reason"] = "non_finite_face_speed"
+            continue
         if face_speed <= float(protocol.contact_min_face_speed_m_s):
             payload["reason"] = "face_speed_too_low"
             continue
         if hit_type != "active":
             payload["reason"] = "not_active"
             continue
-        if step < 0 or step > int(protocol.contact_deadline_step):
+        # deadline 比较的是完成步：step399→completed400 合格，step400 不合格。
+        if completed_step is None or completed_step > int(protocol.contact_deadline_step):
             payload["reason"] = "contact_too_late"
             continue
         payload["contact_success"] = True
@@ -230,6 +343,7 @@ def contact_success(
         "contact_success": False,
         "contact_step": -1,
         "contact_time_s": 0.0,
+        "contact_completed_step": None,
         "face_speed_m_s": 0.0,
         "surface_kind": "",
         "other_geom_name": "",
@@ -340,6 +454,8 @@ def run_recovery_hold(
     Returns:
         :class:`RecoveryOutcome`。
     """
+    # 恢复执行同样只接受唯一协议对象：伪协议不得进入控制/清理路径（R1-03）。
+    _require_evaluation_protocol(protocol)
     start = int(run_metrics.get("total_steps", 0)) if start_step is None else int(start_step)
     stop_reason = str(run_metrics.get("stop_reason") or "")
     # 门禁 1：主段 unsafe 或非正常停止拒绝；unsafe=True 优先，即使 stop_reason 正常。
@@ -474,16 +590,58 @@ def _last_window_qdot(
     return np.asarray([np.asarray(x, dtype=np.float64)[nq:] for x in states])
 
 
-def _nonfinite_in_result(sim_component: Any) -> bool:
-    """检查主 history 与恢复 history 是否出现 NaN/Inf。"""
-    for name in ("X_history", "U_history", "ball_pos_history", "ball_vel_history"):
-        values = getattr(sim_component, name, None)
-        if values is None:
-            continue
-        for value in values:
-            if not np.all(np.isfinite(np.asarray(value, dtype=np.float64))):
+def _history_has_nonfinite(values: Any) -> bool:
+    """检查一个 history 是否出现 NaN/Inf（None/缺失视为未提供）。"""
+    if values is None:
+        return False
+    for value in values:
+        if not np.all(np.isfinite(np.asarray(value, dtype=np.float64))):
+            return True
+    return False
+
+
+def _contact_events_have_nonfinite(contact_events: Sequence[object]) -> bool:
+    """检查接触事件中实际提供的浮点字段是否出现 NaN/Inf。"""
+    for event in contact_events:
+        for name in _CONTACT_FLOAT_FIELDS:
+            if isinstance(event, Mapping):
+                if name not in event:
+                    continue
+                raw = event[name]
+            else:
+                if not hasattr(event, name):
+                    continue
+                raw = getattr(event, name)
+            if raw is None:
+                continue
+            if not np.isfinite(float(raw)):
                 return True
     return False
+
+
+def _validate_evaluation_inputs(
+    prep: Any,
+    nq: int,
+) -> tuple[float, np.ndarray, np.ndarray, np.ndarray]:
+    """校验入口 dt 与关节限位；非法输入抛 ValueError（plan L91）。
+
+    Returns:
+        ``(dt, q_lower, q_upper, qdot_max)``，其中限位均为形状 ``(nq,)``
+        的有限 float 数组。
+    """
+    dt = float(prep.dt)
+    if not np.isfinite(dt) or dt <= 0.0:
+        raise ValueError(f"评价入口 dt 必须为有限正数，收到 {prep.dt!r}")
+    limits = prep.limits
+    arrays: list[np.ndarray] = []
+    for name in ("q_lower", "q_upper", "qdot_max"):
+        arr = np.asarray(getattr(limits, name), dtype=np.float64)
+        if arr.shape != (nq,):
+            raise ValueError(f"评价限位 {name} 形状必须为 ({nq},)，收到 {arr.shape}")
+        if not np.all(np.isfinite(arr)):
+            raise ValueError(f"评价限位 {name} 含 NaN/Inf，无法给出可信指标")
+        arrays.append(arr)
+    return dt, arrays[0], arrays[1], arrays[2]
 
 
 def evaluate_episode(
@@ -508,26 +666,88 @@ def evaluate_episode(
     Returns:
         JSON 原生的评价字典。
     """
+    # 公开入口先校验协议对象与主段指标结构（R1-03/R1-04）：伪协议不得进入
+    # 评分路径，非法 run_metrics 必须明确报错而不是等到 JSON 落盘才炸。
+    _require_evaluation_protocol(protocol)
+    normalized_run_metrics, run_metrics_error = _validate_run_metrics(run_metrics)
     sim_component = assembly.sim_component
     safety = assembly.safety
     execution = prep.execution
     nq = int(execution.NQ)
-    limits = prep.limits
-    dt = float(prep.dt)
+    nu = int(execution.NU)
+    # 非法 dt/limits/history 形状属于调用方错误，必须在扫描/输出前抛
+    # ValueError（plan L91）；必要时最小校验，不做宽泛数据框架。
+    dt, q_lower, q_upper, qdot_max = _validate_evaluation_inputs(prep, nq)
+    _validate_history_shapes(sim_component, nq, nu)
 
-    contact = contact_success(sim_component.contact_events, protocol)
-    contact_step = int(contact.get("contact_step", -1))
+    # 1) 索引契约（plan L73-77）：N 只统计已执行物理步，初始帧不算。
     frames = len(sim_component.X_history)
     history_offset = (
         1 if bool(getattr(sim_component, "history_includes_initial_state", False)) else 0
     )
     executed_steps = max(0, frames - history_offset)
+
+    contact = contact_success(sim_component.contact_events, protocol)
+    contact_step = int(contact.get("contact_step", -1))
+    completed_step_raw = contact.get("contact_completed_step")
+    contact_completed_step = (
+        None if completed_step_raw is None else int(completed_step_raw)
+    )
+    contact_completed_time_s: float | None = None
+    # 有限输入派生计算也可能溢出（例如 dt=1e308 的完成时间），必须记录为
+    # 数值失败来源，不能静默置 None 后仍报告成功（R1-01）。
+    derived_metric_overflow = False
+    if contact_completed_step is not None:
+        with np.errstate(over="ignore", invalid="ignore"):
+            completed_time_value = float(
+                np.float64(contact_completed_step) * np.float64(dt)
+            )
+        if np.isfinite(completed_time_value):
+            contact_completed_time_s = completed_time_value
+        else:
+            derived_metric_overflow = True
+    contact["contact_completed_time_s"] = contact_completed_time_s
+    # 触后观察步用完成步计算（plan L77），无有效事件时为 0。
     post_contact_steps = (
-        max(0, executed_steps - contact_step) if contact_step >= 0 else 0
+        max(0, executed_steps - contact_completed_step)
+        if contact_completed_step is not None
+        else 0
     )
 
-    stop_reason = str(run_metrics.get("stop_reason") or "")
-    unsafe_stop = bool(run_metrics.get("unsafe")) or stop_reason == "unsafe"
+    # 2) 越界证据（plan L79）：事件索引 >= N 已不是本回合内发生的接触。
+    evidence_issues: list[str] = []
+    for event in sim_component.contact_events:
+        event_step = int(_event_field(event, "step", -1))
+        if (
+            event_step >= executed_steps
+            and "contact_step_out_of_range" not in evidence_issues
+        ):
+            evidence_issues.append("contact_step_out_of_range")
+
+    # 3) 有限性扫描（plan L83-91）：先检查原值，绝不写回或就地清洗。
+    numerical_sources: set[str] = set()
+    if bool(getattr(recovery, "numerical_failure", False)):
+        numerical_sources.add("recovery")
+    if run_metrics_error == "numerical_failure":
+        numerical_sources.add("run_metrics.error")
+    array_nonfinite: dict[str, bool] = {}
+    for name in (
+        "X_history",
+        "U_history",
+        "ball_pos_history",
+        "ball_vel_history",
+        "tcp_speed_history",
+        "tau_history",
+    ):
+        polluted = _history_has_nonfinite(getattr(sim_component, name, None))
+        array_nonfinite[name] = polluted
+        if polluted:
+            numerical_sources.add(name)
+    if _contact_events_have_nonfinite(sim_component.contact_events):
+        numerical_sources.add("contact_events")
+
+    stop_reason = str(normalized_run_metrics["stop_reason"] or "")
+    unsafe_stop = bool(normalized_run_metrics["unsafe"]) or stop_reason == "unsafe"
     recovery_failed = bool(recovery.failed)
     contact_ok = bool(contact["contact_success"])
     # 触后安全停只对“已发生合格接触”的回合有意义；无接触回合即使
@@ -543,63 +763,139 @@ def evaluate_episode(
         "forbidden" in last_reason.lower()
         or "forbidden" in recovery_reason.lower()
     )
-    numerical_failure = bool(
-        recovery.numerical_failure
-        or _nonfinite_in_result(sim_component)
-        or (run_metrics.get("error") == "numerical_failure")
-    )
 
-    # 末段稳定：最近 settle_window 步 qdot 与 TCP。
-    qdot_window = _last_window_qdot(
-        sim_component.X_history, nq=nq, window=int(protocol.settle_window_steps)
-    )
+    # 末段稳定：只用已完成物理帧评估 qdot/tcp 窗口（plan L80）。
+    # 初始帧不是执行步，必须先从窗口输入中扣除；否则 N=19 时会用
+    # “初始帧 + 19 执行帧”凑满 20 帧窗口，违反冻结契约。
+    window_steps = int(protocol.settle_window_steps)
+    executed_x_history = list(sim_component.X_history)[history_offset:]
+    tau_history = list(getattr(sim_component, "tau_history", ()) or ())
     tcp_history = list(getattr(sim_component, "tcp_speed_history", ()) or ())
-    tcp_window = np.asarray(
-        tcp_history[-int(protocol.settle_window_steps):], dtype=np.float64
-    )
-    qdot_threshold = np.minimum(
-        float(protocol.qdot_limit_rad_s),
-        float(protocol.qdot_ratio_limit)
-        * np.asarray(limits.qdot_max, dtype=np.float64),
+
+    # 受污染指标置 None（plan L87），独立且有限的指标继续照常计算。
+    metrics_hit = derived_metric_overflow
+    x_all = _as_float_array(sim_component.X_history)
+    x_polluted = array_nonfinite["X_history"]
+    tcp_polluted = array_nonfinite["tcp_speed_history"]
+    tau_polluted = array_nonfinite["tau_history"]
+    # R1-05：位置与速度污染分开判断，各指标只依赖自己的分量，不能因为
+    # 位置 NaN 把一个仍然有限的速度指标也抹掉（反之亦然）。
+    q_polluted = False
+    qdot_polluted = False
+    if x_polluted and x_all.size:
+        q_polluted = not bool(np.all(np.isfinite(x_all[:, :nq])))
+        qdot_polluted = not bool(np.all(np.isfinite(x_all[:, nq:])))
+
+    # 末段 qdot 阈值：有限输入的比例乘积仍可能溢出为 inf；若在 np.minimum
+    # 之前不检查，有限 qdot_limit 会把 inf 掩盖成可信阈值（R1-01）。
+    with np.errstate(over="ignore", invalid="ignore"):
+        ratio_threshold = float(protocol.qdot_ratio_limit) * qdot_max
+    qdot_threshold_finite = bool(np.all(np.isfinite(ratio_threshold)))
+    if qdot_threshold_finite:
+        qdot_threshold = np.minimum(
+            float(protocol.qdot_limit_rad_s), ratio_threshold
+        )
+    else:
+        qdot_threshold = np.zeros(nq, dtype=np.float64)
+        metrics_hit = True
+    qdot_window = (
+        np.empty((0, nq), dtype=np.float64)
+        if qdot_polluted
+        else _last_window_qdot(executed_x_history, nq=nq, window=window_steps)
     )
     qdot_ok = bool(
-        qdot_window.shape[0] >= int(protocol.settle_window_steps)
+        qdot_threshold_finite
+        and not qdot_polluted
+        and qdot_window.shape[0] >= window_steps
         and np.all(np.abs(qdot_window) <= qdot_threshold[None, :])
     )
+
+    tcp_window = np.asarray(tcp_history[-window_steps:], dtype=np.float64)
     tcp_ok = bool(
-        tcp_window.shape[0] >= int(protocol.settle_window_steps)
+        not tcp_polluted
+        and tcp_window.shape[0] >= window_steps
         and np.all(tcp_window <= float(protocol.tcp_limit_m_s))
     )
     settle_ok = bool(qdot_ok and tcp_ok)
 
-    # 最小关节限位裕量（弧度，取整段最小）。
-    x_all = _as_float_array(sim_component.X_history)
-    if x_all.size:
-        q_all = x_all[:, :nq]
-        lower = np.asarray(limits.q_lower, dtype=np.float64)
-        upper = np.asarray(limits.q_upper, dtype=np.float64)
-        margin = np.minimum(q_all - lower[None, :], upper[None, :] - q_all)
-        min_joint_margin_rad = float(np.min(margin))
+    # 最小关节限位裕量（弧度，取整段最小）；只依赖位置分量，位置污染或
+    # 中间计算溢出时不得输出伪数值。
+    if q_polluted or not x_all.size:
+        min_joint_margin_rad: float | None = None
+        if q_polluted:
+            metrics_hit = True
     else:
-        min_joint_margin_rad = None
+        q_all = x_all[:, :nq]
+        with np.errstate(over="ignore", invalid="ignore"):
+            lower_margin = q_all - q_lower[None, :]
+            upper_margin = q_upper[None, :] - q_all
+        # 有限 q 与有限限位相减仍可能溢出；np.minimum/np.min 会把个别
+        # inf 掩盖为有限最小值，必须在 reductions 之前检查中间量（R1-01）。
+        if not (
+            np.all(np.isfinite(lower_margin))
+            and np.all(np.isfinite(upper_margin))
+        ):
+            min_joint_margin_rad = None
+            metrics_hit = True
+        else:
+            min_joint_margin_rad = float(
+                np.min(np.minimum(lower_margin, upper_margin))
+            )
 
-    max_qdot = 0.0
-    if x_all.size:
-        max_qdot = float(np.max(np.abs(x_all[:, nq:])))
-    max_tcp = (
-        float(np.max(np.asarray(tcp_history, dtype=np.float64)))
-        if tcp_history else None
-    )
+    # 最大关节速度只依赖速度分量；速度污染时置 None，位置污染不影响它。
+    max_qdot: float | None = 0.0
+    if qdot_polluted:
+        max_qdot = None
+        metrics_hit = True
+    elif x_all.size:
+        abs_qdot = np.abs(x_all[:, nq:])
+        if not np.all(np.isfinite(abs_qdot)):
+            max_qdot = None
+            metrics_hit = True
+        else:
+            max_qdot = float(np.max(abs_qdot))
+
+    if tcp_polluted:
+        max_tcp: float | None = None
+        metrics_hit = True
+    elif tcp_history:
+        max_tcp = float(np.max(np.asarray(tcp_history, dtype=np.float64)))
+        if not np.isfinite(max_tcp):
+            max_tcp = None
+            metrics_hit = True
+    else:
+        max_tcp = None
 
     # 控制量积分只在完整 500 步且 tau history 完整时报告。
-    tau_history = list(getattr(sim_component, "tau_history", ()) or ())
     effort: float | None = None
     if (
         executed_steps >= int(protocol.total_steps)
         and len(tau_history) >= int(protocol.total_steps)
     ):
-        tau_arr = np.asarray(tau_history, dtype=np.float64)
-        effort = float(np.sum(tau_arr * tau_arr) * dt)
+        if tau_polluted:
+            metrics_hit = True
+        else:
+            tau_arr = np.asarray(tau_history, dtype=np.float64)
+            with np.errstate(over="ignore", invalid="ignore"):
+                effort = float(np.sum(tau_arr * tau_arr) * dt)
+            if not np.isfinite(effort):
+                effort = None
+                metrics_hit = True
+
+    if wall_time_s is None:
+        wall_value: float | None = None
+    else:
+        wall_value = float(wall_time_s)
+        if not np.isfinite(wall_value):
+            wall_value = None
+            metrics_hit = True
+
+    if metrics_hit:
+        numerical_sources.add("metrics")
+    numerical_failure = bool(numerical_sources)
+    numerical_failure_sources = [
+        name for name in _NUMERICAL_FAILURE_SOURCE_ORDER if name in numerical_sources
+    ]
 
     reached_total = executed_steps >= int(protocol.total_steps)
     safe_complete = bool(
@@ -611,6 +907,7 @@ def evaluate_episode(
         and not forbidden_contact
         and not numerical_failure
         and settle_ok
+        and not evidence_issues
     )
 
     if not contact["contact_success"]:
@@ -629,15 +926,22 @@ def evaluate_episode(
         failure_reason = "settle_failed"
     elif not reached_total:
         failure_reason = "evaluation_incomplete"
+    elif evidence_issues:
+        failure_reason = "invalid_evaluation_evidence"
     else:
         failure_reason = None
 
     status = "ok" if (
-        reached_total and not unsafe_stop and not recovery_failed and not numerical_failure
+        reached_total
+        and not unsafe_stop
+        and not recovery_failed
+        and not numerical_failure
+        and not evidence_issues
     ) else "failed"
 
     return {
         "schema": EVALUATION_SCHEMA,
+        "index_convention": dict(INDEX_CONVENTION),
         "protocol_version": protocol.protocol_version,
         "protocol_hash": protocol.hash,
         "status": status,
@@ -649,6 +953,7 @@ def evaluate_episode(
         "min_post_contact_steps": int(protocol.min_post_contact_steps),
         "evaluated_steps": int(executed_steps),
         "total_steps": int(protocol.total_steps),
+        "evidence_issues": list(evidence_issues),
         "safety": {
             "unsafe_stop": unsafe_stop,
             "stop_reason": stop_reason,
@@ -658,13 +963,14 @@ def evaluate_episode(
             "recovery_failure_reason": recovery.failure_reason,
             "forbidden_contact": forbidden_contact,
             "numerical_failure": numerical_failure,
+            "numerical_failure_sources": numerical_failure_sources,
             "last_stop_reason": last_reason or None,
         },
         "settle": {
             "ok": settle_ok,
             "qdot_ok": qdot_ok,
             "tcp_ok": tcp_ok,
-            "window_steps": int(protocol.settle_window_steps),
+            "window_steps": window_steps,
             "qdot_limit_rad_s": float(protocol.qdot_limit_rad_s),
             "qdot_ratio_limit": float(protocol.qdot_ratio_limit),
             "tcp_limit_m_s": float(protocol.tcp_limit_m_s),
@@ -674,13 +980,12 @@ def evaluate_episode(
             "max_qdot_rad_s": max_qdot,
             "max_tcp_speed_m_s": max_tcp,
             "control_effort_integral_n2m2s": effort,
-            "wall_time_s": None if wall_time_s is None else float(wall_time_s),
+            "wall_time_s": wall_value,
         },
         "recovery": recovery.to_dict(),
-        "run_metrics": {
-            key: run_metrics.get(key)
-            for key in ("total_steps", "safe_steps", "mpc_done", "stop_reason", "unsafe")
-        },
+        # R1-04：透传字段统一为校验后的 JSON 原生值（NumPy 标量已归一），
+        # 非法字段在入口已抛错，不会出现 NaN/Inf 或非原生类型。
+        "run_metrics": dict(normalized_run_metrics),
     }
 
 
@@ -689,8 +994,10 @@ def evaluate_unreachable(
     reason: str = "ball_unreachable",
 ) -> dict[str, Any]:
     """为球不可达早退构造评价字典（不得伪装成功）。"""
+    _require_evaluation_protocol(protocol)
     return {
         "schema": EVALUATION_SCHEMA,
+        "index_convention": dict(INDEX_CONVENTION),
         "protocol_version": protocol.protocol_version,
         "protocol_hash": protocol.hash,
         "status": "failed",
@@ -700,12 +1007,17 @@ def evaluate_unreachable(
         "contact": {
             "contact_success": False,
             "contact_step": -1,
+            "contact_time_s": 0.0,
+            "contact_completed_step": None,
+            "contact_completed_time_s": None,
+            "contact_distance_m": None,
             "reason": reason,
         },
         "post_contact_steps": 0,
         "min_post_contact_steps": int(protocol.min_post_contact_steps),
         "evaluated_steps": 0,
         "total_steps": int(protocol.total_steps),
+        "evidence_issues": [],
         "safety": {
             "unsafe_stop": False,
             "stop_reason": reason,
@@ -715,6 +1027,7 @@ def evaluate_unreachable(
             "recovery_failure_reason": reason,
             "forbidden_contact": False,
             "numerical_failure": False,
+            "numerical_failure_sources": [],
             "last_stop_reason": None,
         },
         "settle": {"ok": False, "qdot_ok": False, "tcp_ok": False},

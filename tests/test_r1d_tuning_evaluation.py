@@ -164,9 +164,16 @@ def test_protocol_rejects_invalid_window() -> None:
 
 
 def test_contact_success_requires_face_active_speed_and_deadline() -> None:
-    """合格接触必须同时满足拍面、主动、拍速与 deadline。"""
+    """合格接触必须同时满足拍面、主动、拍速与 deadline。
+
+    plan L79：deadline 是“完成步上限”，事件索引 step 先换算成完成步
+    ``step+1`` 再与 ``contact_deadline_step=400`` 比较；因此 399 合格、
+    400 不合格（旧实现比较 ``step > deadline``，会误放行 400）。
+    """
     protocol = EvaluationProtocol()
     assert contact_success([_contact(100)], protocol)["contact_success"] is True
+    assert contact_success([_contact(399)], protocol)["contact_success"] is True
+    assert contact_success([_contact(400)], protocol)["contact_success"] is False
     assert contact_success([_contact(401)], protocol)["contact_success"] is False
     assert contact_success([_contact(100, surface="edge")], protocol)[
         "contact_success"
@@ -195,7 +202,17 @@ def test_evaluate_complete_success() -> None:
     assert result["status"] == "ok"
     assert result["safe_complete_success"] is True
     assert result["failure_reason"] is None
-    assert result["post_contact_steps"] == 400
+    # plan L71-81：事件 step=100 的完成步是 101，触后观察 = 500-101 = 399
+    # （旧实现误用事件索引得到 400）。
+    assert result["post_contact_steps"] == 399
+    assert result["schema"] == "r1d_tuning_evaluation_v2"
+    assert result["index_convention"] == {
+        "event_step": "zero_based_post_step",
+        "completed_step": "one_based_count",
+        "post_contact_steps": "executed_minus_contact_completed",
+    }
+    assert result["contact"]["contact_completed_step"] == 101
+    assert result["contact"]["contact_completed_time_s"] == pytest.approx(0.505)
     assert result["settle"]["ok"] is True
     assert result["metrics"]["control_effort_integral_n2m2s"] == 0.0
 
@@ -305,6 +322,16 @@ def test_evaluate_unreachable_is_explicit_failure() -> None:
     assert result["safe_complete_success"] is False
     assert result["failure_reason"] == "ball_unreachable"
     assert result["recovery"]["failed"] is True
+    # plan L71-81：不可达字典同属 v2 输出族，带索引约定且没有接触完成步。
+    assert result["schema"] == "r1d_tuning_evaluation_v2"
+    assert result["index_convention"] == {
+        "event_step": "zero_based_post_step",
+        "completed_step": "one_based_count",
+        "post_contact_steps": "executed_minus_contact_completed",
+    }
+    assert result["evidence_issues"] == []
+    assert result["contact"]["contact_completed_step"] is None
+    assert result["contact"]["contact_completed_time_s"] is None
 
 
 def test_run_recovery_hold_steps_each_through_filter() -> None:
@@ -377,7 +404,10 @@ def test_history_initial_state_is_not_counted_as_physics_step() -> None:
         recovery=recovery,
     )
     assert evaluation["evaluated_steps"] == 500
-    assert evaluation["post_contact_steps"] == 261
+    # plan L71-81：初始帧不是执行步，事件 step=239 的完成步是 240，
+    # 触后观察 = 500-240 = 260（旧实现误用事件索引得到 261）。
+    assert evaluation["post_contact_steps"] == 260
+    assert evaluation["contact"]["contact_completed_step"] == 240
     assert evaluation["safe_complete_success"] is True
 
 
