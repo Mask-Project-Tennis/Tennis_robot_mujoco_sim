@@ -8,11 +8,17 @@
 
 评价阶段与原有 V12 主循环不同：
 
-1. 主控制段最多跑到 ``protocol.total_steps``（默认 500 步）；
-2. 只有主控制正常结束（``mpc_done``/``max_steps``）才进入恢复保持；
-3. 恢复保持每步都经过同一个 ``PredictiveSafetyFilter``，不允许未滤波
-   ``step_full``，也不允许终段豁免；
-4. 安全拒绝立即停止，不推进物理步。
+1. 主控制段预算取准备阶段预算与 ``protocol.total_steps`` 的较小值；恢复保持
+   只填充到协议总步数，不扩大主段时域；
+2. 恢复门禁顺序固定：主段 unsafe/非正常停止拒绝 → MPC 不可达拒绝 →
+   总预算已满零步成功 → 恢复开关 → 控制/安全/执行；
+3. 只有主控制正常结束（``mpc_done``/``max_steps``）、主段非 unsafe 且 MPC
+   未标记 ``ball_unreachable`` 才进入恢复保持；
+4. 恢复保持每步都经过同一个 ``PredictiveSafetyFilter``，不允许未滤波
+   ``step_full``，也不允许终段豁免；安全拒绝立即停止，不推进物理步；
+5. 恢复段 ``execute`` 抛异常时只记录“确认完整返回的 execute 次数”并原异常
+   重抛，不补造步数、不归为数值发散；异常 execute 可能已推进部分物理，
+   真实物理步数未知。
 
 设计约束：
 
@@ -304,16 +310,31 @@ def run_recovery_hold(
 ) -> RecoveryOutcome:
     """在主控制正常结束后执行逐步安全过滤的恢复保持。
 
-    只有 ``stop_reason`` 为 ``mpc_done``/``max_steps`` 且非
-    ``ball_unreachable`` 才执行；安全拒绝后绝不执行。每步顺序固定为：
-    生成控制 → ``safety.filter`` → ``sim_component.execute``，不得先推进
-    物理步再检查。
+    门禁顺序固定为：
+
+    1. 主段拒绝：``run_metrics["unsafe"] is True`` 或 ``stop_reason`` 不在
+       ``{"mpc_done", "max_steps"}`` 中；unsafe 优先返回
+       ``main_stop_unsafe``，非正常停止返回 ``main_stop_<stop_reason>``
+       （原因为空时 ``main_stop_unknown``）；
+    2. MPC 不可达拒绝：``assembly.mpc.ball_unreachable`` 为 True 时返回零步
+       ``failed=True`` 与 ``ball_unreachable``；该判断必须位于“预算已满零步
+       成功”之前，旧轻量测试替身没有 ``mpc`` 属性时按 False 处理；
+    3. 总预算已满（``start >= protocol.total_steps``）：零步成功；
+    4. 恢复开关关闭（``recovery_hold=False``）：``recovery_disabled`` 失败；
+    5. 逐步恢复：生成控制 → ``safety.filter`` → ``sim_component.execute``，
+       不得先推进物理步再检查。
+
+    恢复段 ``execute`` 抛异常时不补造步数或失败结果：记录“确认完整返回的
+    execute 次数”后原异常对象重抛；异常 execute 可能已推进部分物理，真实
+    物理步数未知。``_hold_control`` 异常保持 ``recovery_control_error:...``
+    结构化失败（此时尚未执行）；``get_arm_state``/``safety.filter`` 异常原样
+    传播。``run_metrics`` 只读，不回填主段停止原因。
 
     Args:
         prep: ``EpisodePreparation``（提供 execution/bundle/limits）。
-        assembly: ``EpisodeAssembly``（提供 safety/sim_component）。
+        assembly: ``EpisodeAssembly``（提供 safety/sim_component/mpc）。
         protocol: 评价协议。
-        run_metrics: 主控制段指标（读 ``stop_reason``/``total_steps``）。
+        run_metrics: 主控制段指标（只读 ``stop_reason``/``total_steps``/``unsafe``）。
         start_step: 恢复起始步；默认取 ``run_metrics["total_steps"]``。
 
     Returns:
@@ -321,6 +342,15 @@ def run_recovery_hold(
     """
     start = int(run_metrics.get("total_steps", 0)) if start_step is None else int(start_step)
     stop_reason = str(run_metrics.get("stop_reason") or "")
+    # 门禁 1：主段 unsafe 或非正常停止拒绝；unsafe=True 优先，即使 stop_reason 正常。
+    if run_metrics.get("unsafe") is True:
+        return RecoveryOutcome(
+            start_step=start,
+            end_step=start,
+            steps=0,
+            failed=True,
+            failure_reason="main_stop_unsafe",
+        )
     if stop_reason not in {"mpc_done", "max_steps"}:
         return RecoveryOutcome(
             start_step=start,
@@ -329,6 +359,17 @@ def run_recovery_hold(
             failed=True,
             failure_reason=f"main_stop_{stop_reason or 'unknown'}",
         )
+    # 门禁 2：MPC 不可达拒绝先于“预算已满零步成功”；旧轻量替身无 mpc 按 False。
+    assembly_mpc = getattr(assembly, "mpc", None)
+    if bool(getattr(assembly_mpc, "ball_unreachable", False)):
+        return RecoveryOutcome(
+            start_step=start,
+            end_step=start,
+            steps=0,
+            failed=True,
+            failure_reason="ball_unreachable",
+        )
+    # 门禁 3：总预算已满，无需恢复。
     if start >= int(protocol.total_steps):
         return RecoveryOutcome(
             start_step=start,
@@ -336,6 +377,7 @@ def run_recovery_hold(
             steps=0,
             failed=False,
         )
+    # 门禁 4：恢复开关关闭且仍有剩余预算。
     if not bool(protocol.recovery_hold):
         return RecoveryOutcome(
             start_step=start,
@@ -387,16 +429,16 @@ def run_recovery_hold(
             )
         try:
             sim_component.execute(safe_u)
-        except Exception as exc:
-            logger.exception("恢复保持物理步失败")
-            return RecoveryOutcome(
-                start_step=start,
-                end_step=end,
-                steps=steps,
-                failed=True,
-                failure_reason=f"recovery_step_error:{type(exc).__name__}:{exc}",
-                numerical_failure=True,
+        except Exception:
+            # 恢复段 ``steps`` 只在 execute 完整返回后递增，因此它就是
+            # “确认完整返回的 execute 次数”；异常 execute 可能已推进部分物理。
+            logger.exception(
+                "恢复保持物理步异常：确认完整返回的 execute 次数=%d；"
+                "异常 execute 可能已推进部分物理，真实物理步数未知，"
+                "不足以证明该次物理零步",
+                steps,
             )
+            raise
         steps += 1
         end += 1
 

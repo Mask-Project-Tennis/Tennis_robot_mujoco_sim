@@ -21,14 +21,73 @@ L703-1480）。B2 把它拆成下列阶段模块；旧路径只保留 facade：
 
 - `run_v12_episode` 新增 `ball_initial_state`、`evaluation_protocol`、`physics_override`
   三个可选参数；全部为 `None` 时保持 legacy 行为。
-- 评价模式：`runner.run(max_steps=500)`；安全拒绝后不再推进物理步；只有正常
-  `mpc_done`/`max_steps` 才进入 `run_recovery_hold`；恢复段每步过同一
-  `PredictiveSafetyFilter`，不使用旧 `post_hit` 20 步未滤波保持。
+- 评价模式主段预算取 `min(prep.total_steps, protocol.total_steps)`：准备阶段按
+  真实击球时域 + 随挥算出的预算不得被协议总步数放大，协议总步数只作上限；
+  同时把安全器 `k_hit_remaining` 设为 `max(99, terminal_exempt_steps + 1)`，
+  即评价全程禁用终段速度豁免。主段 `runner.run(max_steps=<该预算>)`；安全
+  拒绝后不再推进物理步；只有正常 `mpc_done`/`max_steps` 才进入
+  `run_recovery_hold`，恢复段每步过同一 `PredictiveSafetyFilter`，不使用旧
+  `post_hit` 20 步未滤波保持。
+- 评价模式在 `prepare_episode` 之后、不可达早退之前拒绝生效的
+  `first_plan_flight=True`（抛 `ValueError`）；首次飞行会改变物理步与评分口径，
+  评价路径不支持。
+- 恢复门禁顺序固定（先拒绝，后预算/开关）：① 主段 `unsafe=True` 或
+  `stop_reason` 非 `mpc_done`/`max_steps` → `main_stop_unsafe` /
+  `main_stop_<reason>`；② `assembly.mpc.ball_unreachable=True` → 零步
+  `failed=True, failure_reason="ball_unreachable"`（先于“预算已满”成功）；
+  ③ `start >= total_steps` 零步成功；④ `recovery_hold=False` →
+  `recovery_disabled`；⑤ 逐步生成控制 → `safety.filter` → 执行。
+- 恢复段 `execute` 抛异常不补造 `RecoveryOutcome`、不猜测物理步数：记录
+  “确认完整返回的 execute 次数”后原异常对象重抛；`_hold_control` 失败保留
+  `recovery_control_error:...` 结构化失败（此时尚未执行）。
+- 主段 / 恢复段异常都穿透到 `run_v12_episode` 调用方，不进入
+  `evaluate_episode` 评分或结果构造；错误路径没有 `V12EpisodeResult`，评价
+  指标只覆盖完整返回的主段与恢复步。
+- 联合编排测试钉住：主段 3 步 + 恢复 2 步共 5 次执行
+  （`test_evaluation_control_then_recovery_respects_total_budget`）；主段异常与
+  恢复段异常分别不进入恢复/评价/结果
+  （`test_evaluation_runner_error_skips_recovery_and_result`、
+  `test_evaluation_recovery_error_skips_evaluation_and_result`）。
 - `EvaluationProtocol` 默认 500 步、触后 ≥100 步、接触 deadline 400、末段 20 步
   qdot/TCP 稳定、全程无终段豁免；`safe_complete_success` 与 `status=ok` 分离。
 - `physics.py` 只改 `bundle.execution`，`bundle.planning` 保持标称；快照同时记录
   两套数组与 SHA256，供 P3 失配压力实验审计。
 - 结果新增 `V12EpisodeResult.evaluation` 与 `.physics_snapshot`，默认 `None`。
+
+## E2a 异常清理契约（`EpisodeRunner.run`）
+
+- 清理边界从“尝试 `self._mpc.start(...)`”开始，覆盖首次飞行 `advance_ball`、主
+  循环与 `stop_reason` 判定；区间内任一步抛 `BaseException`（含
+  `KeyboardInterrupt`）时只尝试一次 `mpc.stop()`，清理错误只记录日志、不覆盖
+  原异常，随后裸 `raise` 重抛原异常对象与 traceback。
+- 异常路径不调用 `on_done_hooks`、不汇总/返回 metrics、不进入恢复/评分；清理
+  边界之外（`perception.reset`、初始读状态、初始 `no_ball` 早退）不新增 stop。
+- 正常路径顺序不变：`mpc.stop()` → `on_done_hooks` → executor/hook 指标汇总；
+  正常 stop 抛错直接传播（不二次 stop、不执行 on_done），`on_done` /
+  `get_metrics` 故障时 MPC 已停止，同样不再次 stop。
+- 新增局部计数 `completed_execute_calls` 仅在 `execute` 正常返回后 +1，只用于
+  异常日志说明“确认完整返回的 execute 次数”；不写入返回字典，也不从
+  `mpc._step_count`、history 长度或仿真时间反推物理步数（抛出异常的 execute
+  可能已推进部分物理，真实步数未知）。
+
+## E2a 边界与验证限制
+
+- 随挥 80/81：`PlannedFollowThrough.is_done` 判定为
+  `step_in_follow > follow_through_steps`
+  （`src/ilqt/strategies/follow_through.py`）。配置
+  `follow_through_steps=80` 时索引 80 仍输出随挥控制、索引 81 才结束
+  （`is_done(80)==False`、`is_done(81)==True`，共可输出索引 `0..80`）。
+- 晚触发预算截断：主段预算沿用 `prep.total_steps = total_horizon +
+  follow_through_steps`（评价模式再与 `protocol.total_steps` 取小）。直到
+  horizon 才强制触发随挥时，预算 `horizon+80` 只能容纳索引 `0..79`；
+  planned 模式在 `k_hit<=1` 时提前触发（早于 horizon）即可容纳索引 80。E2a
+  保持原预算截断语义，不宣称“80 步随挥一定完整”，也不修改结束比较符、预算或
+  策略；`tests/test_mpc_controller.py::test_planned_follow_through_80_boundary`
+  与 `::test_budget_capacity_for_follow_through_trigger_timing` 钉住该既有行为。
+- 验证边界（Q0 待复测）：本批只执行有限目标回归与联合编排测试；4 个既有基线
+  失败与 11 个既有 ruff 项保持未修、不归因于本任务，“新增节点通过”不等于
+  “全部验证通过”。Q0（100 回合完整复测/全量门禁）仍需在最终整合版本执行，
+  本批结果不能替代 Q0。
 
 ## 状态所有权（单一所有者）
 
@@ -89,6 +148,17 @@ L703-1480）。B2 把它拆成下列阶段模块；旧路径只保留 facade：
    候选窗口 → 扰动 → 重置/球初态 → 组装 → `runner.run` → 击打后保持 → 指标/落盘。
 2. 显式覆盖 > `config.runtime_overrides` > 默认；`False` / `0` 是有效值。
 3. 早退 `failure_reason="ball_unreachable"` 与 `post_hit_skipped_reason` 不变。
+4. 评价模式正常可达路径：`prepare` → `assemble` → `runner.run(max_steps=min(
+   prep.total_steps, 协议总步数))` → `run_recovery_hold` → `evaluate_episode`
+   → `build_result`；`run_post_hit` 不得被评价分支调用；主段/恢复段异常直接
+   穿透，不构造结果、不进入评分。
+5. 评价模式下 `prepare` 判定不可达（`prep.hit_info is None`）是合法早退：
+   仍调用 `evaluate_unreachable` 构造 `failed` 评价字典，再经
+   `build_unreachable_result` 返回；此后不进入 `assemble`、`runner`、恢复或
+   评分。早退结果不伪装成功。
+6. 评价模式下 `first_plan_flight` 解析后生效值为 True 时，在 `prepare` 之后、
+   `hit_info is None` 早退之前抛 `ValueError`；优先级高于上述不可达早退
+   （两者同时成立时只抛错，不构造不可达结果）。
 
 ## 允许依赖
 
@@ -102,9 +172,14 @@ L703-1480）。B2 把它拆成下列阶段模块；旧路径只保留 facade：
 ## 测试
 
 ```bash
-python -m pytest tests/test_episode_decomposition.py -q
-python -m ruff check src/sim/episode src/sim/v12_episode.py tests/test_episode_decomposition.py
+python -m pytest tests/test_episode_decomposition.py tests/test_episode_runner.py tests/test_r1d_tuning_evaluation.py -q
+python -m ruff check src/sim/episode src/ilqt/episode_runner.py tests/test_episode_decomposition.py tests/test_episode_runner.py tests/test_r1d_tuning_evaluation.py
 ```
+
+评价模式主段预算、恢复门禁、异常清理与“错误不进入评分”的契约由
+`tests/test_episode_decomposition.py` 的三条 E2a/S4 联合测试、
+`tests/test_episode_runner.py` 的异常清理测试与
+`tests/test_r1d_tuning_evaluation.py` 的恢复门禁测试共同钉住。
 
 
 ## 何时读

@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import logging
 from types import SimpleNamespace
 from typing import Any
 
@@ -396,3 +397,351 @@ def test_run_recovery_hold_refuses_unsafe_main_stop() -> None:
     assert outcome.failed is True
     assert outcome.steps == 0
     assert outcome.failure_reason == "main_stop_unsafe"
+
+
+# ---------------------------------------------------------------------------
+# E2a（S2）：恢复门禁顺序与恢复段异常契约
+# ---------------------------------------------------------------------------
+
+
+class _RecoverySim:
+    """恢复段 ``sim_component`` 替身：记录 execute 调用，可按需注入异常。"""
+
+    def __init__(self, events: list[str] | None = None) -> None:
+        self.events = events
+        self.execute_invocations = 0
+        self.completed_execute_calls = 0
+        self.history: list[np.ndarray] = []
+        self.error: BaseException | None = None
+        self.mutate_before_error = False
+
+    def execute(self, u_cmd: np.ndarray) -> None:
+        """执行一步恢复控制；异常注入时可在写 history 前后抛出同一对象。"""
+        self.execute_invocations += 1
+        if self.events is not None:
+            self.events.append("execute")
+        if self.error is not None:
+            if self.mutate_before_error:
+                self.history.append(np.asarray(u_cmd, dtype=np.float64).copy())
+            raise self.error
+        self.history.append(np.asarray(u_cmd, dtype=np.float64).copy())
+        self.completed_execute_calls += 1
+
+
+class _RecordingFilter:
+    """恢复段安全器替身：记录 filter 调用，默认放行，可配置拒绝。"""
+
+    def __init__(
+        self,
+        events: list[str] | None = None,
+        *,
+        allow: bool = True,
+        reason: str = "tcp_speed",
+    ) -> None:
+        self.events = events
+        self.allow = allow
+        self.last_stop_reason: str | None = None if allow else reason
+        self.calls: list[np.ndarray] = []
+
+    def filter(
+        self, u_cmd: np.ndarray, arm_state: np.ndarray
+    ) -> tuple[np.ndarray, bool]:
+        """记录调用并返回放行/拒绝结果。"""
+        del arm_state
+        if self.events is not None:
+            self.events.append("filter")
+        self.calls.append(np.asarray(u_cmd, dtype=np.float64).copy())
+        if not self.allow:
+            return np.zeros(_NU, dtype=np.float64), False
+        return np.asarray(u_cmd, dtype=np.float64), True
+
+
+class _RaisingFilter:
+    """恢复段安全器替身：``filter`` 直接抛出给定异常对象。"""
+
+    last_stop_reason: str | None = None
+
+    def __init__(self, error: BaseException) -> None:
+        self.error = error
+
+    def filter(
+        self, u_cmd: np.ndarray, arm_state: np.ndarray
+    ) -> tuple[np.ndarray, bool]:
+        """抛出构造时给定的异常对象。"""
+        del u_cmd, arm_state
+        raise self.error
+
+
+def _recovery_assembly(
+    mpc: Any = None,
+    events: list[str] | None = None,
+    *,
+    allow_filter: bool = True,
+) -> tuple[SimpleNamespace, _RecoverySim, _RecordingFilter]:
+    """构造恢复段组装快照；``mpc=None`` 时不添加 ``.mpc``（旧轻量替身）。"""
+    sim = _RecoverySim(events)
+    safety = _RecordingFilter(events, allow=allow_filter)
+    assembly = SimpleNamespace(sim_component=sim, safety=safety)
+    if mpc is not None:
+        assembly.mpc = mpc
+    return assembly, sim, safety
+
+
+@pytest.mark.parametrize("stop_reason", ["mpc_done", "max_steps"])
+@pytest.mark.parametrize("start", [0, 2, 5])
+def test_recovery_rejects_unreachable_before_budget_success(
+    stop_reason: str, start: int
+) -> None:
+    """MPC 不可达拒绝必须先于“预算已满零步成功”，且不回填主段指标。"""
+    protocol = EvaluationProtocol(
+        total_steps=5, min_post_contact_steps=1, contact_deadline_step=4
+    )
+    assembly, sim, safety = _recovery_assembly(
+        SimpleNamespace(ball_unreachable=True)
+    )
+    run_metrics = _metrics(start, stop_reason=stop_reason)
+    run_metrics_before = dict(run_metrics)
+
+    outcome = run_recovery_hold(
+        prep=_prep(),
+        assembly=assembly,
+        protocol=protocol,
+        run_metrics=run_metrics,
+    )
+
+    assert outcome.failed is True
+    assert outcome.failure_reason == "ball_unreachable"
+    assert outcome.steps == 0
+    assert outcome.start_step == start
+    assert outcome.end_step == start
+    assert sim.execute_invocations == 0
+    assert safety.calls == []
+    assert dict(run_metrics) == run_metrics_before
+
+
+def test_recovery_stop_gate_precedence() -> None:
+    """主段 unsafe/非正常停止拒绝优先于不可达与预算门禁。"""
+    protocol = EvaluationProtocol(
+        total_steps=5, min_post_contact_steps=1, contact_deadline_step=4
+    )
+    cases = [
+        (
+            "unsafe 搭配正常 stop_reason",
+            _metrics(2, stop_reason="mpc_done", unsafe=True),
+            None,
+            "main_stop_unsafe",
+        ),
+        (
+            "stop_reason=unsafe",
+            _metrics(2, stop_reason="unsafe", unsafe=True),
+            None,
+            "main_stop_unsafe",
+        ),
+        (
+            "stop_reason=no_ball",
+            _metrics(2, stop_reason="no_ball"),
+            None,
+            "main_stop_no_ball",
+        ),
+        (
+            "空 stop_reason",
+            _metrics(2, stop_reason=""),
+            None,
+            "main_stop_unknown",
+        ),
+        (
+            "unsafe 与不可达同时成立",
+            _metrics(2, stop_reason="mpc_done", unsafe=True),
+            SimpleNamespace(ball_unreachable=True),
+            "main_stop_unsafe",
+        ),
+    ]
+    for label, run_metrics, mpc, expected_reason in cases:
+        assembly, sim, safety = _recovery_assembly(mpc)
+        outcome = run_recovery_hold(
+            prep=_prep(),
+            assembly=assembly,
+            protocol=protocol,
+            run_metrics=run_metrics,
+        )
+        assert outcome.failed is True, label
+        assert outcome.steps == 0, label
+        assert outcome.failure_reason == expected_reason, label
+        assert sim.execute_invocations == 0, label
+        assert safety.calls == [], label
+
+
+def test_recovery_normal_budget_matrix() -> None:
+    """正常停止后按剩余协议预算逐步 filter→execute；拒绝当步不执行。"""
+    protocol = EvaluationProtocol(
+        total_steps=5, min_post_contact_steps=1, contact_deadline_step=4
+    )
+
+    # 两种正常停止原因、start=2：3 步，且每步恰好一次 filter 再 execute。
+    for stop_reason in ("mpc_done", "max_steps"):
+        events: list[str] = []
+        assembly, sim, safety = _recovery_assembly(events=events)
+        outcome = run_recovery_hold(
+            prep=_prep(),
+            assembly=assembly,
+            protocol=protocol,
+            run_metrics=_metrics(2, stop_reason=stop_reason),
+        )
+        assert outcome.failed is False, stop_reason
+        assert outcome.start_step == 2, stop_reason
+        assert outcome.end_step == 5, stop_reason
+        assert outcome.steps == 3, stop_reason
+        assert events == ["filter", "execute"] * 3, stop_reason
+        assert len(safety.calls) == 3, stop_reason
+        assert sim.completed_execute_calls == 3, stop_reason
+
+    # start 已等于协议总步数：零步成功，不进入控制/安全/执行。
+    assembly, sim, safety = _recovery_assembly()
+    outcome = run_recovery_hold(
+        prep=_prep(),
+        assembly=assembly,
+        protocol=protocol,
+        run_metrics=_metrics(5, stop_reason="mpc_done"),
+    )
+    assert outcome.failed is False
+    assert outcome.start_step == 5
+    assert outcome.end_step == 5
+    assert outcome.steps == 0
+    assert sim.execute_invocations == 0
+    assert safety.calls == []
+
+    # 显式 start_step 覆盖 run_metrics["total_steps"]（否则按 metrics=5 为零步）。
+    assembly, sim, safety = _recovery_assembly()
+    outcome = run_recovery_hold(
+        prep=_prep(),
+        assembly=assembly,
+        protocol=protocol,
+        run_metrics=_metrics(5, stop_reason="max_steps"),
+        start_step=2,
+    )
+    assert outcome.failed is False
+    assert outcome.start_step == 2
+    assert outcome.steps == 3
+    assert sim.completed_execute_calls == 3
+
+    # recovery_hold=False 且仍有预算：保持 recovery_disabled 结构化失败。
+    disabled_protocol = EvaluationProtocol(
+        total_steps=5,
+        min_post_contact_steps=1,
+        contact_deadline_step=4,
+        recovery_hold=False,
+    )
+    assembly, sim, safety = _recovery_assembly()
+    outcome = run_recovery_hold(
+        prep=_prep(),
+        assembly=assembly,
+        protocol=disabled_protocol,
+        run_metrics=_metrics(2, stop_reason="max_steps"),
+    )
+    assert outcome.failed is True
+    assert outcome.failure_reason == "recovery_disabled"
+    assert outcome.steps == 0
+    assert sim.execute_invocations == 0
+    assert safety.calls == []
+
+    # 安全拒绝发生在当步：filter 恰好一次，execute 零次。
+    assembly, sim, safety = _recovery_assembly(allow_filter=False)
+    outcome = run_recovery_hold(
+        prep=_prep(),
+        assembly=assembly,
+        protocol=protocol,
+        run_metrics=_metrics(2, stop_reason="max_steps"),
+    )
+    assert outcome.failed is True
+    assert outcome.steps == 0
+    assert outcome.safety_stop_reason == "tcp_speed"
+    assert len(safety.calls) == 1
+    assert sim.execute_invocations == 0
+
+
+@pytest.mark.parametrize(
+    "mutate_before_error",
+    [False, True],
+    ids=["before_mutation", "after_history_append"],
+)
+def test_recovery_execute_error_propagates_without_guessing_steps(
+    mutate_before_error: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    """execute 异常原对象重抛；日志只报确认完整返回次数，不推测物理步数。"""
+    protocol = EvaluationProtocol(
+        total_steps=5, min_post_contact_steps=1, contact_deadline_step=4
+    )
+    sentinel = RuntimeError("恢复段 execute 哨兵异常")
+    events: list[str] = []
+    assembly, sim, safety = _recovery_assembly(events=events)
+    sim.error = sentinel
+    sim.mutate_before_error = mutate_before_error
+    caplog.set_level(logging.ERROR, logger="src.sim.episode.evaluation")
+
+    with pytest.raises(RuntimeError) as exc_info:
+        run_recovery_hold(
+            prep=_prep(),
+            assembly=assembly,
+            protocol=protocol,
+            run_metrics=_metrics(2, stop_reason="max_steps"),
+        )
+
+    assert exc_info.value is sentinel
+    assert sim.execute_invocations == 1
+    assert sim.completed_execute_calls == 0
+    # 异常 execute 可能已经推进物理（fake 已记录 history），不回滚也不据此补造步数。
+    assert len(sim.history) == (1 if mutate_before_error else 0)
+    # 已经过当步 filter，异常后不再有下一轮控制。
+    assert events == ["filter", "execute"]
+    assert len(safety.calls) == 1
+    text = "\n".join(record.getMessage() for record in caplog.records)
+    assert "确认完整返回的 execute 次数" in text
+    assert "=0" in text
+    assert "未知" in text
+    assert "不足以证明" in text
+
+
+def test_recovery_control_error_remains_structured() -> None:
+    """控制生成失败保持 recovery_control_error 结构化失败，且不进入安全/执行。"""
+    protocol = EvaluationProtocol(
+        total_steps=5, min_post_contact_steps=1, contact_deadline_step=4
+    )
+    assembly, sim, safety = _recovery_assembly()
+    outcome = run_recovery_hold(
+        # torque 模式且 bundle 未提供 hold 增益：_hold_control 真实 ValueError 路径。
+        prep=_prep(position_mode=False),
+        assembly=assembly,
+        protocol=protocol,
+        run_metrics=_metrics(2, stop_reason="max_steps"),
+    )
+    assert outcome.failed is True
+    assert outcome.steps == 0
+    assert outcome.failure_reason is not None
+    assert outcome.failure_reason.startswith("recovery_control_error:")
+    assert "ValueError" in outcome.failure_reason
+    assert safety.calls == []
+    assert sim.execute_invocations == 0
+
+
+def test_recovery_filter_error_propagates() -> None:
+    """安全滤波异常原对象传播，且不执行物理步。"""
+    protocol = EvaluationProtocol(
+        total_steps=5, min_post_contact_steps=1, contact_deadline_step=4
+    )
+    sentinel = RuntimeError("恢复段 filter 哨兵异常")
+    sim = _RecoverySim()
+    assembly = SimpleNamespace(
+        sim_component=sim,
+        safety=_RaisingFilter(sentinel),
+    )
+
+    with pytest.raises(RuntimeError) as exc_info:
+        run_recovery_hold(
+            prep=_prep(),
+            assembly=assembly,
+            protocol=protocol,
+            run_metrics=_metrics(2, stop_reason="max_steps"),
+        )
+
+    assert exc_info.value is sentinel
+    assert sim.execute_invocations == 0

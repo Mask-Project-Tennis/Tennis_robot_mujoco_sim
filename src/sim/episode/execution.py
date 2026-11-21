@@ -74,7 +74,8 @@ def run_v12_episode_impl(
     Args:
         config: 解析后的唯一配置来源。
         dump_trajectory: 轨迹 npz 落盘路径（None 不记录/不落盘）。
-        first_plan_flight: 首个规划期间是否让球飞行。
+        first_plan_flight: 首个规划期间是否让球飞行。评价协议下解析为 True
+            会被拒绝（见 Raises），无评价协议时行为完全保留。
         always_collision: 击球前球-拍碰撞常开。
         ball_speed_perturb_pct: 球速耦合扰动百分比。
         fixed_direction: 随挥方向是否用配置固定方向。
@@ -85,7 +86,10 @@ def run_v12_episode_impl(
         terminal_exempt_steps: 终段豁免步数覆盖。
         dq_max_fraction: 关节位置增量上限分数覆盖。
         ball_initial_state: 显式来球初态 ``(p0, v0)``；提供时跳过发球抽样。
-        evaluation_protocol: 调参评价协议；提供时启用 500 步评价与恢复保持。
+        evaluation_protocol: 调参评价协议；提供时启用评价流程。主段预算取
+            ``min(prep.total_steps, protocol.total_steps)``（准备阶段预算优先，
+            不能把主段扩成协议总步数），正常结束（``mpc_done`` / ``max_steps``）
+            后由恢复保持填到协议总步数。
         physics_override: P3 执行侧物理覆盖；规划模型保持标称。
         robot_builder: 机器人构建函数（facade 注入，默认真实实现）。
         mpc_controller_cls: MPC 控制器类（facade 注入）。
@@ -96,7 +100,9 @@ def run_v12_episode_impl(
 
     Raises:
         TypeError: 传入的配置不是 :class:`ResolvedV12Config`。
-        ValueError: 机器人/配置组合不受支持，或固定击打方向非法。
+        ValueError: 机器人/配置组合不受支持，固定击打方向非法，或评价协议下
+            ``first_plan_flight`` 解析为 True（评价口径不支持首个规划期间飞球，
+            在组装/MPC/恢复/评价之前拒绝）。
     """
     if not isinstance(config, ResolvedV12Config):
         raise TypeError(
@@ -120,6 +126,12 @@ def run_v12_episode_impl(
         physics_override=physics_override,
         robot_builder=robot_builder,
     )
+    # 评价协议不支持“首个规划期间让球飞行”：评价与恢复从规划完成后的真实球状态
+    # 起算，飞球会挪动起算点且没有对应的预算/恢复口径。拒绝必须发生在这里——
+    # 组装、MPC start、Runner、advance_ball、恢复和评价之前，且先于不可达早退，
+    # 避免留下半初始化的执行状态；无评价协议时该参数行为完全保留。
+    if evaluation_protocol is not None and prep.first_plan_flight_value:
+        raise ValueError("evaluation_protocol 不支持 first_plan_flight=True")
     if prep.hit_info is None:
         unreachable_eval = (
             evaluate_unreachable(evaluation_protocol)
@@ -141,11 +153,17 @@ def run_v12_episode_impl(
 
     # ── 9. 运行回合（旧 L984-998）──────────────────────────────────────
     if evaluation_protocol is not None:
-        # 评价模式：全程 500 步，且显式禁用终段豁免（不改 MPC 内部 _k_hit）。
+        # 评价模式：显式禁用终段豁免（不改 MPC 内部 _k_hit）；主段预算沿用
+        # 准备阶段已算好的 total_steps = total_horizon + follow_through_steps，
+        # 只与协议总步数取较小者。不能把主段扩成协议总步数：禁用随挥时真实
+        # MPC 在规划时域结束后只会走 fallback，扩预算会让它一直 fallback 到
+        # 总预算耗尽（E0/F01）；剩余预算由 run_recovery_hold 填到协议总步数。
         assembly.safety.k_hit_remaining = max(
             99, int(prep.limits.terminal_exempt_steps) + 1
         )
-        max_steps = int(evaluation_protocol.total_steps)
+        max_steps = min(
+            int(prep.total_steps), int(evaluation_protocol.total_steps)
+        )
     else:
         max_steps = int(prep.total_steps)
     t_total_start = time.perf_counter()
