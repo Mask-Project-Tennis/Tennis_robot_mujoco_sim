@@ -1136,10 +1136,10 @@ def test_evaluation_control_then_recovery_respects_total_budget(
 
     recorded: dict[str, object] = {}
     _install_s4_stage_spies(monkeypatch, prep, assembly, recorded)
-    # 恢复保持没有被替换：仍是 evaluation 模块里的真实 run_recovery_hold
+    # 恢复保持没有被替换：仍是 assessment.recovery 模块里的真实 run_recovery_hold
     assert (
         execution.run_recovery_hold.__module__
-        == "src.sim.episode.evaluation"
+        == "src.sim.episode.assessment.recovery"
     )
 
     result = execution.run_v12_episode_impl(

@@ -28,12 +28,10 @@ from src.ilqt.components.sim_component import SimComponent
 from src.ilqt.mpc_controller import MPCController
 from src.sim.configuration.types import ResolvedV12Config
 from src.sim.episode.assembly import EpisodeAssembly, assemble_episode
-from src.sim.episode.evaluation import (
-    EvaluationProtocol,
-    evaluate_episode,
-    evaluate_unreachable,
-    run_recovery_hold,
-)
+from src.sim.episode.assessment.evidence import evaluate_episode
+from src.sim.episode.assessment.recovery import run_recovery_hold
+from src.sim.episode.assessment.scoring import evaluate_unreachable
+from src.sim.episode.evaluation_protocol import EvaluationProtocol
 from src.sim.episode.physics import PhysicsOverride
 from src.sim.episode.post_hit import run_post_hit
 from src.sim.episode.preparation import prepare_episode

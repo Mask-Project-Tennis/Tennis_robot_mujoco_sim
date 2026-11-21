@@ -12,13 +12,22 @@ L703-1480）。B2 把它拆成下列阶段模块；旧路径只保留 facade：
 | `hooks.py` | `TrajectoryRecorder` 构造与 `post_exec_hooks` 合并、球初态 history 播种 | `build_post_exec_hooks(...)`、`_seed_ball_history(...)` |
 | `post_hit.py` | 击打后 20 步保持（stop_reason 门控 + 逐帧 append） | `run_post_hit(prep=, assembly=, run_metrics=)`、`_apply_post_hit_phase`、`_run_post_hit_hold` |
 | `results.py` | 指标汇总、R1D 产物元数据、`V12EpisodeResult` 构造、dump_trajectory | `build_result(...)`、`build_unreachable_result(prep)` |
-| `execution.py` | 五段式编排：prepare → assemble → run → post_hit → result；T1 评价/恢复分支 | `run_v12_episode_impl(...)` |
+| `execution.py` | 编排：prepare → assemble → run → post_hit（legacy）/评价分支（恢复→采集→评分） → result | `run_v12_episode_impl(...)` |
 | `evaluation_protocol.py` | 唯一评价协议定义：字段校验、规范 JSON/hash helper（旧路径同对象转发） | `EvaluationProtocol`、`canonical_json`、`sha256_text` |
-| `evaluation.py` | T7 评价：接触判定、v2 索引/有限性输出、恢复保持、safe_complete_success、指标汇总 | `EvaluationProtocol`（转发）、`contact_success`、`run_recovery_hold`、`evaluate_episode` |
+| `assessment/records.py` | T7 评价冻结记录类型（唯一类定义）：`RecoveryOutcome`、`ContactEvidence`、`EvaluationEvidence` | `RecoveryOutcome`、`ContactEvidence`、`EvaluationEvidence` |
+| `assessment/scoring.py` | T7 纯评分：协议门禁、合格接触判定、v2 索引/有限性输出、指标汇总、`evaluate_unreachable` | `contact_success`、`evaluate_evidence`、`evaluate_unreachable`、`EVALUATION_SCHEMA` |
+| `assessment/evidence.py` | T7 证据采集与组合入口（一次采集 + 一次评分，协议门禁先于采集） | `capture_evaluation_evidence`、`evaluate_episode` |
+| `assessment/recovery.py` | T7 恢复保持（`_hold_control` 控制生成 + `run_recovery_hold` 逐步 filter/execute；历史 logger 名 `src.sim.episode.evaluation`） | `_hold_control`、`run_recovery_hold` |
+| `evaluation.py` | 纯兼容 facade：只做同名重导出（`is` 相同、`__module__` 指向 `assessment.*`），不保留第二份实现 | 旧路径全部名字（`EvaluationProtocol`、`contact_success`、`run_recovery_hold`、`evaluate_episode`、历史私有 helper） |
 | `physics.py` | T7 物理失配覆盖：先拒绝共享执行/规划模型；只改执行模型 damping/armature/球拍质量/restitution，刷新派生常量并保存双环境快照（含派生字段） | `PhysicsOverride`、`apply_physics_override`、`capture_physics_snapshot` |
 | `types.py` | 共享结果类型（B1/P1 迁入，唯一类定义） | `V12EpisodeResult` |
 
-## T1 评价协议（`evaluation.py` / `physics.py`）
+## T1 评价协议（`assessment/` / `evaluation.py` facade / `physics.py`）
+
+- 评价实现已拆分到 `assessment/`：记录类型（records）、纯评分
+  （scoring）、证据采集与组合入口（evidence）、恢复保持（recovery）；
+  `evaluation.py` 只是同名对象兼容 facade，不保留第二份实现，
+  因此旧路径导入的名字与实现模块 `is` 相同。
 
 - `run_v12_episode` 新增 `ball_initial_state`、`evaluation_protocol`、`physics_override`
   三个可选参数；全部为 `None` 时保持 legacy 行为。
@@ -107,7 +116,7 @@ L703-1480）。B2 把它拆成下列阶段模块；旧路径只保留 facade：
   “全部验证通过”。Q0（100 回合完整复测/全量门禁）仍需在最终整合版本执行，
   本批结果不能替代 Q0。
 
-## E2b 评价 v2 契约（`evaluation_protocol.py` / `evaluation.py`）
+## E2b 评价 v2 契约（`evaluation_protocol.py` / `assessment/scoring.py`；旧路径 `evaluation.py` 为兼容 facade）
 
 ### 唯一协议入口（F05）
 
@@ -262,9 +271,9 @@ L703-1480）。B2 把它拆成下列阶段模块；旧路径只保留 facade：
 | `assembly.assemble_episode` | ~156 | RM65 / R1D 两条互斥组件构造分支 | 再抽会把 `prep` 十余字段当参数透传；同处对照两套安全/接触参数更利于审查 |
 | `preparation.py` | 852 | 准备阶段 helper + 快照 dataclass + 上述协议函数 | 文件由多个职责单一 helper/dataclass 组成，不是单体函数 |
 | `results.py` | 961 | 指标/artifact helper + 主/早退两条结果构造 | 与旧实现逐字对齐的 schema 集中地；后续若继续增长，可按 “artifact 元数据 / 指标” 拆文件（见下） |
-| `evaluation.evaluate_episode` | ~343 | 评价主路径：入口协议/指标校验→索引完成步→越界证据→有限性扫描→settle 与指标→failure_reason/status→单返回字面量 | 步骤顺序本身是 plan/冻结契约；contact、扫描结果、settle 与指标互相依赖，抽 helper 会成为 15+ 参数转发层并易改变优先级或污染边界。纯逻辑已抽 `_validate_*`、`_history_has_nonfinite`、`_last_window_qdot` 等 |
-| `evaluation.run_recovery_hold` | 150 | 恢复门禁顺序 + 逐步 filter/execute（E2a 冻结契约） | 门禁顺序与异常清理契约要求单函数逐行对照，抽分派会掩盖顺序变化 |
-| `evaluation.py` | 1049 | 协议转发 + 接触判定 + 恢复保持 + v2 评价输出 + 有限性/形状 helper | v2 输出 schema 与判定顺序集中一处便于逐字审阅；E2b/R1 已抽 helper，进一步拆文件会把同一 schema 拆散 |
+| `assessment.evidence.evaluate_episode` | ~60 | 组合入口：协议门禁→证据采集→纯评分（一次采集 + 一次评分） | 生命周期顺序本身是冻结契约；采集与评分分别位于 `capture_evaluation_evidence` 与 `scoring.evaluate_evidence`，两者入口校验不重复 |
+| `assessment.recovery.run_recovery_hold` | ~150 | 恢复门禁顺序 + 逐步 filter/execute（E2a 冻结契约） | 门禁顺序与异常清理契约要求单函数逐行对照，抽分派会掩盖顺序变化 |
+| `evaluation.py` | ~190 | 纯兼容 facade：同名重导出（`is` 相同）+ 历史 logger 转发 | 不得保留第二份实现；按 H2 规范只做 facade，实现位于 `assessment/` |
 
 后续可选拆分点（需先补 golden 测试，不在 B2 做）：
 
