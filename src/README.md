@@ -12,6 +12,7 @@
 | `perception/` | 球状态估计（6D 卡尔曼滤波 + 观测门控） | `ball_estimator.py`, `ball_obs_gate.py` | 31 |
 | `tennis/` | 网球抛物线预测 + 击打点计算 + 球拍接触判断 | `ball.py`, `hitting.py` | 24 |
 | `real/` | 真机部署模块（SDK 封装、安全监控、球感知 + R1-A7-D 单臂驱动栈，不接触 MuJoCo） | `robot_interface.py`, `config.py`, `safety_monitor.py`, `ball_sensor.py`, `r1d_types.py`, `unitree_r1d_interface.py`, `r1d_factory.py` | 35（阶段 4 前口径；新增 9 个 `r1d_*` 驱动模块未计入） |
+| `joint_test/` | RM65 六关节跟踪实验（历史实现；安全预检、指标与产物技术债待修复） | `experiment.py`, `robot_adapter.py`, `safety.py`, `analyzer.py`, `recorder.py` | — |
 | `utils/` | 通用工具（跨平台模型加载、噪声注入、数学） | `mujoco_loader.py`, `noise.py`, `math_utils.py` | 32 |
 
 ## 依赖方向

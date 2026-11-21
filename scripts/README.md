@@ -115,10 +115,14 @@ python scripts/exp/run_r1d_paper_smoke.py \
 
 ## exp/ — 活跃实验基础设施
 
+- `run_exp17_joint_bandwidth.py`：RM65 单关节带宽历史批处理入口；与当前 exp17a–i 不同，配置快照和测量语义待修复，历史结果见[实验记录](../docs/experiments/design/exp17_joint_bandwidth.md)。
+
 活跃实验脚本（引用 V11/V12 或独立的批量运行器/提取器）。
 完整清单见 `scripts/exp/` 目录。
 
 ## tools/ — 独立工具（阶段 2 新增 3 个，阶段 4 新增 2 个）
+
+- `joint_tracking_test.py`：RM65 六关节波形/扫频工具（sim/fake/real）；历史实现含安全预检、指标和产物问题，尚未真机验收，不作为 R1D 七关节诊断入口。
 
 | 文件 | 用途 |
 |------|------|

@@ -176,6 +176,7 @@ mujoco_sim/
 │   │   ├── v12_robot_adapter.py       # build_v12_robot / V12RobotBundle / SimulationEnv：RM65/R1D 双环境适配（T4）
 │   │   ├── v12_episode.py             # 兼容 facade：run_v12_episode / V12EpisodeResult
 │   │   └── episode_artifacts.py       # 兼容 facade：产物/snapshot/replay 入口
+│   ├── joint_test/                    # RM65 六关节跟踪实验（历史实现；预检/指标/产物技术债待修复，未真机验收）
 │   ├── perception/                    # 感知模块（噪声+滤波）
 │   │   ├── __init__.py
 │   │   ├── ball_estimator.py          # 6D 卡尔曼滤波器（位置+速度，匀速+重力过程模型）

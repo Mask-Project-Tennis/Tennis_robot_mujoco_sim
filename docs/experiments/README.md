@@ -62,6 +62,7 @@ docs/experiments/
 
 | 编号 | 名称 | 设计 | 报告 | 状态 |
 |------|------|------|------|------|
+| ext-rm65-joint-tracking（历史 exp17） | RM65 单关节跟踪带宽工具 | [历史设计与结果](design/exp17_joint_bandwidth.md) | — | 已接收历史实现；安全预检、指标与产物技术债待修复，未真机验收 |
 | ext-r1d-v12-tuning | R1D×V12 多 worker 调参与完整安全恢复 | [设计](design/r1d_v12_parallel_tuning.md)；[前置修复计划](../r1d_v12_parallel_repair_plan.md) | — | 设计存档，未实施 / 未运行 |
 | ext-r1d-v12 | R1D×V12 parity（T0–T9） | [设计](../superpowers/specs/2026-11-18-r1d-v12-parity-design.md) / [计划](../superpowers/plans/2026-11-18-r1d-v12-parity-implementation.md) | [2026-11-18](reports/2026-11-18-r1d-v12-parity.md) | ✅ 固定案例两模式 active；留出集泛化限制如实报告；论文仍 RM-65B |
 
