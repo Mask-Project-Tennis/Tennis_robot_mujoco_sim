@@ -45,6 +45,8 @@ CAMPAIGN_SCHEMA_VERSION = "r1d_tuning_campaign_v1"
 CANDIDATE_SCHEMA_VERSION = "r1d_tuning_candidate_v1"
 CASE_SCHEMA_VERSION = "r1d_tuning_case_v1"
 TASK_SCHEMA_VERSION = "r1d_tuning_task_v1"
+#: 任务载荷身份 v2：task_id 绑定科学载荷与 phase/campaign_id；v1 仅作历史只读。
+TASK_SCHEMA_VERSION_V2 = "r1d_tuning_task_v2"
 ATTEMPT_SCHEMA_VERSION = "r1d_tuning_attempt_v1"
 PHYSICS_SCHEMA_VERSION = "r1d_tuning_physics_v1"
 
@@ -415,6 +417,56 @@ def compute_task_id(identity: Mapping[str, Any]) -> str:
     return sha256_payload(identity)
 
 
+#: 任务科学载荷的固定字段集合（顺序仅用于错误消息与代码可读性）。
+#:
+#: 输出路径、worker 数、机器名、启动时间、attempt 目录等**执行环境**字段
+#: 一律不在此集合内，从结构上禁止它们进入 ``task_payload_digest``。
+TASK_PAYLOAD_FIELDS: tuple[str, ...] = (
+    "mode",
+    "effective_config",
+    "task_overrides",
+    "ball_initial_state",
+    "physics_condition",
+    "evaluation_protocol",
+)
+
+
+def task_payload_digest(payload: Mapping[str, Any]) -> str:
+    """计算任务科学载荷的 SHA256 摘要（64 位小写十六进制）。
+
+    固定只摘要 :data:`TASK_PAYLOAD_FIELDS` 中的六个科学字段；调用方传入
+    多余字段（例如 ``argv``、``output_template``、``workers``）会被拒绝，
+    以免输出路径、机器名或时间等执行环境信息污染任务身份。字段值经
+    ``canonical_json`` 规范化（排序键、紧凑分隔、拒绝 NaN/Inf）后再哈希，
+    因此同一科学载荷无论从内存还是从 JSONL 读回，摘要一致。
+
+    Args:
+        payload: 科学载荷映射，必须且只能包含六个固定字段。
+
+    Returns:
+        64 位小写十六进制 SHA256 摘要。
+
+    Raises:
+        ValueError: 缺少或多出固定字段，或字段值含 NaN/Inf 等不可规范化的值。
+    """
+    if not isinstance(payload, Mapping):
+        raise TypeError(f"任务科学载荷必须是映射：{type(payload).__name__}")
+    keys = set(payload.keys())
+    expected = set(TASK_PAYLOAD_FIELDS)
+    missing = sorted(expected - keys)
+    if missing:
+        raise ValueError(f"任务科学载荷缺少字段：{missing}")
+    unexpected = sorted(keys - expected)
+    if unexpected:
+        raise ValueError(
+            "任务科学载荷包含非科学字段（输出路径/worker/机器/时间等不得"
+            f"进入摘要）：{unexpected}"
+        )
+    return sha256_payload(
+        {field_name: payload[field_name] for field_name in TASK_PAYLOAD_FIELDS}
+    )
+
+
 def build_task_identity(
     *,
     code_identity_hash: str,
@@ -424,15 +476,52 @@ def build_task_identity(
     case_id: str,
     physics_condition: PhysicalCondition,
     evaluation_protocol_hash: str,
+    phase: str | None = None,
+    campaign_id: str | None = None,
+    payload_sha256: str | None = None,
 ) -> dict[str, Any]:
     """构造 task_id 的科学身份载荷。
+
+    默认（``phase``/``campaign_id``/``payload_sha256`` 全为 ``None``）返回
+    v1 身份，逐字保持旧行为，供历史任务只读解析。三者同时给出时返回 v2
+    身份：在 v1 字段基础上追加 ``phase``、``campaign_id`` 与科学载荷摘要
+    ``payload_sha256``，使 task_id 同时绑定阶段、campaign 和科学载荷。
+    只提供其中一部分视为调用错误，避免产生“半 v2”身份。
 
     输出路径、worker 数、机器名和启动时间不进入该载荷。
     """
     if mode not in MODES:
         raise ValueError(f"未知模式：{mode!r}")
+    provided = (phase is not None, campaign_id is not None, payload_sha256 is not None)
+    if not any(provided):
+        return {
+            "schema": TASK_SCHEMA_VERSION,
+            "code_identity_hash": code_identity_hash,
+            "physics_model_hash": physics_model_hash,
+            "mode": mode,
+            "candidate_id": candidate_id,
+            "case_id": case_id,
+            "physics_condition": physics_condition.to_dict(),
+            "evaluation_protocol_hash": evaluation_protocol_hash,
+        }
+    if not all(provided):
+        raise ValueError(
+            "v2 task identity 必须同时提供 phase、campaign_id、payload_sha256"
+        )
+    if phase not in PHASES:
+        raise ValueError(f"未知阶段：{phase!r}")
+    if not isinstance(campaign_id, str) or not campaign_id:
+        raise ValueError(f"campaign_id 必须为非空字符串：{campaign_id!r}")
+    if (
+        not isinstance(payload_sha256, str)
+        or len(payload_sha256) != 64
+        or any(ch not in "0123456789abcdef" for ch in payload_sha256)
+    ):
+        raise ValueError(
+            f"payload_sha256 必须为 64 位小写十六进制字符串：{payload_sha256!r}"
+        )
     return {
-        "schema": TASK_SCHEMA_VERSION,
+        "schema": TASK_SCHEMA_VERSION_V2,
         "code_identity_hash": code_identity_hash,
         "physics_model_hash": physics_model_hash,
         "mode": mode,
@@ -440,7 +529,28 @@ def build_task_identity(
         "case_id": case_id,
         "physics_condition": physics_condition.to_dict(),
         "evaluation_protocol_hash": evaluation_protocol_hash,
+        "phase": phase,
+        "campaign_id": campaign_id,
+        "payload_sha256": payload_sha256,
     }
+
+
+#: v2 task identity 的规范键集合；identity 不得含未绑定顶层字段，也不得缺键。
+TASK_IDENTITY_V2_FIELDS: frozenset[str] = frozenset(
+    {
+        "schema",
+        "code_identity_hash",
+        "physics_model_hash",
+        "mode",
+        "candidate_id",
+        "case_id",
+        "physics_condition",
+        "evaluation_protocol_hash",
+        "phase",
+        "campaign_id",
+        "payload_sha256",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -449,6 +559,10 @@ class TaskSpec:
 
     除身份字段外，保存完整 V12 argv、展开后的 task_overrides、有效配置
     快照、球初态、物理条件和评价协议；T1 不得依赖 CLI 默认值重新推导。
+
+    v1 任务只作历史只读解析（``is_executable`` 为 ``False``，不可执行）；
+    v2 任务在构造/读回时重新计算科学载荷摘要，校验 task_id 与科学载荷、
+    phase、campaign_id 以及顶层字段全部一致。
     """
 
     schema_version: str
@@ -471,10 +585,14 @@ class TaskSpec:
     evaluation_protocol: dict[str, Any]
     inputs: dict[str, str]
     output_template: str = "raw/{task_id}/attempt-{attempt:04d}"
+    task_payload_sha256: str | None = None
 
     def __post_init__(self) -> None:
-        """校验 schema、阶段、模式与 task_id。"""
-        if self.schema_version != TASK_SCHEMA_VERSION:
+        """校验 schema、阶段、模式与 task_id；v2 额外校验科学载荷绑定。"""
+        if self.schema_version not in (
+            TASK_SCHEMA_VERSION,
+            TASK_SCHEMA_VERSION_V2,
+        ):
             raise ValueError(f"task schema 版本不支持：{self.schema_version!r}")
         if self.phase not in PHASES:
             raise ValueError(f"未知阶段：{self.phase!r}")
@@ -487,6 +605,134 @@ class TaskSpec:
             )
         if "{" not in self.output_template:
             raise ValueError("output_template 必须包含 attempt 占位符")
+        if self.schema_version == TASK_SCHEMA_VERSION_V2:
+            self._validate_v2()
+
+    def science_payload(self) -> dict[str, Any]:
+        """返回进入 ``task_payload_sha256`` 的固定科学载荷。
+
+        Returns:
+            仅含 :data:`TASK_PAYLOAD_FIELDS` 六个字段的普通 dict；输出路径、
+            argv、worker、机器名和时间一律不在其中。
+        """
+        return {
+            "mode": self.mode,
+            "effective_config": self.effective_config,
+            "task_overrides": self.task_overrides,
+            "ball_initial_state": self.ball_initial_state,
+            "physics_condition": self.physics_condition,
+            "evaluation_protocol": self.evaluation_protocol,
+        }
+
+    def _validate_v2(self) -> None:
+        """校验 v2 任务：identity 结构、顶层一致性、载荷与协议摘要。
+
+        Raises:
+            ValueError: 任一身份字段、载荷摘要或协议摘要不一致；错误消息
+                包含冲突字段与实际值，便于审计定位。
+        """
+        identity = self.identity
+        if not isinstance(identity, Mapping):
+            # 合同 A 要求 v2 任一身份不符统一抛 ValueError（便于读取端审计）。
+            raise ValueError(  # noqa: TRY004
+                f"v2 task identity 必须是映射：{type(identity).__name__}"
+            )
+        if identity.get("schema") != TASK_SCHEMA_VERSION_V2:
+            raise ValueError(
+                "v2 task 的 identity schema 必须为 "
+                f"{TASK_SCHEMA_VERSION_V2!r}：{identity.get('schema')!r}"
+            )
+        identity_keys = set(identity.keys())
+        expected_keys = set(TASK_IDENTITY_V2_FIELDS)
+        if identity_keys != expected_keys:
+            missing = sorted(expected_keys - identity_keys)
+            unexpected = sorted(identity_keys - expected_keys)
+            raise ValueError(
+                "v2 task identity 字段与规范不一致："
+                f"缺少 {missing}，多出 {unexpected}"
+            )
+
+        # 顶层字段必须与 identity 对应字段逐项一致；只改嵌套 identity 会被这里拒绝。
+        for field_name in (
+            "campaign_id",
+            "phase",
+            "mode",
+            "candidate_id",
+            "case_id",
+            "code_identity_hash",
+            "physics_model_hash",
+            "evaluation_protocol_hash",
+        ):
+            top_value = getattr(self, field_name)
+            nested_value = identity[field_name]
+            if top_value != nested_value:
+                raise ValueError(
+                    f"v2 task 顶层 {field_name} 与 identity 不一致："
+                    f"{top_value!r} != {nested_value!r}"
+                )
+
+        # 物理条件必须与 identity 中的嵌套快照完全一致，并绑定顶层 condition_id。
+        try:
+            task_condition = PhysicalCondition.from_dict(self.physics_condition)
+            identity_condition = PhysicalCondition.from_dict(
+                identity["physics_condition"]
+            )
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"v2 task physics_condition 无法解析：{exc}"
+            ) from exc
+        if identity_condition.to_dict() != task_condition.to_dict():
+            raise ValueError(
+                "v2 task identity physics_condition 与顶层 physics_condition 不一致"
+            )
+        if self.physics_condition_id != task_condition.condition_id:
+            raise ValueError(
+                "v2 task physics_condition_id 与 physics_condition 不一致："
+                f"{self.physics_condition_id!r} != {task_condition.condition_id!r}"
+            )
+
+        # 评价协议摘要必须与协议实际内容一致（不得只信顶层字符串）。
+        try:
+            protocol = EvaluationProtocol.from_dict(self.evaluation_protocol)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"v2 task evaluation_protocol 无法解析：{exc}") from exc
+        if self.evaluation_protocol_hash != protocol.hash:
+            raise ValueError(
+                "v2 task evaluation_protocol_hash 与 evaluation_protocol 实际"
+                f"摘要不一致：{self.evaluation_protocol_hash!r} != {protocol.hash!r}"
+            )
+
+        # task_id 必须绑定科学载荷：从顶层科学字段重算摘要，不能只信嵌套 identity。
+        if self.task_payload_sha256 is None:
+            raise ValueError(
+                "v2 task 缺少 task_payload_sha256，无法校验科学载荷绑定；"
+                "请使用 v2 生成流程重新物化"
+            )
+        try:
+            actual_payload_sha256 = task_payload_digest(self.science_payload())
+        except ValueError as exc:
+            raise ValueError(
+                f"v2 task 科学载荷无法摘要：{exc}"
+            ) from exc
+        if identity["payload_sha256"] != self.task_payload_sha256:
+            raise ValueError(
+                "v2 task identity payload_sha256 与顶层 task_payload_sha256 "
+                f"不一致：{identity['payload_sha256']!r} != "
+                f"{self.task_payload_sha256!r}"
+            )
+        if self.task_payload_sha256 != actual_payload_sha256:
+            raise ValueError(
+                "v2 task task_payload_sha256 与科学载荷摘要不一致："
+                f"{self.task_payload_sha256!r} != {actual_payload_sha256!r}"
+            )
+
+    @property
+    def is_executable(self) -> bool:
+        """是否可被 runner/worker 执行（仅 v2 任务可执行）。"""
+        return (
+            self.schema_version == TASK_SCHEMA_VERSION_V2
+            and self.task_payload_sha256 is not None
+        )
 
     def attempt_dir(self, campaign_root: Path, attempt: int) -> Path:
         """返回第 ``attempt`` 次尝试的目录。"""
@@ -514,6 +760,28 @@ class TaskSpec:
     def from_dict(cls, payload: Mapping[str, Any]) -> TaskSpec:
         """从 JSON 字典恢复。"""
         return cls(**dict(payload))
+
+
+def assert_task_executable(task: TaskSpec) -> None:
+    """断言任务可执行；v1 旧任务一律拒绝，要求重新物化为 v2。
+
+    runner 与 worker 在执行前必须调用本函数；本函数不自动改写旧文件，
+    只给出可审计的拒绝原因。S1 提供 API，worker 执行层接入由 S4 完成。
+
+    Args:
+        task: 待执行任务。
+
+    Raises:
+        ValueError: 任务为 v1 旧 schema 或缺少科学载荷摘要（不可执行）。
+    """
+    if task.is_executable:
+        return
+    raise ValueError(
+        "任务不可执行："
+        f"task_id={task.task_id!r} schema={task.schema_version!r}；"
+        "v1 旧任务只有身份摘要、未绑定科学载荷，请重新物化为 "
+        f"{TASK_SCHEMA_VERSION_V2} 任务（不自动改写旧文件）"
+    )
 
 
 def write_tasks(path: Path, tasks: Sequence[TaskSpec]) -> int:
@@ -910,6 +1178,7 @@ _REQUIRED_FIELDS: dict[str, tuple[str, ...]] = {
         "evaluation_protocol",
         "inputs",
         "output_template",
+        "task_payload_sha256",
     ),
     "attempt": (
         "schema_version",

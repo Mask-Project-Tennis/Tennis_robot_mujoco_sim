@@ -43,6 +43,8 @@ from src.sim.episode import (
     preparation,
     results,
 )
+from src.sim.episode.assessment import evidence as evidence_module
+from src.sim.episode.assessment import scoring as scoring_module
 from src.sim.episode.evaluation import EvaluationProtocol
 from src.sim.episode.types import V12EpisodeResult as TypesResult
 from src.sim.v12_robot_adapter import build_v12_robot
@@ -171,6 +173,9 @@ def test_facade_signature_unchanged() -> None:
         "max_tcp",
         "terminal_exempt_steps",
         "dq_max_fraction",
+        "ball_initial_state",
+        "evaluation_protocol",
+        "physics_override",
     ]
     defaults = inspect.signature(v12_episode.run_v12_episode).parameters
     for name in (
@@ -187,6 +192,8 @@ def test_facade_signature_unchanged() -> None:
         assert defaults[name].default is UNSET, name
     assert defaults["dump_trajectory"].default is None
     assert defaults["post_exec_hooks"].default == ()
+    for name in ("ball_initial_state", "evaluation_protocol", "physics_override"):
+        assert defaults[name].default is None, name
 
 
 def test_facade_reads_patched_symbols_at_call_time(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -234,11 +241,13 @@ def test_impl_forwards_robot_builder_to_prepare(monkeypatch: pytest.MonkeyPatch)
     def fake_prepare(config: object, **kwargs: object) -> SimpleNamespace:
         captured["config"] = config
         captured.update(kwargs)
-        return SimpleNamespace(hit_info=None)
+        return SimpleNamespace(hit_info=None, physics_snapshot=None)
 
     monkeypatch.setattr(execution, "prepare_episode", fake_prepare)
     monkeypatch.setattr(
-        execution, "build_unreachable_result", lambda prep: "unreachable-sentinel"
+        execution,
+        "build_unreachable_result",
+        lambda prep, **kwargs: "unreachable-sentinel",
     )
 
     result = execution.run_v12_episode_impl(
@@ -272,6 +281,7 @@ def test_stage_order_and_injected_classes(monkeypatch: pytest.MonkeyPatch) -> No
         execution=SimpleNamespace(
             get_arm_state=lambda: np.zeros(12, dtype=np.float64)
         ),
+        physics_snapshot=None,
     )
     fake_assembly = SimpleNamespace(runner=SimpleNamespace(run=fake_run))
 
@@ -335,6 +345,7 @@ def test_unreachable_early_return_skips_assembly(monkeypatch: pytest.MonkeyPatch
         rng=np.random.default_rng(0),
         target_center=np.zeros(3),
         workspace_radius=0.8,
+        physics_snapshot=None,
     )
 
     def forbidden(*args: object, **kwargs: object) -> None:
@@ -492,9 +503,14 @@ def test_evaluation_main_budget_preserves_prepared_horizon(
         captured["recovery_kwargs"] = kwargs
         return "recovery-sentinel"
 
-    def fake_evaluate(**kwargs: object) -> dict[str, object]:
-        sequence.append("evaluate")
-        captured["evaluate_kwargs"] = kwargs
+    def fake_capture(**kwargs: object) -> str:
+        sequence.append("capture")
+        captured["capture_kwargs"] = kwargs
+        return "evidence-sentinel"
+
+    def fake_score(evidence: object, protocol: object) -> dict[str, object]:
+        sequence.append("score")
+        captured["evaluate_args"] = (evidence, protocol)
         return {"status": "ok"}
 
     def fake_post_hit(**kwargs: object) -> tuple[int, None]:
@@ -509,7 +525,8 @@ def test_evaluation_main_budget_preserves_prepared_horizon(
     monkeypatch.setattr(execution, "prepare_episode", fake_prepare)
     monkeypatch.setattr(execution, "assemble_episode", fake_assemble)
     monkeypatch.setattr(execution, "run_recovery_hold", fake_recovery)
-    monkeypatch.setattr(execution, "evaluate_episode", fake_evaluate)
+    monkeypatch.setattr(evidence_module, "capture_evaluation_evidence", fake_capture)
+    monkeypatch.setattr(scoring_module, "evaluate_evidence", fake_score)
     monkeypatch.setattr(execution, "run_post_hit", fake_post_hit)
     monkeypatch.setattr(execution, "build_result", fake_result)
 
@@ -523,7 +540,8 @@ def test_evaluation_main_budget_preserves_prepared_horizon(
         "assemble",
         "run",
         "recovery",
-        "evaluate",
+        "capture",
+        "score",
         "result",
     ]
     assert captured["run_kwargs"] == {
@@ -535,13 +553,20 @@ def test_evaluation_main_budget_preserves_prepared_horizon(
     recovery_kwargs = captured["recovery_kwargs"]
     assert isinstance(recovery_kwargs, dict)
     assert recovery_kwargs["protocol"] is protocol
-    evaluate_kwargs = captured["evaluate_kwargs"]
-    assert isinstance(evaluate_kwargs, dict)
-    assert evaluate_kwargs["protocol"] is protocol
-    assert evaluate_kwargs["recovery"] == "recovery-sentinel"
+    # 单次捕获 + 同一对象评分：evidence 只捕获一次，评分只拿到这一个对象。
+    capture_kwargs = captured["capture_kwargs"]
+    assert isinstance(capture_kwargs, dict)
+    assert capture_kwargs["prep"] is fake_prep
+    assert capture_kwargs["assembly"] is fake_assembly
+    assert capture_kwargs["run_metrics"]["total_steps"] == expected_max_steps
+    assert capture_kwargs["run_metrics"]["stop_reason"] == "max_steps"
+    assert capture_kwargs["recovery"] == "recovery-sentinel"
+    assert captured["evaluate_args"] == ("evidence-sentinel", protocol)
     result_kwargs = captured["result_kwargs"]
     assert isinstance(result_kwargs, dict)
     assert result_kwargs["evaluation"] == {"status": "ok"}
+    assert result_kwargs["evaluation_evidence"] == "evidence-sentinel"
+    assert result_kwargs["physics_snapshot"] is fake_prep.physics_snapshot
     assert result_kwargs["post_hit_steps"] == 0
     assert result_kwargs["post_hit_skipped_reason"] == "evaluation_protocol"
 
@@ -607,8 +632,12 @@ def test_evaluation_rejects_effective_first_plan_flight(
         sequence.append("recovery")
         return "recovery-sentinel"
 
-    def fake_evaluate(**kwargs: object) -> dict[str, object]:
-        sequence.append("evaluate")
+    def fake_capture(**kwargs: object) -> str:
+        sequence.append("capture")
+        return "evidence-sentinel"
+
+    def fake_score(evidence: object, protocol: object) -> dict[str, object]:
+        sequence.append("score")
         return {"status": "ok"}
 
     def fake_post_hit(**kwargs: object) -> tuple[int, None]:
@@ -625,7 +654,8 @@ def test_evaluation_rejects_effective_first_plan_flight(
     monkeypatch.setattr(execution, "prepare_episode", fake_prepare)
     monkeypatch.setattr(execution, "assemble_episode", fake_assemble)
     monkeypatch.setattr(execution, "run_recovery_hold", fake_recovery)
-    monkeypatch.setattr(execution, "evaluate_episode", fake_evaluate)
+    monkeypatch.setattr(evidence_module, "capture_evaluation_evidence", fake_capture)
+    monkeypatch.setattr(scoring_module, "evaluate_evidence", fake_score)
     monkeypatch.setattr(execution, "run_post_hit", fake_post_hit)
     monkeypatch.setattr(execution, "build_result", fake_result)
     monkeypatch.setattr(execution, "evaluate_unreachable", forbidden)
@@ -656,7 +686,8 @@ def test_evaluation_rejects_effective_first_plan_flight(
             "assemble",
             "run",
             "recovery",
-            "evaluate",
+            "capture",
+            "score",
             "result",
         ]
         prepare_kwargs = captured["prepare_kwargs"]
@@ -705,7 +736,8 @@ def test_legacy_budget_and_flight_unchanged(
     monkeypatch.setattr(execution, "assemble_episode", fake_assemble)
     monkeypatch.setattr(execution, "run_post_hit", fake_post_hit)
     monkeypatch.setattr(execution, "run_recovery_hold", forbidden)
-    monkeypatch.setattr(execution, "evaluate_episode", forbidden)
+    monkeypatch.setattr(evidence_module, "capture_evaluation_evidence", forbidden)
+    monkeypatch.setattr(scoring_module, "evaluate_evidence", forbidden)
     monkeypatch.setattr(execution, "build_result", fake_result)
 
     result = execution.run_v12_episode_impl(_resolved_config())
@@ -1038,15 +1070,23 @@ def _install_s4_stage_spies(
         _forbidden("build_unreachable_result"),
     )
 
-    def _evaluate(**kwargs: object) -> SimpleNamespace:
-        recorded["evaluate"] = kwargs
-        return SimpleNamespace(recovery=kwargs["recovery"])
+    evidence_sentinel = object()
+    recorded["evidence"] = evidence_sentinel
+
+    def _capture(**kwargs: object) -> object:
+        recorded["capture"] = kwargs
+        return evidence_sentinel
+
+    def _evaluate(evidence: object, protocol: object) -> SimpleNamespace:
+        recorded["evaluate"] = {"evidence": evidence, "protocol": protocol}
+        return SimpleNamespace(recovery=recorded["capture"]["recovery"])
 
     def _build_result(**kwargs: object) -> SimpleNamespace:
         recorded["build_result"] = kwargs
         return SimpleNamespace(kind="built", kwargs=dict(kwargs))
 
-    monkeypatch.setattr(execution, "evaluate_episode", _evaluate)
+    monkeypatch.setattr(evidence_module, "capture_evaluation_evidence", _capture)
+    monkeypatch.setattr(scoring_module, "evaluate_evidence", _evaluate)
     monkeypatch.setattr(execution, "build_result", _build_result)
 
 
@@ -1161,7 +1201,10 @@ def test_evaluation_control_then_recovery_respects_total_budget(
         == "evaluation_protocol"
     )
 
-    recovery = recorded["evaluate"]["recovery"]
+    # 单次捕获 + 同对象评分：评分拿到的必须是捕获返回的同一 evidence。
+    assert recorded["evaluate"]["evidence"] is recorded["evidence"]
+    assert recorded["evaluate"]["protocol"] is not None
+    recovery = recorded["capture"]["recovery"]
     assert recovery.start_step == 3
     assert recovery.end_step == 5
     assert recovery.steps == 2
@@ -1299,6 +1342,7 @@ def test_evaluation_runner_error_skips_recovery_and_result(
     _install_s4_stage_spies(monkeypatch, prep, assembly, recorded)
 
     recovery_spy: list[dict] = []
+    capture_spy: list[dict] = []
     evaluate_spy: list[dict] = []
     build_result_spy: list[dict] = []
 
@@ -1306,8 +1350,12 @@ def test_evaluation_runner_error_skips_recovery_and_result(
         recovery_spy.append(dict(kwargs))
         raise AssertionError("主段异常后不得进入恢复")
 
-    def _evaluate(**kwargs: object) -> None:
-        evaluate_spy.append(dict(kwargs))
+    def _capture(**kwargs: object) -> None:
+        capture_spy.append(dict(kwargs))
+        raise AssertionError("主段异常后不得捕获评价证据")
+
+    def _evaluate(evidence: object, protocol: object) -> None:
+        evaluate_spy.append({"evidence": evidence, "protocol": protocol})
         raise AssertionError("主段异常后不得进入评价")
 
     def _build_result(**kwargs: object) -> None:
@@ -1315,7 +1363,8 @@ def test_evaluation_runner_error_skips_recovery_and_result(
         raise AssertionError("主段异常后不得构造结果")
 
     monkeypatch.setattr(execution, "run_recovery_hold", _recovery)
-    monkeypatch.setattr(execution, "evaluate_episode", _evaluate)
+    monkeypatch.setattr(evidence_module, "capture_evaluation_evidence", _capture)
+    monkeypatch.setattr(scoring_module, "evaluate_evidence", _evaluate)
     monkeypatch.setattr(execution, "build_result", _build_result)
 
     with pytest.raises(RuntimeError, match="mpc step boom"):
@@ -1326,6 +1375,7 @@ def test_evaluation_runner_error_skips_recovery_and_result(
     assert mpc.stop_calls == 1
     assert len(sim.executed) == 1
     assert recovery_spy == []
+    assert capture_spy == []
     assert evaluate_spy == []
     assert build_result_spy == []
 
@@ -1350,18 +1400,24 @@ def test_evaluation_recovery_error_skips_evaluation_and_result(
     recorded: dict[str, object] = {}
     _install_s4_stage_spies(monkeypatch, prep, assembly, recorded)
 
+    capture_spy: list[dict] = []
     evaluate_spy: list[dict] = []
     build_result_spy: list[dict] = []
 
-    def _evaluate(**kwargs: object) -> SimpleNamespace:
-        evaluate_spy.append(dict(kwargs))
+    def _capture(**kwargs: object) -> SimpleNamespace:
+        capture_spy.append(dict(kwargs))
         return SimpleNamespace(recovery=kwargs["recovery"])
+
+    def _evaluate(evidence: object, protocol: object) -> SimpleNamespace:
+        evaluate_spy.append({"evidence": evidence, "protocol": protocol})
+        return SimpleNamespace(recovery=None)
 
     def _build_result(**kwargs: object) -> SimpleNamespace:
         build_result_spy.append(dict(kwargs))
         return SimpleNamespace(kind="built")
 
-    monkeypatch.setattr(execution, "evaluate_episode", _evaluate)
+    monkeypatch.setattr(evidence_module, "capture_evaluation_evidence", _capture)
+    monkeypatch.setattr(scoring_module, "evaluate_evidence", _evaluate)
     monkeypatch.setattr(execution, "build_result", _build_result)
 
     with caplog.at_level(logging.ERROR), pytest.raises(RuntimeError) as excinfo:
@@ -1373,6 +1429,7 @@ def test_evaluation_recovery_error_skips_evaluation_and_result(
     assert excinfo.value is sentinel
     assert mpc.stop_calls == 1
     assert len(sim.executed) == 3
+    assert capture_spy == []
     assert evaluate_spy == []
     assert build_result_spy == []
     assert "确认完整返回的 execute 次数=0" in caplog.text

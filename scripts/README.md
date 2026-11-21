@@ -12,7 +12,7 @@
 |------|------|------|---------|
  | `scripts/` (根) | 7 | 活跃核心脚本 | `python scripts/xxx.py --args` |
 | `sim/` | 5 | 独立仿真（MPC/iLQR/Training/工具） | `python scripts/sim/xxx.py --args` |
-| `exp/` | ~21 + 子包 | 活跃实验基础设施（exp9-15 + R1D 论文 smoke `paper_smoke/`） | `python scripts/exp/xxx.py --args` |
+| `exp/` | ~21 + 子包 | 活跃实验基础设施（exp9-15 + R1D 论文 smoke `paper_smoke/` + T7 调参 `r1d_tuning_*`：证据/门禁/调度） | `python scripts/exp/xxx.py --args` |
 | `extract/` | 10 + 子包 | 结果提取：日志/产物 → CSV/JSON（含 `paired_analysis/`） | `python scripts/extract/xxx.py` |
 | `plot/` | 15 + 子包 | 论文图表生成 + R1D per-case smoke 图（含 `paper/`） | `python scripts/plot/xxx.py` |
 | `tools/` | 22 | 独立工具（查看器·扫描·诊断·可视化·轨迹残影渲染·R1D 模型构建与预览·R1D 只读/低速诊断·R1D 传输发布基准） | `python scripts/tools/xxx.py` |
@@ -117,6 +117,25 @@ python scripts/exp/run_r1d_paper_smoke.py \
 
 活跃实验脚本（引用 V11/V12 或独立的批量运行器/提取器）。
 完整清单见 `scripts/exp/` 目录。
+
+### R1D T7 调参（证据完整性 E2d；入口见 `scripts/exp/README.md` §R1D T7 调参）
+
+| 文件 | 职责 |
+|------|------|
+| `r1d_tuning_schema.py` | v2 任务身份/科学载荷摘要、候选/case/task/attempt schema |
+| `r1d_tuning_cases.py` | 候选/case 生成、阶段物化（同 content_sha256 幂等、不同拒绝覆盖）、上游 decision 消费 |
+| `r1d_tuning_evidence.py` | 评价证据 `evidence.json`/`evidence.npz`、`input_validation.json`、不可变 `attempt_resolution.json`、规范行 `verify_attempt_evidence` |
+| `r1d_tuning_gates.py` | 阶段启动门禁 `validate_phase_start`、P0 `freeze.json` 校验、phase decision v2 |
+| `_run_r1d_tuning_episode.py` | 单 attempt worker：执行前真实校验→原子写 input_validation→评价回合→同步序列化证据→completion |
+| `run_r1d_tuning.py` | 有界多 worker 调度：gates 消费、resolution/verify 行、CSV 23 列、不可变 run 记录、resume |
+| `episode_process.py` | 子进程树清理、超时、`process.json`、统一 `resolve_attempt_outcome`/`scan_existing_attempt` |
+
+- 成功判定只认“完整证据 + 有效 input_validation + 有效 resolution”；CSV/仅 completion
+  不得把 timeout/错误输入/completion-without-validation 升级为成功。
+- 旧 `results.csv`（16 列）与 v1 任务（`r1d_tuning_task_v1`）不静默兼容：调度器拒绝
+  旧表头并要求新 campaign root 或重新物化。
+- E1 评价证据契约（`V12EpisodeResult.evaluation_evidence`）见
+  [src/sim/episode/README.md §E2d](../src/sim/episode/README.md#e2d-单次捕获同对象评分结果携带证据executionpy--typespy--resultspy)。
 
 ## tools/ — 独立工具（阶段 2 新增 3 个，阶段 4 新增 2 个）
 

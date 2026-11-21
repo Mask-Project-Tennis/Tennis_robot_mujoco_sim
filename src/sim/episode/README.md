@@ -11,12 +11,12 @@ L703-1480）。B2 把它拆成下列阶段模块；旧路径只保留 facade：
 | `assembly.py` | MPCConfig/MPCController、感知/安全/执行组件、`EpisodeRunner`、轨迹记录 hook 组装；RM65/R1D 分支差异 | `assemble_episode(prep, *, mpc_controller_cls, sim_component_cls, dump_trajectory, post_exec_hooks)` → `EpisodeAssembly` |
 | `hooks.py` | `TrajectoryRecorder` 构造与 `post_exec_hooks` 合并、球初态 history 播种 | `build_post_exec_hooks(...)`、`_seed_ball_history(...)` |
 | `post_hit.py` | 击打后 20 步保持（stop_reason 门控 + 逐帧 append） | `run_post_hit(prep=, assembly=, run_metrics=)`、`_apply_post_hit_phase`、`_run_post_hit_hold` |
-| `results.py` | 指标汇总、R1D 产物元数据、`V12EpisodeResult` 构造、dump_trajectory | `build_result(...)`、`build_unreachable_result(prep)` |
-| `execution.py` | 编排：prepare → assemble → run → post_hit（legacy）/评价分支（恢复→采集→评分） → result | `run_v12_episode_impl(...)` |
+| `results.py` | 指标汇总、R1D 产物元数据、`V12EpisodeResult` 构造、dump_trajectory；透传 `evaluation` / `physics_snapshot` / `evaluation_evidence` | `build_result(...)`、`build_unreachable_result(prep, ...)` |
+| `execution.py` | 编排：prepare → assemble → run → post_hit（legacy）/评价分支（恢复→**采集一次证据→同一对象评分**） → result | `run_v12_episode_impl(...)` |
 | `evaluation_protocol.py` | 唯一评价协议定义：字段校验、规范 JSON/hash helper（旧路径同对象转发） | `EvaluationProtocol`、`canonical_json`、`sha256_text` |
 | `assessment/records.py` | T7 评价冻结记录类型（唯一类定义）：`RecoveryOutcome`、`ContactEvidence`、`EvaluationEvidence` | `RecoveryOutcome`、`ContactEvidence`、`EvaluationEvidence` |
 | `assessment/scoring.py` | T7 纯评分：协议门禁、合格接触判定、v2 索引/有限性输出、指标汇总、`evaluate_unreachable` | `contact_success`、`evaluate_evidence`、`evaluate_unreachable`、`EVALUATION_SCHEMA` |
-| `assessment/evidence.py` | T7 证据采集与组合入口（一次采集 + 一次评分，协议门禁先于采集） | `capture_evaluation_evidence`、`evaluate_episode` |
+| `assessment/evidence.py` | T7 证据采集与组合入口（一次采集 + 一次评分，协议门禁先于采集）；E2d 的 worker 通过 `capture_evaluation_evidence` + `scoring.evaluate_evidence` 单次捕获、同对象评分并同步序列化 | `capture_evaluation_evidence`、`evaluate_episode` |
 | `assessment/recovery.py` | T7 恢复保持（`_hold_control` 控制生成 + `run_recovery_hold` 逐步 filter/execute；历史 logger 名 `src.sim.episode.evaluation`） | `_hold_control`、`run_recovery_hold` |
 | `evaluation.py` | 纯兼容 facade：只做同名重导出（`is` 相同、`__module__` 指向 `assessment.*`），不保留第二份实现 | 旧路径全部名字（`EvaluationProtocol`、`contact_success`、`run_recovery_hold`、`evaluate_episode`、历史私有 helper） |
 | `physics.py` | T7 物理失配覆盖：先拒绝共享执行/规划模型；只改执行模型 damping/armature/球拍质量/restitution，刷新派生常量并保存双环境快照（含派生字段） | `PhysicsOverride`、`apply_physics_override`、`capture_physics_snapshot` |
@@ -80,6 +80,11 @@ L703-1480）。B2 把它拆成下列阶段模块；旧路径只保留 facade：
   `sha256` 现在覆盖含新字段的完整状态：同参数快照的 sha256 与 S2 修复前不同属
   预期，旧读者忽略未知字段即可。
 - 结果新增 `V12EpisodeResult.evaluation` 与 `.physics_snapshot`，默认 `None`。
+- E2d 在 `V12EpisodeResult` **末尾**追加 `evaluation_evidence`（默认 `None`）：评价
+  分支只捕获一次证据，并对**同一对象**评分后经 `results.build_result` 透传；legacy
+  与 unreachable 分支恒为 `None`。该字段是“借用”的 history 数组视图，只在同步调用
+  期间有效：worker 必须在返回后、reset/reuse 之前序列化，不得后台写线程，也不得
+  对整份 `V12EpisodeResult` 做 `dataclasses.asdict` 落盘。
 
 ## E2a 异常清理契约（`EpisodeRunner.run`）
 
@@ -115,6 +120,28 @@ L703-1480）。B2 把它拆成下列阶段模块；旧路径只保留 facade：
   失败与 11 个既有 ruff 项保持未修、不归因于本任务，“新增节点通过”不等于
   “全部验证通过”。Q0（100 回合完整复测/全量门禁）仍需在最终整合版本执行，
   本批结果不能替代 Q0。
+
+## E2d 单次捕获→同对象评分→结果携带证据（`execution.py` / `types.py` / `results.py`）
+
+- 评价分支顺序固定为：主段 `run` → `run_recovery_hold` → `capture_evaluation_evidence`
+  （**恰好一次**）→ `scoring.evaluate_evidence(evidence, protocol)`（同一对象）→
+  `build_result(..., evaluation=..., evaluation_evidence=evidence,
+  physics_snapshot=prep.physics_snapshot)`。不允许“先评分、再重新采集一份证据”或
+  “按评分结果反推证据”，否则无法证明写出的证据就是被评分的对象。
+- `wall_time_s` 用 `time.perf_counter() - t_total_start` 显式传入采集入口；证据 JSON
+  的 `wall_time_s` 与同一次评分一致。
+- 采集/评分通过**模块属性**调用（`assessment.evidence` / `assessment.scoring`），
+  便于契约测试替换入口并断言“采集一次、评分一次、评分对象就是采集对象”；不在
+  import 期绑定函数，也不复制第二份评分实现。评分算法本体仍只在
+  `assessment/scoring.py`。
+- 不可达（`hit_info is None`）不伪造轨迹证据：不可达回合不产生 `EvaluationEvidence`
+  （`evaluation_evidence is None`），worker 以 `evaluation["status"] == "failed"` 且
+  `evaluation["failure_reason"] == "ball_unreachable"` 判定不可达，调用
+  `write_unreachable_evidence` 只写 `evidence.json`（不写 `evidence.npz`，不写
+  `trajectory.npz`）；不得以 `evaluation.kind` 字段做该判定（评分结果无此键）。
+- src 侧不做文件 IO、不启动后台 writer、不 import `scripts/`；证据落盘（
+  `evidence.json`/`evidence.npz`）与 `completion.json` 的 artifacts 一致性检查由
+  `scripts/exp/r1d_tuning_evidence.py` 与 worker 负责。
 
 ## E2b 评价 v2 契约（`evaluation_protocol.py` / `assessment/scoring.py`；旧路径 `evaluation.py` 为兼容 facade）
 

@@ -1,31 +1,38 @@
-"""F04 worker 数值失败落盘回归测试（E2b S3 集成切片）。
+"""F04 worker 数值失败落盘回归测试（E2d S4 证据集成切片）。
 
 本文件把 fake ``run_v12_episode`` 注入真实 worker 模块
 ``scripts.exp._run_r1d_tuning_episode``，让 ``main`` 走完整真实序列化路径：
 
-``load_task`` → ``resolve_v12_config`` → ``EvaluationProtocol.from_dict`` /
-``PhysicsOverride.from_dict`` → ``run_v12_episode`` →
+``assert_task_executable`` → 执行前真实输入校验（真实 campaign/task/attempt
+目录，不 mock ``resolve_v12_config``）→ 原子写 ``input_validation.json`` →
+``run_v12_episode``（fake；返回与 evaluation 同源的 ``evaluation_evidence``）→
+同步写 ``evidence.json`` / ``evidence.npz`` →
 ``atomic_write_json(evaluation/physics)`` → ``_write_trajectory(npz)`` →
 ``AttemptResult.save(completion)``。
 
-测试目标（对应计划冻结契约 S3）：
+测试目标（对应计划冻结契约 B/D 与 S2 证据接口）：
 
 * evaluation/completion/physics 快照都是严格 JSON（无 NaN/Infinity 字面量）；
 * 数值失败回合的 completion ``status`` 是科学失败 ``failed``，不是通用 ``error``；
+* evaluation 与 evidence 同源：``evaluation_evidence`` 经真实
+  ``capture_evaluation_evidence`` + ``evaluate_evidence`` 产生；
 * evaluation v2 的 ``schema``、``safe_complete_success``、``safety.numerical_failure``
   与 ``safety.numerical_failure_sources`` 分类正确且可审计；
 * ``trajectory.npz`` 保留原始非有限数组，未被清洗/填 0；
-* completion 的 artifact 清单与实际文件一致。
+* completion 的 artifact 清单与实际文件一致，且包含证据条目。
 
-测试不 mock ``atomic_write_json`` / ``AttemptResult.save`` / 轨迹写出器，也不
-跳过 worker 的任何关键路径。
+测试不 mock ``atomic_write_json`` / ``AttemptResult.save`` / 轨迹写出器 /
+证据写出器，也不跳过 worker 的任何关键路径（含执行前输入校验）。
 """
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
+import os
 import sys
+import threading
 from pathlib import Path
 from types import NoneType, SimpleNamespace
 from typing import Any
@@ -38,23 +45,42 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from scripts.exp import _run_r1d_tuning_episode as worker_module
+from scripts.exp import r1d_tuning_gates as gates_module
+from scripts.exp.episode_process import (
+    ProcessOutcome,
+    ProcessRegistry,
+    resolve_attempt_outcome,
+    run_episode_subprocess,
+)
+from scripts.exp.r1d_tuning_cases import materialize_campaign
+from scripts.exp.r1d_tuning_evidence import (
+    read_attempt_resolution,
+    read_input_validation,
+    verify_attempt_evidence,
+    write_input_validation,
+)
 from scripts.exp.r1d_tuning_schema import (
-    TASK_SCHEMA_VERSION,
     EvaluationProtocol,
-    PhysicalCondition,
     TaskSpec,
-    build_task_identity,
-    compute_candidate_id,
-    compute_case_id,
     compute_task_id,
-    write_tasks,
+    load_campaign,
+    read_tasks,
+    sha256_file,
+    sha256_payload,
 )
 from src.ilqt.episode_runner import EpisodeRunner
+from src.sim.episode.assessment.evidence import capture_evaluation_evidence
+from src.sim.episode.assessment.scoring import evaluate_evidence, evaluate_unreachable
 from src.sim.episode.evaluation import (
     RecoveryOutcome,
-    evaluate_episode,
     run_recovery_hold,
 )
+
+#: 真实 campaign 配置（P0 物化只依赖配置，不跑仿真、不加载 MuJoCo）。
+_CONFIG_PATH = _REPO_ROOT / "configs" / "experiments" / "r1d_v12_tuning.yaml"
+
+#: 固定测试 code identity，避免自动整仓哈希随并发写工作区抖动。
+_FAKE_CODE_IDENTITY: dict[str, Any] = {"schema": "test", "files": {}}
 
 # 假回合规模：N 个执行步（无初始帧），足以让 settle 窗口只落到有限末段。
 _N = 64
@@ -98,19 +124,6 @@ _FAKE_PHYSICS_SNAPSHOT: dict[str, Any] = {
     "planning": {"dof_damping": [0.1] * _NQ},
 }
 
-#: TaskSpec 的 V12 argv（worker 解析器要求的键；配置解析被 fake 替换）。
-_ARGV: tuple[str, ...] = (
-    "--robot-config",
-    "configs/robots/r1d_right.yaml",
-    "--runtime-config",
-    "configs/robots/r1d_v12_runtime_right.yaml",
-    "--racket-config",
-    "configs/rackets/blade100_v9_reference.yaml",
-    "--seed",
-    "42",
-    "--no-plot",
-)
-
 _IMAGE_PATH_KEYS: tuple[tuple[str, str], ...] = (
     ("trajectory", "trajectory.npz"),
     ("evaluation", "evaluation.json"),
@@ -137,61 +150,59 @@ def _strict_load(path: Path) -> Any:
     return json.loads(path.read_text(encoding="utf-8"), parse_constant=_reject_json_constant)
 
 
-def _build_task() -> TaskSpec:
-    """构造一个字段齐备、身份自洽的合法 TaskSpec。"""
-    protocol = EvaluationProtocol()
-    physical_condition = PhysicalCondition(
-        condition_id="nominal",
-        damping_scale=1.0,
-        armature_scale=1.0,
-        racket_mass_scale=1.0,
-        restitution=None,
-        notes="worker 数值落盘回归",
+def _materialize_worker_campaign(tmp_path: Path) -> SimpleNamespace:
+    """物化真实 P0 campaign 并返回 root 与任务列表。
+
+    使用真实配置与真实物化流程，使 worker 的执行前校验（配置解析、球初态重采样、
+    物理模型哈希、输入清单）走真实代码路径，而不是被 mock 绕过。
+
+    Args:
+        tmp_path: 隔离的临时目录。
+
+    Returns:
+        含 ``root`` 与 ``tasks`` 的命名空间。
+    """
+    config = load_campaign(_CONFIG_PATH)
+    local = dataclasses.replace(
+        config,
+        code_identity=dict(_FAKE_CODE_IDENTITY),
+        paths={**config.paths, "root": str(tmp_path / "campaigns")},
     )
-    p0 = (0.4, -2.2, 1.1)
-    v0 = (0.0, 6.5, 1.4)
-    candidate_id = compute_candidate_id("torque", {"baseline": True})
-    case_id = compute_case_id(
-        p0,
-        v0,
-        generator_version="worker-test-gen-v1",
-        noise_protocol="none",
-        noise_seed=None,
+    materialized = materialize_campaign(local, "P0")
+    root = Path(materialized["root"])
+    tasks_path = Path(materialized["tasks_path"])
+    tasks = read_tasks(tasks_path)
+    assert tasks, "P0 物化未生成任务"
+    return SimpleNamespace(root=root, tasks=tasks, tasks_path=tasks_path, config=local)
+
+
+def _fake_evaluation(
+    *,
+    protocol: EvaluationProtocol,
+    assembly: SimpleNamespace,
+    run_metrics: dict[str, Any],
+    recovery: RecoveryOutcome,
+) -> tuple[dict[str, Any], Any]:
+    """用真实证据捕获+纯评分生成与 evidence 同源的 evaluation。
+
+    Args:
+        protocol: 冻结评价协议。
+        assembly: 评价入口读取的组装快照。
+        run_metrics: Runner 返回指标。
+        recovery: 恢复门禁结果。
+
+    Returns:
+        ``(evaluation 字典, EvaluationEvidence)`` 二元组。
+    """
+    evidence = capture_evaluation_evidence(
+        prep=_fake_prep(),
+        assembly=assembly,
+        run_metrics=dict(run_metrics),
+        recovery=recovery,
+        wall_time_s=0.1,
     )
-    identity = build_task_identity(
-        code_identity_hash="a" * 64,
-        physics_model_hash="b" * 64,
-        mode="torque",
-        candidate_id=candidate_id,
-        case_id=case_id,
-        physics_condition=physical_condition,
-        evaluation_protocol_hash=protocol.hash,
-    )
-    return TaskSpec(
-        schema_version=TASK_SCHEMA_VERSION,
-        task_id=compute_task_id(identity),
-        campaign_id="worker-test",
-        phase="P0",
-        mode="torque",
-        candidate_id=candidate_id,
-        case_id=case_id,
-        physics_condition_id=physical_condition.condition_id,
-        evaluation_protocol_hash=protocol.hash,
-        code_identity_hash="a" * 64,
-        physics_model_hash="b" * 64,
-        identity=identity,
-        argv=_ARGV,
-        task_overrides={},
-        effective_config={"mode": "torque", "seed": 42},
-        ball_initial_state={"p0": p0, "v0": v0},
-        physics_condition=physical_condition.to_dict(),
-        evaluation_protocol=protocol.to_dict(),
-        inputs={
-            "robot_profile": "configs/robots/r1d_right.yaml",
-            "runtime": "configs/robots/r1d_v12_runtime_right.yaml",
-            "racket": "configs/rackets/blade100_v9_reference.yaml",
-        },
-    )
+    evaluation = evaluate_evidence(evidence, protocol)
+    return dict(evaluation), evidence
 
 
 def _fake_prep() -> SimpleNamespace:
@@ -259,20 +270,60 @@ def _assert_worker_ok(record: SimpleNamespace) -> None:
 
 
 @pytest.fixture(scope="module")
-def worker_run(tmp_path_factory: pytest.TempPathFactory) -> SimpleNamespace:
-    """真实 ``main`` 跑一次数值失败假回合，返回 attempt 现场与调用观测。"""
-    tmp_path = tmp_path_factory.mktemp("worker-numerical")
-    task = _build_task()
-    tasks_path = tmp_path / "tasks.jsonl"
-    write_tasks(tasks_path, [task])
-    attempt_dir = tmp_path / "attempt-0001"
-    calls: dict[str, Any] = {}
-    sentinel_config = object()
+def worker_campaign(tmp_path_factory: pytest.TempPathFactory) -> SimpleNamespace:
+    """模块级物化一次真实 P0 campaign（tmp_path 隔离，固定测试 code identity）。"""
+    tmp_path = tmp_path_factory.mktemp("worker-campaign")
+    return _materialize_worker_campaign(tmp_path)
 
-    def fake_resolve_v12_config(namespace: Any, keys: Any) -> object:
-        calls["resolve_keys"] = list(keys)
-        calls["resolve_output"] = str(namespace.output)
-        return sentinel_config
+
+def _run_worker(
+    *,
+    campaign: SimpleNamespace,
+    task: TaskSpec,
+    fake_run_v12_episode: Any,
+) -> SimpleNamespace:
+    """以真实 worker ``main`` 跑一次指定任务，返回 attempt 现场与调用观测。
+
+    Args:
+        campaign: 已物化 campaign（root/tasks/tasks_path）。
+        task: 要执行的 v2 TaskSpec。
+        fake_run_v12_episode: 注入的 fake 回合函数。
+
+    Returns:
+        含 ``returncode``/``attempt_dir``/``task``/``calls`` 的命名空间。
+    """
+    attempt_dir = campaign.root / "raw" / task.task_id / "attempt-0001"
+    attempt_dir.mkdir(parents=True, exist_ok=True)
+    original_run = worker_module.run_v12_episode
+    worker_module.run_v12_episode = fake_run_v12_episode
+    try:
+        returncode = worker_module.main(
+            [
+                "--tasks",
+                str(campaign.tasks_path),
+                "--task-id",
+                task.task_id,
+                "--attempt-dir",
+                str(attempt_dir),
+            ]
+        )
+    finally:
+        worker_module.run_v12_episode = original_run
+    return SimpleNamespace(
+        returncode=returncode,
+        attempt_dir=attempt_dir,
+        task=task,
+        calls=getattr(fake_run_v12_episode, "calls", {}),
+    )
+
+
+@pytest.fixture(scope="module")
+def worker_run(
+    worker_campaign: SimpleNamespace,
+) -> SimpleNamespace:
+    """真实 ``main`` 跑一次数值失败假回合，返回 attempt 现场与调用观测。"""
+    task: TaskSpec = worker_campaign.tasks[0]
+    calls: dict[str, Any] = {}
 
     def fake_run_v12_episode(
         config: Any,
@@ -281,21 +332,21 @@ def worker_run(tmp_path_factory: pytest.TempPathFactory) -> SimpleNamespace:
         evaluation_protocol: Any,
         physics_override: Any,
     ) -> SimpleNamespace:
-        calls["config_is_sentinel"] = config is sentinel_config
+        calls["config"] = config
         calls["ball_p0"] = np.asarray(ball_initial_state[0], dtype=np.float64)
         calls["ball_v0"] = np.asarray(ball_initial_state[1], dtype=np.float64)
         calls["protocol_hash"] = evaluation_protocol.hash
         calls["physics_condition_id"] = physics_override.condition_id
-        evaluation = evaluate_episode(
-            prep=_fake_prep(),
+        recovery = RecoveryOutcome(start_step=_N, end_step=_N, steps=0)
+        evaluation, evidence = _fake_evaluation(
+            protocol=evaluation_protocol,
             assembly=_fake_assembly(),
             run_metrics=dict(_RUN_METRICS),
-            protocol=evaluation_protocol,
-            recovery=RecoveryOutcome(start_step=_N, end_step=_N, steps=0),
-            wall_time_s=0.1,
+            recovery=recovery,
         )
         return SimpleNamespace(
             evaluation=evaluation,
+            evaluation_evidence=evidence,
             physics_snapshot=dict(_FAKE_PHYSICS_SNAPSHOT),
             X=_FAKE_X,
             U=_FAKE_U,
@@ -305,30 +356,11 @@ def worker_run(tmp_path_factory: pytest.TempPathFactory) -> SimpleNamespace:
             racket_pos=_FAKE_RACKET_POS,
         )
 
-    original_resolve = worker_module.resolve_v12_config
-    original_run = worker_module.run_v12_episode
-    worker_module.resolve_v12_config = fake_resolve_v12_config
-    worker_module.run_v12_episode = fake_run_v12_episode
-    try:
-        returncode = worker_module.main(
-            [
-                "--tasks",
-                str(tasks_path),
-                "--task-id",
-                task.task_id,
-                "--attempt-dir",
-                str(attempt_dir),
-            ]
-        )
-    finally:
-        worker_module.resolve_v12_config = original_resolve
-        worker_module.run_v12_episode = original_run
-
-    return SimpleNamespace(
-        returncode=returncode,
-        attempt_dir=attempt_dir,
+    fake_run_v12_episode.calls = calls
+    return _run_worker(
+        campaign=worker_campaign,
         task=task,
-        calls=calls,
+        fake_run_v12_episode=fake_run_v12_episode,
     )
 
 
@@ -345,7 +377,10 @@ def test_worker_numerical_failure_writes_strict_failed_completion(
 
     # 真实 worker 使用 TaskSpec 的球初态、冻结协议与物理条件。
     task: TaskSpec = worker_run.task
-    assert worker_run.calls["config_is_sentinel"] is True
+    config = worker_run.calls["config"]
+    assert config is not None, "worker 未使用真实解析后的配置"
+    assert config.actuator_mode == task.mode
+    assert Path(str(config.output_dir)).resolve() == worker_run.attempt_dir.resolve()
     assert worker_run.calls["protocol_hash"] == task.evaluation_protocol_hash
     assert worker_run.calls["physics_condition_id"] == "nominal"
     assert np.array_equal(worker_run.calls["ball_p0"], task.ball_initial_state["p0"])
@@ -416,7 +451,9 @@ def test_worker_artifact_manifest_matches_written_files(
     _assert_worker_ok(worker_run)
     completion = _strict_load(worker_run.attempt_dir / "completion.json")
     artifacts = completion["artifacts"]
-    for key, name in _IMAGE_PATH_KEYS:
+    # 证据条目必须是真实文件条目（S2：evaluation kind 需要 json+npz 两条）。
+    assert "evidence_json" in artifacts and "evidence_npz" in artifacts
+    for key, name in (*_IMAGE_PATH_KEYS, ("evidence_json", "evidence.json"), ("evidence_npz", "evidence.npz")):
         entry = artifacts[key]
         path = worker_run.attempt_dir / name
         assert path.is_file(), f"artifact 文件缺失：{name}"
@@ -516,21 +553,11 @@ class _NoBallSafety:
 
 @pytest.fixture(scope="module")
 def worker_no_ball_run(
-    tmp_path_factory: pytest.TempPathFactory,
+    worker_campaign: SimpleNamespace,
 ) -> SimpleNamespace:
     """真实 ``main`` 跑一次真实 ``no_ball`` 早退链路，返回 attempt 现场与观测。"""
-    tmp_path = tmp_path_factory.mktemp("worker-no-ball")
-    task = _build_task()
-    tasks_path = tmp_path / "tasks.jsonl"
-    write_tasks(tasks_path, [task])
-    attempt_dir = tmp_path / "attempt-0001"
+    task: TaskSpec = worker_campaign.tasks[1]
     calls: dict[str, Any] = {}
-    sentinel_config = object()
-
-    def fake_resolve_v12_config(namespace: Any, keys: Any) -> object:
-        calls["resolve_keys"] = list(keys)
-        calls["resolve_output"] = str(namespace.output)
-        return sentinel_config
 
     def fake_run_v12_episode(
         config: Any,
@@ -539,14 +566,14 @@ def worker_no_ball_run(
         evaluation_protocol: Any,
         physics_override: Any,
     ) -> SimpleNamespace:
-        calls["config_is_sentinel"] = config is sentinel_config
+        calls["config"] = config
         calls["ball_p0"] = np.asarray(ball_initial_state[0], dtype=np.float64)
         calls["ball_v0"] = np.asarray(ball_initial_state[1], dtype=np.float64)
         calls["protocol_hash"] = evaluation_protocol.hash
         calls["physics_condition_id"] = physics_override.condition_id
 
         # 真实链路①：真实 EpisodeRunner + 本地替身组件。不手工补 mpc_done，
-        # 也不 mock 后续的 run_recovery_hold / evaluate_episode。
+        # 也不 mock 后续的 run_recovery_hold / 证据捕获+评分。
         mpc = _NoBallMpc()
         perception = _NoBallPerception()
         executor = _NoBallExecutor()
@@ -584,20 +611,30 @@ def worker_no_ball_run(
         )
         calls["recovery"] = recovery.to_dict()
 
-        # 真实链路③：真实评价。缺失 mpc_done 归一 None，不得抛 TypeError。
-        evaluation = evaluate_episode(
-            prep=_fake_prep(),
+        # 真实链路③：证据捕获与纯评分同源（不得伪造 evidence）。
+        # 零执行步时 capture 的 numpy 转换会退化成 (0,)；证据写出契约要求
+        # 明确的 (0, nq)/(0, nu) 形状，这里只做等价的零步形状归一，不补任何数据。
+        evaluation, evidence = _fake_evaluation(
+            protocol=evaluation_protocol,
             assembly=assembly,
             run_metrics=run_metrics,
-            protocol=evaluation_protocol,
             recovery=recovery,
-            wall_time_s=0.1,
+        )
+        evidence = dataclasses.replace(
+            evidence,
+            x_history=np.zeros((0, 2 * _NQ), dtype=np.float64),
+            u_history=np.zeros((0, _NU), dtype=np.float64),
+            ball_pos_history=np.zeros((0, 3), dtype=np.float64),
+            ball_vel_history=np.zeros((0, 3), dtype=np.float64),
+            tcp_speed_history=np.zeros((0,), dtype=np.float64),
+            tau_history=np.zeros((0, _NU), dtype=np.float64),
         )
         # 评价只读 run_metrics：原始早退字典不得被回填 mpc_done。
         calls["run_metrics_after_evaluation"] = dict(run_metrics)
         assert "mpc_done" not in run_metrics, f"评价不得回填 mpc_done：{run_metrics!r}"
         return SimpleNamespace(
             evaluation=evaluation,
+            evaluation_evidence=evidence,
             physics_snapshot=dict(_FAKE_PHYSICS_SNAPSHOT),
             X=_FAKE_X,
             U=_FAKE_U,
@@ -607,30 +644,11 @@ def worker_no_ball_run(
             racket_pos=_FAKE_RACKET_POS,
         )
 
-    original_resolve = worker_module.resolve_v12_config
-    original_run = worker_module.run_v12_episode
-    worker_module.resolve_v12_config = fake_resolve_v12_config
-    worker_module.run_v12_episode = fake_run_v12_episode
-    try:
-        returncode = worker_module.main(
-            [
-                "--tasks",
-                str(tasks_path),
-                "--task-id",
-                task.task_id,
-                "--attempt-dir",
-                str(attempt_dir),
-            ]
-        )
-    finally:
-        worker_module.resolve_v12_config = original_resolve
-        worker_module.run_v12_episode = original_run
-
-    return SimpleNamespace(
-        returncode=returncode,
-        attempt_dir=attempt_dir,
+    fake_run_v12_episode.calls = calls
+    return _run_worker(
+        campaign=worker_campaign,
         task=task,
-        calls=calls,
+        fake_run_v12_episode=fake_run_v12_episode,
     )
 
 
@@ -642,8 +660,14 @@ def test_worker_no_ball_early_exit_writes_structured_failed_completion(
     _assert_worker_ok(run)
     attempt_dir: Path = run.attempt_dir
 
-    # 1) 真实 worker 成功路径的四个产物文件齐全（无临时残留）。
-    expected_names = {"completion.json", *(name for _, name in _IMAGE_PATH_KEYS)}
+    # 1) 真实 worker 成功路径的产物文件齐全（含输入验证与证据条目）。
+    expected_names = {
+        "completion.json",
+        "input_validation.json",
+        "evidence.json",
+        "evidence.npz",
+        *(name for _, name in _IMAGE_PATH_KEYS),
+    }
     written_names = {item.name for item in attempt_dir.iterdir()}
     assert written_names == expected_names, (
         f"attempt 目录文件={sorted(written_names)}，期望={sorted(expected_names)}"
@@ -656,7 +680,10 @@ def test_worker_no_ball_early_exit_writes_structured_failed_completion(
 
     # 3) worker 使用 TaskSpec 的球初态、冻结协议与物理条件。
     task: TaskSpec = run.task
-    assert run.calls["config_is_sentinel"] is True
+    config = run.calls["config"]
+    assert config is not None, "worker 未使用真实解析后的配置"
+    assert config.actuator_mode == task.mode
+    assert Path(str(config.output_dir)).resolve() == run.attempt_dir.resolve()
     assert run.calls["protocol_hash"] == task.evaluation_protocol_hash
     assert run.calls["physics_condition_id"] == "nominal"
     assert np.array_equal(run.calls["ball_p0"], task.ball_initial_state["p0"])
@@ -720,3 +747,621 @@ def test_worker_no_ball_early_exit_writes_structured_failed_completion(
 
     # 10) completion 顶层 metrics 携带与 evaluation 同源的 safety 字典。
     assert completion["metrics"]["safety"] == safety
+
+
+def test_worker_unreachable_episode_writes_kind_unreachable_evidence(
+    tmp_path: Path,
+) -> None:
+    """真实 main 的不可达回合：写 ``kind=unreachable`` 专门证据，不伪造轨迹。
+
+    覆盖 lead 审查发现的缺陷：``evaluate_unreachable`` 返回的评价字典没有
+    ``kind`` 键，旧 ``_serialize_evidence`` 误判为“未返回证据”而退化成通用
+    error completion。本用例走真实 worker ``main``（真实输入校验 + 原子
+    ``input_validation.json``），只用 fake ``run_v12_episode`` 返回不可达结果，
+    然后接真实 ``resolve_attempt_outcome`` + ``verify_attempt_evidence``，
+    证明该回合在统一终态分类中是 ``kind=unreachable`` 的已知科学失败。
+    """
+    campaign = _materialize_worker_campaign(tmp_path)
+    task: TaskSpec = campaign.tasks[0]
+
+    def fake_run_v12_episode(
+        config: Any,
+        *,
+        ball_initial_state: tuple[np.ndarray, np.ndarray],
+        evaluation_protocol: Any,
+        physics_override: Any,
+    ) -> SimpleNamespace:
+        # 真实不可达结果形状：固定失败字典 + 无数组证据 + 真实物理快照。
+        return SimpleNamespace(
+            evaluation=evaluate_unreachable(evaluation_protocol),
+            evaluation_evidence=None,
+            physics_snapshot=dict(_FAKE_PHYSICS_SNAPSHOT),
+        )
+
+    record = _run_worker(
+        campaign=campaign,
+        task=task,
+        fake_run_v12_episode=fake_run_v12_episode,
+    )
+    _assert_worker_ok(record)
+    attempt_dir: Path = record.attempt_dir
+
+    # 1) 只写专门证据：不伪造 trajectory.npz / evidence.npz，physics 快照是真实的。
+    written_names = {item.name for item in attempt_dir.iterdir()}
+    expected_names = {
+        "completion.json",
+        "input_validation.json",
+        "evidence.json",
+        "evaluation.json",
+        "physics_snapshot.json",
+    }
+    assert written_names == expected_names, (
+        f"attempt 目录文件={sorted(written_names)}，期望={sorted(expected_names)}"
+    )
+
+    # 2) completion 是科学失败 failed（不是通用 error），且证据类型明确。
+    completion = _strict_load(attempt_dir / "completion.json")
+    assert completion["status"] == "failed"
+    assert completion["failure_reason"] == "ball_unreachable"
+    assert completion["artifacts"].keys() == {
+        "evidence_json",
+        "evaluation",
+        "physics_snapshot",
+    }
+    assert completion["execution_metadata"]["evidence_kind"] == "unreachable"
+
+    # 3) evidence.json 自身 kind=unreachable，并与 evaluation/physics 同源。
+    evidence_payload = _strict_load(attempt_dir / "evidence.json")
+    assert evidence_payload["kind"] == "unreachable"
+    evaluation = _strict_load(attempt_dir / "evaluation.json")
+    protocol = EvaluationProtocol.from_dict(task.evaluation_protocol)
+    assert evaluation == evaluate_unreachable(protocol, reason="ball_unreachable")
+    assert evidence_payload["evaluation"] == evaluation
+    assert _strict_load(attempt_dir / "physics_snapshot.json") == _FAKE_PHYSICS_SNAPSHOT
+
+    # 4) 正常退出 → 不可变 resolution → canonical 行是 known 的不可达失败。
+    outcome = ProcessOutcome(
+        exit_code=0,
+        timed_out=False,
+        wall_time_s=0.1,
+        error=None,
+        started_utc="2026-01-01T00:00:00Z",
+        finished_utc="2026-01-01T00:00:01Z",
+    )
+    resolved = resolve_attempt_outcome(task, attempt_dir, outcome)
+    assert resolved.status == "failed"
+    row = verify_attempt_evidence(task, attempt_dir / "completion.json")
+    assert row["kind"] == "unreachable"
+    assert row["effective_status"] == "failed"
+    assert row["validation_status"] == "validated"
+    assert row["diagnostic_status"] == "known"
+    assert row["success"] is False
+    assert row["safe_complete_success"] is False
+    assert row["failure_reason"] == "ball_unreachable"
+
+
+# ---------------------------------------------------------------------------
+# R1-C §4.2/§4.3：运行判定优先级、进程取消与 worker 产物完整性
+# ---------------------------------------------------------------------------
+
+
+def _build_p1_task(campaign: SimpleNamespace, task: TaskSpec) -> TaskSpec:
+    """由 P0 任务派生同科学载荷的 P1 任务（case/argv/task_id 同步改写）。"""
+    absolute_case = campaign.root / Path(task.inputs["case"])
+    case_payload = json.loads(absolute_case.read_text(encoding="utf-8"))
+    case_payload["phase"] = "P1"
+    p1_case = campaign.root / "p1_case.json"
+    p1_case.write_text(json.dumps(case_payload), encoding="utf-8")
+
+    p1_payload = task.to_dict()
+    p1_payload["phase"] = "P1"
+    p1_payload["identity"] = {**p1_payload["identity"], "phase": "P1"}
+    p1_payload["task_id"] = compute_task_id(p1_payload["identity"])
+    p1_payload["argv"] = [
+        argument.replace(task.task_id, p1_payload["task_id"])
+        for argument in p1_payload["argv"]
+    ]
+    p1_payload["inputs"] = {
+        **p1_payload["inputs"],
+        "case": p1_case.relative_to(campaign.root).as_posix(),
+    }
+    return TaskSpec.from_dict(p1_payload)
+
+
+def _write_synthetic_freeze(
+    campaign: SimpleNamespace, task: TaskSpec
+) -> Path:
+    """用真实 gates 清单构建器合成 Q0 freeze（tmp_path 合成 fixture，非生产）。"""
+    fixed = gates_module.build_fixed_input_manifest(
+        campaign.config,
+        repo_root=_REPO_ROOT,
+        campaign_root=campaign.root,
+    )
+    candidate = gates_module.build_candidate_manifest(campaign.config)
+    reports = campaign.root / "reports"
+    reports.mkdir(parents=True, exist_ok=True)
+    fixed_path = reports / "fixed_input_manifest.json"
+    candidate_path = reports / "candidate_manifest.json"
+    summary_path = reports / "P0_summary.json"
+    evidence_path = reports / "check_evidence.json"
+    fixed_path.write_text(json.dumps(fixed), encoding="utf-8")
+    candidate_path.write_text(json.dumps(candidate), encoding="utf-8")
+    summary_path.write_text(json.dumps({"summary": "synthetic"}), encoding="utf-8")
+    evidence_path.write_text(json.dumps({"synthetic": True}), encoding="utf-8")
+
+    evidence_sha = sha256_file(evidence_path)
+    checks = {
+        name: {
+            "passed": True,
+            "evidence": [{"path": evidence_path.name, "sha256": evidence_sha}],
+        }
+        for name in gates_module.FREEZE_CHECKS
+    }
+    tasks_path = Path(campaign.tasks_path)
+    tasks_rel = tasks_path.relative_to(campaign.root)
+    payload: dict[str, Any] = {
+        "schema": gates_module.FREEZE_SCHEMA,
+        "campaign_id": campaign.config.campaign_id,
+        "status": "passed",
+        "created_utc": "2026-11-22T00:00:00Z",
+        "code_commit": "a" * 40,
+        "code_identity_hash": task.code_identity_hash,
+        "protocol_hash": task.evaluation_protocol_hash,
+        "candidate_manifest_hash": sha256_payload(candidate),
+        "input_manifest_hash": sha256_payload(fixed),
+        "p0_tasks_sha256": sha256_file(tasks_path),
+        "p0_summary_sha256": sha256_file(summary_path),
+        "manifests": {
+            "fixed_input_manifest": {
+                "path": fixed_path.relative_to(campaign.root).as_posix(),
+                "sha256": sha256_file(fixed_path),
+            },
+            "candidate_manifest": {
+                "path": candidate_path.relative_to(campaign.root).as_posix(),
+                "sha256": sha256_file(candidate_path),
+            },
+            "p0_tasks": {
+                "path": tasks_rel.as_posix(),
+                "sha256": sha256_file(tasks_path),
+            },
+            "p0_summary": {
+                "path": summary_path.relative_to(campaign.root).as_posix(),
+                "sha256": sha256_file(summary_path),
+            },
+        },
+        "environment": gates_module.installed_environment(),
+        "run_parameters": {"workers": 1, "timeout_s": 600.0},
+        "checks": checks,
+    }
+    payload["record_sha256"] = gates_module._payload_digest(
+        payload, field="record_sha256"
+    )
+    freeze_path = reports / "freeze.json"
+    freeze_path.write_text(json.dumps(payload), encoding="utf-8")
+    return freeze_path
+
+
+def _run_task_attempt(
+    campaign: SimpleNamespace,
+    *,
+    task: TaskSpec,
+    attempt_dir: Path,
+    fake_run_v12_episode: Any,
+) -> int:
+    """在指定 attempt 目录跑一次真实 worker ``main``（任务由 patch 注入）。"""
+    attempt_dir.mkdir(parents=True, exist_ok=True)
+    original_load_task = worker_module.load_task
+    original_run = worker_module.run_v12_episode
+    worker_module.load_task = lambda *_args, **_kwargs: task
+    worker_module.run_v12_episode = fake_run_v12_episode
+    try:
+        return worker_module.main(
+            [
+                "--tasks",
+                str(campaign.tasks_path),
+                "--task-id",
+                task.task_id,
+                "--attempt-dir",
+                str(attempt_dir),
+            ]
+        )
+    finally:
+        worker_module.load_task = original_load_task
+        worker_module.run_v12_episode = original_run
+
+
+
+def _process_outcome(
+    *,
+    exit_code: int | None = 0,
+    timed_out: bool = False,
+    interrupted: bool = False,
+    error: str | None = None,
+) -> ProcessOutcome:
+    """构造一次子进程执行结果（UTC 时间固定，确定性断言用）。"""
+    return ProcessOutcome(
+        exit_code=exit_code,
+        timed_out=timed_out,
+        wall_time_s=1.0,
+        error=error,
+        started_utc="2026-11-22T00:00:00Z",
+        finished_utc="2026-11-22T00:00:01Z",
+        interrupted=interrupted,
+    )
+
+
+def _attempt_dir(campaign: SimpleNamespace, name: str) -> tuple[TaskSpec, Path]:
+    """在已物化 campaign 下创建指定 attempt 目录并返回 (task, 目录)。"""
+    task = campaign.tasks[0]
+    attempt_dir = campaign.root / "raw" / task.task_id / name
+    attempt_dir.mkdir(parents=True, exist_ok=True)
+    return task, attempt_dir
+
+
+def _fake_success_episode() -> Any:
+    """返回一个成功的 fake ``run_v12_episode``（与既有 worker_run 同源）。"""
+
+    def fake_run_v12_episode(
+        config: Any,
+        *,
+        ball_initial_state: tuple[np.ndarray, np.ndarray],
+        evaluation_protocol: Any,
+        physics_override: Any,
+    ) -> SimpleNamespace:
+        recovery = RecoveryOutcome(start_step=_N, end_step=_N, steps=0)
+        evaluation, evidence = _fake_evaluation(
+            protocol=evaluation_protocol,
+            assembly=_fake_assembly(),
+            run_metrics=dict(_RUN_METRICS),
+            recovery=recovery,
+        )
+        return SimpleNamespace(
+            evaluation=evaluation,
+            evaluation_evidence=evidence,
+            physics_snapshot=dict(_FAKE_PHYSICS_SNAPSHOT),
+            X=_FAKE_X,
+            U=_FAKE_U,
+            ball_pos=_FAKE_BALL_POS,
+            ball_vel=_FAKE_BALL_VEL,
+            time=_FAKE_TIME,
+            racket_pos=_FAKE_RACKET_POS,
+        )
+
+    return fake_run_v12_episode
+
+
+def test_resolve_corrupt_completion_without_input_is_invalid(
+    tmp_path: Path,
+) -> None:
+    """无 input_validation + 坏 completion → invalid/artifact_integrity_error，非 unknown。"""
+    campaign = _materialize_worker_campaign(tmp_path)
+    task, attempt_dir = _attempt_dir(campaign, "attempt-0001")
+    (attempt_dir / "completion.json").write_text("{broken", encoding="utf-8")
+
+    result = resolve_attempt_outcome(task, attempt_dir, _process_outcome())
+    metadata = result.execution_metadata
+    assert result.status == "interrupted"  # AttemptResult 无 invalid 状态，非终态承载
+    assert metadata["effective_status"] == "invalid"
+    assert metadata["validation_status"] == "invalid"
+    assert metadata["error_kind"] == "artifact_integrity_error"
+
+    resolution = read_attempt_resolution(attempt_dir)
+    assert resolution is not None
+    assert resolution["effective_status"] == "invalid"
+    assert resolution["validation_status"] == "invalid"
+    assert resolution["error_kind"] == "artifact_integrity_error"
+    assert resolution["interrupted"] is False
+
+    # 运行判定单次不可变：再次 resolve 复用既有记录，不覆盖为科学失败。
+    again = resolve_attempt_outcome(task, attempt_dir, _process_outcome())
+    assert again.execution_metadata == metadata
+
+
+def test_resolve_interrupted_takes_precedence_over_exit_code(
+    tmp_path: Path,
+) -> None:
+    """主动中断优先于非零退出码/缺 completion：interrupted 非终态。"""
+    campaign = _materialize_worker_campaign(tmp_path)
+    task, attempt_dir = _attempt_dir(campaign, "attempt-0001")
+    write_input_validation(task, attempt_dir, input_manifest_hash="a" * 64)
+
+    result = resolve_attempt_outcome(
+        task,
+        attempt_dir,
+        _process_outcome(exit_code=-15, interrupted=True, error="interrupted"),
+    )
+    assert result.status == "interrupted"
+    resolution = read_attempt_resolution(attempt_dir)
+    assert resolution is not None
+    assert resolution["effective_status"] == "interrupted"
+    assert resolution["validation_status"] == "validated"
+    assert resolution["error_kind"] == "interrupted"
+    assert resolution["interrupted"] is True
+
+
+def test_resolve_timeout_and_nonzero_require_validated_input(tmp_path: Path) -> None:
+    """timeout/非零退出：有 validated 输入才给 timeout/error，否则 unknown。"""
+    campaign = _materialize_worker_campaign(tmp_path)
+    task, bare_dir = _attempt_dir(campaign, "attempt-0001")
+    no_input = resolve_attempt_outcome(
+        task, bare_dir, _process_outcome(exit_code=None, timed_out=True, error="timeout")
+    )
+    bare_resolution = read_attempt_resolution(bare_dir)
+    assert bare_resolution is not None
+    assert bare_resolution["effective_status"] == "unknown"
+    assert bare_resolution["validation_status"] == "unknown"
+    assert no_input.execution_metadata["validation_status"] == "unknown"
+
+    task, timeout_dir = _attempt_dir(campaign, "attempt-0002")
+    write_input_validation(task, timeout_dir, input_manifest_hash="b" * 64)
+    timed_out = resolve_attempt_outcome(
+        task, timeout_dir, _process_outcome(exit_code=None, timed_out=True, error="timeout")
+    )
+    assert timed_out.status == "timeout"
+    timeout_resolution = read_attempt_resolution(timeout_dir)
+    assert timeout_resolution is not None
+    assert timeout_resolution["effective_status"] == "timeout"
+    assert timeout_resolution["validation_status"] == "validated"
+    assert timeout_resolution["error_kind"] == "timeout"
+
+    task, nonzero_dir = _attempt_dir(campaign, "attempt-0003")
+    nonzero = resolve_attempt_outcome(
+        task, nonzero_dir, _process_outcome(exit_code=1, error="exit 1")
+    )
+    nonzero_resolution = read_attempt_resolution(nonzero_dir)
+    assert nonzero_resolution is not None
+    assert nonzero_resolution["effective_status"] == "unknown"
+    assert nonzero.execution_metadata["validation_status"] == "unknown"
+
+
+def test_worker_writer_failure_marks_artifact_integrity(tmp_path: Path) -> None:
+    """fake 成功回合后 writer OSError → error completion + invalid/artifact_integrity。"""
+    campaign = _materialize_worker_campaign(tmp_path)
+    task = campaign.tasks[0]
+
+    def failing_serialize(*_args: Any, **_kwargs: Any) -> Any:
+        raise OSError("artifact disk write failed")
+
+    original = worker_module._serialize_evidence
+    worker_module._serialize_evidence = failing_serialize
+    try:
+        run = _run_worker(
+            campaign=campaign,
+            task=task,
+            fake_run_v12_episode=_fake_success_episode(),
+        )
+    finally:
+        worker_module._serialize_evidence = original
+
+    assert run.returncode == 1
+    completion = _strict_load(run.attempt_dir / "completion.json")
+    assert completion["status"] == "error"
+    metadata = completion["execution_metadata"]
+    assert metadata["error_kind"] == "artifact_integrity_error"
+    assert metadata["error_stage"] == "serialize_evidence"
+    assert completion["artifacts"] == {}
+    # 输入校验记录已落盘（半成品保留），不是整个目录被清理。
+    assert (run.attempt_dir / "input_validation.json").is_file()
+
+    result = resolve_attempt_outcome(task, run.attempt_dir, _process_outcome(exit_code=1))
+    assert result.execution_metadata["validation_status"] == "invalid"
+    assert result.execution_metadata["effective_status"] == "invalid"
+    assert result.execution_metadata["error_kind"] == "artifact_integrity_error"
+    resolution = read_attempt_resolution(run.attempt_dir)
+    assert resolution is not None
+    assert resolution["effective_status"] == "invalid"
+
+    row = verify_attempt_evidence(task, run.attempt_dir / "completion.json")
+    assert row["status"] == "invalid"
+    assert row["validation_status"] == "invalid"
+    assert row["error_kind"] == "artifact_integrity_error"
+    assert row["success"] is False
+
+
+def test_worker_partial_artifacts_then_failure_is_invalid(tmp_path: Path) -> None:
+    """部分文件落盘后异常同样 invalid/artifact_integrity_error，且保留半成品。"""
+    campaign = _materialize_worker_campaign(tmp_path)
+    task = campaign.tasks[0]
+
+    def failing_trajectory(*_args: Any, **_kwargs: Any) -> Any:
+        raise OSError("trajectory write failed")
+
+    original = worker_module._write_trajectory
+    worker_module._write_trajectory = failing_trajectory
+    try:
+        run = _run_worker(
+            campaign=campaign,
+            task=task,
+            fake_run_v12_episode=_fake_success_episode(),
+        )
+    finally:
+        worker_module._write_trajectory = original
+
+    assert run.returncode == 1
+    completion = _strict_load(run.attempt_dir / "completion.json")
+    assert completion["status"] == "error"
+    assert completion["execution_metadata"]["error_kind"] == "artifact_integrity_error"
+    assert completion["execution_metadata"]["error_stage"] == "trajectory"
+    assert completion["artifacts"] == {}
+    # 已写出的半成品（input_validation/evaluation/evidence）必须保留。
+    assert (run.attempt_dir / "input_validation.json").is_file()
+    assert (run.attempt_dir / "evaluation.json").is_file()
+    assert (run.attempt_dir / "evidence.json").is_file()
+    assert (run.attempt_dir / "evidence.npz").is_file()
+    assert not (run.attempt_dir / "trajectory.npz").exists()
+
+    result = resolve_attempt_outcome(task, run.attempt_dir, _process_outcome(exit_code=1))
+    assert result.execution_metadata["validation_status"] == "invalid"
+    assert result.execution_metadata["error_kind"] == "artifact_integrity_error"
+
+
+def test_worker_episode_exception_is_validated_execution_error(tmp_path: Path) -> None:
+    """真正 run_v12_episode 抛异常 → 合法 validated execution_error（不是 invalid）。"""
+    campaign = _materialize_worker_campaign(tmp_path)
+    task = campaign.tasks[0]
+
+    def failing_run(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("episode exploded")
+
+    run = _run_worker(
+        campaign=campaign,
+        task=task,
+        fake_run_v12_episode=failing_run,
+    )
+    assert run.returncode == 1
+    completion = _strict_load(run.attempt_dir / "completion.json")
+    assert completion["status"] == "error"
+    assert completion["execution_metadata"]["error_kind"] == "execution_error"
+    assert completion["execution_metadata"]["error_stage"] == "run_v12_episode"
+    assert completion["artifacts"] == {}
+
+    result = resolve_attempt_outcome(task, run.attempt_dir, _process_outcome(exit_code=1))
+    assert result.status == "error"
+    assert result.execution_metadata["validation_status"] == "validated"
+    assert result.execution_metadata["effective_status"] == "error"
+    assert result.execution_metadata["error_kind"] == "execution_error"
+    resolution = read_attempt_resolution(run.attempt_dir)
+    assert resolution is not None
+    assert resolution["validation_status"] == "validated"
+    assert resolution["effective_status"] == "error"
+
+    row = verify_attempt_evidence(task, run.attempt_dir / "completion.json")
+    assert row["status"] == "error"
+    assert row["validation_status"] == "validated"
+    assert row["diagnostic_status"] == "unknown"
+
+
+def test_worker_input_validation_failure_is_input_integrity_error(tmp_path: Path) -> None:
+    """执行前校验失败 → validated=False 隔离记录 + invalid/input_integrity_error。"""
+    campaign = _materialize_worker_campaign(tmp_path)
+    task = campaign.tasks[0]
+
+    def failing_validate(*_args: Any, **_kwargs: Any) -> Any:
+        raise worker_module.InputValidationError("输入清单漂移")
+
+    original = worker_module._validate_and_prepare
+    worker_module._validate_and_prepare = failing_validate
+    try:
+        run = _run_worker(
+            campaign=campaign,
+            task=task,
+            fake_run_v12_episode=_fake_success_episode(),
+        )
+    finally:
+        worker_module._validate_and_prepare = original
+
+    assert run.returncode == 2
+    record = read_input_validation(run.attempt_dir)
+    assert record is not None
+    assert record["validated"] is False
+    assert "输入清单漂移" in record["failure_reason"]
+    assert not (run.attempt_dir / "completion.json").exists()
+    assert not (run.attempt_dir / "evidence.json").exists()
+
+    result = resolve_attempt_outcome(task, run.attempt_dir, _process_outcome(exit_code=2))
+    assert result.execution_metadata["validation_status"] == "invalid"
+    assert result.execution_metadata["effective_status"] == "invalid"
+    assert result.execution_metadata["error_kind"] == "input_integrity_error"
+
+    row = verify_attempt_evidence(task, run.attempt_dir / "completion.json")
+    assert row["status"] == "invalid"
+    assert row["validation_status"] == "invalid"
+    assert row["error_kind"] == "input_integrity_error"
+    assert row["success"] is False
+
+
+def test_worker_p1_without_freeze_is_input_integrity_error(tmp_path: Path) -> None:
+    """P1 缺失 freeze 清单 → 拒绝执行并写 validated=False（input_integrity_error）。"""
+    campaign = _materialize_worker_campaign(tmp_path)
+    p1_task = _build_p1_task(campaign, campaign.tasks[0])
+    attempt_dir = campaign.root / "raw" / p1_task.task_id / "attempt-0001"
+    returncode = _run_task_attempt(
+        campaign,
+        task=p1_task,
+        attempt_dir=attempt_dir,
+        fake_run_v12_episode=_fake_success_episode(),
+    )
+
+    assert returncode == 2
+    record = read_input_validation(attempt_dir)
+    assert record is not None
+    assert record["validated"] is False
+    assert "冻结清单" in record["failure_reason"]
+    result = resolve_attempt_outcome(p1_task, attempt_dir, _process_outcome(exit_code=2))
+    assert result.execution_metadata["error_kind"] == "input_integrity_error"
+
+
+def test_worker_freeze_rejects_input_drift(tmp_path: Path) -> None:
+    """真实 gates 合成 freeze：首次通过后篡改输入文件 → 第二次 attempt 拒绝执行。"""
+    campaign = _materialize_worker_campaign(tmp_path)
+    p1_task = _build_p1_task(campaign, campaign.tasks[0])
+    _write_synthetic_freeze(campaign, p1_task)
+
+    first_dir = campaign.root / "raw" / p1_task.task_id / "attempt-0001"
+    first_returncode = _run_task_attempt(
+        campaign,
+        task=p1_task,
+        attempt_dir=first_dir,
+        fake_run_v12_episode=_fake_success_episode(),
+    )
+    assert first_returncode == 0
+    first_validation = read_input_validation(first_dir)
+    assert first_validation is not None
+    assert first_validation["validated"] is True
+    assert first_validation["source"] == "freeze_manifest"
+
+    # 篡改执行清单直接比对的输入文件：protocol.json（role evaluation →
+    # 冻结 campaign_files protocol），追加空白只改摘要不改语义。
+    protocol_path = campaign.root / p1_task.inputs["evaluation"]
+    protocol_path.write_text(
+        protocol_path.read_text(encoding="utf-8") + " ", encoding="utf-8"
+    )
+    second_dir = campaign.root / "raw" / p1_task.task_id / "attempt-0002"
+    second_returncode = _run_task_attempt(
+        campaign,
+        task=p1_task,
+        attempt_dir=second_dir,
+        fake_run_v12_episode=_fake_success_episode(),
+    )
+    assert second_returncode == 2
+    record = read_input_validation(second_dir)
+    assert record is not None
+    assert record["validated"] is False
+    assert "freeze 清单校验失败" in record["failure_reason"]
+
+    result = resolve_attempt_outcome(
+        p1_task, second_dir, _process_outcome(exit_code=2)
+    )
+    assert result.execution_metadata["validation_status"] == "invalid"
+    assert result.execution_metadata["error_kind"] == "input_integrity_error"
+
+
+def test_process_registry_cancel_interrupts_subprocess(tmp_path: Path) -> None:
+    """cancel_event → interrupted outcome + process.json 收尾（不留 running marker）。"""
+    registry = ProcessRegistry()
+    attempt_dir = tmp_path / "attempt-0001"
+    attempt_dir.mkdir()
+    timer = threading.Timer(0.3, registry.cancel)
+    timer.start()
+    try:
+        outcome = run_episode_subprocess(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            cwd=tmp_path,
+            env=dict(os.environ),
+            timeout_s=30.0,
+            stdout_path=tmp_path / "stdout.log",
+            stderr_path=tmp_path / "stderr.log",
+            registry=registry,
+            attempt_dir=attempt_dir,
+        )
+    finally:
+        timer.cancel()
+
+    assert outcome.interrupted is True
+    assert outcome.timed_out is False
+    assert outcome.error == "interrupted"
+    assert registry.cancelled is True
+
+    record = _strict_load(attempt_dir / "process.json")
+    assert record["state"] == "finished"
+    assert record["interrupted"] is True

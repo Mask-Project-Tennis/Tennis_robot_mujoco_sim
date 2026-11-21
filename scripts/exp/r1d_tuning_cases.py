@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 from collections.abc import Mapping, Sequence
@@ -31,6 +32,7 @@ from scripts.exp.r1d_tuning_schema import (
     CASE_SCHEMA_VERSION,
     MODES,
     PHASES,
+    TASK_SCHEMA_VERSION_V2,
     CampaignConfig,
     CandidateSpec,
     CaseSpec,
@@ -44,6 +46,10 @@ from scripts.exp.r1d_tuning_schema import (
     compute_case_id,
     compute_physics_model_hash,
     compute_task_id,
+    read_tasks,
+    sha256_file,
+    sha256_payload,
+    task_payload_digest,
     write_tasks,
 )
 from src.sim.v12_config import _OVERRIDE_VALIDATORS, resolve_v12_config
@@ -87,6 +93,10 @@ class CaseGenerationError(RuntimeError):
 
 class PreflightError(RuntimeError):
     """预检发现不可继续的科学/配置错误。"""
+
+
+class MaterializationError(ValueError):
+    """阶段物化记录与既有内容冲突，拒绝覆盖旧产物。"""
 
 
 # ---------------------------------------------------------------------------
@@ -736,43 +746,265 @@ def build_cases(campaign: CampaignConfig, phase: str) -> list[CaseSpec]:
 # ---------------------------------------------------------------------------
 
 
+#: 阶段 → 上游阶段；P2–P4 必须消费上游决策。
+_PHASE_PREDECESSORS: dict[str, str] = {"P1": "P0", "P2": "P1", "P3": "P2", "P4": "P3"}
+
+
+def phase_predecessor(phase: str) -> str | None:
+    """返回阶段的上游阶段；P0 没有上游，返回 ``None``。"""
+    return _PHASE_PREDECESSORS.get(phase)
+
+
+def campaign_root(campaign: CampaignConfig) -> Path:
+    """返回 campaign 根目录 ``<paths.root>/<campaign_id>``。"""
+    return REPO_ROOT / campaign.paths["root"] / campaign.campaign_id
+
+
+def _decision_selected_for_phase(
+    campaign: CampaignConfig,
+    phase: str,
+    *,
+    root: Path | None = None,
+) -> dict[str, list[str]]:
+    """P2–P4：读取并校验上游阶段决策，返回 ``mode → 晋级候选 ID 列表``。
+
+    上游决策必须由门禁/提取器在阶段闭合时写出；缺失、身份不符、任务/证据
+    摘要冲突一律拒绝，绝不用“文件存在”占位。校验时同时传入前序任务清单与
+    前序全部规范行（``evidence.collect_phase_canonical_rows``），由门禁按真实
+    证据摘要重核，而不是只信决策文件里的自述。
+
+    Args:
+        campaign: 冻结 campaign 配置。
+        phase: P2–P4。
+        root: 覆盖 campaign 根目录（默认按配置解析）。
+
+    Returns:
+        每个模式的晋级候选 ID 列表；空列表表示该模式停止。
+
+    Raises:
+        ValueError: 决策缺失、校验失败或结构不合法。
+    """
+    predecessor = _PHASE_PREDECESSORS.get(phase)
+    if predecessor is None:
+        raise ValueError(f"{phase} 没有上游阶段决策")
+    resolved_root = campaign_root(campaign) if root is None else Path(root)
+    decision_path = (
+        resolved_root / campaign.paths["decisions"] / f"{predecessor}.json"
+    )
+    if not decision_path.is_file():
+        raise ValueError(
+            f"{phase} 需要已闭合的 {predecessor} 阶段决策：{decision_path}"
+        )
+    previous_tasks_path = (
+        resolved_root / campaign.paths["tasks"] / f"{predecessor}.jsonl"
+    )
+    has_previous_tasks = previous_tasks_path.is_file()
+    previous_tasks = (
+        read_tasks(previous_tasks_path) if has_previous_tasks else None
+    )
+    source_tasks_sha256 = (
+        sha256_file(previous_tasks_path) if has_previous_tasks else None
+    )
+    # 延迟 import：数据生成层只在消费决策时依赖门禁/证据层。
+    from scripts.exp import r1d_tuning_evidence as evidence
+    from scripts.exp import r1d_tuning_gates as gates
+
+    previous_rows: list[dict[str, Any]] | None = None
+    if has_previous_tasks:
+        collect_rows = getattr(evidence, "collect_phase_canonical_rows", None)
+        if collect_rows is None:
+            raise ValueError(
+                "P2–P4 决策校验需要 "
+                "r1d_tuning_evidence.collect_phase_canonical_rows（证据层未就绪）"
+            )
+        previous_rows = list(
+            collect_rows(
+                previous_tasks_path,
+                previous_tasks or [],
+                campaign_root=resolved_root,
+            )
+        )
+    try:
+        decision = gates.validate_phase_decision(
+            decision_path,
+            campaign_id=campaign.campaign_id,
+            source_phase=predecessor,
+            source_tasks_sha256=source_tasks_sha256,
+            source_tasks=previous_tasks,
+            source_rows=previous_rows,
+            candidate_meta=None,
+            require_source_verification=True,
+        )
+    except gates.GateError as exc:
+        raise ValueError(
+            f"{phase} 上游 {predecessor} 决策校验失败：{exc}"
+        ) from exc
+    raw_selected = decision.get("selected")
+    if not isinstance(raw_selected, Mapping):
+        raise TypeError(
+            f"{phase} 上游决策缺少 selected 映射：{decision_path}"
+        )
+    selected: dict[str, list[str]] = {}
+    for mode in MODES:
+        values = raw_selected.get(mode, ())
+        if isinstance(values, str) or not isinstance(values, Sequence):
+            raise TypeError(
+                f"{phase} 上游决策 {mode} selected 不是列表：{values!r}"
+            )
+        selected[mode] = [str(item) for item in values]
+    return selected
+
+
+def _ensure_selected_matches_decision(
+    phase: str,
+    given: Mapping[str, Sequence[str]] | None,
+    expected: Mapping[str, Sequence[str]],
+) -> None:
+    """显式传入的晋级候选集合必须与上游决策一致（顺序无关）。"""
+    if given is None:
+        return
+    for mode in MODES:
+        supplied = [str(item) for item in given.get(mode, ())]
+        if sorted(supplied) != sorted(str(item) for item in expected.get(mode, ())):
+            raise ValueError(
+                f"{phase} 的 {mode} 晋级候选与上游决策不一致："
+                f"{supplied} != {list(expected.get(mode, ()))}"
+            )
+
+
+def _phase_conditions(campaign: CampaignConfig, phase: str) -> list[Any]:
+    """返回阶段使用的物理条件：P3 全部，其余只取 nominal。"""
+    if phase == "P3":
+        return list(campaign.physical_conditions)
+    return [
+        condition
+        for condition in campaign.physical_conditions
+        if condition.is_nominal
+    ]
+
+
+def expand_phase_plan(
+    campaign: CampaignConfig,
+    phase: str,
+    *,
+    selected_candidates: Mapping[str, Sequence[str]] | None = None,
+    root: Path | None = None,
+) -> dict[str, Any]:
+    """唯一展开规则：把阶段决策展开成确定的候选/case/条件/任务元组全集。
+
+    P0 每模式只跑基线；P1 每模式跑全部 48 个候选；P2–P4 消费上一阶段
+    决策：selected 非空时为 ``[baseline] + selected``（去重、保序、baseline
+    在前），selected 为空表示该模式停止，严格产生 0 个任务（绝不补
+    baseline）。返回的 ``expected_tuples`` 是调度器校验任务清单时使用的
+    精确多重集。
+
+    Args:
+        campaign: 冻结 campaign 配置。
+        phase: P0–P4。
+        selected_candidates: 可选 ``mode → 候选 ID``；P2–P4 传入时必须与
+            上游决策集合一致（顺序无关）。
+        root: 覆盖 campaign 根目录（P2–P4 读决策用）。
+
+    Returns:
+        ``{"phase","campaign_id","candidates","stopped","case_ids",
+        "condition_ids","expected_tuples","task_count"}``。
+
+    Raises:
+        ValueError: 阶段非法、决策缺失/不一致或候选不存在。
+    """
+    if phase not in PHASES:
+        raise ValueError(f"未知阶段：{phase!r}")
+    generated = generate_candidates(campaign)
+    baseline_ids = {
+        mode: next(
+            candidate.candidate_id
+            for candidate in generated[mode]
+            if candidate.is_baseline
+        )
+        for mode in MODES
+    }
+    candidates: dict[str, list[str]] = {}
+    if phase == "P0":
+        candidates = {mode: [baseline_ids[mode]] for mode in MODES}
+    elif phase == "P1":
+        candidates = {
+            mode: [candidate.candidate_id for candidate in generated[mode]]
+            for mode in MODES
+        }
+    else:
+        decision_selected = _decision_selected_for_phase(
+            campaign, phase, root=root
+        )
+        _ensure_selected_matches_decision(
+            phase, selected_candidates, decision_selected
+        )
+        by_mode_ids = {
+            mode: {
+                candidate.candidate_id for candidate in generated[mode]
+            }
+            for mode in MODES
+        }
+        for mode in MODES:
+            chosen = [str(item) for item in decision_selected.get(mode, ())]
+            if not chosen:
+                candidates[mode] = []
+                continue
+            ordered: list[str] = [baseline_ids[mode]]
+            for candidate_id in chosen:
+                if candidate_id not in by_mode_ids[mode]:
+                    raise ValueError(
+                        f"{phase} 的 {mode} 晋级候选不存在：{candidate_id}"
+                    )
+                if candidate_id not in ordered:
+                    ordered.append(candidate_id)
+            candidates[mode] = ordered
+    cases = build_cases(campaign, phase)
+    case_ids = [case.case_id for case in cases]
+    condition_ids = [
+        condition.condition_id for condition in _phase_conditions(campaign, phase)
+    ]
+    if not condition_ids:
+        raise ValueError("physical_conditions 缺少 nominal 条件")
+    expected_tuples = [
+        (mode, candidate_id, case_id, condition_id)
+        for mode in MODES
+        for candidate_id in candidates[mode]
+        for case_id in case_ids
+        for condition_id in condition_ids
+    ]
+    return {
+        "phase": phase,
+        "campaign_id": campaign.campaign_id,
+        "candidates": candidates,
+        "stopped": {mode: not candidates[mode] for mode in MODES},
+        "case_ids": case_ids,
+        "condition_ids": condition_ids,
+        "expected_tuples": expected_tuples,
+        "task_count": len(expected_tuples),
+    }
+
+
 def _select_candidates(
     campaign: CampaignConfig,
     phase: str,
     generated: Mapping[str, list[CandidateSpec]],
-    selected_candidates: Mapping[str, Sequence[str]] | None,
+    selected_candidates: Mapping[str, Sequence[str]] | None = None,
 ) -> dict[str, list[CandidateSpec]]:
-    """按阶段决定候选集合；P2–P4 必须显式传入晋级结果。"""
-    if phase == "P0":
-        return {
-            mode: [candidate for candidate in generated[mode] if candidate.is_baseline]
-            for mode in MODES
-        }
-    if phase == "P1":
-        return {mode: list(generated[mode]) for mode in MODES}
-    if selected_candidates is None:
-        raise ValueError(
-            f"{phase} 需要上一阶段晋级结果 selected_candidates"
-        )
+    """按阶段决定候选集合（薄 wrapper，统一走 :func:`expand_phase_plan`）。"""
+    plan = expand_phase_plan(
+        campaign, phase, selected_candidates=selected_candidates
+    )
     result: dict[str, list[CandidateSpec]] = {}
     for mode in MODES:
         by_id = {candidate.candidate_id: candidate for candidate in generated[mode]}
-        baseline = next(
-            candidate for candidate in generated[mode] if candidate.is_baseline
-        )
-        ids = list(selected_candidates.get(mode, ()))
-        if baseline.candidate_id not in ids:
-            ids.insert(0, baseline.candidate_id)
         selected: list[CandidateSpec] = []
-        for candidate_id in ids:
+        for candidate_id in plan["candidates"][mode]:
             try:
                 selected.append(by_id[candidate_id])
             except KeyError as exc:
                 raise ValueError(
                     f"{phase} 的 {mode} 晋级候选不存在：{candidate_id}"
                 ) from exc
-        if not selected:
-            raise ValueError(f"{phase} 的 {mode} 没有候选")
         result[mode] = selected
     return result
 
@@ -835,26 +1067,51 @@ def build_tasks(
     campaign: CampaignConfig,
     phase: str,
     selected_candidates: Mapping[str, Sequence[str]] | None = None,
+    *,
+    root: Path | None = None,
 ) -> list[TaskSpec]:
-    """生成某阶段全部任务；P0/P1 可直接生成，P2–P4 需晋级结果。"""
+    """生成某阶段全部任务；唯一展开规则是 :func:`expand_phase_plan`。
+
+    P0/P1 可直接生成；P2–P4 必须消费已校验的上游阶段决策
+    （``root/decisions/{上一阶段}.json``），显式传入的 ``selected_candidates``
+    必须与决策一致。空列表模式完全跳过，不补 baseline；P2–P4 允许 0 任务
+    （所有模式停止），P0/P1 仍要求非空。
+
+    Args:
+        campaign: 冻结 campaign 配置。
+        phase: P0–P4。
+        selected_candidates: 可选的 ``mode → 候选 ID`` 映射；P2–P4 传入时
+            必须与上游决策集合相等（顺序无关）。
+        root: 覆盖 campaign 根目录（P2–P4 读决策用）。
+
+    Returns:
+        按 mode → 候选 → case → condition 顺序展开的任务列表。
+
+    Raises:
+        ValueError: 阶段/决策/候选不一致。
+        CaseGenerationError: 任务展开与计划不一致或 P0/P1 为空。
+    """
     if phase not in PHASES:
         raise ValueError(f"未知阶段：{phase!r}")
+    plan = expand_phase_plan(
+        campaign, phase, selected_candidates=selected_candidates, root=root
+    )
     generated = generate_candidates(campaign)
-    selected = _select_candidates(
-        campaign, phase, generated, selected_candidates
-    )
+    by_mode_id = {
+        mode: {
+            candidate.candidate_id: candidate for candidate in generated[mode]
+        }
+        for mode in MODES
+    }
     cases = build_cases(campaign, phase)
-    conditions = (
-        list(campaign.physical_conditions)
-        if phase == "P3"
-        else [
-            condition
-            for condition in campaign.physical_conditions
-            if condition.is_nominal
-        ]
-    )
-    if not conditions:
+    if [case.case_id for case in cases] != plan["case_ids"]:
+        raise CaseGenerationError(f"{phase} case 生成与展开计划不一致")
+    conditions = _phase_conditions(campaign, phase)
+    condition_ids = [condition.condition_id for condition in conditions]
+    if condition_ids != plan["condition_ids"]:
         raise ValueError("physical_conditions 缺少 nominal 条件")
+    if phase in ("P0", "P1") and plan["task_count"] == 0:
+        raise CaseGenerationError(f"{phase} 任务展开为空（P0/P1 不允许）")
 
     code_hash = code_identity_digest(campaign.code_identity)
     physics_hash = compute_physics_model_hash(
@@ -862,11 +1119,17 @@ def build_tasks(
         estimates=campaign.physics_estimates,
     )
     protocol = campaign.evaluation_protocol
+    protocol_dict = protocol.to_dict()
 
     tasks: list[TaskSpec] = []
     for mode in MODES:
         base_overrides = campaign.baseline_overrides(mode)
-        for candidate in selected[mode]:
+        for candidate_id in plan["candidates"][mode]:
+            candidate = by_mode_id[mode].get(candidate_id)
+            if candidate is None:
+                raise ValueError(
+                    f"{phase} 的 {mode} 晋级候选不存在：{candidate_id}"
+                )
             merged = dict(base_overrides)
             merged.update(candidate.overrides)
             resolved = resolve_mode_config(
@@ -876,8 +1139,31 @@ def build_tasks(
                 seed=int(cases[0].seed) if cases else 0,
             )
             effective = export_effective_config(resolved)
+            # 展开后的覆盖先转 JSON 原生值，随后同时用于载荷摘要与任务字段。
+            task_overrides = {
+                key: _json_value(value)
+                for key, value in sorted(merged.items())
+            }
             for case in cases:
+                ball_initial_state = {
+                    "p0": case.p0,
+                    "v0": case.v0,
+                    "p_hit": case.p_hit,
+                }
                 for condition in conditions:
+                    physics_condition = condition.to_dict()
+                    # 生成顺序：科学载荷 → 载荷摘要 → v2 identity → task_id
+                    # → argv；argv/输出路径不参与科学摘要。
+                    payload_sha256 = task_payload_digest(
+                        {
+                            "mode": mode,
+                            "effective_config": effective,
+                            "task_overrides": task_overrides,
+                            "ball_initial_state": ball_initial_state,
+                            "physics_condition": physics_condition,
+                            "evaluation_protocol": protocol_dict,
+                        }
+                    )
                     identity = build_task_identity(
                         code_identity_hash=code_hash,
                         physics_model_hash=physics_hash,
@@ -886,6 +1172,9 @@ def build_tasks(
                         case_id=case.case_id,
                         physics_condition=condition,
                         evaluation_protocol_hash=protocol.hash,
+                        phase=phase,
+                        campaign_id=campaign.campaign_id,
+                        payload_sha256=payload_sha256,
                     )
                     task_id = compute_task_id(identity)
                     argv = _build_v12_argv(
@@ -897,7 +1186,7 @@ def build_tasks(
                     )
                     tasks.append(
                         TaskSpec(
-                            schema_version="r1d_tuning_task_v1",
+                            schema_version=TASK_SCHEMA_VERSION_V2,
                             task_id=task_id,
                             campaign_id=campaign.campaign_id,
                             phase=phase,
@@ -910,18 +1199,11 @@ def build_tasks(
                             physics_model_hash=physics_hash,
                             identity=identity,
                             argv=argv,
-                            task_overrides={
-                                key: _json_value(value)
-                                for key, value in sorted(merged.items())
-                            },
+                            task_overrides=task_overrides,
                             effective_config=effective,
-                            ball_initial_state={
-                                "p0": case.p0,
-                                "v0": case.v0,
-                                "p_hit": case.p_hit,
-                            },
-                            physics_condition=condition.to_dict(),
-                            evaluation_protocol=protocol.to_dict(),
+                            ball_initial_state=ball_initial_state,
+                            physics_condition=physics_condition,
+                            evaluation_protocol=protocol_dict,
                             inputs={
                                 "config": "config.yaml",
                                 "candidate": f"candidates/{candidate.candidate_id}.json",
@@ -929,8 +1211,22 @@ def build_tasks(
                                 "physics": f"physics/{condition.condition_id}.json",
                                 "evaluation": "protocol.json",
                             },
+                            task_payload_sha256=payload_sha256,
                         )
                     )
+    actual_tuples = [
+        (
+            task.mode,
+            task.candidate_id,
+            task.case_id,
+            task.physics_condition_id,
+        )
+        for task in tasks
+    ]
+    if actual_tuples != plan["expected_tuples"]:
+        raise CaseGenerationError(
+            f"{phase} 任务展开顺序/集合与 expand_phase_plan 不一致"
+        )
     return tasks
 
 
@@ -939,26 +1235,135 @@ def build_tasks(
 # ---------------------------------------------------------------------------
 
 
-def materialize_campaign(
+def _sha256_text(text: str) -> str:
+    """返回 UTF-8 文本的 SHA-256 十六进制摘要。"""
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _tasks_text(tasks: Sequence[TaskSpec]) -> str:
+    """返回与 :func:`write_tasks` 逐字节一致的 JSONL 文本。"""
+    return "\n".join(canonical_json(task.to_dict()) for task in tasks) + (
+        "\n" if tasks else ""
+    )
+
+
+def _validate_p0_freeze(campaign: CampaignConfig, root: Path) -> dict[str, Any]:
+    """P1 物化前校验 P0 冻结记录（``gates.validate_freeze`` 通过）。
+
+    按 R1 合同使用新签名：同时传入 campaign 与 campaign_root，并启用
+    ``verify_current=True``，由门禁重算代码身份/fixed input manifest/
+    candidate manifest，不只核对文件存在。
+    """
+    freeze_path = Path(root) / campaign.paths["reports"] / "freeze.json"
+    if not freeze_path.is_file():
+        raise ValueError(f"P1 物化需要 P0 冻结记录：{freeze_path}")
+    # 延迟 import：冻结记录由 S3 门禁维护，数据生成层不在 import 期依赖它。
+    from scripts.exp import r1d_tuning_gates as gates
+
+    try:
+        return gates.validate_freeze(
+            freeze_path,
+            campaign_id=campaign.campaign_id,
+            campaign=campaign,
+            campaign_root=Path(root),
+            repo_root=REPO_ROOT,
+            verify_current=True,
+        )
+    except gates.GateError as exc:
+        raise ValueError(f"P0 冻结记录未通过校验：{exc}") from exc
+
+
+def _read_materialization(path: Path) -> dict[str, Any]:
+    """读取既有物化记录；损坏时明确失败，不静默重建。"""
+    try:
+        payload = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise MaterializationError(
+            f"物化记录无法解析：{path}：{exc}"
+        ) from exc
+    if not isinstance(payload, dict):
+        raise MaterializationError(f"物化记录不是 JSON 对象：{path}")
+    return payload
+
+
+def _materialize_locked(
     campaign: CampaignConfig,
     phase: str,
+    root: Path,
     *,
-    selected_candidates: Mapping[str, Sequence[str]] | None = None,
+    selected_candidates: Mapping[str, Sequence[str]] | None,
 ) -> dict[str, Any]:
-    """把候选、case、物理条件、协议和任务清单写入 campaign 根目录。"""
-    root = REPO_ROOT / campaign.paths["root"] / campaign.campaign_id
-    for key in ("candidates", "cases", "tasks", "raw", "decisions", "reports", "physics"):
-        (root / campaign.paths[key]).mkdir(parents=True, exist_ok=True)
-
+    """物化主体：先校验冻结/决策，再按内容摘要做幂等判定。"""
+    if phase == "P1":
+        _validate_p0_freeze(campaign, root)
+    tasks = build_tasks(
+        campaign, phase, selected_candidates=selected_candidates, root=root
+    )
     generated = generate_candidates(campaign)
     cases = build_cases(campaign, phase)
-    tasks = build_tasks(
-        campaign, phase, selected_candidates=selected_candidates
+
+    tasks_path = root / campaign.paths["tasks"] / f"{phase}.jsonl"
+    candidate_ids = {
+        mode: [candidate.candidate_id for candidate in generated[mode]]
+        for mode in MODES
+    }
+    case_ids = [case.case_id for case in cases]
+    condition_ids = [
+        condition.condition_id for condition in campaign.physical_conditions
+    ]
+    content: dict[str, Any] = {
+        "schema": "r1d_tuning_materialized_v1",
+        "campaign_id": campaign.campaign_id,
+        "phase": phase,
+        "tasks_sha256": _sha256_text(_tasks_text(tasks)),
+        "candidate_ids": candidate_ids,
+        "case_ids": case_ids,
+        "condition_ids": condition_ids,
+        "task_count": len(tasks),
+    }
+    content_sha256 = sha256_payload(content)
+    materialization = {**content, "content_sha256": content_sha256}
+    materialization_path = (
+        root / "manifests" / f"{phase}.materialized.json"
     )
+
+    if materialization_path.is_file():
+        existing = _read_materialization(materialization_path)
+        if existing.get("content_sha256") != content_sha256:
+            raise MaterializationError(
+                f"{phase} 物化记录已存在且内容不同，拒绝覆盖旧 tasks/"
+                f"cases/candidates：{materialization_path}"
+            )
+        # 幂等复用：不重写 tasks/cases/candidates/协议/配置。
+        return {
+            "root": str(root),
+            "tasks_path": str(tasks_path),
+            "task_count": int(existing.get("task_count", len(tasks))),
+            "candidate_count": {
+                mode: len(candidate_ids[mode]) for mode in MODES
+            },
+            "case_count": len(case_ids),
+            "manifest": existing,
+            "materialization_path": str(materialization_path),
+            "content_sha256": content_sha256,
+            "reused": True,
+        }
+
+    # 首次物化：只在内容摘要确定后创建目录和写文件。
+    for key in (
+        "candidates",
+        "cases",
+        "tasks",
+        "raw",
+        "decisions",
+        "reports",
+        "physics",
+    ):
+        (root / campaign.paths[key]).mkdir(parents=True, exist_ok=True)
+    materialization_path.parent.mkdir(parents=True, exist_ok=True)
     candidates_dir = root / campaign.paths["candidates"]
     cases_dir = root / campaign.paths["cases"]
     physics_dir = root / campaign.paths["physics"]
-
     for mode in MODES:
         for candidate in generated[mode]:
             atomic_write_json(
@@ -972,7 +1377,9 @@ def materialize_campaign(
             physics_dir / f"{condition.condition_id}.json",
             condition.to_dict(),
         )
-    atomic_write_json(root / "protocol.json", campaign.evaluation_protocol.to_dict())
+    atomic_write_json(
+        root / "protocol.json", campaign.evaluation_protocol.to_dict()
+    )
     atomic_write_text(
         root / "config.yaml",
         yaml.safe_dump(
@@ -981,37 +1388,83 @@ def materialize_campaign(
             allow_unicode=True,
         ),
     )
-
-    tasks_path = root / campaign.paths["tasks"] / f"{phase}.jsonl"
     task_count = write_tasks(tasks_path, tasks)
-    manifest = {
+
+    # 阶段物化记录：该阶段任务集合的不可变承诺（旧记录绝不覆写）。
+    atomic_write_json(materialization_path, materialization)
+    # 兼容旧入口：manifest.json 保留最新一次物化的摘要。
+    legacy_manifest = {
         "schema": "r1d_tuning_materialized_v1",
         "campaign_id": campaign.campaign_id,
         "phase": phase,
         "candidate_count": {
-            mode: len(generated[mode]) for mode in MODES
+            mode: len(candidate_ids[mode]) for mode in MODES
         },
         "case_count": len(cases),
         "task_count": task_count,
-        "candidate_ids": {
-            mode: [candidate.candidate_id for candidate in generated[mode]]
-            for mode in MODES
-        },
-        "case_ids": [case.case_id for case in cases],
-        "physical_condition_ids": [
-            condition.condition_id for condition in campaign.physical_conditions
-        ],
+        "candidate_ids": candidate_ids,
+        "case_ids": case_ids,
+        "physical_condition_ids": condition_ids,
         "tasks_path": str(tasks_path.relative_to(root)),
+        "materialization_path": str(
+            materialization_path.relative_to(root)
+        ),
+        "content_sha256": content_sha256,
     }
-    atomic_write_json(root / "manifest.json", manifest)
+    atomic_write_json(root / "manifest.json", legacy_manifest)
     return {
         "root": str(root),
         "tasks_path": str(tasks_path),
         "task_count": task_count,
-        "candidate_count": manifest["candidate_count"],
+        "candidate_count": {
+            mode: len(candidate_ids[mode]) for mode in MODES
+        },
         "case_count": len(cases),
-        "manifest": manifest,
+        "manifest": legacy_manifest,
+        "materialization_path": str(materialization_path),
+        "content_sha256": content_sha256,
+        "reused": False,
     }
+
+
+def materialize_campaign(
+    campaign: CampaignConfig,
+    phase: str,
+    *,
+    selected_candidates: Mapping[str, Sequence[str]] | None = None,
+) -> dict[str, Any]:
+    """把候选、case、物理条件、协议和任务清单写入 campaign 根目录。
+
+    物化是幂等的：``manifests/{phase}.materialized.json`` 记录内容摘要
+    ``content_sha256``；相同内容复用既有产物（不重写任务/候选文件），
+    内容不同则抛 :class:`MaterializationError`，绝不覆盖旧产物。
+
+    P1 要求 P0 冻结记录通过 ``gates.validate_freeze``；P2–P4 必须消费
+    已校验的上游门禁决策（见 :func:`build_tasks`）。
+
+    Args:
+        campaign: 冻结 campaign 配置。
+        phase: P0–P4。
+        selected_candidates: 可选 ``mode → 候选 ID``；P2–P4 必须与决策一致。
+
+    Returns:
+        含 ``root`` / ``tasks_path`` / ``task_count`` / ``candidate_count`` /
+        ``case_count`` / ``manifest`` / ``materialization_path`` /
+        ``content_sha256`` / ``reused`` 的字典。
+
+    Raises:
+        ValueError: 阶段非法或上游冻结/决策校验失败。
+        MaterializationError: 既有物化记录内容不同或损坏。
+    """
+    if phase not in PHASES:
+        raise ValueError(f"未知阶段：{phase!r}")
+    root = campaign_root(campaign)
+    return _materialize_locked(
+        campaign,
+        phase,
+        root,
+        selected_candidates=selected_candidates,
+    )
 
 
 def preflight(campaign: CampaignConfig) -> dict[str, Any]:
@@ -1131,16 +1584,54 @@ def generate_phase_inputs(
     *,
     selected_candidates: Mapping[str, Sequence[str]] | None = None,
 ) -> tuple[list[CandidateSpec], list[CaseSpec], list[TaskSpec]]:
-    """返回 (candidates, cases, tasks)，供测试与调试使用。"""
-    generated = generate_candidates(campaign)
-    selected = _select_candidates(
-        campaign, phase, generated, selected_candidates
+    """返回 ``(candidates, cases, tasks)``；三者共用同一份展开计划。
+
+    展开规则唯一来源是 :func:`expand_phase_plan`；本函数只负责把计划解析成
+    具体数据对象，并核对 ``build_tasks`` 与计划完全一致，避免物化/预检/运行器
+    各自推出不同任务集合。
+
+    Args:
+        campaign: 冻结 campaign 配置。
+        phase: P0–P4。
+        selected_candidates: 可选的 ``mode → 候选 ID``；P2–P4 须与决策一致。
+
+    Returns:
+        ``(按计划顺序展平的候选, 阶段 case 列表, 任务列表)``。
+
+    Raises:
+        CaseGenerationError: 任务展开与计划不一致。
+        ValueError: 阶段/决策/候选不一致。
+    """
+    plan = expand_phase_plan(
+        campaign, phase, selected_candidates=selected_candidates
     )
+    generated = generate_candidates(campaign)
+    by_mode_id = {
+        mode: {
+            candidate.candidate_id: candidate for candidate in generated[mode]
+        }
+        for mode in MODES
+    }
+    candidates: list[CandidateSpec] = [
+        by_mode_id[mode][candidate_id]
+        for mode in MODES
+        for candidate_id in plan["candidates"][mode]
+    ]
     cases = build_cases(campaign, phase)
     tasks = build_tasks(
         campaign, phase, selected_candidates=selected_candidates
     )
-    merged_candidates = [
-        candidate for mode in MODES for candidate in selected[mode]
+    actual_tuples = [
+        (
+            task.mode,
+            task.candidate_id,
+            task.case_id,
+            task.physics_condition_id,
+        )
+        for task in tasks
     ]
-    return merged_candidates, cases, tasks
+    if actual_tuples != plan["expected_tuples"]:
+        raise CaseGenerationError(
+            f"{phase} 任务展开与 expand_phase_plan 不一致"
+        )
+    return candidates, cases, tasks

@@ -193,16 +193,31 @@ def test_no_duplicate_implementations() -> None:
     )
     assert "from src.sim.episode.evaluation import" not in execution_source
     for expected in (
+        # 采集/评分必须以模块属性调用（E2d 合同 D：单次捕获→同对象评分；
+        # 模块属性延迟解析，便于替换 assessment 入口做契约测试）。
+        "from src.sim.episode.assessment import evidence as evidence_module",
+        "from src.sim.episode.assessment import scoring as scoring_module",
         "from src.sim.episode.assessment.recovery import run_recovery_hold",
-        "from src.sim.episode.assessment.evidence import evaluate_episode",
         "from src.sim.episode.assessment.scoring import evaluate_unreachable",
         "from src.sim.episode.evaluation_protocol import EvaluationProtocol",
+        "evidence_module.capture_evaluation_evidence(",
+        "scoring_module.evaluate_evidence(",
     ):
         assert expected in execution_source, expected
+    # 旧接缝（evaluate_episode 直接 import）不得复活：双份评分入口会破坏
+    # “单次捕获 / 同一对象评分”契约。
+    assert "from src.sim.episode.assessment.evidence import evaluate_episode" not in (
+        execution_source
+    )
+    assert "from src.sim.episode.assessment.scoring import evaluate_evidence" not in (
+        execution_source
+    )
     for forbidden in (
         "def run_recovery_hold",
         "def evaluate_episode",
         "def evaluate_unreachable",
+        "def capture_evaluation_evidence",
+        "def evaluate_evidence",
     ):
         assert forbidden not in execution_source, forbidden
 
@@ -359,6 +374,14 @@ def _install_execution_stubs(
 def _install_stage_spies(
     monkeypatch: pytest.MonkeyPatch, events: list[str], captured: dict[str, Any]
 ) -> None:
+    """替换恢复/采集/评分边界：捕获一次证据，评分拿到同一对象。
+
+    E2d 合同 D 把旧 ``evaluate_episode`` 接缝拆成
+    ``capture_evaluation_evidence`` + ``evaluate_evidence``；execution 通过
+    ``assessment.evidence`` / ``assessment.scoring`` 模块属性调用，因此这里
+    patch 模块属性而非 execution 模块的直接名字。
+    """
+
     def fake_recovery(**kwargs: Any) -> RecoveryOutcome:
         events.append("recovery")
         captured["recovery_kwargs"] = kwargs
@@ -366,9 +389,16 @@ def _install_stage_spies(
         captured["recovery_outcome"] = outcome
         return outcome
 
-    def fake_evaluate(**kwargs: Any) -> dict[str, Any]:
-        events.append("evaluate")
-        captured["evaluate_kwargs"] = kwargs
+    def fake_capture(**kwargs: Any) -> object:
+        events.append("capture")
+        captured["capture_kwargs"] = kwargs
+        evidence = SimpleNamespace(kind="spy_evidence")
+        captured["evidence"] = evidence
+        return evidence
+
+    def fake_score(evidence: Any, protocol: Any) -> dict[str, Any]:
+        events.append("score")
+        captured["score_args"] = (evidence, protocol)
         return {"schema": "spy_evaluation"}
 
     def fake_unreachable(*args: Any, **kwargs: Any) -> dict[str, Any]:
@@ -377,7 +407,10 @@ def _install_stage_spies(
         return {"schema": "spy_unreachable"}
 
     monkeypatch.setattr(execution_module, "run_recovery_hold", fake_recovery)
-    monkeypatch.setattr(execution_module, "evaluate_episode", fake_evaluate)
+    monkeypatch.setattr(
+        evidence_module, "capture_evaluation_evidence", fake_capture
+    )
+    monkeypatch.setattr(scoring_module, "evaluate_evidence", fake_score)
     monkeypatch.setattr(execution_module, "evaluate_unreachable", fake_unreachable)
 
 
@@ -397,15 +430,22 @@ def test_execution_stage_order_unchanged(monkeypatch: pytest.MonkeyPatch) -> Non
         _resolved_config_stub(), evaluation_protocol=protocol
     )
     assert result.kind == "built"
-    assert events == ["prepare", "assemble", "recovery", "evaluate"]
+    # 阶段顺序：恢复保持 → 采集一次证据 → 对同一对象评分一次。
+    assert events == ["prepare", "assemble", "recovery", "capture", "score"]
     assert captured["run_kwargs"]["max_steps"] == 3  # min(prep 3, protocol 5)
     assert assembly.safety.k_hit_remaining == 99
     assert captured["recovery_kwargs"]["protocol"] is protocol
     assert captured["recovery_kwargs"]["run_metrics"] is not None
-    assert captured["evaluate_kwargs"]["recovery"] is captured["recovery_outcome"]
-    assert captured["evaluate_kwargs"]["protocol"] is protocol
+    capture_kwargs = captured["capture_kwargs"]
+    assert capture_kwargs["recovery"] is captured["recovery_outcome"]
+    assert capture_kwargs["run_metrics"] is not None
+    assert capture_kwargs["prep"] is prep
+    assert capture_kwargs["assembly"] is assembly
+    assert capture_kwargs["wall_time_s"] >= 0.0
+    assert captured["score_args"] == (captured["evidence"], protocol)
     build_kwargs = captured["build_result"]
     assert build_kwargs["evaluation"] == {"schema": "spy_evaluation"}
+    assert build_kwargs["evaluation_evidence"] is captured["evidence"]
     assert build_kwargs["post_hit_steps"] == 0
     assert build_kwargs["post_hit_skipped_reason"] == "evaluation_protocol"
     assert build_kwargs["physics_snapshot"] is prep.physics_snapshot
@@ -444,7 +484,8 @@ def test_execution_stage_order_unchanged(monkeypatch: pytest.MonkeyPatch) -> Non
     assert build_kwargs["evaluation"] is None
     assert build_kwargs["post_hit_steps"] == 2
     assert build_kwargs["post_hit_skipped_reason"] == "fake_legacy_reason"
-    assert "recovery" not in events and "evaluate" not in events
+    assert "recovery" not in events
+    assert "capture" not in events and "score" not in events
 
     # --- first_plan_flight=True + 协议：仍在 prepare 后立即拒绝 ---
     events = []

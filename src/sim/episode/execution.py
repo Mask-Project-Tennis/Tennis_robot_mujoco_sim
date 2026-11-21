@@ -20,7 +20,7 @@ from __future__ import annotations
 import time
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
@@ -28,7 +28,8 @@ from src.ilqt.components.sim_component import SimComponent
 from src.ilqt.mpc_controller import MPCController
 from src.sim.configuration.types import ResolvedV12Config
 from src.sim.episode.assembly import EpisodeAssembly, assemble_episode
-from src.sim.episode.assessment.evidence import evaluate_episode
+from src.sim.episode.assessment import evidence as evidence_module
+from src.sim.episode.assessment import scoring as scoring_module
 from src.sim.episode.assessment.recovery import run_recovery_hold
 from src.sim.episode.assessment.scoring import evaluate_unreachable
 from src.sim.episode.evaluation_protocol import EvaluationProtocol
@@ -39,6 +40,9 @@ from src.sim.episode.results import build_result, build_unreachable_result
 from src.sim.episode.types import V12EpisodeResult
 from src.sim.episode_runtime import UNSET, UnsetType
 from src.sim.v12_robot_adapter import V12RobotBundle, build_v12_robot
+
+if TYPE_CHECKING:  # 仅类型检查期导入，运行时零额外依赖
+    from src.sim.episode.assessment.records import EvaluationEvidence
 
 
 def run_v12_episode_impl(
@@ -173,6 +177,7 @@ def run_v12_episode_impl(
 
     # ── 10. 击打后阶段 ─────────────────────────────────────────────────
     evaluation: dict[str, Any] | None = None
+    evaluation_evidence: EvaluationEvidence | None = None
     if evaluation_protocol is not None:
         recovery = run_recovery_hold(
             prep=prep,
@@ -180,12 +185,21 @@ def run_v12_episode_impl(
             protocol=evaluation_protocol,
             run_metrics=run_metrics,
         )
-        evaluation = evaluate_episode(
+        # 证据完整性（E2d）：只在此处捕获一次证据，并对**同一对象**同步
+        # 评分。恢复保持/评价完成后继续持有 ``assembly`` 的 history 数组，
+        # 因此这里不复制、不延迟；worker 必须在返回前同步序列化后释放。
+        # 通过模块属性调用，测试可替换 assessment.evidence/scoring 的采集与
+        # 评分入口（兼容契约要求模块属性延迟解析，不在 import 期绑定函数）。
+        evaluation_evidence = evidence_module.capture_evaluation_evidence(
             prep=prep,
             assembly=assembly,
             run_metrics=run_metrics,
-            protocol=evaluation_protocol,
             recovery=recovery,
+            wall_time_s=time.perf_counter() - t_total_start,
+        )
+        evaluation = scoring_module.evaluate_evidence(
+            evaluation_evidence,
+            evaluation_protocol,
         )
         post_hit_steps = 0
         post_hit_skipped_reason = "evaluation_protocol"
@@ -209,4 +223,5 @@ def run_v12_episode_impl(
         dump_trajectory=dump_trajectory,
         evaluation=evaluation,
         physics_snapshot=prep.physics_snapshot,
+        evaluation_evidence=evaluation_evidence,
     )

@@ -18,11 +18,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
 from src.sim.configuration.types import ResolvedV12Config
+
+if TYPE_CHECKING:  # 仅类型检查期导入，运行时保持零依赖（不加载评分/证据模块）
+    from src.sim.episode.assessment.records import EvaluationEvidence
 
 __all__ = ["V12EpisodeResult"]
 
@@ -58,6 +61,12 @@ class V12EpisodeResult:
             保持旧构造点与旧 artifact 兼容）。
         evaluation: 调参评价协议结果；``None`` 表示旧行为未启用评价模式。
         physics_snapshot: P3 物理覆盖快照；``None`` 表示未应用物理失配。
+        evaluation_evidence: 评价捕获的原始证据切片（E2d 证据完整性）；
+            与 ``evaluation`` 由**同一对象**同步产生，供 worker 在释放
+            数组引用前落盘。``None`` 表示非评价路径或不可达早退（此时
+            不可伪造轨迹证据，由调用方以 ``kind=unreachable`` 记录）。
+            该字段只承载内存对象，不参与 JSON 序列化，禁止
+            ``dataclasses.asdict`` 整包写出。
     """
 
     config: ResolvedV12Config
@@ -85,3 +94,4 @@ class V12EpisodeResult:
     model_dependency_manifest: list[dict[str, Any]] = field(default_factory=list)
     evaluation: dict[str, Any] | None = None
     physics_snapshot: dict[str, Any] | None = None
+    evaluation_evidence: EvaluationEvidence | None = None

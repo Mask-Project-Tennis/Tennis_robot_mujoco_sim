@@ -53,6 +53,7 @@ from src.sim.v12_robot_adapter import V12RobotBundle
 
 if TYPE_CHECKING:  # pragma: no cover - 仅类型检查使用，避免运行期循环导入
     from src.sim.episode.assembly import EpisodeAssembly
+    from src.sim.episode.assessment.records import EvaluationEvidence
 
 
 # ---------------------------------------------------------------------------
@@ -399,6 +400,7 @@ def _unreachable_result(
     workspace_radius: float,
     evaluation: dict[str, Any] | None = None,
     physics_snapshot: dict[str, Any] | None = None,
+    evaluation_evidence: EvaluationEvidence | None = None,
 ) -> V12EpisodeResult:
     """构造「球不在工作空间」早退结果（旧脚本打印后 return 的等价物）。
 
@@ -565,6 +567,7 @@ def _unreachable_result(
         model_dependency_manifest=_model_dependency_manifest(bundle),
         evaluation=evaluation,
         physics_snapshot=physics_snapshot,
+        evaluation_evidence=evaluation_evidence,
     )
 
 
@@ -573,6 +576,7 @@ def build_unreachable_result(
     *,
     evaluation: dict[str, Any] | None = None,
     physics_snapshot: dict[str, Any] | None = None,
+    evaluation_evidence: EvaluationEvidence | None = None,
 ) -> V12EpisodeResult:
     """早退编排入口：由准备阶段快照构造 ``ball_unreachable`` 结果。
 
@@ -615,6 +619,7 @@ def build_result(
     dump_trajectory: Path | None,
     evaluation: dict[str, Any] | None = None,
     physics_snapshot: dict[str, Any] | None = None,
+    evaluation_evidence: EvaluationEvidence | None = None,
 ) -> V12EpisodeResult:
     """把运行期事实汇总为 ``V12EpisodeResult``（旧 L1033-1150 语义）。
 
@@ -984,4 +989,5 @@ def build_result(
         model_dependency_manifest=_model_dependency_manifest(bundle),
         evaluation=evaluation,
         physics_snapshot=physics_snapshot,
+        evaluation_evidence=evaluation_evidence,
     )

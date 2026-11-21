@@ -27,7 +27,7 @@ from scripts.exp.r1d_tuning_schema import (
     ATTEMPT_SCHEMA_VERSION,
     CANDIDATE_SCHEMA_VERSION,
     CASE_SCHEMA_VERSION,
-    TASK_SCHEMA_VERSION,
+    TASK_SCHEMA_VERSION_V2,
     AttemptResult,
     EvaluationProtocol,
     PhysicalCondition,
@@ -291,7 +291,7 @@ def test_build_p0_tasks_counts_and_identity(campaign):
     assert sum(task.mode == "torque" for task in tasks) == 50
     assert sum(task.mode == "position" for task in tasks) == 50
     for task in tasks:
-        assert task.schema_version == TASK_SCHEMA_VERSION
+        assert task.schema_version == TASK_SCHEMA_VERSION_V2
         assert task.phase == "P0"
         assert task.physics_condition_id == "nominal"
         assert "--robot-config" in task.argv
@@ -325,7 +325,10 @@ def test_task_manifest_roundtrip_and_duplicate_rejection(tmp_path):
     assert [task.task_id for task in loaded] == [task.task_id for task in tasks]
     found = load_task(path, tasks[1].task_id)
     assert found.to_dict() == tasks[1].to_dict()
-    duplicate = dataclasses.replace(tasks[0], phase="P1")
+    # v2 身份绑定 phase；用仅改输出模板的副本制造同 task_id 重复任务。
+    duplicate = dataclasses.replace(
+        tasks[0], output_template="dup/{attempt:04d}"
+    )
     with pytest.raises(ValueError, match="重复 task_id"):
         write_tasks(path, [tasks[0], duplicate])
 
