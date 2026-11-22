@@ -69,8 +69,9 @@ HIGH_LAYER_MODULES: tuple[str, ...] = (
     "materialization",
     "replay",
 )
-# 基础模块禁止回边的包外入口。
-FOUNDATION_FORBIDDEN_EXTERNAL: frozenset[str] = frozenset(
+# 所有实现模块（含基础模块）运行时都禁止依赖的包外入口。
+# 旧实现对基础模块之外的高层模块漏检，E01/A01 改为全实现模块统一检查。
+FORBIDDEN_EXTERNAL_TARGETS: frozenset[str] = frozenset(
     {LEGACY_FACADE, EXECUTION_MODULE}
 )
 
@@ -587,8 +588,9 @@ def _collect_dependency_violations(
 ) -> list[str]:
     """检查依赖方向约束，返回违规描述列表（空列表表示通过）。
 
-    覆盖包聚合入口导入、基础模块向高层模块回边与包外禁入入口、
-    dependencies 回边 serialization，以及不可静态解析的动态导入。
+    覆盖包聚合入口导入、所有实现模块（含基础模块）的包外禁入入口、
+    基础模块向高层模块回边、dependencies 回边 serialization，以及不可
+    静态解析的动态导入。
     """
     violations: list[str] = []
     for module, scan in scans.items():
@@ -610,18 +612,23 @@ def _collect_dependency_violations(
                 )
                 continue
             short_name = _artifact_module_short_name(reference.target)
-            if module in FOUNDATION_MODULES:
-                if short_name in HIGH_LAYER_MODULES:
-                    violations.append(
-                        f"{location} 基础模块向高层模块回边 {reference.target!r}："
-                        f"{reference.statement}"
-                    )
-                forbidden = _forbidden_external_target(
-                    reference, FOUNDATION_FORBIDDEN_EXTERNAL
+            # 包外禁入入口对所有实现模块生效（不只在基础模块分支内），
+            # 运行期引用（含函数内/相对/字面量动态导入）统一受检。
+            forbidden = _forbidden_external_target(
+                reference, FORBIDDEN_EXTERNAL_TARGETS
+            )
+            if forbidden is not None:
+                violations.append(
+                    f"{location} 实现模块依赖被禁止入口 {forbidden!r}："
+                    f"{reference.statement}"
                 )
-                if forbidden is not None:
-                    violations.append(
-                        f"{location} 基础模块依赖被禁止入口 {forbidden!r}："
+                continue
+            if (
+                module in FOUNDATION_MODULES
+                and short_name in HIGH_LAYER_MODULES
+            ):
+                violations.append(
+                        f"{location} 基础模块向高层模块回边 {reference.target!r}："
                         f"{reference.statement}"
                     )
             if module == "dependencies" and short_name == "serialization":
@@ -1101,6 +1108,155 @@ def test_aggregate_star_import_is_rejected(tmp_path: Path) -> None:
         )
         == []
     )
+
+
+# A01：所有实现模块的运行期包外禁入引用必须被拒绝。覆盖模块级/函数内、
+# 绝对/相对/从父包 import 子模块、字面量动态导入，以及旧 facade 与
+# episode.execution 两类禁用入口。
+_FORBIDDEN_EXTERNAL_PROBES: tuple[tuple[str, str, str], ...] = (
+    (
+        "legacy_facade_module_level",
+        "from src.sim import episode_artifacts",
+        LEGACY_FACADE,
+    ),
+    (
+        "legacy_facade_function_level",
+        (
+            "def load_episode():\n"
+            "    from src.sim.episode_artifacts import load_episode_artifacts\n"
+            "    return load_episode_artifacts"
+        ),
+        LEGACY_FACADE,
+    ),
+    (
+        "execution_module_level_absolute",
+        "from src.sim.episode import execution",
+        EXECUTION_MODULE,
+    ),
+    (
+        "execution_function_level_relative",
+        (
+            "def run_round():\n"
+            "    from ..episode import execution\n"
+            "    return execution"
+        ),
+        EXECUTION_MODULE,
+    ),
+    (
+        "execution_direct_import",
+        "from src.sim.episode.execution import run_v12_episode",
+        EXECUTION_MODULE,
+    ),
+    (
+        "legacy_facade_literal_dynamic",
+        (
+            "import importlib\n"
+            'importlib.import_module("src.sim.episode_artifacts")'
+        ),
+        LEGACY_FACADE,
+    ),
+    (
+        "execution_literal_dynamic_dunder",
+        '__import__("src.sim.episode.execution")',
+        EXECUTION_MODULE,
+    ),
+)
+
+
+@pytest.mark.parametrize("module", IMPLEMENTATION_MODULES)
+@pytest.mark.parametrize(
+    ("probe", "source", "forbidden"),
+    _FORBIDDEN_EXTERNAL_PROBES,
+    ids=[probe for probe, _, _ in _FORBIDDEN_EXTERNAL_PROBES],
+)
+def test_all_implementation_modules_reject_forbidden_external_edges(
+    tmp_path: Path,
+    module: str,
+    probe: str,
+    source: str,
+    forbidden: str,
+) -> None:
+    """每个实现模块的包外禁入引用都必须被拒绝并给出源/行号/目标。"""
+    path = _write_synthetic_module(tmp_path, f"{module}_{probe}.py", source + "\n")
+    scan = scan_module_file(path, f"{ARTIFACTS_PACKAGE}.{module}")
+    violations = _collect_dependency_violations(
+        {module: scan}, _aggregate_reexport_names()
+    )
+    assert len(violations) == 1, f"{module}/{probe} 违规数不符：{violations}"
+    message = violations[0]
+    # 报错必须含源模块、行号与目标入口，便于直接定位源码。
+    assert message.startswith(f"{module}.py:"), message
+    assert forbidden in message, message
+    lineno = int(message.split(":", 1)[1].split(" ", 1)[0])
+    assert lineno >= 1, message
+    assert "实现模块依赖被禁止入口" in message, message
+
+
+def _collect_for_module(tmp_path: Path, filename: str, module: str, source: str) -> list[str]:
+    """写合成模块并调用生产依赖方向检查入口，返回违规列表。"""
+    path = _write_synthetic_module(tmp_path, filename, source)
+    scan = scan_module_file(path, f"{ARTIFACTS_PACKAGE}.{module}")
+    return _collect_dependency_violations({module: scan}, _aggregate_reexport_names())
+
+
+def test_type_only_and_legal_dependencies_remain_allowed(tmp_path: Path) -> None:
+    """正例：serialization→dependencies、TYPE_CHECKING 类型边与合法引用放行。"""
+    # 1) serialization 函数内 import dependencies._assets_section 是既有合法边。
+    violations = _collect_for_module(
+        tmp_path,
+        "serialization_to_dependencies_legal.py",
+        "serialization",
+        "def build_episode_payload():\n"
+        "    from src.sim.artifacts.dependencies import _assets_section\n"
+        "    return _assets_section\n",
+    )
+    assert violations == [], violations
+
+    # 2) 纯 TYPE_CHECKING 类型边放行（不构成运行期依赖），else 运行期分支仍拒绝。
+    type_only_source = (
+        "from typing import TYPE_CHECKING\n"
+        "\n"
+        "if TYPE_CHECKING:\n"
+        "    from src.sim.episode.types import V12EpisodeResult\n"
+    )
+    violations = _collect_for_module(
+        tmp_path,
+        "type_only_legal.py",
+        "snapshot",
+        type_only_source,
+    )
+    assert violations == [], violations
+    violations = _collect_for_module(
+        tmp_path,
+        "type_only_with_runtime_else.py",
+        "snapshot",
+        type_only_source + "else:\n    from ..episode import execution\n",
+    )
+    assert len(violations) == 1, violations
+    assert "snapshot.py:" in violations[0]
+    assert EXECUTION_MODULE in violations[0]
+
+    # 3) 合法基础引用（materialization → validation/encoding）继续放行。
+    violations = _collect_for_module(
+        tmp_path,
+        "legal_foundation_refs.py",
+        "materialization",
+        "from src.sim.artifacts.validation import _resolved_model_path\n"
+        "from src.sim.artifacts.encoding import _read_json\n",
+    )
+    assert violations == [], violations
+
+    # 4) 非字面量动态导入拒绝策略不退化。
+    violations = _collect_for_module(
+        tmp_path,
+        "non_literal_dynamic_still_rejected.py",
+        "replay",
+        "import importlib\n"
+        'module_name = "src.sim.artifacts.serialization"\n'
+        "importlib.import_module(module_name)\n",
+    )
+    assert len(violations) == 1, violations
+    assert "非字面量动态导入无法静态验证" in violations[0]
 
 
 def _import_order_probe(module: str) -> subprocess.CompletedProcess[str]:

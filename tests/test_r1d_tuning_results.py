@@ -666,12 +666,27 @@ def test_p1_end_to_end_selects_best_candidate(
         )
 
 
+@pytest.mark.parametrize(
+    "lock_payload",
+    [
+        {"selected": {"torque": "cand"}},
+        {"torque": ["cand"]},
+        {"selected": {"torque": ["cand"]}},
+        {"torque": "cand"},
+    ],
+    ids=["wrapped-str", "direct-single-list", "wrapped-single-list", "direct-str"],
+)
 def test_p4_lock_and_paired_comparison(
     tmp_path: Path,
     fake_evidence: dict[tuple[str, str], dict[str, Any]],
     stubbed_canonical_rows: dict[str, list[dict[str, Any]]],
+    lock_payload: dict[str, Any],
 ) -> None:
-    """P4 使用已校验 P3 决策与锁参文件做配对检验，并写 P4 decision。"""
+    """P4 使用已校验 P3 决策与锁参文件做配对检验，并写 P4 decision。
+
+    锁参形状由门禁/提取共用的 ``normalize_p4_selection`` 规范化：包裹式
+    与直接 mode 映射、字符串与单元素列表都必须得到同一候选集合。
+    """
     tasks: list[TaskSpec] = []
     rows: list[dict[str, Any]] = []
     # 四例：候选 3 胜 1 负；基线 1 胜 3 负；b=3, c=1。
@@ -712,7 +727,7 @@ def test_p4_lock_and_paired_comparison(
         root, fake_evidence, canonical_rows=stubbed_canonical_rows
     )
     (root / "decisions" / "P4_lock.json").write_text(
-        json.dumps({"selected": {"torque": "cand"}}), encoding="utf-8"
+        json.dumps(lock_payload), encoding="utf-8"
     )
     summary = summarize_campaign(catalog)
     stage = summary["stage"]["P4"]
@@ -763,6 +778,82 @@ def test_p4_requires_lock(
     summary = summarize_campaign(catalog)
     assert summary["stage"]["P4"]["unavailable_reason"] == "missing_p4_lock"
     assert not (root / "decisions" / "P4.json").exists()
+
+
+@pytest.mark.parametrize(
+    "raw_lock",
+    [
+        "[]",
+        '{"selected": {"torque": ["cand", "base"]}}',
+        '{"selected": {"mode-x": "cand"}}',
+    ],
+    ids=["top-level-list", "two-item-list", "unknown-mode"],
+)
+def test_p4_bad_lock_shape_raises_extract_error(
+    tmp_path: Path,
+    fake_evidence: dict[tuple[str, str], dict[str, Any]],
+    stubbed_canonical_rows: dict[str, list[dict[str, Any]]],
+    raw_lock: str,
+) -> None:
+    """坏锁参形状在提取侧必须清晰拒绝，不得字符串化成伪候选或静默降级。"""
+    tasks = [
+        _make_v2_task(
+            phase="P4", mode="torque", candidate_id="base", case_id="case-0"
+        )
+    ]
+    task = tasks[0]
+    fake_evidence[(task.task_id, "attempt-0001")] = _evidence_row(
+        task, success=True
+    )
+    root = tmp_path / "campaign"
+    catalog = _write_campaign(
+        root,
+        phase="P4",
+        tasks=tasks,
+        rows=[_row(task, success=True, contact=True)],
+        candidate_modes={"base": "torque"},
+        baselines={"base"},
+    )
+    _materialise_attempts(root, tasks)
+    _write_previous_p3_decision(
+        root, fake_evidence, canonical_rows=stubbed_canonical_rows
+    )
+    (root / "decisions" / "P4_lock.json").write_text(raw_lock, encoding="utf-8")
+    with pytest.raises(ExtractError, match="形状不合法"):
+        summarize_campaign(catalog)
+
+
+def test_p4_bad_lock_json_raises_extract_error(
+    tmp_path: Path,
+    fake_evidence: dict[tuple[str, str], dict[str, Any]],
+    stubbed_canonical_rows: dict[str, list[dict[str, Any]]],
+) -> None:
+    """坏 JSON 锁参文件按“损坏”拒绝，而不是当成无锁参。"""
+    tasks = [
+        _make_v2_task(
+            phase="P4", mode="torque", candidate_id="base", case_id="case-0"
+        )
+    ]
+    task = tasks[0]
+    fake_evidence[(task.task_id, "attempt-0001")] = _evidence_row(
+        task, success=True
+    )
+    root = tmp_path / "campaign"
+    catalog = _write_campaign(
+        root,
+        phase="P4",
+        tasks=tasks,
+        rows=[_row(task, success=True, contact=True)],
+        candidate_modes={"base": "torque"},
+        baselines={"base"},
+    )
+    _materialise_attempts(root, tasks)
+    _write_previous_p3_decision(
+        root, fake_evidence, canonical_rows=stubbed_canonical_rows
+    )
+    (root / "decisions" / "P4_lock.json").write_text("{not-json", encoding="utf-8")
+    with pytest.raises(ExtractError, match="损坏"):
+        summarize_campaign(catalog)
 
 
 def test_all_miss_degrades_to_null_inference(tmp_path: Path) -> None:

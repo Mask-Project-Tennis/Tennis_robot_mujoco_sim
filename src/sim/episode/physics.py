@@ -6,7 +6,8 @@
   始终保持标称估计，不允许把“执行侧真实参数”泄漏进规划器；
 * **共享模型拒绝**：执行/规划必须是独立 ``MjModel`` 实例（``execution is
   planning`` 或 ``execution.model is planning.model`` 一律 ``ValueError``），
-  且在参数 mutation 之前拒绝，避免污染规划模型或半写入；
+  且在参数 mutation 之前拒绝，避免污染规划模型；该前置拒绝路径不写执行模型。
+  写入开始后的底层刷新或其他异常不做通用事务回滚保证；
 * 每个条件在构造环境后、首次 ``reset``/首步前应用；
 * **派生常量审计**：快照额外记录 ``dof_M0`` / ``dof_invweight0`` 与球拍
   ``body_subtreemass`` / ``body_invweight0``（均为 ``mj_setConst`` 派生量）。
@@ -171,7 +172,9 @@ def _body_id(model: Any, name: str) -> int:
 def _validate_qvel_indices(model: Any, indices: tuple[int, ...], *, label: str) -> None:
     """校验 qvel 地址落在模型 ``nv`` 范围内。
 
-    该校验在任何 mutation 之前执行，保证坏地址走异常路径时执行模型零半写入。
+    该校验在任何 mutation 之前执行：坏地址走该前置拒绝路径时执行模型尚未
+    写入。写入开始后的异常（含底层 ``mj_setConst`` 或数组写入异常）不在此
+    承诺内，本模块不做通用回滚。
     """
     nv = int(model.nv)
     for index in indices:
@@ -250,7 +253,8 @@ def apply_physics_override(
 
     exec_model = execution.model
     plan_model = planning.model
-    # 所有可能失败的读取/校验前置：异常路径保证执行模型零半写入。
+    # 参数/索引/body/质量等校验全部前置：这些前置拒绝路径不写执行模型；
+    # 写入开始后若底层刷新或其他异常发生，本函数不做通用回滚保证。
     indices = _active_qvel_indices(bundle)
     plan_indices = _planning_qvel_indices(bundle, plan_model)
     _validate_qvel_indices(exec_model, indices, label="执行")
@@ -271,7 +275,7 @@ def apply_physics_override(
         * float(override.racket_mass_scale)
     )
     # 恢复系数写入仍在刷新之后（保持原语义、只写执行侧），但先在此完成
-    # 校验：非法值在 mutation 前拒绝，保证异常路径同样是零半写入。
+    # 校验：非法值走该前置拒绝路径时尚未写入；写入开始后的异常无通用回滚。
     applied_restitution = float(nominal_restitution)
     if override.restitution is not None:
         applied_restitution = float(override.restitution)

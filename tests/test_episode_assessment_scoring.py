@@ -1761,3 +1761,60 @@ def test_scores_numpy_evidence_when_file_io_and_model_build_fail(
     monkeypatch.setattr(builtins, "__import__", _guarded_import)
     output = evaluate_evidence(evidence, protocol)
     _assert_strictly_equal(output, expected, path="no-live-env")
+
+
+# ---------------------------------------------------------------------------
+# RV1-SP03：原始 step 只允许在评分层父相同消费点 int()
+#
+# 父 74267764 的 ``contact_success`` 只对物理 face 事件先 int(step)，
+# ``evaluate_episode`` 随后才在 evidence_issues 循环对全部事件 int(step)。
+# 采集层保留原始值后，本节直接向 ``ContactEvidence`` 注入坏 step，证明在
+# 评分层才转换，且转换顺序仍服从父的 contact_success 短路。
+# ---------------------------------------------------------------------------
+
+
+def test_contact_success_converts_raw_non_physical_step_at_evidence_loop() -> None:
+    """``contact_success`` 跳过非物理事件，不在其中 int(step)。"""
+    bad = ContactEvidence(step="bad", physical_contact=False)  # type: ignore[arg-type]
+    result = contact_success((bad,), EvaluationProtocol())
+    assert result["reason"] == "no_physical_contact"
+    assert result["contact_step"] == -1
+
+
+def test_evaluate_evidence_converts_raw_non_physical_step_at_evidence_loop() -> None:
+    """父 evidence_issues 循环 int(step)：单个非物理坏 step 报 ValueError，
+    不得被当成 ``invalid_evaluation_evidence`` 证据问题吞掉。"""
+    bad = ContactEvidence(step="bad", physical_contact=False)  # type: ignore[arg-type]
+    evidence = _make_evidence(contact_events=(bad,))
+    with pytest.raises(ValueError, match="invalid literal for int") as excinfo:
+        evaluate_evidence(evidence, EvaluationProtocol())
+    assert str(excinfo.value) == "invalid literal for int() with base 10: 'bad'"
+
+
+def test_evaluate_evidence_face_time_none_precedes_later_raw_bad_step() -> None:
+    """物理 face/time_s=None 先在 contact_success 抛 TypeError；靠后非物理
+    事件的原始坏 step 不被提前 int()（RV1-SP03 核心顺序）。"""
+    face_none = dataclasses.replace(_contact_event(0), time_s=None)
+    later_bad = ContactEvidence(step="bad", physical_contact=False)  # type: ignore[arg-type]
+    evidence = _make_evidence(contact_events=(face_none, later_bad))
+    with pytest.raises(TypeError, match="NoneType"):
+        evaluate_evidence(evidence, EvaluationProtocol())
+
+
+def test_evaluate_evidence_payload_error_precedes_later_raw_bad_step() -> None:
+    """物理 face 的 time_s='bad' 在 payload 先报 ValueError；其后坏 step 不参与。"""
+    face_bad_time = dataclasses.replace(_contact_event(0), time_s="bad")
+    later_bad = ContactEvidence(step="bad", physical_contact=False)  # type: ignore[arg-type]
+    evidence = _make_evidence(contact_events=(face_bad_time, later_bad))
+    with pytest.raises(ValueError, match="could not convert string to float") as excinfo:
+        evaluate_evidence(evidence, EvaluationProtocol())
+    assert str(excinfo.value) == "could not convert string to float: 'bad'"
+
+
+def test_evaluate_evidence_physical_face_raw_bad_step_raises_before_time() -> None:
+    """物理 face 事件先 int(step)：坏 step 的 ValueError 早于同事件 time 转换。"""
+    event = dataclasses.replace(_contact_event(0), step="bad", time_s=None)
+    evidence = _make_evidence(contact_events=(event,))
+    with pytest.raises(ValueError, match="invalid literal for int") as excinfo:
+        evaluate_evidence(evidence, EvaluationProtocol())
+    assert str(excinfo.value) == "invalid literal for int() with base 10: 'bad'"

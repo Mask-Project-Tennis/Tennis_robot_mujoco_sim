@@ -7,12 +7,14 @@
 
 证据快照纪律（``snapshot_records``）：
 
-- 行容器统一转为 tuple，逐行复制为新的 dict（消费者只能读）；
-- 行内嵌套 numpy 数组复制并置为只读，防止评估/写盘层意外改写驱动证据；
+- 行容器统一转为 tuple，逐行复制为新的普通 dict：行 dict 本身可改，但消费方
+  约定只读；字段绑定在 ``DiagnosticRecords`` 上冻结，不承诺任意层级深复制；
+- 行内 numpy 数组复制并置为只读，防止评估/写盘层意外改写驱动证据；其他
+  值按原样保留（引用复制）；
 - 停止信息字典复制；reasons/notes 复制为 tuple，保持原顺序且不去重
   （重复失败原因本身即诊断证据，不得静默合并）；
-- 快照生成后，采集器源容器继续变化不影响已生成的快照内容——收尾阶段
-  evaluate/build_summary/写盘必须消费同一份快照。
+- 快照生成后，采集器源容器继续变化不影响已生成快照的行集合与行内数组内容
+  ——收尾阶段 evaluate/build_summary/写盘必须消费同一份快照。
 """
 
 from __future__ import annotations
@@ -105,10 +107,12 @@ class StopInfo(TypedDict):
 
 @dataclass(frozen=True)
 class DiagnosticRecords:
-    """收尾阶段的完整证据快照（不可变容器，行内数组只读）。
+    """收尾阶段的证据快照（字段绑定冻结、行容器 tuple、行内 ndarray 只读）。
 
-    该快照是评估、摘要与写盘的唯一证据来源；生成后采集器继续变化不影响
-    本对象，重复评估也不会累积原因或修改输入。
+    该快照是评估、摘要与写盘的唯一证据来源；行 dict 本身可改（消费方约定
+    只读），行内数组为复制且只读，其他值按 ``_copy_row`` 的实际实现原样保留
+    ——不承诺任意层级深复制。生成后采集器继续变化不影响本对象的行集合与
+    行内数组内容，重复评估也不会累积原因或修改输入。
     """
 
     samples: tuple[SampleRecord, ...]
@@ -236,7 +240,11 @@ _RowT = TypeVar("_RowT", bound=Mapping[str, Any])
 
 
 def _copy_row(row: _RowT) -> _RowT:
-    """复制一行记录：嵌套数组复制并置只读，其他值原样保留。"""
+    """复制一行记录：行 dict 为新的普通 dict，numpy 数组复制并置只读，其他值原样保留。
+
+    只做单层复制：数组以外的值（含潜在的嵌套可变对象）按引用保留，因此不承诺
+    任意层级深复制；行 dict 本身可改，消费方约定按只读使用。
+    """
     copied: dict[str, Any] = {}
     for key, value in row.items():
         if isinstance(value, np.ndarray):
@@ -264,10 +272,11 @@ def snapshot_records(
     full_state_available: bool,
     frame_aligned: bool,
 ) -> DiagnosticRecords:
-    """生成收尾阶段使用的完整证据快照（深复制、数组只读）。
+    """生成收尾阶段使用的证据快照（逐行新 dict + 数组复制只读，非任意层级深复制）。
 
-    该函数在 cleanup 之后调用一次；返回对象与采集器源容器完全解耦，后续
-    评估/摘要/写盘只能读取该快照。入口参数使用具体行类型（而不是泛化的
+    该函数在 cleanup 之后调用一次；返回对象的行集合与行内 ndarray 内容同采集器
+    源容器解耦（行 dict 本身为新的普通 dict，其他值按 ``_copy_row`` 原样保留），
+    后续评估/摘要/写盘只能读取该快照。入口参数使用具体行类型（而不是泛化的
     ``Mapping[str, Any]``），以固化行字典的键与数组 dtype 契约。
 
     Args:
@@ -286,7 +295,9 @@ def snapshot_records(
         frame_aligned: 是否取得同帧模型序状态。
 
     Returns:
-        不可变的完整证据快照。
+        证据快照：字段绑定冻结、行容器为 tuple；行 dict 为新的普通 dict、行内
+        ndarray 为复制且只读；其他值按 ``_copy_row`` 原样保留（不承诺任意层级
+        深复制）。
     """
     return DiagnosticRecords(
         samples=tuple(_copy_row(row) for row in samples),

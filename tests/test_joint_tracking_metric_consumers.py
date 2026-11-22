@@ -1115,6 +1115,81 @@ class TestPrintMetrics:
 # ───────────────────────────── exp17 图表与报告 ─────────────────────────────
 
 
+# 汇总图来源标注场景（PT-R6-02）：纯 legacy / 纯 v2 / 跨 sweep 混合 /
+# 同 sweep 混合 / 未知版本 / 无逐点元数据。
+_SOURCE_SCENARIOS = (
+    "pure_legacy",
+    "pure_v2",
+    "cross_mixed",
+    "within_mixed",
+    "unknown_version",
+    "no_individual_metrics",
+)
+
+
+def _source_scenario_sweeps(scenario: str) -> list[SweepResult]:
+    """按场景构造扫频结果（幅值 1.0→0.5、相位 0→90，保证两柱均有穿越）。"""
+    freqs = (1.0, 2.0)
+
+    def v2_point(analysis_version: str = "joint_tracking_v2") -> SimpleNamespace:
+        return _v2_metric(
+            amplitude=(1.0, "valid", ""),
+            phase=(0.0, "valid", ""),
+            analysis_version=analysis_version,
+        )
+
+    v2_metrics = [
+        _v2_metric(amplitude=(1.0, "valid", ""), phase=(0.0, "valid", "")),
+        _v2_metric(amplitude=(0.5, "valid", ""), phase=(90.0, "valid", "")),
+    ]
+    legacy_metrics = [
+        _legacy_metric(amplitude_ratio=1.0, phase_lag_deg=0.0),
+        _legacy_metric(amplitude_ratio=0.5, phase_lag_deg=90.0),
+    ]
+    unknown_metrics = [
+        v2_point("joint_tracking_v99"),
+        _v2_metric(
+            amplitude=(0.5, "valid", ""),
+            phase=(90.0, "valid", ""),
+            analysis_version="joint_tracking_v99",
+        ),
+    ]
+
+    def sweep(joint_idx: int, metrics: list[object]) -> SweepResult:
+        return _sweep(
+            joint_idx=joint_idx,
+            frequencies_hz=freqs,
+            amplitude_ratios=(1.0, 0.5),
+            phase_lags_deg=(0.0, 90.0),
+            individual_metrics=metrics,
+        )
+
+    if scenario == "pure_legacy":
+        return [sweep(1, legacy_metrics)]
+    if scenario == "pure_v2":
+        return [sweep(0, v2_metrics)]
+    if scenario == "cross_mixed":
+        return [sweep(0, v2_metrics), sweep(1, legacy_metrics)]
+    if scenario == "within_mixed":
+        return [sweep(2, [v2_metrics[0], legacy_metrics[1]])]
+    if scenario == "unknown_version":
+        return [sweep(3, unknown_metrics)]
+    if scenario == "no_individual_metrics":
+        return [sweep(4, [])]
+    raise AssertionError(f"未知场景: {scenario}")
+
+
+def _joint_legend_labels(fig: matplotlib.figure.Figure) -> list[str]:
+    """提取 legend 中按关节命名的标签（排除参考线标签）。"""
+    legend = fig.axes[0].get_legend()
+    assert legend is not None
+    return [
+        text.get_text()
+        for text in legend.get_texts()
+        if text.get_text().startswith("J")
+    ]
+
+
 class TestExp17Figures:
     """exp17 叠加图/柱图：NaN 断点、正相位参考线、无效柱留空。"""
 
@@ -1242,6 +1317,103 @@ class TestExp17Figures:
         assert "insufficient_data" in ax_text
         assert "starts_beyond_threshold" in ax_text
         assert ">12" not in ax_text
+
+    @pytest.mark.parametrize("scenario", _SOURCE_SCENARIOS)
+    def test_all_joints_bode_source_labels(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        scenario: str,
+    ) -> None:
+        """叠图按逐点分析版本标注来源：纯 v2 不误标、混合/未知保留原标签。"""
+        sweeps = _source_scenario_sweeps(scenario)
+        out = tmp_path / f"bode_{scenario}.png"
+        fig = _capture_figure(
+            monkeypatch, exp17._plot_all_joints_bode, sweeps, out
+        )
+        assert out.exists()
+        labels = _joint_legend_labels(fig)
+        figure_text = _figure_texts(fig)
+
+        if scenario == "pure_legacy":
+            assert all("legacy_unspecified" in label for label in labels)
+            assert "legacy_unspecified" in figure_text
+        elif scenario == "pure_v2":
+            # 纯 v2 不标注来源、不误标 legacy
+            assert labels == [f"J{sweep.joint_idx}" for sweep in sweeps]
+            assert "legacy" not in figure_text
+            assert "joint_tracking_v2" not in figure_text
+        elif scenario == "cross_mixed":
+            assert labels[0] == "J0"
+            assert "legacy_unspecified" in labels[1]
+            assert "J1=legacy_unspecified" in figure_text
+            assert "J0=" not in figure_text
+        elif scenario == "within_mixed":
+            # 同一 sweep 内混合：标签同时含两个实际版本
+            assert "joint_tracking_v2" in labels[0]
+            assert "legacy_unspecified" in labels[0]
+            assert "J2=joint_tracking_v2 / legacy_unspecified" in figure_text
+        elif scenario == "unknown_version":
+            # 未知版本保留实际标签，不洗成 legacy
+            assert "joint_tracking_v99" in labels[0]
+            assert "legacy_unspecified" not in labels[0]
+        else:  # no_individual_metrics：无逐点元数据按 legacy 标注
+            assert "legacy_unspecified" in labels[0]
+            assert "legacy_unspecified" in figure_text
+
+        # 数值/断点语义不变：幅值折线仍取聚合数组
+        amp_line = fig.axes[0].lines[0]
+        assert np.allclose(amp_line.get_ydata(), [1.0, 0.5], equal_nan=True)
+
+    @pytest.mark.parametrize("scenario", _SOURCE_SCENARIOS)
+    def test_bandwidth_summary_source_labels(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        scenario: str,
+    ) -> None:
+        """柱图 tick/图注标注来源，且截止数值与柱高语义不变。"""
+        sweeps = _source_scenario_sweeps(scenario)
+        out = tmp_path / f"bandwidth_{scenario}.png"
+        fig = _capture_figure(
+            monkeypatch, exp17._plot_bandwidth_summary, sweeps, out
+        )
+        assert out.exists()
+        tick_labels = [
+            text.get_text() for text in fig.axes[0].get_xticklabels()
+        ]
+        figure_text = _figure_texts(fig)
+        joined = " | ".join(tick_labels) + " || " + figure_text
+
+        if scenario == "pure_legacy":
+            assert all("legacy_unspecified" in label for label in tick_labels)
+        elif scenario == "pure_v2":
+            assert tick_labels == [f"J{sweep.joint_idx}" for sweep in sweeps]
+            assert "legacy" not in joined
+            assert "joint_tracking_v2" not in joined
+        elif scenario == "cross_mixed":
+            assert tick_labels[0] == "J0"
+            assert "legacy_unspecified" in tick_labels[1]
+            assert "J1=legacy_unspecified" in figure_text
+            assert "J0=" not in figure_text
+        elif scenario == "within_mixed":
+            assert "joint_tracking_v2" in tick_labels[0]
+            assert "legacy_unspecified" in tick_labels[0]
+            assert "J2=joint_tracking_v2 / legacy_unspecified" in figure_text
+        elif scenario == "unknown_version":
+            assert "joint_tracking_v99" in tick_labels[0]
+            assert "legacy_unspecified" not in tick_labels[0]
+        else:
+            assert "legacy_unspecified" in tick_labels[0]
+
+        # 截止数值/柱高语义不变：所有柱均有限且与 _sweep_cutoffs 估计一致
+        heights = [patch.get_height() for patch in fig.axes[0].patches]
+        assert all(math.isfinite(height) and height > 0.0 for height in heights)
+        expected: list[float] = []
+        for sweep in sweeps:
+            amplitude, phase = exp17._sweep_cutoffs(sweep)
+            expected.extend([float(amplitude.value_hz), float(phase.value_hz)])
+        assert sorted(heights) == pytest.approx(sorted(expected))
 
     def test_format_cutoff_no_overrange(self) -> None:
         """报告文本：不出现 >12 Hz 外推，无穿越时附有效范围。"""

@@ -32,15 +32,30 @@
 - **规划计算**：[`PlanningEnv`](../ilqt/planning_env.py) 基于 MuJoCo 做 FK / Jacobian / 前向仿真，不接触真机硬件。
 - **坐标系**：通过 [`configs/real_robot.yaml`](../../configs/real_robot.yaml) 标定真实底座位姿（位置 + 旋转）。
 
-数据流（RM65 真机）：
+数据流（RM65 真机）按两条入口区分：
+
+**A. 主 CLI 分步路径**（`scripts/run_real_robot.py` → `RealRunner.start/step/stop`）：
 
 ```
-BallSensor → BallPerceiver → PerceptionAdapter ┐
-RobotInterface → RobotExecutor ────────────────┼→ EpisodeRunner（MPCController + iLQR）
-SafetyMonitor → SafetyAdapter ─────────────────┘
-                                   ↓
-                    RobotInterface.send_joint_command(q_desired)
+BallSensor → BallPerceiver ─────────────────────────┐
+RobotInterface（读臂状态）──────────────────────────┼→ RealRunner.step（AsyncReplanner 后台重规划）
+SafetyMonitor（每 tick 安全检查，含 TCP 速度）──────┘
+                              ↓
+               RobotInterface.send_joint_command(q_desired)
 ```
+
+**B. 程序化整回合路径**（`RealRunner.run_episode` → `EpisodeRunner`）：
+
+```
+PerceptionAdapter ┐
+SafetyAdapter ────┼→ EpisodeRunner.run（MPCController + iLQR）→ RobotExecutor → RobotInterface
+RobotInterface ───┘
+```
+
+两条路径共用 `PlanningEnv`、`RobotLimits` 与 `SafetyMonitor`；主 CLI 不走
+`EpisodeRunner`，每拍安全与下发由 `RealRunner.step` 直接处理。两条路径都**不使用**
+规划侧 `PredictiveSafetyFilter`（该滤波器仅用于 V12 仿真装配，见
+[核心机制文档](../../docs/rm65_mpc_ilqr_core.md) 第六节）。
 
 轨迹重演是旁路链路：`ReplayTrajectory → TrajectorySource → (TcpSpeedLimiter) → RobotSink → RobotInterface`，见 [轨迹重演](#轨迹重演字段语义与真机重演)。
 
@@ -84,7 +99,7 @@ SafetyMonitor → SafetyAdapter ────────────────
 
 | 文件 | 职责 | 关键符号 |
 |---|---|---|
-| [`real_runner.py`](real_runner.py) | 真机主循环编排（分步 + 整回合） | `RealRunner.start` / `step` / `stop` |
+| [`real_runner.py`](real_runner.py) | 真机主循环编排（分步 + 整回合） | `RealRunner.start` / `step` / `stop`；整回合 `run_episode` |
 | [`runner_factory.py`](runner_factory.py) | 真机侧工厂与共享常量 | `build_robot_arm` / `build_robot_limits` / `build_real_robot_mpc_config` |
 | [`robot_executor.py`](robot_executor.py) | `RobotArmInterface` → `ExecutorComponent` | `RobotExecutor` |
 | [`perception_adapter.py`](perception_adapter.py) | `BallPerceiver` → `PerceptionComponent` | `PerceptionAdapter` |
@@ -163,8 +178,15 @@ SafetyMonitor → SafetyAdapter ────────────────
 
 ### `real_runner.py` / `runner_factory.py`
 
-- `RealRunner`：真机主循环，分步 API `start()` / `step()` / `stop()`，另有整回合编排；
-  内部组装 EpisodeRunner 管线（`PerceptionAdapter` + `RobotExecutor` + `SafetyAdapter`）。
+- `RealRunner`：真机主循环，含两条入口：
+  - **主 CLI 分步异步路径**：`start()` / `step()` / `stop()`；首帧规划在 `start()`
+    内同步完成，之后由 `AsyncReplanner` 后台线程周期重规划，`step()` 每 tick
+    同步应用结果；
+  - **整回合编排路径**：`run_episode(max_steps=500)` 用 `MPCController` +
+    `PerceptionAdapter` + `SafetyAdapter` + `RobotExecutor` 组装 `EpisodeRunner`
+    并调用其 `run()`。
+  两条路径都不经规划侧 `PredictiveSafetyFilter`；真机侧安全检查由 `SafetyMonitor`
+  （`run_episode` 中经 `SafetyAdapter`）承担。
 - `runner_factory`：
   - `build_robot_arm()`：按 `RobotProfile` 构造驱动（RM65；**拒绝 R1D profile**，R1D 走 `r1d_factory.build_r1d_arm`）；
   - `build_robot_limits()`：从 `RealRobotConfig` 构建 `RobotLimits`（关节限位/TCP/dt，真机路径比 YAML 更严）；
@@ -210,7 +232,28 @@ arm = build_r1d_arm(profile, hardware_config, acquire_timeout_s=..., transport=N
 | `step()` | 节奏控制（`AdaptiveTimer`）→ 读球 → 读臂状态 → 应用异步规划结果 → 安全检查（`SafetyMonitor.is_safe`，含 TCP 速度）→ 不安全则 `slow_stop()` 并结束 → 下发 `q_desired` |
 | `stop()` | 停止重规划线程、停止传感器、断开连接 |
 
-底层 `EpisodeRunner` 的 `stop_reason` 取值：`mpc_done` / `max_steps` / `no_ball` / `unsafe`。
+主 CLI 的调用顺序（`scripts/run_real_robot.py` 的 `main()`）：`runner.start()` →
+`while not runner.done and step_count < max_steps: runner.step()` →
+`metrics = runner.stop()`；`step()` 返回 `safe=False` 时循环提前退出。`stop()` 返回
+的 metrics 含 `total_steps` / `safe_steps` / `ball_unreachable` / `safety_failed` /
+`done` / `replan_submit_count` / `replan_complete_count`，**不含 `stop_reason`**。
+
+### 程序化整回合路径 `run_episode(max_steps=500)`
+
+- 入口：`RealRunner.run_episode`；`RealRunner` 构造依赖与主 CLI 相同（`real_runner.py:65`）。
+- 内部：组装 `MPCController`（位置模式、`async_mode=False`）+ `PerceptionAdapter` +
+  `SafetyAdapter` + `RobotExecutor`，连接机器人、启动球传感器后调用
+  `EpisodeRunner.run(max_steps=...)`，`finally` 中停传感器、断连接
+  （`real_runner.py:450-511`）。
+- 返回：`EpisodeRunner.run()` 的 metrics，含 `total_steps` / `safe_steps` /
+  `mpc_done` / `first_plan_ms` / `stop_reason` / `unsafe` 等字段；
+  `stop_reason` 只取 `mpc_done` / `max_steps` / `no_ball` / `unsafe` 四种
+  （`src/ilqt/episode_runner.py:85-89`、`:225-236`）。初始球状态不可用时
+  early return：`total_steps=0`、`safe_steps=0`、`error=no_ball`、
+  `stop_reason=no_ball`、`unsafe=False`（`episode_runner.py:134-141`）。
+- 适用场景：需要完整 `EpisodeRunner` 钩子/指标的程序化调用；当前调用者仅有
+  `tests/test_real_runner.py`（`TestRealRunnerEpisodeMode` 的 `run_episode(10)`
+  冒烟），`scripts/` 无调用、`src/README.md` 仅索引提及；主 CLI 与现场流程不走该入口。
 
 ### 依赖与不变量
 
@@ -323,7 +366,7 @@ TCP 速度三层防御：
 
 ### 诊断指标与只读边界
 
-诊断已拆为两层（行为语义不变）：[`r1d_diagnostics.py`](r1d_diagnostics.py) 保留配置、执行器、采集、cleanup/wait/stop、外部 Git/UTC 来源、旧公共导出（同对象转发）；纯数据层在 [`diagnostics/`](diagnostics/README.md)——`records.py` 冻结证据快照（行/嵌套数组/`stop_info` 独立复制且数组只读）、`evaluation.py` 做纯指标与判定（不接触文件/时钟/驱动）、`writing.py` 装配 JSON 摘要并写 3 CSV + NPZ（`provenance` 显式注入，异常逐阶段上抛）。旧模块 `finalize()` 在 cleanup 之后冻结一次快照，评估/摘要/raw 写盘消费同一对象；写盘异常仅把初始 `pass` 降级为 `fail` 并追加原始失败理由，`fail`/`aborted` 不被反转（`artifacts=null` + `artifact_write_error`）。完整契约与依赖方向见 [`diagnostics/README.md`](diagnostics/README.md)。
+诊断已拆为两层（行为语义不变）：[`r1d_diagnostics.py`](r1d_diagnostics.py) 保留配置、执行器、采集、cleanup/wait/stop、外部 Git/UTC 来源、旧公共导出（同对象转发）；纯数据层在 [`diagnostics/`](diagnostics/README.md)——`records.py` 冻结证据快照（字段绑定冻结、行容器 `tuple`；行 `dict` 为新的普通 `dict` 可改、行内 `ndarray` 复制只读、其他值原样保留，**不承诺任意层级深复制**；消费方约定只读，边界细节见子包 README）、`evaluation.py` 做纯指标与判定（不接触文件/时钟/驱动）、`writing.py` 装配 JSON 摘要并写 3 CSV + NPZ（`provenance` 显式注入，异常逐阶段上抛）。旧模块 `finalize()` 在 cleanup 之后冻结一次快照，评估/摘要/raw 写盘消费同一对象；写盘异常仅把初始 `pass` 降级为 `fail` 并追加原始失败理由，`fail`/`aborted` 不被反转（`artifacts=null` + `artifact_write_error`）。完整契约与依赖方向见 [`diagnostics/README.md`](diagnostics/README.md)。
 
 [`r1d_diagnostics.py`](r1d_diagnostics.py)：
 

@@ -12,7 +12,7 @@
 | `perception/` | 球状态估计（6D 卡尔曼滤波 + 观测门控） | `ball_estimator.py`, `ball_obs_gate.py` | 31 |
 | `tennis/` | 网球抛物线预测 + 击打点计算 + 球拍接触判断 | `ball.py`, `hitting.py` | 24 |
 | `real/` | 真机边界层（RM65 真机路径 + R1D 阶段 4 单臂驱动栈；不含 MuJoCo 仿真；边界见 [real/README.md](real/README.md)） | `robot_interface.py`, `config.py`, `safety_monitor.py`, `ball_sensor.py`, `r1d_types.py`, `unitree_r1d_interface.py`, `r1d_factory.py` | 35（阶段 4 前口径；新增 9 个 `r1d_*` 驱动模块未计入） |
-| `joint_test/` | RM65 六关节跟踪实验（J1 整组波形预检 + J2a v2 指标契约：SINE 带常数项最小二乘频响、STEP 观测阶跃响应、六项指标状态/原因与缺失值传播；旧 Metrics 字段顺序与默认保持） | `types.py`, `analyzer.py`, `experiment.py`, `plotter.py`, `safety.py`, `waveform.py`, `recorder.py` | — |
+| `joint_test/` | RM65 六关节跟踪实验（J1 整组波形预检 + J2a v2 指标契约：SINE 带常数项最小二乘频响、STEP 观测阶跃响应、六项指标状态/原因与缺失值传播；旧 Metrics 字段顺序与默认保持；J2b 运行产物：`manifest.json`/`config.json`/`results.csv` 与汇总图） | `types.py`, `analyzer.py`, `metric_semantics.py`, `experiment.py`, `plotter.py`, `safety.py`, `waveform.py`, `recorder.py`, `artifacts.py`, `batch_config.py` | — |
 | `utils/` | 通用工具（跨平台模型加载、噪声注入、数学、MuJoCo 派生常量刷新） | `mujoco_loader.py`, `noise.py`, `math_utils.py`, `mujoco_model_state.py` | 33 |
 
 ### 各模块深入阅读（单一维护位置）
@@ -23,6 +23,7 @@
 - 仿真环境/配置解析/回合编排/产物回放：[sim/README.md](sim/README.md)；子包 [configuration/](sim/configuration/README.md)、[episode/](sim/episode/README.md)、[artifacts/](sim/artifacts/README.md)。
 - 算法、MPC/iLQR/Tube、策略/组件、感知与噪声、PlanningEnv：[ilqt/README.md](ilqt/README.md)；机制细节 [docs/rm65_mpc_ilqr_core.md](../docs/rm65_mpc_ilqr_core.md)。
 - 真机边界层、RealRunner 生命周期、轨迹重演、R1-A7-D 阶段 4 契约：[real/README.md](real/README.md)。
+- 六关节跟踪实验（J1 整组预检 / J2a 指标语义 / SIM·FAKE·REAL 执行与运行产物 / 批量入口）：[joint_test/README.md](joint_test/README.md)。
 
 ## 依赖方向
 

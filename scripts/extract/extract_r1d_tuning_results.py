@@ -57,6 +57,7 @@ from scripts.exp.r1d_tuning_schema import (
     TaskSpec,
     atomic_write_json,
     canonical_json,
+    normalize_p4_selection,
     read_tasks,
     sha256_file,
 )
@@ -1301,6 +1302,34 @@ def _load_decision(
     }
 
 
+def _load_p4_lock(root: Path) -> dict[str, str | None] | None:
+    """读取 P4 锁参并规范化为 ``{mode: 单个候选 ID 或 None}``。
+
+    与阶段启动门禁（``gates._check_p4_lock``）共用
+    :func:`scripts.exp.r1d_tuning_schema.normalize_p4_selection`（唯一形状
+    解析），保证两边对同一 ``decisions/P4_lock.json`` 得到一致的候选集合：
+
+    - 支持直接 mode 映射与 ``{"selected": ...}`` 包裹两种写法；
+    - ``None``/空列表表示该模式不锁参，单元素字符串列表解包为字符串；
+    - 未知 mode、两项及以上列表、非字符串值等坏形状抛 ``ExtractError``。
+
+    文件不存在返回 ``None``（保留 ``missing_p4_lock`` 语义）；只做形状
+    解析，授权/候选子集/P3 一致性仍由 :func:`summarize_campaign` 的 P4
+    分支校验。P0–P3 的通用 :func:`_load_decision` 行为不受影响。
+    """
+    path = root / "decisions" / "P4_lock.json"
+    if not path.is_file():
+        return None
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ExtractError(f"P4 锁参文件损坏：{path}：{exc}") from exc
+    try:
+        return normalize_p4_selection(payload)
+    except ValueError as exc:
+        raise ExtractError(f"P4 锁参形状不合法：{path}：{exc}") from exc
+
+
 def _campaign_id(data: CampaignData) -> str:
     """取 campaign id：优先任务声明，其次 run_root 目录名。"""
     if data.tasks:
@@ -1491,7 +1520,7 @@ def summarize_campaign(
             str(mode): [str(value) for value in values]
             for mode, values in previous["selected"].items()
         }
-        lock = _load_decision(data.catalog.run_root, "P4_lock.json")
+        lock = _load_p4_lock(data.catalog.run_root)
         if lock is None:
             stage["P4"] = {
                 "comparisons": [],

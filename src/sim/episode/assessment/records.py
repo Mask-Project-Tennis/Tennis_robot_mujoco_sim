@@ -11,7 +11,9 @@
   same list），不 copy、不改写 writable flags、不为“不可变”强制 tuple 化
   大历史；
 * 借用期限为写者停止后、同一线程内 capture→score→（可选序列化）的短期
-  窗口；该窗口内调用者禁止任何别名写入、异步线程共享与持久缓存；
+  窗口：窗口内调用者禁止任何别名写入、异步线程共享与持久缓存；窗口结束
+  （评分返回/序列化完成）后本包不再引用这些对象，调用者可自由复用底层
+  缓冲（旧证据如仍需使用必须自行复制）；
 * ``frozen=True`` 只阻止字段属性重绑，不保证数组/列表底层不可变；
 * 原始证据中的 NaN/Inf 原样保留，由评分层按协议决定严格 JSON 输出与数值
   失败判定——本模块不抹零、不替换、不提前清洗。
@@ -34,6 +36,7 @@ __all__ = [
     "ContactEvidence",
     "EvaluationEvidence",
     "FloatArray",
+    "RawContactField",
     "RecoveryOutcome",
     "ScalarHistory",
     "VectorHistory",
@@ -45,6 +48,10 @@ FloatArray = NDArray[np.float64]
 VectorHistory = Sequence[FloatArray] | FloatArray
 # 标量历史：独立标量序列，或单个已堆叠数组 (N,)。
 ScalarHistory = Sequence[float] | FloatArray
+# 接触事件的原始浮点字段：采集层不提前 ``float()``，保留原始对象（含 None、
+# NaN/Inf 或非数值），由评分层在父相同消费时机转换；``Any`` 如实表达运行时
+# 可能值，避免类型注解假装已归一。
+RawContactField = Any
 
 
 @dataclass(frozen=True)
@@ -70,33 +77,37 @@ class ContactEvidence:
 
     缺省值严格对照旧评价输入：``step=-1`` 表示缺失索引，``time_s``/
     ``face_speed_m_s`` 缺省为 0.0，名称类字段缺省为空串，``distance_m``
-    缺省为 ``None``（键缺失与显式 ``None`` 都不得伪装成 NaN/0）。显式
-    ``None`` 的 ``time_s``/``face_speed_m_s`` 原样保留（源行为优先）：评分层
-    在物理 ``face`` 接触判定路径抛与父实现同 type+message 的 ``TypeError``，
-    非物理/非 ``face`` 路径则跳过；缺失键仍取 0.0。实际提供的 NaN/Inf 原样
-    保留，不做有限化，评分层负责严格 JSON 输出。
+    缺省为 ``None``（键缺失与显式 ``None`` 都不得伪装成 NaN/0）。
+
+    浮点字段（``time_s``/``distance_m``/``face_speed_m_s``）保持采集时的
+    **原始值**：采集层不提前 ``float()``，显式 ``None``、NaN/Inf 与任何非数值
+    原始对象均原样保留，由评分层在父实现相同的消费时机转换并抛出与父同类型的
+    异常（例如物理 ``face`` 路径的 ``TypeError``、非有限扫描“首个坏值即返回”
+    的短路顺序）；缺失键仍取父缺省值。非浮点结构字段（``step``/名称/布尔）
+    仍按父语义当场归一。
 
     Attributes:
         step: 事件零基 POST-step；``-1`` 表示缺失索引。
-        time_s: 旧版接触时间（秒）；缺失键 0.0，显式 ``None`` 原样保留，
-            NaN/Inf 原样保留。
+        time_s: 旧版接触时间（秒）的原始值；缺失键 0.0，显式 ``None``、
+            NaN/Inf/非数值对象原样保留，评分层才 ``float()``。
         ball_geom_name: 球侧 geom 名，缺失为空串。
         other_geom_name: 另一侧 geom 名，缺失为空串。
         surface_kind: 接触面类别（如 ``face``），缺失为空串。
-        distance_m: 实际给定距离（米）；未提供为 ``None``，NaN/Inf 原样保留。
-        face_speed_m_s: 同帧拍面速度（米/秒）；缺失键 0.0，显式 ``None``
-            原样保留，NaN/Inf 原样保留。
+        distance_m: 实际给定距离（米）的原始值；未提供为 ``None``，
+            NaN/Inf/非数值对象原样保留，评分层才有限化。
+        face_speed_m_s: 同帧拍面速度（米/秒）的原始值；缺失键 0.0，显式
+            ``None``/NaN/Inf/非数值对象原样保留，评分层才 ``float()``。
         physical_contact: 是否为真实物理接触，缺省 ``False``。
         hit_type: 命中类型，缺省 ``"miss"``。
     """
 
     step: int = -1
-    time_s: float | None = 0.0
+    time_s: RawContactField = 0.0
     ball_geom_name: str = ""
     other_geom_name: str = ""
     surface_kind: str = ""
-    distance_m: float | None = None
-    face_speed_m_s: float | None = 0.0
+    distance_m: RawContactField = None
+    face_speed_m_s: RawContactField = 0.0
     physical_contact: bool = False
     hit_type: str = "miss"
 
@@ -113,8 +124,10 @@ class EvaluationEvidence:
     ``ball_vel_history``/``tcp_speed_history``/``tau_history`` 与
     ``q_lower``/``q_upper``/``qdot_max`` 均直接借用调用方对象（同一对象，
     不 copy、不改 flags）；写者此时必须已经停止。借用期限为同线程
-    capture→score→（可选序列化）窗口，之后调用者不得再写入、跨线程共享或
-    持久缓存。``contact_events`` 与 ``run_metrics`` 是小型独立值快照。
+    capture→score→（可选序列化）窗口：窗口内调用者不得再写入、跨线程共享或
+    持久缓存；窗口结束（评分返回/序列化完成）后本包不再引用这些对象，调用者
+    可自由复用底层缓冲，旧证据如仍需使用必须自行复制。
+    ``contact_events`` 与 ``run_metrics`` 是小型独立值快照。
     ``frozen=True`` 仅阻止属性重绑，不能保证数组/列表底层不可变。
 
     索引约定：``N = len(x_history) - int(history_includes_initial_state)``，

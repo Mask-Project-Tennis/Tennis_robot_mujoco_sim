@@ -19,6 +19,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import math
 import subprocess
@@ -35,6 +36,7 @@ from scripts.exp.r1d_tuning_evidence import (
     ATTEMPT_RESOLUTION_SCHEMA,
     EVIDENCE_JSON_ARTIFACT,
     EVIDENCE_NPZ_ARTIFACT,
+    EVIDENCE_NPZ_NAME,
     INPUT_VALIDATION_NAME,
     INPUT_VALIDATION_SCHEMA,
     AttemptResolutionError,
@@ -1562,3 +1564,186 @@ def test_verifier_keeps_legit_interrupted_without_declared_artifacts(
     assert unknown_row["status"] == "unknown"
     assert unknown_row["validation_status"] == "unknown"
     assert unknown_row["success"] is False
+
+
+def _zero_step_evidence() -> EvaluationEvidence:
+    """零执行步的生产形态证据：x/ball_pos 保留初始帧，U/tau 等为空列表。"""
+    return _evidence(
+        steps=0,
+        history_includes_initial_state=True,
+        x_history=np.zeros((1, 2 * NQ)),
+        ball_pos_history=np.zeros((1, 3)),
+        ball_vel_history=[],
+        tcp_speed_history=[],
+        u_history=[],
+        tau_history=[],
+        contact_events=(),
+        run_metrics={
+            "total_steps": 0,
+            "safe_steps": 0,
+            "mpc_done": False,
+            "stop_reason": "deadline",
+            "unsafe": False,
+        },
+        recovery=RecoveryOutcome(0, 0, 0),
+    )
+
+
+def _zero_step_storage_shapes() -> dict[str, tuple[int, ...]]:
+    """生产零执行步证据写盘后的规范化存储形状。"""
+    return {
+        "x_history": (1, 2 * NQ),
+        "u_history": (0, NU),
+        "ball_pos_history": (1, 3),
+        "ball_vel_history": (0, 3),
+        "tcp_speed_history": (0,),
+        "tau_history": (0, NU),
+    }
+
+
+def test_zero_step_serialization_normalizes_empty_history(tmp_path: Path) -> None:
+    """E01/PT-R2-02：零执行步一维空历史写盘按字段角色规范化为二维存储。
+
+    生产侧原样传入 ``U_history=[]/tau_history=[]``（不 reshape）：借用输入
+    保持不变，仅写出的独立数组按 nq/nu/字段角色规范化（U/tau→(0,NU)、
+    ball_vel→(0,3)、TCP 保持一维 (0,)、X 保持初态帧 (1,2NQ)）。读端不做
+    规范化而是严格校验，读回→复评→completion/verify 提取闭合；``(1,0)``、
+    ``(0,错误列数)``、维度不明、required=None、旧 ``(0,)`` 存储与坏摘要负例
+    仍必须拒绝。
+    """
+    protocol = _protocol()
+    task = _make_task(protocol)
+    attempt_name = "attempt-0001"
+    attempt_dir = tmp_path / attempt_name
+    identity = _attempt_identity(attempt_name, task)
+    original = _zero_step_evidence()
+    borrowed_u = original.u_history
+    borrowed_tau = original.tau_history
+    assert np.asarray(borrowed_u).shape == (0,)
+    assert np.asarray(borrowed_tau).shape == (0,)
+
+    artifacts = write_evaluation_evidence(
+        original, protocol, attempt_dir, identity=identity
+    )
+    # 借用输入不可被就地替换或清洗。
+    assert original.u_history is borrowed_u
+    assert original.tau_history is borrowed_tau
+    assert np.asarray(original.u_history).shape == (0,)
+    assert np.asarray(original.tau_history).shape == (0,)
+
+    # 写出的独立 NPZ 数组已是明确二维存储（TCP 保持一维）。
+    with np.load(attempt_dir / EVIDENCE_NPZ_NAME, allow_pickle=False) as stored:
+        stored_shapes = {name: stored[name].shape for name in stored.files}
+    for field_name, expected in {
+        "X": (1, 2 * NQ),
+        "U": (0, NU),
+        "ball_pos": (1, 3),
+        "ball_vel": (0, 3),
+        "TCP": (0,),
+        "tau": (0, NU),
+        "q_lower": (NQ,),
+        "q_upper": (NQ,),
+        "qdot_max": (NQ,),
+    }.items():
+        assert stored_shapes[field_name] == expected, field_name
+
+    readback, read_protocol = read_evaluation_evidence(
+        attempt_dir, identity=identity, artifacts=artifacts
+    )
+    for field_name, expected in _zero_step_storage_shapes().items():
+        assert np.asarray(getattr(readback, field_name)).shape == expected, (
+            field_name
+        )
+    assert readback.history_includes_initial_state is True
+    np.testing.assert_array_equal(
+        np.asarray(readback.x_history), np.asarray(original.x_history)
+    )
+    np.testing.assert_array_equal(
+        np.asarray(readback.u_history), np.zeros((0, NU))
+    )
+    np.testing.assert_array_equal(
+        np.asarray(readback.tau_history), np.zeros((0, NU))
+    )
+
+    original_evaluation = evaluate_evidence(original, protocol)
+    read_evaluation = evaluate_evidence(readback, read_protocol)
+    assert read_evaluation == original_evaluation
+    assert read_evaluation["status"] == "failed"
+    assert read_evaluation["safety"]["numerical_failure_sources"] == []
+    json.dumps(read_evaluation, allow_nan=False)  # 严格 JSON 可序列化
+
+    # completion + verify（提取）闭合：规范化存储不得升级为产物损坏。
+    build = _build_attempt(
+        tmp_path / "verify",
+        task,
+        protocol,
+        evidence=_zero_step_evidence(),
+        effective_status="failed",
+    )
+    row = verify_attempt_evidence(task, build["completion_path"])
+    assert row["status"] == "failed"
+    assert row["validation_status"] == "validated"
+    assert row["diagnostic_status"] == "known"
+
+    # 零步 X 不含初态：一维空 X 也按 (0, 2nq) 规范化，flag 语义保持。
+    no_initial = dataclasses.replace(
+        _zero_step_evidence(),
+        x_history=[],
+        history_includes_initial_state=False,
+    )
+    no_initial_dir = tmp_path / "attempt-0002"
+    no_initial_artifacts = write_evaluation_evidence(
+        no_initial,
+        protocol,
+        no_initial_dir,
+        identity=_attempt_identity("attempt-0002", task),
+    )
+    no_initial_read, _ = read_evaluation_evidence(
+        no_initial_dir,
+        identity=_attempt_identity("attempt-0002", task),
+        artifacts=no_initial_artifacts,
+    )
+    assert np.asarray(no_initial_read.x_history).shape == (0, 2 * NQ)
+    assert no_initial_read.history_includes_initial_state is False
+
+    # 负例 1：错误列数、单例空维、维度不明、required=None 仍必须拒绝。
+    bad_write_cases: tuple[tuple[str, dict[str, Any], str], ...] = (
+        ("bad-u-columns", {"u_history": np.zeros((0, NU + 1))}, "U 形状"),
+        ("bad-u-singleton", {"u_history": np.zeros((1, 0))}, "U 形状"),
+        ("bad-u-3d", {"u_history": np.zeros((0, 1, 0))}, "U 形状"),
+        ("bad-ball-columns", {"ball_pos_history": np.zeros((0, 2))}, "ball_pos"),
+        ("bad-u-none", {"u_history": None}, "不允许为 None"),
+    )
+    for case_name, overrides, match in bad_write_cases:
+        case_dir = tmp_path / case_name
+        with pytest.raises(ValueError, match=match):
+            write_evaluation_evidence(
+                _evidence(steps=0, **overrides),
+                protocol,
+                case_dir,
+                identity=_attempt_identity(case_name, task),
+            )
+
+    # 负例 2：旧 (0,) 存储冒充数组在读取期被严格拒绝（读端不做规范化）。
+    legacy_npz = attempt_dir / EVIDENCE_NPZ_NAME
+    with np.load(legacy_npz, allow_pickle=False) as stored:
+        legacy_arrays = {name: stored[name] for name in stored.files}
+    legacy_arrays["U"] = np.zeros((0,), dtype=np.float64)
+    np.savez_compressed(legacy_npz, **legacy_arrays)
+    legacy_artifacts = dict(artifacts)
+    legacy_artifacts[EVIDENCE_NPZ_ARTIFACT] = _artifact(legacy_npz)
+    with pytest.raises(ValueError, match="读取证据时 U 形状"):
+        read_evaluation_evidence(
+            attempt_dir, identity=identity, artifacts=legacy_artifacts
+        )
+
+    # 负例 3：artifacts 摘要被篡改仍判完整性错误（合法空历史不放宽校验）。
+    tampered = dict(artifacts)
+    tampered[EVIDENCE_NPZ_ARTIFACT] = {
+        **artifacts[EVIDENCE_NPZ_ARTIFACT],
+        "sha256": "0" * 64,
+    }
+    with pytest.raises(EvidenceIntegrityError):
+        read_evaluation_evidence(
+            attempt_dir, identity=identity, artifacts=tampered
+        )

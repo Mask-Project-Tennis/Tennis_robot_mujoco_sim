@@ -61,6 +61,13 @@ received_at + sequence）只作一条命令的反馈证据——重复采样到�
 内部子包 ``src.real.diagnostics.records`` / ``evaluation`` / ``writing``
 承担；本模块只保留配置、执行器、采集/cleanup/wait/stop、外部 Git/UTC
 来源与旧公共导出（同对象转发，不复制实现）。
+
+日志兼容（A07）：拆分前阈值判定经 ``fail()`` 先
+``logger.error("诊断失败原因：%s", reason)`` 再追加原因；拆分后这些原因由纯
+评估层生成。``finalize()`` 在评估后调用 ``_log_evaluation_failure_reasons``
+把评估层新产生的失败原因逐条补记同一 ERROR 日志；采集/停止阶段已记录项、
+「中止：...」说明与「内部错误」兜底原因不补记（拆分前也不经 ``fail()``）。
+纯 evaluation/writing 层不写日志。
 """
 
 from __future__ import annotations
@@ -86,6 +93,7 @@ from src.real.diagnostics.evaluation import (
     evaluate_diagnostic,
 )
 from src.real.diagnostics.records import (
+    DiagnosticEvaluation,
     DiagnosticProvenance,
     DiagnosticRecords,
     PublishRecord,
@@ -488,6 +496,49 @@ def _git_commit_sha() -> str | None:
     except Exception as error:  # noqa: BLE001 - 降级为 None，原因留痕
         logger.warning("代码 SHA 获取失败（记 null）: %s", error)
         return None
+
+
+# 纯评估层的「内部错误」兜底原因文案（与 evaluation.evaluate_diagnostic 末尾追加
+# 的文本逐字一致）。拆分前该原因直接 append、不经 fail()，因此不补记 ERROR 日志。
+_INTERNAL_ERROR_FALLBACK_REASON = "内部错误：流程未正常完成也无失败原因，按失败处理"
+
+
+def _log_evaluation_failure_reasons(
+    records: DiagnosticRecords, evaluation: DiagnosticEvaluation
+) -> None:
+    """补记纯评估层新产生的失败原因 ERROR 日志（拆分前 ``fail()`` 语义，A07）。
+
+    拆分前阈值判定经 ``_DiagnosticCollector.fail()`` 先
+    ``logger.error("诊断失败原因：%s", reason)`` 再追加原因；拆分后阈值原因改由
+    纯评估层 ``evaluate_diagnostic`` 生成，本函数在集成点把它们补记回来：
+
+    - 只记录「评估层新增」的原因：``records.reasons`` 前缀是采集/停止阶段已由
+      ``fail()`` 记录的原因，跳过不重复记录；
+    - 跳过 aborted 时评估层置首的「中止：...」说明——``abort()`` 已记录
+      「诊断中止：...」，文本不同且不得重复；
+    - 跳过「内部错误」兜底原因——拆分前该原因也直接 append、不经 ``fail()``；
+    - 重复文本按事件顺序逐条记录（不去重、不用 set 合并）。
+
+    Args:
+        records: 本次 finalize 冻结的证据快照（只读）。
+        evaluation: 纯评估层返回的判定（原因含既有原因前缀与新增原因）。
+    """
+    reasons = list(evaluation.reasons)
+    if records.aborted_reason is not None:
+        abort_prefix = f"中止：{records.aborted_reason}"
+        if reasons and reasons[0] == abort_prefix:
+            reasons = reasons[1:]
+    produced = reasons[len(records.reasons):]
+    if (
+        not records.aborted
+        and not records.reasons
+        and not records.completed_normally
+        and produced
+        and produced[-1] == _INTERNAL_ERROR_FALLBACK_REASON
+    ):
+        produced = produced[:-1]
+    for reason in produced:
+        logger.error("诊断失败原因：%s", reason)
 
 
 # ---------------------------------------------------------------------------
@@ -1143,6 +1194,7 @@ class _DiagnosticCollector:
             self._finalizing_records = records
         try:
             evaluation = evaluate_diagnostic(records, self._config)
+            _log_evaluation_failure_reasons(records, evaluation)
             git_sha = _git_commit_sha()
             if git_sha is None:
                 self._git_sha_error = "git rev-parse HEAD 获取失败（记 null，不编造）"

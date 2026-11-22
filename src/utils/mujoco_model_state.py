@@ -17,8 +17,9 @@ MuJoCo 的 ``MjModel`` 中存在一类“派生常量”（``body_subtreemass``�
   的 live ``MjData``（``qpos``/``qvel``/``time``/``ctrl``/``qfrc_applied``/
   ``qacc_warmstart`` 等均保持原样）。
 * **不推进物理步**：刷新只更新 ``MjModel`` 的派生常量，不执行
-  ``mj_step``/``mj_forward``，也不更新任何 ``MjData``；live data 仍需通过
-  常规的 reset/forward 在正常使用前更新。
+  ``mj_step``/``mj_forward``；``mj_setConst`` 使用并更新函数内部新建的独立
+  scratch ``MjData``，不读取/不修改调用方的 live data，模型派生常量原地更新；
+  live data 仍需通过常规的 reset/forward 在正常使用前更新。
 * **幂等且无缓存**：重复调用结果不漂移；scratch ``MjData`` 即用即弃，
   模块不长期持有、不做模块级缓存，也不重建模型。
 * **导入无副作用**：导入本模块不创建模型、不加载 XML、不启动仿真、
@@ -43,7 +44,8 @@ def refresh_model_constants(model: mujoco.MjModel) -> None:
 
     * 不接触调用方的 live data（不读、不写、不 reset，也不污染
       ``qacc_warmstart``）；
-    * 不推进物理步，也不更新任何 ``MjData``；
+    * 不推进物理步；``mj_setConst`` 只更新函数内部新建的 scratch
+      ``MjData``，不更新调用方的 live ``MjData``；
     * 不修改质量/惯量/armature 等可调参数，只原地写 ``model`` 的常量字段。
 
     Args:

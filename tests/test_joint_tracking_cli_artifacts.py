@@ -727,6 +727,13 @@ def test_shared_context_two_sweeps_share_single_run_directory(
             mode="batch",
             plan=plan,
             analysis_config=analysis_config,
+            # 两轮 sweep 都在 save_png=True 下真实运行；共享 context 的
+            # required_artifacts 必须在运动前冻结声明（R6-06/A02）。
+            required_artifacts=[
+                {"name": "results_csv", "sweep_index": None},
+                {"name": "bode", "sweep_index": 1},
+                {"name": "bode", "sweep_index": 2},
+            ],
         ),
         analysis_config=analysis_config,
     )
@@ -1229,3 +1236,149 @@ def test_r62_real_cli_exception_after_create_run_marks_failed(
     manifest = json.loads(manifests[0].read_text("utf-8"))
     assert manifest["status"] == "failed"
     assert "模拟归位失败" in str(manifest["error"])
+
+
+# ── R6.8：人工取消的 aborted 落盘失败必须上抛为 CLI 非零退出 ──
+
+
+class _FailingAbortContext:
+    """包装真实 RunContext：aborted 落盘时抛 OSError，其余调用原样转发。"""
+
+    def __init__(self, inner: RunContext) -> None:
+        """保存被包装的真实运行上下文。"""
+        self._inner = inner
+
+    def __getattr__(self, name: str) -> Any:
+        """未显式定义的方法/属性转发给真实上下文。"""
+        return getattr(self._inner, name)
+
+    def finish(self, *, status: str, error: str | None = None) -> None:
+        """aborted 终态故意写盘失败，验证 CLI 不得吞错。"""
+        if status == "aborted":
+            raise OSError("manifest 写入失败（测试注入）")
+        self._inner.finish(status=status, error=error)
+
+
+def test_r68_cancel_abort_persist_failure_exits_nonzero(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """R6.8：取消收尾写盘失败 → 非零退出、保留错误，且不得伪造终态。"""
+    output_root = tmp_path / "out"
+    recorder = _install_real_cli_mocks(
+        monkeypatch,
+        output_root=output_root,
+        answers=("NO",),
+    )
+    real_create_run = jt.create_run
+
+    def _create_run_with_failing_abort(
+        root: Path, metadata: Mapping[str, Any]
+    ) -> _FailingAbortContext:
+        """用包装上下文替换 create_run 返回值，使 aborted finish 失败。"""
+        return _FailingAbortContext(real_create_run(root, metadata))
+
+    monkeypatch.setattr(jt, "create_run", _create_run_with_failing_abort)
+    code = _invoke_cli_in_process(
+        monkeypatch, _real_single_cli_args(output_root)
+    )
+    assert code == 1, f"aborted 落盘失败必须非零退出，实际退出码 {code}"
+    assert recorder.home_to_pose == 0, "取消路径不得归位/运动"
+    assert recorder.adapter_resets == 0
+    assert recorder.adapter_steps == 0
+    assert recorder.safe_disconnect == 1
+    stdout = capsys.readouterr().out
+    assert "实验执行失败" in stdout, stdout
+    assert "manifest 写入失败" in stdout, stdout
+    manifests = list(output_root.rglob(MANIFEST_FILE_NAME))
+    assert len(manifests) == 1
+    manifest = json.loads(manifests[0].read_text("utf-8"))
+    assert manifest["status"] == "running", (
+        "aborted 写盘失败时不得在磁盘上伪造其他终态"
+    )
+
+
+# ── R6.11：扫频完成提示必须与实际 PNG 保存一致 ──
+
+
+def test_r611_sweep_completion_message_only_claims_saved_bode() -> None:
+    """提示helper：--no-save-png 时不得声称 Bode 图已保存。"""
+    assert "Bode 图已保存" in jt._sweep_completion_message(2, save_png=True)
+    assert "Bode 图已保存" not in jt._sweep_completion_message(
+        2, save_png=False
+    )
+    assert "扫频完成: 2 个频率点" in jt._sweep_completion_message(
+        2, save_png=False
+    )
+
+
+@pytest.mark.parametrize(
+    "save_png", [True, False], ids=["save_png", "no_save_png"]
+)
+def test_r611_sweep_completion_message_matches_saved_png(
+    tmp_path: Path,
+    save_png: bool,
+) -> None:
+    """R6.11：CLI stdout 声称保存 Bode 图必须有对应 PNG 与清单登记。"""
+    output_root = tmp_path / "runs"
+    proc = _run_cli([
+        "--backend", "fake", "--no-plot", "--sweep",
+        "--sweep-freqs", str(SINGLE_FREQ_HZ),
+        "--joint", str(JOINT_IDX),
+        "--amplitude", str(AMPLITUDE_RAD),
+        "--duration", str(DURATION_S),
+        "--no-save-npz", "--no-save-csv",
+        "--save-png" if save_png else "--no-save-png",
+        "--output-dir", str(output_root),
+    ])
+    assert proc.returncode == 0, (
+        f"CLI 退出码 {proc.returncode}\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    )
+    assert "扫频完成: 1 个频率点" in proc.stdout
+    claimed = "Bode 图已保存" in proc.stdout
+    assert claimed is save_png, proc.stdout
+    run_dir = _single_run_dir(output_root)
+    manifest = _load_json(run_dir / MANIFEST_FILE_NAME)
+    assert manifest["status"] == "completed"
+    artifact_names = {str(item["name"]) for item in manifest["artifacts"]}
+    assert ("bode" in artifact_names) is save_png
+    png_files = sorted(run_dir.rglob("*.png"))
+    assert bool(png_files) is save_png
+
+
+def test_r611_sweep_save_failure_does_not_claim_bode_saved(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """R6.11：Bode 保存失败（run_sweep 抛 OSError）时不得打印“已保存”。"""
+    output_root = tmp_path / "runs"
+
+    class _FailingSweepExperiment:
+        """run_sweep 直接抛 OSError 的伪实验。"""
+
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            """忽略构造参数。"""
+
+        def run_sweep(self, **kwargs: object) -> object:
+            """模拟绘图/保存失败。"""
+            raise OSError("Bode 图保存失败（测试注入）")
+
+    monkeypatch.setattr(jt, "TrackingExperiment", _FailingSweepExperiment)
+    code = _invoke_cli_in_process(
+        monkeypatch,
+        [
+            "--backend", "fake", "--no-plot", "--sweep",
+            "--sweep-freqs", str(SINGLE_FREQ_HZ),
+            "--joint", str(JOINT_IDX),
+            "--amplitude", str(AMPLITUDE_RAD),
+            "--duration", str(DURATION_S),
+            "--no-save-npz",
+            "--output-dir", str(output_root),
+        ],
+    )
+    assert code == 1
+    stdout = capsys.readouterr().out
+    assert "Bode 图已保存" not in stdout, stdout
+    assert "实验执行失败" in stdout, stdout

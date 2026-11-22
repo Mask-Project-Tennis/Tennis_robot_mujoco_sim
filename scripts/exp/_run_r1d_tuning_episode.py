@@ -13,8 +13,10 @@
 4. 全部通过后**原子写** ``input_validation.json``（此前任何失败都不写）；
 5. 执行回合；``V12EpisodeResult.evaluation_evidence`` 返回后**立即同步**写
    ``evidence.json`` / ``evidence.npz``（禁止后台 writer、禁止延迟到引用释放后）；
-6. 写 ``evaluation.json`` / ``physics_snapshot.json`` / ``trajectory.npz``；
-7. 原子写 ``completion.json``（artifacts 显式携带证据条目）。
+6. 写 ``evaluation.json`` / ``physics_snapshot.json`` / ``trajectory.npz``，并用
+   ``write_episode_artifacts`` 把同一回合结果写成 attempt 内 ``v12_episode/`` 的
+   v2 产物（JSON + NPZ + 快照，保存解析后配置、输入闭包与模型依赖闭包）；
+7. 原子写 ``completion.json``（artifacts 显式携带证据条目，含 v2 产物条目）。
 
 执行前校验失败：不写 ``input_validation.json`` 也不写 completion，返回非零；
 调度器据此记为 ``unknown``（无输入验证记录一律不得成功）。已写输入验证后的
@@ -59,6 +61,8 @@ from scripts.exp.r1d_tuning_schema import (
     sha256_file,
     sha256_payload,
 )
+from src.sim.artifacts import write_episode_artifacts
+from src.sim.artifacts.types import NonFiniteArtifactContentError
 from src.sim.configuration.resolution import resolve_v12_config
 from src.sim.episode.physics import PhysicsOverride
 from src.sim.v12_episode import run_v12_episode
@@ -70,6 +74,8 @@ _COMPLETION_NAME = "completion.json"
 _TRAJECTORY_NAME = "trajectory.npz"
 _EVALUATION_NAME = "evaluation.json"
 _PHYSICS_NAME = "physics_snapshot.json"
+#: v2 回合产物子目录（与旧 attempt 的边界：目录存在=v2 产物，缺失=旧 attempt）。
+_V12_EPISODE_DIR_NAME = "v12_episode"
 
 #: 输入清单 schema；与 ``r1d_tuning_input_validation_v1`` 的 input_manifest_hash 配套。
 _INPUT_MANIFEST_SCHEMA = "r1d_tuning_input_manifest_v1"
@@ -173,6 +179,40 @@ def _write_trajectory(result: Any, path: Path) -> None:
         time=np.asarray(result.time, dtype=np.float64),
         racket_pos=np.asarray(result.racket_pos, dtype=np.float64),
     )
+
+
+def _write_v12_episode_artifacts(result: Any, attempt_dir: Path) -> dict[str, Any]:
+    """把真实回合结果写成既有 v12 v2 产物，并返回 completion artifact 条目。
+
+    产物固定落在 ``attempt_dir/v12_episode/``：该目录是回放侧判定“此 attempt
+    是否保存了可重建输入闭包”的唯一边界——目录存在即消费 v2 产物；旧 attempt
+    没有该目录时由 ``tuning_replay`` 显式拒绝，绝不回退读取原输入伪装成功。
+
+    Raises:
+        NonFiniteArtifactContentError: 科学内容含非有限数组，无法物化。该情况
+            由调用方显式跳过 v2 写入并保留原回合状态；不得清洗数据或伪造闭包。
+        ValueError: 产物完整性错误（缺/为空装配依赖清单、数组/关节形状不一致、
+            依赖复制后摘要漂移、坏配置等）。必须向上传播给外层
+            ``artifact_integrity_error``，不得降级为科学失败。
+        OSError: 真实写盘失败，按 ``artifact_integrity_error`` 处理。
+    """
+    output_dir = attempt_dir / _V12_EPISODE_DIR_NAME
+    output_dir.mkdir(parents=True, exist_ok=True)
+    write_episode_artifacts(result, output_dir)
+    return {
+        "v12_episode": _artifact_entry(
+            output_dir / "v12_episode.json",
+            f"{_V12_EPISODE_DIR_NAME}/v12_episode.json",
+        ),
+        "v12_episode_npz": _artifact_entry(
+            output_dir / "v12_episode.npz",
+            f"{_V12_EPISODE_DIR_NAME}/v12_episode.npz",
+        ),
+        "v12_episode_snapshot": _artifact_entry(
+            output_dir / "snapshot" / "manifest.json",
+            f"{_V12_EPISODE_DIR_NAME}/snapshot/manifest.json",
+        ),
+    }
 
 
 def _completion_payload(
@@ -720,10 +760,22 @@ def _freeze_gates_module() -> Any:
     return gates_module
 
 
+def _freeze_path_for_campaign(root: Path, campaign: CampaignConfig) -> Path:
+    """按 campaign 配置的 ``paths["reports"]`` 定位冻结记录。
+
+    P1+ 物化（``cases._validate_p0_freeze``）与回放校验（``tuning_replay``）
+    都使用 ``campaign.paths["reports"]``；worker 必须与二者一致，否则自定义
+    reports 目录下的合法 P1 冻结会在输入校验阶段被误判为缺失。
+    """
+    reports = str(campaign.paths.get("reports") or "reports")
+    return Path(root) / reports / "freeze.json"
+
+
 def _validate_against_freeze(
     task: TaskSpec,
     *,
     root: Path,
+    campaign: CampaignConfig,
     manifest_payload: dict[str, Any],
     candidate_payload: dict[str, Any],
 ) -> str:
@@ -738,7 +790,7 @@ def _validate_against_freeze(
     Returns:
         str: 输入验证来源标记（``task_identity`` 或 ``freeze_manifest``）。
     """
-    freeze_path = Path(root) / "reports" / "freeze.json"
+    freeze_path = _freeze_path_for_campaign(root, campaign)
     if not freeze_path.is_file():
         if task.phase == "P0":
             return "task_identity"
@@ -876,6 +928,7 @@ def _validate_and_prepare(task: TaskSpec, attempt_dir: Path) -> dict[str, Any]:
     validation_source = _validate_against_freeze(
         task,
         root=root,
+        campaign=campaign,
         manifest_payload=manifest_payload,
         candidate_payload=candidate_payload,
     )
@@ -1079,6 +1132,29 @@ def main(argv: list[str] | None = None) -> int:
             artifacts["trajectory"] = _artifact_entry(
                 attempt_dir / _TRAJECTORY_NAME, _TRAJECTORY_NAME
             )
+            # v2 产物必须与真实回合同源：交给既有 writer 从 result 写
+            # config/模型闭包/标准数组/快照，回放侧据此重建，不再读原输入。
+            # 仅“科学内容本身无法物化”（非有限数组，专用异常）属于科学失败
+            # 优先：显式跳过并记录原因，保持原 completion status/failure_reason，
+            # 绝不升级为 artifact_integrity_error，也不清洗/补造数组或依赖清单。
+            # 其余 writer 异常（缺/为空依赖清单、形状不一致、复制后摘要漂移、
+            # 坏配置等 ValueError，以及 OSError）都是产物完整性错误，必须向
+            # 外层传播为 artifact_integrity_error，禁止静默降级。
+            stage = "v12_episode"
+            try:
+                artifacts.update(_write_v12_episode_artifacts(result, attempt_dir))
+            except NonFiniteArtifactContentError as exc:
+                logger.warning(
+                    "v2 产物科学内容不可物化（非有限数组），显式跳过 v2 写入"
+                    "（保持原回合状态）：%s",
+                    exc,
+                )
+                extra_metadata["v2_artifacts"] = {
+                    "written": False,
+                    "reason": f"{type(exc).__name__}: {exc}",
+                }
+            else:
+                extra_metadata["v2_artifacts"] = {"written": True}
         stage = "evaluation_artifact"
         artifacts["evaluation"] = _artifact_entry(
             attempt_dir / _EVALUATION_NAME, _EVALUATION_NAME

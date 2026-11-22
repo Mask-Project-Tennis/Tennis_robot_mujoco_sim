@@ -27,6 +27,20 @@ import numpy as np
 
 _LOGGER = logging.getLogger(__name__)
 
+
+class NonFiniteArtifactContentError(ValueError):
+    """回合科学内容含非有限数组，无法物化为 v2 产物。
+
+    该异常只表示“科学结果本身包含 NaN/Inf，无法用 v2 产物表达”：调用方
+    （调参 worker）可以显式跳过 v2 写出并保留原始回合状态与失败原因，
+    但仍必须保留其它已写证据。产物完整性错误（缺装配依赖清单、数组形状
+    不一致、依赖摘要漂移、坏配置等）继续抛普通 ``ValueError``，不得被
+    降级为科学失败。
+
+    继承 ``ValueError`` 保持既有调用方对“内容不可物化”的捕获兼容。
+    """
+
+
 EPISODE_SCHEMA = "v12_episode_v2"
 ARTIFACT_JSON_NAME = "v12_episode.json"
 ARTIFACT_NPZ_NAME = "v12_episode.npz"

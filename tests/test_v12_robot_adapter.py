@@ -943,3 +943,22 @@ def test_snapshot_compat_old_required_fields_not_skipped() -> None:
             assert not arrays_equal_snapshot(snapshot, one_side_missing), (
                 f"旧必填字段 {section}.{key} 仅右侧缺失时必须判不等"
             )
+
+
+def test_bundle_active_dof_indices_follow_binding(
+    rm65_bundle: V12RobotBundle,
+    r1d_bundle: V12RobotBundle,
+) -> None:
+    """PT-R1-01：bundle 暴露由绑定导出的冻结主动关节 dof 地址。
+
+    R1D 执行模型 ``nv=13``：球自由关节 dof ``0..5`` 在前、主动关节 dof
+    ``6..12``；RM65 右臂 dof ``0..5``、球 dof ``12..17``。旧实现按 ``[:nu]``
+    前缀取力时会混入 R1D 球 dof。
+    """
+    assert rm65_bundle.active_dof_indices == (0, 1, 2, 3, 4, 5)
+    assert r1d_bundle.active_dof_indices == (6, 7, 8, 9, 10, 11, 12)
+    assert len(rm65_bundle.active_dof_indices) == int(rm65_bundle.execution.NU) == 6
+    assert len(r1d_bundle.active_dof_indices) == int(r1d_bundle.execution.NU) == 7
+    # 只读冻结事实：属性不可赋值（dataclass 未暴露同名可写字段）。
+    with pytest.raises(AttributeError):
+        r1d_bundle.active_dof_indices = (0,)  # type: ignore[misc]

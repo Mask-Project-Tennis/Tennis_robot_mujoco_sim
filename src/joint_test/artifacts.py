@@ -30,6 +30,13 @@
   NPZ/CSV 的原始数组键与基础列由 recorder 保持，不在本模块处理。
 - :meth:`RunContext.validate_execution` 提供运动前的执行配置一致性校验，
   避免共享运行把未声明的分析配置/基础角/输出开关或计划点写进运行。
+- :meth:`RunContext.allocate_sweep` 打开扫频作用域、:meth:`RunContext.end_sweep`
+  关闭它：关闭后分配的单点不再继承旧 ``sweep_id``；关闭只是解除归属，不改变
+  点状态与清单。
+- :meth:`RunContext.validate_sweep_requirements` 在分配/回零/运动前核对本轮
+  扫频的必需汇总产物声明，共享上下文也不得绕过冻结的 ``required_artifacts``。
+- :func:`build_run_metadata` 是运行级元数据的单点构造入口（experiment 与 CLI
+  共用），统一按运行模式推导必需产物，不创建目录、不查询 Git。
 - 代码来源从实际任务工作树只读获取；读取失败时 SHA/dirty 置 ``null`` 并记录
   原因，绝不伪造 clean。不保存环境变量或凭据。
 """
@@ -43,7 +50,7 @@ import re
 import subprocess
 import uuid
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field, fields
+from dataclasses import asdict, dataclass, field, fields
 from datetime import datetime, timezone
 from enum import Enum
 from numbers import Integral, Real
@@ -70,6 +77,7 @@ __all__ = [
     "PointContext",
     "RunContext",
     "build_point_plan_entry",
+    "build_run_metadata",
     "create_run",
 ]
 
@@ -96,6 +104,11 @@ _RUN_STATUS_ABORTED: Final[str] = "aborted"
 _FINISH_STATUSES: Final[frozenset[str]] = frozenset(
     {_RUN_STATUS_COMPLETED, _RUN_STATUS_FAILED, _RUN_STATUS_ABORTED}
 )
+# 汇总/扫频产物名（与既有 CLI/批量入口登记名一致；builder 据此声明必需产物）。
+_BODE_ARTIFACT_NAME: Final[str] = "bode"
+_RESULTS_CSV_ARTIFACT_NAME: Final[str] = "results_csv"
+_ALL_JOINTS_BODE_ARTIFACT_NAME: Final[str] = "all_joints_bode"
+_BANDWIDTH_SUMMARY_ARTIFACT_NAME: Final[str] = "bandwidth_summary"
 # 点状态。
 _POINT_STATUS_RUNNING: Final[str] = "running"
 _POINT_STATUS_COMPLETED: Final[str] = "completed"
@@ -287,6 +300,16 @@ class RunContext:
         """当前运行状态（manifest.status）。"""
         return str(self._manifest["status"])
 
+    @property
+    def current_sweep_id(self) -> str | None:
+        """当前活动扫频作用域编号；``None`` 表示运行级/单点作用域。
+
+        由 :meth:`allocate_sweep` 打开、:meth:`end_sweep` 关闭；调用方可用它
+        在启动新一轮扫频前检测未关闭的旧作用域（拒绝嵌套），而不必依赖内部
+        字段。
+        """
+        return self._current_sweep_id
+
     # ── 点与扫频分配 ──
 
     def allocate_point(
@@ -363,7 +386,9 @@ class RunContext:
         """排他创建递增编号的扫频目录。
 
         同一关节的重复扫频也使用不同身份；之后分配的实验点记录当前 sweep_id，
-        直到下一次 ``allocate_sweep``。
+        直到 :meth:`end_sweep` 关闭作用域或下一次 ``allocate_sweep`` 覆盖它。
+        经验做法是每轮扫频结束后显式调用 ``end_sweep``：``run_sweep`` 在
+        ``finally`` 中关闭作用域，避免后续单点继承旧 ``sweep_id``。
 
         Args:
             joint_idx: 扫频目标关节（J1 规则：0–5 的非 bool 整数）。
@@ -393,6 +418,41 @@ class RunContext:
         self._sweeps.append(sweep_id)
         self._current_sweep_id = sweep_id
         return sweep_id, sweep_dir
+
+    def end_sweep(self, sweep_id: str) -> None:
+        """结束一次扫频作用域，之后的实验点不再归属该 sweep。
+
+        只解除点分配对 ``sweep_id`` 的归属，属于纯内存状态迁移：不宣称产物
+        完成、不修改任何点状态、不改写 manifest/config、不写盘。幂等：本次
+        作用域已结束时再次传入同一 ``sweep_id`` 是 no-op（运行 ``finish`` 之后
+        也允许清理调用），但传入未知编号或与当前活动作用域不一致的编号会被
+        拒绝，防止调用方把两轮扫频的归属张冠李戴。
+
+        Args:
+            sweep_id: :meth:`allocate_sweep` 返回的扫频编号。
+
+        Raises:
+            TypeError: ``sweep_id`` 不是字符串。
+            ValueError: 编号不是本运行已分配的扫频，或当前活动的是另一扫频
+                （拒绝错序/跨作用域关闭）。
+        """
+        if not isinstance(sweep_id, str):
+            raise TypeError(
+                f"end_sweep 需要扫频编号字符串，得到 {type(sweep_id)!r}"
+            )
+        if sweep_id not in self._sweeps:
+            raise ValueError(
+                f"未知的 sweep_id {sweep_id!r}，不能结束扫频作用域"
+            )
+        current = self._current_sweep_id
+        if current is None:
+            return
+        if current != sweep_id:
+            raise ValueError(
+                f"当前活动扫频作用域是 {current!r}，不能结束 {sweep_id!r}"
+                "（拒绝错序关闭或跨作用域结算）"
+            )
+        self._current_sweep_id = None
 
     # ── 点终态 ──
 
@@ -734,6 +794,55 @@ class RunContext:
                 self._plan[index], actual, point_index=index + 1
             )
 
+    def validate_sweep_requirements(
+        self, *, point_count: int, save_png: bool,
+    ) -> None:
+        """运动前核对本轮扫频的必需汇总产物已在冻结清单中声明。
+
+        仅做非对称校验：本轮将产出 Bode（``save_png=True`` 且点数 > 0）时，
+        ``required_artifacts`` 必须已声明下一个 ``sweep_index`` 的 ``bode``；
+        缺失或索引不匹配则在任何目录分配/回零/step 之前拒绝。``save_png=False``
+        或零点扫频不要求 Bode（不要求不存在的产物），也不降低既有声明。
+        本方法只读冻结的运行级声明，绝不运行后补写清单迁就实际产物。
+
+        Args:
+            point_count: 本轮扫频计划点数（非负整数）。
+            save_png: 本轮是否保存 PNG（同时控制扫频 Bode）。
+
+        Raises:
+            TypeError: 参数类型非法。
+            ValueError: 运行已结束、点数非法，或缺少本轮必需产物声明。
+        """
+        self._ensure_active()
+        if isinstance(point_count, bool) or not isinstance(
+            point_count, Integral
+        ):
+            raise TypeError(
+                f"point_count 必须是非负整数，得到 {type(point_count)!r}"
+            )
+        points = int(point_count)
+        if points < 0:
+            raise ValueError(f"point_count 必须非负，得到 {points}")
+        if not isinstance(save_png, (bool, np.bool_)):
+            raise TypeError(
+                f"save_png 必须是布尔值，得到 {type(save_png)!r}"
+            )
+        if not (bool(save_png) and points > 0):
+            return
+        next_index = len(self._sweeps) + 1
+        declared = {
+            (item["name"], item["sweep_index"])
+            for item in self._required_artifacts
+        }
+        if (_BODE_ARTIFACT_NAME, next_index) in declared:
+            return
+        raise ValueError(
+            "运动前必需产物校验未通过：本轮扫频将产出 bode，但运行级 "
+            "required_artifacts 未声明 "
+            f"(name='{_BODE_ARTIFACT_NAME}', sweep_index={next_index})；"
+            "拒绝在未声明汇总产物的运行上开始运动"
+        )
+
     # ── 内部校验与状态迁移 ──
 
     def _ensure_active(self) -> None:
@@ -892,6 +1001,162 @@ def build_point_plan_entry(
         ValueError: 配置/后端/dt/speed_ratio 非法。
     """
     return _make_plan_entry(config, backend, dt, speed_ratio)
+
+
+def build_run_metadata(
+    *,
+    mode: str,
+    plan: Sequence[Mapping[str, Any]],
+    output_options: Mapping[str, bool],
+    base_q: Sequence[float] | np.ndarray,
+    analysis_config: AnalysisConfig | Mapping[str, Any],
+    sweep_point_counts: Sequence[int] = (),
+    batch_config_source: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """构造 :func:`create_run` 需要的运行级元数据（三处入口共用的单点实现）。
+
+    本函数是纯构造：不创建目录、不查询 Git、不加载模型、不读取实际产物；
+    只按 ``create_run`` 相同的口径规范化 plan/输出开关/base_q/分析配置，并按
+    运行模式推导 ``required_artifacts``。``experiment.py``、单点 CLI 与批量
+    入口必须共用本函数，不允许各自维护第二份必需产物声明（M01/R6-12）。
+
+    必需产物规则：
+
+    - ``single``：无汇总产物要求（空列表）。
+    - ``sweep``：``save_png=True`` 且本轮点数 > 0 时要求该 sweep 的 ``bode``。
+    - ``batch``：始终要求 ``results_csv``；启用 PNG 时要求 ``all_joints_bode``
+      与 ``bandwidth_summary`` 两张汇总图；启用 PNG 且某 sweep 有点时再要求该
+      sweep 的 ``bode``。``sweep_point_counts`` 按计划中 sweep 的顺序给出
+      （0 点 sweep 不产生 Bode）；其和小于计划点数时，剩余点按独立单点计划
+      处理，不要求 Bode。
+
+    Args:
+        mode: ``single`` / ``sweep`` / ``batch``。
+        plan: ``build_point_plan_entry`` 条目序列，顺序即执行顺序。
+        output_options: 五项保存/打印开关的完整布尔映射。
+        base_q: 形状 (6,) 的有限基础关节角（接受 ndarray 或序列）。
+        analysis_config: 分析器配置对象或其映射。
+        sweep_point_counts: 各 sweep 的点数（batch 非空计划必填）。
+        batch_config_source: 批量配置来源与显式 CLI 覆盖；仅 batch 模式允许。
+
+    Returns:
+        可直接传给 :func:`create_run` 的 metadata 映射；字段与次序保持既有
+        ``experiment._build_run_metadata`` / CLI 手工构造结果的契约一致。
+
+    Raises:
+        TypeError: 参数类型非法。
+        ValueError: mode/plan/开关/点数非法，或缺少 batch 的 sweep 点数声明。
+    """
+    normalized_mode = _require_non_empty_str(mode, "mode")
+    if normalized_mode not in _RUN_MODES:
+        raise ValueError(
+            f"mode 只能是 single/sweep/batch，得到 {normalized_mode!r}"
+        )
+    if isinstance(plan, (str, bytes)) or not isinstance(plan, Sequence):
+        raise TypeError(f"plan 必须是计划条目序列，得到 {type(plan)!r}")
+    plan_entries = [_normalize_plan_entry(item) for item in plan]
+    normalized_options = _normalize_output_options(output_options)
+    base_q_values: object
+    if isinstance(base_q, np.ndarray):
+        base_q_values = base_q.reshape(-1).tolist()
+    else:
+        base_q_values = base_q
+    normalized_base_q = _normalize_base_q(base_q_values)
+    analysis_mapping: object = analysis_config
+    if isinstance(analysis_config, AnalysisConfig):
+        analysis_mapping = asdict(analysis_config)
+    normalized_analysis = _normalize_analysis_config(analysis_mapping)
+    if batch_config_source is not None and not isinstance(
+        batch_config_source, Mapping
+    ):
+        raise TypeError(
+            "batch_config_source 必须是映射或 None，得到 "
+            f"{type(batch_config_source)!r}"
+        )
+    normalized_batch_source = _normalize_batch_config_source(
+        batch_config_source
+    )
+    if normalized_mode != "batch" and normalized_batch_source is not None:
+        raise ValueError("batch_config_source 只能用于 batch 模式")
+
+    if isinstance(sweep_point_counts, (str, bytes)) or not isinstance(
+        sweep_point_counts, Sequence
+    ):
+        raise TypeError(
+            "sweep_point_counts 必须是整数序列，得到 "
+            f"{type(sweep_point_counts)!r}"
+        )
+    counts: list[int] = []
+    for item in sweep_point_counts:
+        if isinstance(item, bool) or not isinstance(item, Integral):
+            raise TypeError(
+                f"sweep_point_counts 含非整数项 {type(item)!r}"
+            )
+        value = int(item)
+        if value < 0:
+            raise ValueError(f"sweep_point_counts 不允许负数，得到 {value}")
+        counts.append(value)
+    total_points = sum(counts)
+    if total_points > len(plan_entries):
+        raise ValueError(
+            "sweep_point_counts 总数 "
+            f"{total_points} 超过计划点数 {len(plan_entries)}"
+        )
+    if normalized_mode == "sweep" and not counts and plan_entries:
+        # 单 sweep 运行未显式给出点数时，按整份计划属于同一 sweep 推断
+        # （与 experiment.run_sweep 自建运行的历史声明一致）。
+        counts = [len(plan_entries)]
+    if normalized_mode == "batch" and plan_entries and not counts:
+        raise ValueError(
+            "batch 模式含非空计划时必须提供 sweep_point_counts，"
+            "才能在运动前冻结每个 sweep 的 Bode 声明"
+        )
+
+    save_png = normalized_options["save_png"]
+    required_artifacts: list[dict[str, Any]] = []
+    if normalized_mode == "batch":
+        required_artifacts.append(
+            {"name": _RESULTS_CSV_ARTIFACT_NAME, "sweep_index": None}
+        )
+        if save_png:
+            required_artifacts.extend(
+                [
+                    {
+                        "name": _ALL_JOINTS_BODE_ARTIFACT_NAME,
+                        "sweep_index": None,
+                    },
+                    {
+                        "name": _BANDWIDTH_SUMMARY_ARTIFACT_NAME,
+                        "sweep_index": None,
+                    },
+                ]
+            )
+            required_artifacts.extend(
+                {
+                    "name": _BODE_ARTIFACT_NAME,
+                    "sweep_index": index + 1,
+                }
+                for index, count in enumerate(counts)
+                if count > 0
+            )
+    elif normalized_mode == "sweep" and save_png and plan_entries:
+        required_artifacts.append(
+            {"name": _BODE_ARTIFACT_NAME, "sweep_index": 1}
+        )
+
+    metadata: dict[str, Any] = {
+        "mode": normalized_mode,
+        "plan": plan_entries,
+        "output_options": normalized_options,
+        "base_q": normalized_base_q,
+        "analysis_config": normalized_analysis,
+    }
+    if normalized_mode == "batch":
+        metadata["batch_config_source"] = normalized_batch_source
+    metadata["required_artifacts"] = _normalize_required_artifacts(
+        required_artifacts
+    )
+    return metadata
 
 
 def create_run(

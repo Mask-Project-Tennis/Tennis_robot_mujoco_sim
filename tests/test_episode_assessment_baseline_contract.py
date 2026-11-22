@@ -13,12 +13,18 @@
   防止常量漂移；真实 8+1 回合比较逻辑不在本文件执行，成本秒级。
 
 本文件只读 git 对象与模块内常量，不写源码、不跑真实回合。
+- 真实 Git 仓库回归（E06）：只在 ``tmp_path`` 临时仓库里设置
+  ``status.showUntrackedFiles=no`` 并制造未跟踪的模块遮蔽
+  ``src/ilqt/solver/__init__.py``，断言父目录干净性门禁显式
+  ``--untracked-files=all`` 仍拒绝；干净父通过、已跟踪改动拒绝。
+  不 mock status 输出、不改用户全局 git config。
 """
 
 from __future__ import annotations
 
 import hashlib
 import importlib.util
+import os
 import subprocess
 import sys
 from collections.abc import Callable
@@ -120,13 +126,14 @@ def _fake_git(
     *,
     parent_head: str,
     status_output: str | None,
+    status_args: tuple[str, ...],
 ) -> tuple[Callable[[Path, str], str | None], list[tuple[Path, tuple[str, ...]]]]:
     """构造区分 ``rev-parse`` / ``status`` 的 ``_git`` 替身，并记录调用。"""
     calls: list[tuple[Path, tuple[str, ...]]] = []
 
     def fake_git(root: Path, *args: str) -> str | None:
         calls.append((root, args))
-        if args == ("status", "--porcelain"):
+        if args == status_args:
             return status_output
         if args == ("rev-parse", "HEAD"):
             return parent_head
@@ -184,6 +191,7 @@ def _install_precondition_fakes(
     fake_git, calls = _fake_git(
         parent_head=parent_head,
         status_output=status_output,
+        status_args=tuple(equivalence_module._GIT_STATUS_ARGS),
     )
     monkeypatch.setattr(equivalence_module, "_git", fake_git)
     monkeypatch.setattr(
@@ -198,6 +206,68 @@ def _install_precondition_fakes(
         ),
     )
     return calls
+
+
+# ---------------------------------------------------------------------------
+# 真实 Git 仓库回归（E06：父目录干净性不得依赖 status.showUntrackedFiles）
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture()
+def isolated_git_config(monkeypatch: pytest.MonkeyPatch) -> None:
+    """隔离 Git 全局/系统配置，确保回归只依赖临时仓库自身配置。"""
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+
+def _run_real_git(repo_root: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    """在真实临时仓库执行 Git 命令；失败直接 pytest.fail（不静默跳过）。"""
+    completed = subprocess.run(
+        ["git", *args],
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    if completed.returncode != 0:
+        pytest.fail(
+            f"真实 Git 命令失败：git {' '.join(args)} @ {repo_root!r}\n"
+            f"STDERR：{completed.stderr}",
+            pytrace=False,
+        )
+    return completed
+
+
+def _init_real_git_repo(root: Path) -> Path:
+    """创建只含一个已提交 README 的真实 Git 仓库（临时目录+独立配置）。"""
+    root.mkdir()
+    _run_real_git(root, "init", "-q")
+    (root / "README.md").write_text("parent baseline\n", encoding="utf-8")
+    _run_real_git(root, "add", "--", "README.md")
+    _run_real_git(
+        root,
+        "-c",
+        "user.name=assessment-baseline-test",
+        "-c",
+        "user.email=assessment-baseline-test@example.invalid",
+        "commit",
+        "-q",
+        "-m",
+        "init",
+    )
+    return root
+
+
+_UNTRACKED_SHADOW_REL = Path("src/ilqt/solver/__init__.py")
+
+
+def _write_untracked_shadow(repo_root: Path) -> Path:
+    """写入未跟踪源码以模拟模块遮蔽（``src/ilqt/solver/__init__.py``）。"""
+    shadow = repo_root / _UNTRACKED_SHADOW_REL
+    shadow.parent.mkdir(parents=True)
+    shadow.write_text("# 未跟踪源码：模拟模块遮蔽\n", encoding="utf-8")
+    return shadow
 
 
 @pytest.mark.parametrize(
@@ -232,7 +302,7 @@ def test_clean_parent_accepted_for_both_phases(
         status_output="",
     )
     equivalence_module._assert_real_round_preconditions(parent_root, contract)
-    assert calls[0] == (parent_root, ("status", "--porcelain"))
+    assert calls[0] == (parent_root, equivalence_module._GIT_STATUS_ARGS)
     assert (parent_root, ("rev-parse", "HEAD")) in calls
     # 只检查父 checkout，不检查当前开发 worktree 的待审修改。
     assert all(root == parent_root for root, _ in calls)
@@ -278,7 +348,7 @@ def test_dirty_parent_rejected_for_both_phases(
     assert "HEAD 不符" not in message
     assert "SHA 不符" not in message
     # status 检查在 rev-parse 之前，读取即拒绝。
-    assert calls == [(parent_root, ("status", "--porcelain"))]
+    assert calls == [(parent_root, equivalence_module._GIT_STATUS_ARGS)]
 
 
 def test_unreadable_parent_status_rejected(
@@ -307,7 +377,7 @@ def test_unreadable_parent_status_rejected(
     assert "无法读取" in message
     assert "status --porcelain" in message
     assert "skip" in message
-    assert calls == [(parent_root, ("status", "--porcelain"))]
+    assert calls == [(parent_root, equivalence_module._GIT_STATUS_ARGS)]
 
 
 def test_e1_rejects_identical_parent_new_execution(
@@ -439,3 +509,77 @@ def test_phase_execution_shas_match_approved_commit_objects(
             f"{phase} 阶段 execution.py 常量漂移：commit={parent_head} "
             f"对象重算={actual} 内嵌={expected}"
         )
+
+
+# ---------------------------------------------------------------------------
+# E06 真实 Git 仓库回归：父目录干净性检查不受 status.showUntrackedFiles 影响
+# ---------------------------------------------------------------------------
+
+
+def test_real_git_clean_parent_passes_and_tracked_change_rejected(
+    equivalence_module: ModuleType,
+    isolated_git_config: None,
+    tmp_path: Path,
+) -> None:
+    """真实仓库：干净父通过；已跟踪文件改动必须被父目录门禁拒绝。"""
+    parent_root = _init_real_git_repo(tmp_path / "parent")
+    # 干净父（未跟踪文件集合为空）必须通过，不因残留临时文件误杀。
+    equivalence_module._assert_clean_parent_status(parent_root)
+    (parent_root / "README.md").write_text("tracked change\n", encoding="utf-8")
+    with pytest.raises(pytest.fail.Exception) as excinfo:
+        equivalence_module._assert_clean_parent_status(parent_root)
+    message = str(excinfo.value)
+    assert "干净基线" in message
+    assert "README.md" in message
+
+
+def test_real_git_untracked_shadow_module_rejected_by_default(
+    equivalence_module: ModuleType,
+    isolated_git_config: None,
+    tmp_path: Path,
+) -> None:
+    """真实仓库默认配置：未跟踪源码遮蔽必须被父目录干净性门禁拒绝。"""
+    parent_root = _init_real_git_repo(tmp_path / "parent_default")
+    _write_untracked_shadow(parent_root)
+    status = equivalence_module._git(parent_root, *equivalence_module._GIT_STATUS_ARGS)
+    assert status is not None
+    assert _UNTRACKED_SHADOW_REL.as_posix() in status
+    with pytest.raises(pytest.fail.Exception) as excinfo:
+        equivalence_module._assert_clean_parent_status(parent_root)
+    message = str(excinfo.value)
+    assert "干净基线" in message
+    assert _UNTRACKED_SHADOW_REL.as_posix() in message
+    assert "--untracked-files=all" in message
+
+
+def test_real_git_hidden_untracked_config_still_rejected(
+    equivalence_module: ModuleType,
+    isolated_git_config: None,
+    tmp_path: Path,
+) -> None:
+    """E06：仅临时仓库设置 status.showUntrackedFiles=no 也不得漏判未跟踪源码。"""
+    parent_root = _init_real_git_repo(tmp_path / "parent_hidden")
+    _run_real_git(parent_root, "config", "status.showUntrackedFiles", "no")
+    _write_untracked_shadow(parent_root)
+    # 旧实现（裸 `git status --porcelain`）会被仓库配置要求隐藏未跟踪文件而
+    # 返回空串——这正是 E06 漏判的复现；修复不得依赖该配置。
+    legacy_status = equivalence_module._git(parent_root, "status", "--porcelain")
+    assert legacy_status == "", legacy_status
+    # 显式 --untracked-files=all 的干净性门禁必须看到并拒绝。
+    with pytest.raises(pytest.fail.Exception) as excinfo:
+        equivalence_module._assert_clean_parent_status(parent_root)
+    message = str(excinfo.value)
+    assert "干净基线" in message
+    assert _UNTRACKED_SHADOW_REL.as_posix() in message
+    assert "--untracked-files=all" in message
+    # 端到端：真实前置门禁在读取 HEAD/execution.py 之前就拒绝父目录。
+    contract = equivalence_module._BaselineContract(
+        phase="E3",
+        parent_head=_E3_PARENT_HEAD,
+        parent_execution_sha=_E3_PARENT_EXECUTION_SHA,
+        require_new_execution=False,
+        description="真实 Git 隐藏未跟踪文件回归",
+    )
+    with pytest.raises(pytest.fail.Exception) as gate_excinfo:
+        equivalence_module._assert_real_round_preconditions(parent_root, contract)
+    assert "干净基线" in str(gate_excinfo.value)

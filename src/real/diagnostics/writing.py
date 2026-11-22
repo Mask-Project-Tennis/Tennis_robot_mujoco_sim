@@ -10,6 +10,12 @@ Git 或 ``subprocess``，也不访问网络——输出目录、UTC 时间戳与
 产物格式（字段顺序、列序、dtype、NaN/哨兵语义）以旧实现
 ``src/real/r1d_diagnostics.py`` 的 ``_config_echo`` / ``_write_artifacts`` /
 ``finalize``（基点 0076b9f）为唯一对照，迁移时逐字节保持兼容。
+
+数据所有权：``build_summary`` 返回**普通可变 dict**（集成层会在写盘前追加
+``artifacts``/``artifact_write_error`` 或降级 verdict）；其中
+``publish_metrics``/``tracking_metrics``/``stop`` 只是对 ``DiagnosticEvaluation``
+对应指标的 ``dict()`` 浅拷贝，嵌套结构仍与 evaluation 共享，调用方按只读约定
+消费、不就地修改共享部分。
 """
 
 from __future__ import annotations
@@ -119,7 +125,9 @@ def build_summary(
         send_accepted_code: 发送被接受时的返回码（统计 ``counts.send_accepted``）。
 
     Returns:
-        与旧 finalize 摘要同键序的 dict（不含 artifacts 子树）。
+        与旧 finalize 摘要同键序的**普通可变 dict**（不含 artifacts 子树）；
+        ``publish_metrics``/``tracking_metrics``/``stop`` 为 evaluation 指标的
+        浅拷贝，嵌套结构仍与 evaluation 共享（调用方只读使用）。
     """
     status_events = [dict(event) for event in records.status_events]
     return {

@@ -17,7 +17,8 @@ homing/step/发送关节命令之前即被拒绝，而不是等到执行中途�
 | `experiment.py` | `TrackingExperiment`：`run_single` / `run_sweep` 编排（后端一致性、解析、guard 预检、记录、分析、绘图、FAKE 对比、运行目录/清单记账） |
 | `recorder.py` | `TrackingRecorder`：逐时间步记录期望/实际关节位置与速度；NPZ/CSV 使用排他创建，目标已存在时抛 `FileExistsError` |
 | `analyzer.py` | `MetricsAnalyzer`：通用跟踪误差 + SINE 频响（最小二乘）/STEP 阶跃响应指标 + 逐指标状态语义（v2） |
-| `plotter.py` | `ResultPlotter`：单次曲线与扫频 Bode 图输出；`plot_single` / `plot_bode` 可通过可选 keyword-only `output_path` 指定保存路径 |
+| `metric_semantics.py` | 指标语义单一来源：`METRIC_NAMES`、状态/原因常量、`describe_metric` / `analysis_metadata` / `sweep_metric_array` / `sweep_timebase` / `sweep_analysis_versions`；只依赖 `types.py` 与 NumPy，plotter 以同对象重导出，不依赖 matplotlib/plotter/analyzer |
+| `plotter.py` | `ResultPlotter`：单次曲线与扫频 Bode 图输出；`plot_single` / `plot_bode` 可通过可选 keyword-only `output_path` 指定保存路径；指标语义函数/常量从 `metric_semantics.py` 同对象重导出（兼容旧导入路径，不复制实现） |
 | `artifacts.py` | `create_run` / `RunContext`：运行目录与 `manifest.json`/`config.json` 的排他创建、原子更新，点/扫频身份分配，产物登记与完成/失败收尾 |
 | `batch_config.py` | `load_batch_config`：批量实验 YAML 严格白名单加载与“默认 < 文件 < 显式 CLI”合并；波形解析委托 J1、分析参数校验委托 J2a |
 | `robot_adapter.py` | `RobotAdapter`：统一 SIM/FAKE/REAL 的 reset/step/状态读取，并调用 guard 的 `clip_command` |
@@ -87,8 +88,9 @@ homing/step/发送关节命令之前即被拒绝，而不是等到执行中途�
 
 ### SINE：带常数项目标频率最小二乘拟合
 
-- 稳态窗口：`t - time[0] >= sine_discard_cycles / frequency_hz`（默认丢弃前 1 个周期），使用实际
-  采样时刻，不补点、不整周期化。
+- 固定瞬态排除窗口（**不是稳态窗口**）：`t - time[0] >= sine_discard_cycles / frequency_hz`
+  （默认丢弃前 1 个周期），使用实际采样时刻，不补点、不整周期化。该窗口只按固定周期数排除
+  起始瞬态，不判定信号是否已进入稳态；窗内估计仍以最小二乘拟合为准。
 - 门槛顺序：窗口样本数 `>= sine_min_samples`（默认 32）→
   `span >= (sine_min_cycles - time_atol_s * f) / f`（默认至少 3 个周期；`time_atol_s` 是秒容限，
   先乘 `f` 换算成周期再与周期数比较）→
@@ -314,11 +316,17 @@ $PY scripts/exp/run_exp17_joint_bandwidth.py
   （状态矩阵、SINE/STEP 数值 oracle、REAL 限制、旧调用兼容）。
 - `tests/test_joint_tracking_metric_consumers.py`：指标消费者契约（扫频聚合缺失→`np.nan`、
   `metric_status`/`metric_reasons` 传递、绘图与 CSV 不把缺失写成 0）。
+- `tests/test_joint_tracking_metric_semantics.py`：指标语义单一来源契约（常量/函数与 plotter 重导出
+  `is` 同一对象、状态冲突遮罩矩阵、扫频来源版本、纯模块依赖方向）。
 - `tests/test_joint_tracking_artifacts.py`：运行目录/清单合同（A1 同秒并发与递增身份、A3 严格 JSON
   与 NPZ/CSV 键列、A4 写盘失败/KeyboardInterrupt/来源失败与 failed/aborted 终态、A5 计划重建与
   初始配置不可改写、A6 共享 context/自定义分析配置/未登记汇总拒绝完成）。
 - `tests/test_joint_tracking_cli_artifacts.py`：真实子进程 CLI 的 A2 八种保存开关组合（检查 NPZ 键、
   CSV 表头/行数、PNG 特征与 manifest `relative_files`）、A4 非法参数/SIGINT 非零与不伪装完成、
   A6 注入共享 context 与未登记汇总拒绝。
+- `tests/test_joint_tracking_entry_cleanup.py`：批量入口收尾（`create_run` 后初始化被
+  KeyboardInterrupt 打断仍写 aborted、初始化异常写 failed、`create_run` 自身失败不伪造收尾）。
+- `tests/test_joint_tracking_figure_cleanup.py`：`ResultPlotter._save_figure` 失败路径
+  （mkdir/savefig 抛错）关闭 Figure、正常保存后关闭且不误关其他 Figure。
 - `tests/test_joint_tracking_batch_config.py`：A5 批量配置“默认 < YAML < 显式 CLI”优先级、未知键、
   SUPPRESS/None 不覆盖、分析配置叠加 J2a 默认、仅 sim/fake、计划重建与有效 YAML 缺失报错。

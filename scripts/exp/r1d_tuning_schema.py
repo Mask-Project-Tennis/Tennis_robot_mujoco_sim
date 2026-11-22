@@ -331,6 +331,84 @@ class CandidateSpec:
 
 
 # ---------------------------------------------------------------------------
+# P4 锁参
+# ---------------------------------------------------------------------------
+
+
+def normalize_p4_selection(payload: Mapping[str, Any]) -> dict[str, str | None]:
+    """把 P4 锁参记录规范化为 ``{已知 mode: 单个候选或 None}``。
+
+    该函数是**唯一的形状解析实现**：启动门禁（``r1d_tuning_gates``）与
+    结果提取器（``extract_r1d_tuning_results``）共用它，保证两侧对同一份
+    ``P4_lock.json`` 得到一致的候选集合，避免把列表 ``str()`` 化成
+    ``"['cand']"`` 之类的伪候选 ID。它只处理形状，不读文件、不看 P3 决策
+    或任务清单；候选授权/子集校验仍由调用方负责。
+
+    接受两种顶层形状：
+
+    - 直接 mode 映射：``{"torque": "torque-xxx", "position": null}``；
+    - 含 ``selected`` 的包裹对象：``{"selected": {...}}``（其余键忽略）。
+
+    值规范化规则：
+
+    - ``None`` 或空列表 → ``None``（该模式未锁参）；
+    - 字符串 → 原样保留（包括空字符串，其后仍由候选合法性检查拒绝）；
+    - 单元素列表且元素为字符串 → 该字符串；
+    - 多项列表、非字符串元素、bool/数字等不支持类型 → ``ValueError``。
+
+    缺失的 mode 不补 ``None``：调用方沿用旧语义用 ``dict.get(mode)`` 读取，
+    未出现的 mode 视为未选择；本函数不凭空补候选。
+
+    Args:
+        payload: 已从 JSON 读出的锁参顶层对象。
+
+    Returns:
+        新字典，键为字符串 mode，值为单个候选 ID 或 ``None``。
+
+    Raises:
+        ValueError: 顶层/``selected`` 不是映射、含未知 mode，或模式值类型
+            不受支持。
+    """
+    if not isinstance(payload, Mapping):
+        # PT-R3-05 契约：形状错误统一抛 ValueError，门禁/提取器两侧共用同一异常类型。
+        raise ValueError(  # noqa: TRY004
+            f"P4 锁参顶层必须是对象，实际 {type(payload).__name__}"
+        )
+    raw_selected = payload.get("selected", payload)
+    if not isinstance(raw_selected, Mapping):
+        raise ValueError(  # noqa: TRY004
+            "P4 锁参缺少 selected 映射，实际 "
+            f"{type(raw_selected).__name__}"
+        )
+    normalized: dict[str, str | None] = {}
+    for mode, value in raw_selected.items():
+        mode_name = str(mode)
+        if mode_name not in MODES:
+            raise ValueError(f"P4 锁参含未知 mode：{mode_name!r}")
+        candidate: str | None
+        if value is None:
+            candidate = None
+        elif isinstance(value, str):
+            candidate = value
+        elif isinstance(value, list):
+            if not value:
+                candidate = None
+            elif len(value) == 1 and isinstance(value[0], str):
+                candidate = value[0]
+            else:
+                raise ValueError(
+                    f"P4 锁参 {mode_name!r} 的 selected 列表必须为 0/1 项："
+                    f"{value!r}"
+                )
+        else:
+            raise ValueError(
+                f"P4 锁参 {mode_name!r} 的值类型不支持：{value!r}"
+            )
+        normalized[mode_name] = candidate
+    return normalized
+
+
+# ---------------------------------------------------------------------------
 # 来球 case
 # ---------------------------------------------------------------------------
 

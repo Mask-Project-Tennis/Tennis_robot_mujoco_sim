@@ -333,7 +333,10 @@ def contact_success(
     （plan L79：deadline 是完成步上限，事件 step 399 合格、400 不合格）。
 
     Args:
-        contact_events: 接触证据序列（对象或 dict 均可）。
+        contact_events: 接触证据序列（对象或 dict 均可）。证据里保留的原始
+            ``step``（采集层为服从父异常顺序而不提前转换，见
+            ``assessment.evidence``）在本函数对物理 face 事件、与父相同的位置
+            ``int()``；非物理/非 face 事件不消费 ``step``。
         protocol: 评价协议。
 
     Returns:

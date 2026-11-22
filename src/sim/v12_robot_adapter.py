@@ -451,6 +451,43 @@ class V12RobotBundle:
     hold_kp: Array | None = None
     hold_kd: Array | None = None
 
+    @property
+    def active_dof_indices(self) -> tuple[int, ...]:
+        """主动关节在广义速度/力向量中的 dof 地址（只读，绑定顺序）。
+
+        地址来自绑定事实 ``_qvel_indices``（按 ``active_joint_names`` 解析的
+        ``jnt_dofadr``），消费方必须按该地址取 ``qfrc_actuator`` /
+        ``qfrc_applied`` / ``mj_rne`` 偏置，不得用 ``[:nu]`` 前缀切片：
+        R1D 执行模型 ``nv=13`` 时球自由关节 dof 为 ``0..5``，主动关节 dof
+        为 ``6..12``，前缀切片会把球分量混入。
+
+        Returns:
+            主动关节 dof 地址，长度等于执行环境 ``NU``。
+
+        Raises:
+            ValueError: 绑定缺失/长度与 ``NU`` 不符/地址越界/地址重复。
+        """
+        indices = tuple(int(index) for index in self._qvel_indices)
+        nu = int(self.execution.NU)
+        if not indices:
+            raise ValueError(
+                f"{self.robot_id} bundle 未提供主动关节 dof 地址"
+                "（_qvel_indices 为空，无法按绑定顺序取广义力）"
+            )
+        if len(indices) != nu:
+            raise ValueError(
+                f"主动关节 dof 地址长度 {len(indices)} 与执行环境 NU={nu} 不符"
+            )
+        if len(set(indices)) != len(indices):
+            raise ValueError(f"主动关节 dof 地址存在重复：{indices}")
+        nv = int(self.execution.model.nv)
+        out_of_range = [index for index in indices if index < 0 or index >= nv]
+        if out_of_range:
+            raise ValueError(
+                f"主动关节 dof 地址越界（执行模型 nv={nv}）：{out_of_range}"
+            )
+        return indices
+
     def reset(self) -> Array:
         """复位执行环境与规划环境，返回执行环境主动臂状态。
 

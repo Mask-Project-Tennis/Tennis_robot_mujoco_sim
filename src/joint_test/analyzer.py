@@ -28,6 +28,7 @@ from numbers import Integral, Real
 
 import numpy as np
 
+from src.joint_test.metric_semantics import METRIC_NAMES as _METRIC_NAMES
 from src.joint_test.types import (
     AnalysisConfig,
     BackendType,
@@ -43,15 +44,7 @@ _JOINT_COUNT = 6
 # 分析契约版本：消费者据此区分新分析结果与旧数据（legacy_unspecified）。
 _ANALYSIS_VERSION = "joint_tracking_v2"
 
-# 六项可选指标名称（顺序与 Metrics 字段顺序一致）。
-_METRIC_NAMES: tuple[str, ...] = (
-    "amplitude_ratio",
-    "phase_lag_deg",
-    "rise_time_s",
-    "settling_time_s",
-    "overshoot_pct",
-    "steady_state_error_rad",
-)
+# 六项可选指标名称（顺序与 Metrics 字段顺序一致）由 metric_semantics 维护。
 # 频响两项 / STEP 响应四项的分组，用于批量填充状态。
 _FREQUENCY_METRIC_NAMES: tuple[str, ...] = ("amplitude_ratio", "phase_lag_deg")
 _STEP_METRIC_NAMES: tuple[str, ...] = (

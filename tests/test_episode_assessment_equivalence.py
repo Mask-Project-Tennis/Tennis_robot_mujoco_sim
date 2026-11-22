@@ -395,6 +395,15 @@ def _require_base_root() -> Path:
     return resolved
 
 
+# 父目录干净性检查显式要求完整展开未跟踪文件：只写 `status --porcelain`
+# 会受用户全局/仓库级 status.showUntrackedFiles 配置影响而漏掉未跟踪源码。
+_GIT_STATUS_ARGS: tuple[str, ...] = (
+    "status",
+    "--porcelain",
+    "--untracked-files=all",
+)
+
+
 def _git(root: Path, *args: str) -> str | None:
     """执行只读 git 命令并返回去尾 blank 的 stdout；失败返回 None。"""
     completed = subprocess.run(
@@ -409,8 +418,8 @@ def _git(root: Path, *args: str) -> str | None:
 
 
 def _git_snapshot(root: Path) -> tuple[str | None, str | None]:
-    """返回 (HEAD, status --porcelain) 快照；任一失败为 None。"""
-    return (_git(root, "rev-parse", "HEAD"), _git(root, "status", "--porcelain"))
+    """返回 (HEAD, 完整展开未跟踪文件的 status --porcelain) 快照；失败为 None。"""
+    return (_git(root, "rev-parse", "HEAD"), _git(root, *_GIT_STATUS_ARGS))
 
 
 def _assert_git_snapshot_unchanged(
@@ -1670,7 +1679,14 @@ def _execute_recovery_spec(
         ),
         dt=float(prep_spec["dt"]),
         is_position_mode=bool(prep_spec["position_mode"]),
-        bundle=SimpleNamespace(hold_kp=hold_kp, hold_kd=hold_kd),
+        bundle=SimpleNamespace(
+            hold_kp=hold_kp,
+            hold_kd=hold_kd,
+            # PT-R1-01：新恢复实现按 bundle 绑定的主动 dof 地址取前馈偏置；
+            # 该 fixture 的执行模型为 NU 个主动关节（无球自由关节），地址即 0..NU-1。
+            # 父实现（7426776）不读取该字段，额外属性对父/新对照无影响。
+            active_dof_indices=np.arange(NU, dtype=np.int64),
+        ),
     )
     behavior = input_spec["assembly_behavior"]
     sim_stub = _SimExecuteStub(fail_at_call=behavior["sim_execute_fail_at_call"])
@@ -2361,6 +2377,37 @@ def _comparable_round(payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _assert_clean_parent_status(base_root: Path) -> None:
+    """要求父 checkout 是干净基线（显式展开未跟踪文件，不依赖 Git 全局配置）。
+
+    只检查父目录；当前开发 worktree 允许携带待审修改参与差分。
+    显式传 ``--untracked-files=all``，避免用户全局/仓库级
+    ``status.showUntrackedFiles=no`` 让未跟踪源码（如模块遮蔽
+    ``src/ilqt/solver/__init__.py``）从门禁前漏掉。
+
+    Raises:
+        pytest.fail.Exception: ``status`` 读取失败或非空。
+    """
+    parent_status = _git(base_root, *_GIT_STATUS_ARGS)
+    if parent_status is None:
+        pytest.fail(
+            "无法读取父 checkout 的 git status --porcelain "
+            f"--untracked-files=all（父可能是非 git 目录或 git 不可用）："
+            f"{base_root!r}；本测试不得 skip。",
+            pytrace=False,
+        )
+    if parent_status:
+        pytest.fail(
+            "父 checkout 不是干净基线：git status --porcelain "
+            "--untracked-files=all 非空（显式展开未跟踪文件，不依赖 "
+            "status.showUntrackedFiles 配置），真实差分要求父为已批准固定提交的"
+            "干净只读 checkout；"
+            f"实际状态={parent_status!r}。仅父目录要求干净，当前开发 "
+            "worktree 的待审修改允许存在；本测试不得 skip。",
+            pytrace=False,
+        )
+
+
 def _assert_real_round_preconditions(
     base_root: Path,
     contract: _BaselineContract,
@@ -2372,29 +2419,14 @@ def _assert_real_round_preconditions(
         contract: 由 ``_resolve_baseline_contract`` 解析出的阶段基点合同。
 
     Raises:
-        pytest.fail.Exception: 父 checkout 的 ``git status --porcelain`` 读取
-            失败或非空（父不是干净基线）、父 HEAD 或父 execution.py SHA 与
-            阶段合同不符、新 execution.py 缺失、E1 阶段父/新 execution.py
-            相同、物理/协议身份文件不一致或协议 SHA 漂移。全部 fail，
-            绝不 skip。
+        pytest.fail.Exception: 父 checkout 的 ``git status --porcelain
+            --untracked-files=all`` 读取失败或非空（父不是干净基线）、
+            父 HEAD 或父 execution.py SHA 与阶段合同不符、新 execution.py
+            缺失、E1 阶段父/新 execution.py 相同、物理/协议身份文件不一致
+            或协议 SHA 漂移。全部 fail，绝不 skip。
     """
     # 先要求父 checkout 是干净基线：固定提交的只读 checkout 不允许既有改动。
-    # 只检查父目录；当前开发 worktree 允许携带待审修改参与差分。
-    parent_status = _git(base_root, "status", "--porcelain")
-    if parent_status is None:
-        pytest.fail(
-            "无法读取父 checkout 的 git status --porcelain（父可能是非 git "
-            f"目录或 git 不可用）：{base_root!r}；本测试不得 skip。",
-            pytrace=False,
-        )
-    if parent_status:
-        pytest.fail(
-            "父 checkout 不是干净基线：git status --porcelain 非空，"
-            "真实差分要求父为已批准固定提交的干净只读 checkout；"
-            f"实际状态={parent_status!r}。仅父目录要求干净，当前开发 "
-            "worktree 的待审修改允许存在；本测试不得 skip。",
-            pytrace=False,
-        )
+    _assert_clean_parent_status(base_root)
     base_head = _git(base_root, "rev-parse", "HEAD")
     if base_head != contract.parent_head:
         pytest.fail(

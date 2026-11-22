@@ -13,7 +13,13 @@
 - 启动时消费门禁（``validate_phase_start``）：P1 要求 P0 冻结，P2–P4 要求
   上一阶段决策并核对候选/case/condition 展开集合；
 - 每次 run 写不可变 ``manifests/{phase}/runs/{run_id}.json``，旧 run 记录绝不覆写；
-- ``--dry-run`` 只验证本阶段清单与门禁，不启动仿真。
+- ``--dry-run`` 只验证本阶段清单与门禁，不启动仿真；
+- 显式准备前置：``tasks/<phase>.jsonl`` 缺失时任何模式都直接报错，不生成
+  任务清单、不启动 worker；合法准备由既有
+  ``r1d_tuning_cases.materialize_campaign`` 在独立临时目录完成，生成结果再用
+  ``--dry-run`` 只校验配置、门禁与任务清单；
+- 直接脚本入口（``python scripts/exp/run_r1d_tuning.py``）与模块入口
+  （``python -m scripts.exp.run_r1d_tuning``）等价：顶部仅在直接运行时补充仓库根。
 """
 
 from __future__ import annotations
@@ -36,6 +42,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Self
 
+# 允许直接以脚本方式运行（``python scripts/exp/run_r1d_tuning.py``）：直接运行时
+# sys.path[0] 是 ``scripts/exp`` 而非仓库根，这里补充仓库根，使 ``from scripts.exp``
+# 与模块入口（``python -m scripts.exp.run_r1d_tuning``）保持一致；模块入口下
+# ``__package__`` 非空，不插入任何路径，入口语义不变。
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
 from scripts.exp import r1d_tuning_cases as cases_module
 from scripts.exp import r1d_tuning_evidence as evidence_module
 from scripts.exp import r1d_tuning_gates as gates
@@ -43,6 +56,7 @@ from scripts.exp.episode_process import (
     ConcurrentAttemptError,
     ProcessOutcome,
     ProcessRegistry,
+    attempt_process_block_reason,
     build_episode_command,
     episode_environment,
     resolve_attempt_outcome,
@@ -1394,6 +1408,14 @@ def _run_locked(
         terminal_row: dict[str, Any] | None = None
         invalid_row: dict[str, Any] | None = None
         for attempt_dir in _attempt_dirs(task_dir):
+            # RV2/RV1-SP01 残留：既有运行判定的复用入口也必须先过存活/
+            # 未确认清理门禁（leader 已死但后代仍活时不得凭旧判定续跑）。
+            block_reason = attempt_process_block_reason(attempt_dir)
+            if block_reason is not None:
+                raise SchedulerError(
+                    "attempt 仍有未确认清理或存活进程占用（拒绝并发）："
+                    f"{block_reason}"
+                )
             # 运行判定损坏属于不可恢复的记录冲突：沿用 R1 的硬错误语义，
             # 让协调器停下等待人工处置（不改写、不掩盖）。
             resolution = _load_resolution(attempt_dir)
@@ -1667,7 +1689,17 @@ def run_campaign(
     root = resolve_campaign_root(config, campaign_root)
     tasks_path = phase_tasks_path(config, root, phase)
     if not tasks_path.is_file():
-        raise SchedulerError(f"任务清单不存在：{tasks_path}")
+        # 显式准备前置：本入口在任何模式下都不生成任务清单、不启动 worker。
+        # 合法准备流程由既有 materialize_campaign API 在独立临时目录完成，
+        # 生成结果通过 --dry-run 只校验，确认真实运行是用户的后续显式动作。
+        raise SchedulerError(
+            f"任务清单不存在：{tasks_path}；本入口不会自动生成阶段任务清单，"
+            "也不会因此启动 worker（含 --dry-run）。请先安全准备：把 config.yaml "
+            "的 paths.root 指向全新临时目录，调用既有 "
+            "scripts.exp.r1d_tuning_cases.materialize_campaign(config, phase) 独立"
+            "生成候选/case/物理条件/协议/任务清单（物化幂等，已存在且内容不一致时"
+            "拒绝覆盖），再用本入口 --dry-run 只校验配置、门禁与任务清单。"
+        )
     tasks = read_tasks(tasks_path)
     _check_phase_inputs(config, root, phase, tasks)
 

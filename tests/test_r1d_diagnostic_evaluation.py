@@ -806,15 +806,17 @@ def test_actual_target_span_only_counts_selected_joint() -> None:
     assert span_reason in result.reasons
 
 
-def test_actual_target_span_uses_sdk_to_model_conversion() -> None:
-    """实际目标跨度先按 SDK→模型序换算（sign/offset），再判断波形覆盖。
+def test_tracking_error_uses_sdk_to_model_conversion() -> None:
+    """跟踪误差用 SDK→模型序换算（sign/offset），实际目标跨度按 SDK 侧原值统计。
 
-    selected_joint=1 时换算后跨度 0.03 > 半预期，断言判 pass 且跟踪误差为零；
-    若误用原始 SDK 值会破坏该结果。
+    实际目标跨度直接取发布记录里的 SDK 侧数值（不做 sign/offset 换算），
+    换算只用于配对误差的模型序目标。selected_joint=1 时 SDK 侧目标
+    0.05→0.02 跨度 0.03 > 半预期，断言判 pass 且跟踪误差为零；若配对误差
+    误用原始 SDK 值，最大误差会变成 0.05 rad 而非 0。
     """
-    # selected_joint=1：sign=-1、offset=0.05；SDK 目标 0.05→0.02 映射到模型序
-    # 0.0→0.03（跨度 0.03 > 0.5×expected），换算错误（用原始 SDK 值）会
-    # 使配对误差变大。
+    # selected_joint=1：sign=-1、offset=0.05；SDK 目标 0.05→0.02 的原始跨度
+    # 0.03 > 0.5×expected（跨度判定不做换算）；换算后模型序目标 0.0→0.03，
+    # 反馈取同一换算值故配对误差为零。
     config = _tracking_config(selected_joint=1)
     first = _vector(1, 0.05)
     second = _vector(1, 0.02)

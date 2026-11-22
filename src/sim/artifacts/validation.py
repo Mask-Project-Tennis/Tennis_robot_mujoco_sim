@@ -7,8 +7,11 @@
 
 负责 ``load_episode_artifacts``、快照 manifest 解析、模型资产校验、
 来源优先级解析（结果内 manifest > 当前 profile/配置 > snapshot）以及
-回放前实际加载模型的哈希复核。依赖图位置：``types ← encoding ←
-config_codec ← source_paths ← serialization ← dependencies ← validation``。
+回放前实际加载模型的哈希复核。
+
+本模块的运行期直接依赖为 :mod:`types`、:mod:`encoding`、:mod:`config_codec`、
+:mod:`source_paths` 与 :mod:`dependencies`。完整依赖图与包级禁入入口以
+``src/sim/artifacts/README.md`` 为唯一事实来源。
 
 ``_resolved_model_path`` 语义上属于先解析来源再交给物化，定义在本模块；
 :mod:`materialization` 以 ``as`` 重导出同一对象（旧 facade 路径兼容）。

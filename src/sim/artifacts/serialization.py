@@ -57,6 +57,7 @@ from src.sim.artifacts.types import (
     EPISODE_SCHEMA as EPISODE_SCHEMA,
     INPUT_SHA_ROLES as INPUT_SHA_ROLES,
     UNITS as UNITS,
+    NonFiniteArtifactContentError as NonFiniteArtifactContentError,
 )
 
 def _arrays_from_result(result: V12EpisodeResult) -> dict[str, np.ndarray]:
@@ -109,7 +110,11 @@ def _arrays_from_result(result: V12EpisodeResult) -> dict[str, np.ndarray]:
         ("racket_pos", racket_pos),
     ):
         if not np.all(np.isfinite(arr)):
-            raise ValueError(f"{name} 含非有限值（NaN/Inf），拒绝写入产物")
+            # 非有限科学内容是“无法表示”而非产物损坏：用专用异常与完整性
+            # 错误（普通 ValueError）区分，调用方可显式跳过 v2 写出。
+            raise NonFiniteArtifactContentError(
+                f"{name} 含非有限值（NaN/Inf），拒绝写入产物"
+            )
     return {
         "X": X,
         "U": U,

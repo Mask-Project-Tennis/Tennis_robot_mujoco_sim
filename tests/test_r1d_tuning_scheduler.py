@@ -17,6 +17,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from scripts.exp import episode_process
 from scripts.exp import run_r1d_tuning as runner_module
 from scripts.exp.episode_process import (
     CompletionValidationError,
@@ -949,6 +950,155 @@ def test_scan_rejects_still_running_process(tmp_path, monkeypatch):
             timeout_s=60.0,
             limit=1,
         )
+
+
+def test_resume_with_existing_resolution_still_rejects_live_tree(tmp_path: Path) -> None:
+    """RV2/RV1-SP01 残留：既有运行判定不能绕过存活/未确认清理门禁。
+
+    旧调度器只在 resolution 缺失时才调用 scan；attempt 已有判定且
+    进程组仍存活（leader 已死但后代活）时会被直接复用。这里保留有效
+    resolution、清掉 journal/results，再伪造 running marker，resume 必须
+    拒绝并发而不是凭旧判定续跑。
+    """
+    config, root = _make_campaign(tmp_path)
+    fake = _write_fake_episode(tmp_path)
+    episode_command = [sys.executable, str(fake)]
+    assert (
+        run_campaign(
+            config,
+            workers=1,
+            resume=False,
+            phase="P0",
+            campaign_root=root,
+            episode_command=episode_command,
+            timeout_s=60.0,
+            limit=1,
+        )
+        == 0
+    )
+    rows = _read_rows(root)
+    attempt_dir = root / rows[0]["attempt_dir"]
+    assert (attempt_dir / "attempt_resolution.json").is_file()
+    # 模拟“崩溃恢复复核”：保留既有判定，清空 journal/results 后重扫。
+    (root / "journal.jsonl").unlink()
+    (root / "results.csv").unlink()
+    (attempt_dir / "process.json").write_text(
+        json.dumps(
+            {
+                "schema": "r1d_tuning_process_v1",
+                "pid": os.getpid(),
+                "started_utc": "2026-01-01T00:00:00+00:00",
+                "state": "running",
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(SchedulerError, match="拒绝并发"):
+        run_campaign(
+            config,
+            workers=1,
+            resume=True,
+            phase="P0",
+            campaign_root=root,
+            episode_command=episode_command,
+            timeout_s=60.0,
+            limit=1,
+        )
+
+
+def _write_unconfirmed_process_marker(attempt_dir: Path, *, pid: int) -> None:
+    """写 running + 无 pgid + cleanup_error 的 process.json（RV3-SP01 marker）。"""
+    (attempt_dir / "process.json").write_text(
+        json.dumps(
+            {
+                "schema": "r1d_tuning_process_v1",
+                "pid": pid,
+                "started_utc": "2026-01-01T00:00:00+00:00",
+                "state": "running",
+                "cleanup_error": "清理未确认：无法捕获所属进程组",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+def test_resume_blocks_missing_pgid_unconfirmed_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """RV3-SP01：resume 遇无 pgid+cleanup_error（leader 已死）必须拒绝并发。
+
+    覆盖“保留既有有效 resolution”与“无 resolution”两种情形：门禁先于读取/
+    复用既有判定，拒绝时不得覆盖既有判定、不得写 journal/results 行、
+    不得新开 attempt。
+    """
+    config, root = _make_campaign(tmp_path)
+    fake = _write_fake_episode(tmp_path)
+    episode_command = [sys.executable, str(fake)]
+    assert (
+        run_campaign(
+            config,
+            workers=1,
+            resume=False,
+            phase="P0",
+            campaign_root=root,
+            episode_command=episode_command,
+            timeout_s=60.0,
+            limit=1,
+        )
+        == 0
+    )
+    rows = _read_rows(root)
+    attempt_dir = root / rows[0]["attempt_dir"]
+    resolution_path = attempt_dir / "attempt_resolution.json"
+    assert resolution_path.is_file()
+    resolution_before = resolution_path.read_bytes()
+    # 模拟“子进程已死但清理未确认”的崩溃恢复现场：清空 journal/results 后重扫。
+    (root / "journal.jsonl").unlink()
+    (root / "results.csv").unlink()
+    leader_pid = 123456
+    _write_unconfirmed_process_marker(attempt_dir, pid=leader_pid)
+
+    # 精确 mock：只对 marker 中登记的 leader pid 返回“已退出”。
+    real_pid_is_alive = episode_process._pid_is_alive
+
+    def _liveness(pid: int) -> bool:
+        if pid == leader_pid:
+            return False
+        return real_pid_is_alive(pid)
+
+    monkeypatch.setattr(episode_process, "_pid_is_alive", _liveness)
+
+    def _resume() -> int:
+        """以 resume 方式重跑同一 campaign（期望抛 SchedulerError）。"""
+        return run_campaign(
+            config,
+            workers=1,
+            resume=True,
+            phase="P0",
+            campaign_root=root,
+            episode_command=episode_command,
+            timeout_s=60.0,
+            limit=1,
+        )
+
+    # 段 A：保留既有有效 resolution，仍拒绝并发且不覆盖原判定。
+    with pytest.raises(SchedulerError, match="拒绝并发"):
+        _resume()
+    assert resolution_path.read_bytes() == resolution_before
+    assert not (root / "journal.jsonl").exists()
+    assert not (root / "results.csv").exists()
+    attempts = sorted((root / "raw").glob("*/attempt-*"))
+    assert [path.name for path in attempts] == ["attempt-0001"]
+
+    # 段 B：无既有 resolution 同样阻断，不得凭空写判定或新开 attempt。
+    resolution_path.unlink()
+    with pytest.raises(SchedulerError, match="拒绝并发"):
+        _resume()
+    assert not resolution_path.exists()
+    assert not (root / "journal.jsonl").exists()
+    assert not (root / "results.csv").exists()
+    attempts = sorted((root / "raw").glob("*/attempt-*"))
+    assert [path.name for path in attempts] == ["attempt-0001"]
 
 
 def _crash_recovery_attempt(

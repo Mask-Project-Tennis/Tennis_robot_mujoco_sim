@@ -5,7 +5,9 @@
   逐字节一致（剔除 S2 不负责的 ``artifacts`` 子树后）；
 - 3 个 CSV 文本与 NPZ 20 键的 dtype/shape/值/NaN/哨兵；
 - writer 不修改输入；任一写盘阶段异常向上抛；
-- writing 模块不 import 时钟、Git、驱动或旧诊断模块。
+- writing 模块不 import 时钟、Git、驱动/评估层或旧诊断模块；导入门禁为完整
+  AST 扫描（相对导入、``from 包 import 子模块``、字面量 ``__import__`` /
+  ``importlib.import_module``），并用变异负例证明禁止目标确实被拒绝。
 
 所有期望值均为基点上捕获的独立字面量，测试运行时不得调用待测实现生成期望。
 """
@@ -629,12 +631,229 @@ def test_each_artifact_write_error_propagates(
     assert _records_fingerprint(records) == _records_fingerprint(_records_for("tracking_fail"))
 
 
-def test_writing_module_imports_no_clock_git_or_driver() -> None:
-    """writing 模块不 import 旧诊断模块、时钟、Git、子进程或网络。
+# ---------------------------------------------------------------------------
+# writer 导入门禁（M02）：完整 AST 扫描，覆盖相对导入与动态导入。
+# 全部负例只做 ast.parse 与字符串拼接，**不执行**片段，因此不会真的 import 驱动。
+# ---------------------------------------------------------------------------
 
-    AST 扫描模块级 import，断言禁止集合与旧模块均不出现。
+# writing 模块所在包（相对导入解析基准：1 个点 = 本包，2 个点 = src.real）
+_WRITING_PACKAGE = "src.real.diagnostics"
+# 项目内部唯一允许的导入目标：纯数据层 records 与槽位常量 r1d_types
+_ALLOWED_PROJECT_TARGETS = frozenset(
+    {"src.real.diagnostics.records", "src.real.r1d_types"}
+)
+# 可能通过 ``from <包> import <子模块>`` 形式导入子模块的包路径（仅用于展开别名）
+_PACKAGE_IMPORT_TARGETS = frozenset({"src.real.diagnostics"})
+# 禁止的根模块：时钟、Git、进程/线程、网络、驱动/SDK/DDS、MuJoCo
+_FORBIDDEN_IMPORT_ROOTS = frozenset(
+    {
+        "time",
+        "datetime",
+        "tzdata",
+        "subprocess",
+        "multiprocessing",
+        "threading",
+        "socket",
+        "http",
+        "urllib",
+        "requests",
+        "ftplib",
+        "ssl",
+        "git",
+        "unitree_sdk2py",
+        "cyclonedds",
+        "rclpy",
+        "mujoco",
+    }
+)
+_UNRESOLVED_DYNAMIC_MARKER = "无法静态解析的动态导入"
+
+
+def _resolve_relative_module(level: int, module: str | None) -> str | None:
+    """把相对导入（level 个点 + module）解析成绝对模块路径（无法解析返回 None）。"""
+    parts = _WRITING_PACKAGE.split(".")
+    drop = level - 1
+    if drop >= len(parts):
+        return None
+    base = parts[: len(parts) - drop]
+    if module:
+        base.extend(module.split("."))
+    return ".".join(base)
+
+
+def _resolve_dynamic_literal(literal: str) -> str | None:
+    """解析 ``__import__``/``import_module`` 的字符串字面量参数。"""
+    if not literal.startswith("."):
+        return literal
+    level = len(literal) - len(literal.lstrip("."))
+    return _resolve_relative_module(level, literal[level:] or None)
+
+
+def _collect_import_violations(source: str) -> list[str]:
+    """返回源码中违反 writer 导入边界的导入目标（空列表表示通过门禁）。
+
+    覆盖 ``import``、绝对/相对 ``import from``（含 ``from 包 import 子模块``），
+    以及字面量 ``__import__`` / ``importlib.import_module``；动态导入参数非
+    字面量时显式报告为「无法静态解析的动态导入」而不是静默跳过。
     """
-    tree = ast.parse(inspect.getsource(writing))
+    tree = ast.parse(source)
+    violations: list[str] = []
+
+    def _check(target: str) -> None:
+        root = target.split(".")[0]
+        if root in _FORBIDDEN_IMPORT_ROOTS or (
+            root == "src" and target not in _ALLOWED_PROJECT_TARGETS
+        ):
+            violations.append(target)
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                _check(alias.name)
+        elif isinstance(node, ast.ImportFrom):
+            if node.module is None:
+                if node.level == 0:
+                    continue
+                base = _resolve_relative_module(node.level, None)
+                if base is None:
+                    violations.append(
+                        f"{_UNRESOLVED_DYNAMIC_MARKER}：相对导入层级 @ line {node.lineno}"
+                    )
+                    continue
+                for alias in node.names:
+                    _check(f"{base}.{alias.name}")
+                continue
+            resolved = (
+                _resolve_relative_module(node.level, node.module)
+                if node.level
+                else node.module
+            )
+            if resolved is None:
+                violations.append(
+                    f"{_UNRESOLVED_DYNAMIC_MARKER}：相对导入层级 @ line {node.lineno}"
+                )
+                continue
+            _check(resolved)
+            if resolved in _PACKAGE_IMPORT_TARGETS:
+                for alias in node.names:
+                    _check(f"{resolved}.{alias.name}")
+        elif isinstance(node, ast.Call):
+            func = node.func
+            is_dynamic = (
+                isinstance(func, ast.Name)
+                and func.id in {"__import__", "import_module"}
+            ) or (isinstance(func, ast.Attribute) and func.attr == "import_module")
+            if not is_dynamic:
+                continue
+            if not node.args:
+                violations.append(
+                    f"{_UNRESOLVED_DYNAMIC_MARKER}：{ast.unparse(func)} 无参数 "
+                    f"@ line {node.lineno}"
+                )
+                continue
+            argument = node.args[0]
+            if isinstance(argument, ast.Constant) and isinstance(argument.value, str):
+                target = _resolve_dynamic_literal(argument.value)
+                if target is None:
+                    violations.append(
+                        f"{_UNRESOLVED_DYNAMIC_MARKER}：{ast.unparse(argument)} "
+                        f"@ line {node.lineno}"
+                    )
+                else:
+                    _check(target)
+            else:
+                violations.append(
+                    f"{_UNRESOLVED_DYNAMIC_MARKER}：{ast.unparse(func)} 参数非字面量 "
+                    f"@ line {node.lineno}"
+                )
+    return violations
+
+
+# 合法片段：writer 允许的依赖（stdlib/NumPy + 纯数据层 records/r1d_types），
+# 含模块级与函数内相对导入；用于证明门禁不会把合规代码误判为违规。
+_SAFE_IMPORT_BLOCK = '''"""合法 writer 依赖片段（仅解析，不执行）。"""
+
+from __future__ import annotations
+
+import csv
+import json
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from src.real.diagnostics.records import DiagnosticConfigView
+from src.real.r1d_types import R1D_SLOT_COUNT
+
+
+def _local() -> Any:
+    from . import records
+    from .records import DiagnosticRecords
+
+    return records, DiagnosticRecords
+'''
+
+_DRIVER_IMPORT_TOP_LEVEL = """
+import src.real.unitree_r1d_interface
+"""
+_DRIVER_IMPORT_IN_FUNCTION = """
+def _inject() -> None:
+    import src.real.unitree_r1d_interface
+"""
+_RELATIVE_EVALUATION_IMPORT = """
+from . import evaluation
+"""
+_PACKAGE_EVALUATION_IMPORT = """
+from src.real.diagnostics import evaluation
+"""
+_MODULE_EVALUATION_IMPORT = """
+from src.real.diagnostics.evaluation import evaluate_diagnostic
+"""
+_LEGACY_INTEGRATION_IMPORT = """
+import src.real.r1d_diagnostics
+"""
+_RELATIVE_DRIVER_IMPORT = """
+from .. import r1d_driver
+"""
+_CLOCK_IMPORT = """
+import time
+"""
+_SDK_IMPORT = """
+from unitree_sdk2py.core.channel import ChannelFactoryInitialize
+"""
+_DYNAMIC_DUNDER_IMPORT = """
+import importlib
+
+_MODULE = __import__("src.real.unitree_r1d_interface")
+"""
+_DYNAMIC_IMPORTLIB_IMPORT = """
+import importlib
+
+_MODULE = importlib.import_module("src.real.diagnostics.evaluation")
+"""
+_DYNAMIC_RELATIVE_IMPORT = """
+import importlib
+
+_MODULE = importlib.import_module(".evaluation")
+"""
+
+
+def test_writing_module_imports_no_clock_git_or_driver() -> None:
+    """writing 模块不 import 旧诊断模块、评估层、时钟、Git、子进程或网络。
+
+    AST 全树扫描（不再只看模块级），覆盖相对导入、``from 包 import 子模块``
+    与字面量动态导入；允许集合见上方常量。
+    """
+    source = inspect.getsource(writing)
+    assert _collect_import_violations(source) == []
+    # 合法片段（LF/CRLF）与函数内相对导入必须通过门禁
+    assert _collect_import_violations(_SAFE_IMPORT_BLOCK) == []
+    crlf_source = _SAFE_IMPORT_BLOCK.replace(chr(10), chr(13) + chr(10))
+    assert _collect_import_violations(crlf_source) == []
+
+    # 保留原门禁的更宽断言：禁止集合与旧模块均不出现
+    tree = ast.parse(source)
     modules: set[str] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -644,6 +863,53 @@ def test_writing_module_imports_no_clock_git_or_driver() -> None:
     assert "src.real.r1d_diagnostics" not in modules
     assert modules.isdisjoint({"time", "datetime", "subprocess", "socket", "git", "requests"})
     assert "tzdata" not in modules
+
+
+@pytest.mark.parametrize(
+    ("fragment", "expected"),
+    [
+        (_DRIVER_IMPORT_TOP_LEVEL, "src.real.unitree_r1d_interface"),
+        (_DRIVER_IMPORT_IN_FUNCTION, "src.real.unitree_r1d_interface"),
+        (_RELATIVE_EVALUATION_IMPORT, "src.real.diagnostics.evaluation"),
+        (_PACKAGE_EVALUATION_IMPORT, "src.real.diagnostics.evaluation"),
+        (_MODULE_EVALUATION_IMPORT, "src.real.diagnostics.evaluation"),
+        (_LEGACY_INTEGRATION_IMPORT, "src.real.r1d_diagnostics"),
+        (_RELATIVE_DRIVER_IMPORT, "src.real.r1d_driver"),
+        (_CLOCK_IMPORT, "time"),
+        (_SDK_IMPORT, "unitree_sdk2py.core.channel"),
+        (_DYNAMIC_DUNDER_IMPORT, "src.real.unitree_r1d_interface"),
+        (_DYNAMIC_IMPORTLIB_IMPORT, "src.real.diagnostics.evaluation"),
+        (_DYNAMIC_RELATIVE_IMPORT, "src.real.diagnostics.evaluation"),
+    ],
+)
+def test_writing_import_gate_rejects_forbidden_targets(
+    fragment: str, expected: str
+) -> None:
+    """变异负例：顶层/函数内/相对/动态导入禁止目标必须被门禁拒绝。"""
+    violations = _collect_import_violations(_SAFE_IMPORT_BLOCK + fragment)
+    assert expected in violations, (expected, violations)
+
+
+def test_writing_import_gate_reports_unresolved_dynamic_imports() -> None:
+    """无法静态解析的动态导入必须显式报告（不得静默视为通过）。"""
+    fragment = """
+import importlib
+
+_MODULE_NAME = "evaluation"
+
+_MODULE = importlib.import_module(_MODULE_NAME)
+"""
+    violations = _collect_import_violations(_SAFE_IMPORT_BLOCK + fragment)
+    assert any(_UNRESOLVED_DYNAMIC_MARKER in item for item in violations), violations
+    fragment_dunder = """
+_NAME = "x"
+
+_MODULE = __import__(_NAME)
+"""
+    violations_dunder = _collect_import_violations(_SAFE_IMPORT_BLOCK + fragment_dunder)
+    assert any(
+        _UNRESOLVED_DYNAMIC_MARKER in item for item in violations_dunder
+    ), violations_dunder
 
 
 def test_format_constants_match_protocol_sources() -> None:

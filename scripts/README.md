@@ -177,11 +177,13 @@ python scripts/exp/run_r1d_paper_smoke.py \
 | 文件 | 职责 |
 |------|------|
 | `r1d_tuning_schema.py` | v2 任务身份/科学载荷摘要、候选/case/task/attempt schema |
-| `r1d_tuning_cases.py` | 候选/case 生成、阶段物化（同 content_sha256 幂等、不同拒绝覆盖）、上游 decision 消费 |
+| `r1d_tuning_candidates.py` | 候选生成纯入口（`generate_candidates`），供物化/门禁复用，不写文件 |
+| `r1d_tuning_cases.py` | case/task 与阶段物化（同 content_sha256 幂等、不同拒绝覆盖）、上游 decision 消费；候选由 `r1d_tuning_candidates.py` 生成 |
 | `r1d_tuning_evidence.py` | 评价证据 `evidence.json`/`evidence.npz`、`input_validation.json`、不可变 `attempt_resolution.json`、规范行 `verify_attempt_evidence` |
-| `r1d_tuning_gates.py` | 阶段启动门禁 `validate_phase_start`、P0 `freeze.json` 校验、phase decision v2 |
-| `_run_r1d_tuning_episode.py` | 单 attempt worker：执行前真实校验→原子写 input_validation→评价回合→同步序列化证据→completion |
-| `run_r1d_tuning.py` | 有界多 worker 调度：gates 消费、resolution/verify 行、CSV 23 列、不可变 run 记录、resume |
+| `r1d_tuning_gates.py` | 阶段启动门禁 `validate_phase_start`、P0 `freeze.json` 校验（路径来自 `campaign.paths["reports"]`）、phase decision v2 |
+| `_run_r1d_tuning_episode.py` | 单 attempt worker：执行前真实校验→原子写 input_validation→评价回合→同步序列化证据→attempt 内 v2 产物→completion |
+| `run_r1d_tuning.py` | 有界多 worker 调度：gates 消费、resolution/verify 行、CSV 23 列、不可变 run 记录、resume；任务清单缺失时显式报错（不自动生成、不启动） |
+| `tuning_replay.py` | 只读离线回放 `--attempt-dir <...>/attempt-XXXX`：从 v2 保存配置/快照/闭包重建 bundle，不重跑回合、不写 attempt；旧 attempt 无 v2 产物显式拒绝 |
 | `episode_process.py` | 子进程树清理、超时、`process.json`、统一 `resolve_attempt_outcome`/`scan_existing_attempt` |
 
 - 成功判定只认“完整证据 + 有效 input_validation + 有效 resolution”；CSV/仅 completion

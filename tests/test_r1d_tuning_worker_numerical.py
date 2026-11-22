@@ -69,12 +69,15 @@ from scripts.exp.r1d_tuning_schema import (
     sha256_payload,
 )
 from src.ilqt.episode_runner import EpisodeRunner
+from src.sim.artifacts.dependencies import _derive_dependency_entries
+from src.sim.artifacts.serialization import build_episode_payload
 from src.sim.episode.assessment.evidence import capture_evaluation_evidence
 from src.sim.episode.assessment.scoring import evaluate_evidence, evaluate_unreachable
 from src.sim.episode.evaluation import (
     RecoveryOutcome,
     run_recovery_hold,
 )
+from src.sim.episode.types import V12EpisodeResult
 
 #: 真实 campaign 配置（P0 物化只依赖配置，不跑仿真、不加载 MuJoCo）。
 _CONFIG_PATH = _REPO_ROOT / "configs" / "experiments" / "r1d_v12_tuning.yaml"
@@ -130,9 +133,11 @@ _IMAGE_PATH_KEYS: tuple[tuple[str, str], ...] = (
     ("physics_snapshot", "physics_snapshot.json"),
 )
 
+#: fake 结果遵守 v2 产物的形状关系：X 行数 == U 行数 + 1（``_arrays_from_result``
+#: 契约），故 64 帧 X 对应 63 帧 U；trajectory.npz 原样保存该结果。
 _TRAJECTORY_FIELDS: tuple[tuple[str, np.ndarray], ...] = (
     ("X", _FAKE_X),
-    ("U", _FAKE_U),
+    ("U", _FAKE_U[: _N - 1]),
     ("ball_pos", _FAKE_BALL_POS),
     ("ball_vel", _FAKE_BALL_VEL),
     ("time", _FAKE_TIME),
@@ -229,24 +234,94 @@ def _fake_assembly(*, no_ball: bool = False) -> SimpleNamespace:
     """构造评价入口读取的组装快照（含非有限 TCP 与原始 X/U/ball/tau）。
 
     Args:
-        no_ball: True 时返回真实 ``no_ball`` 早退对应的零执行步空历史快照
-            （执行组件从未 execute，评价不得凭空出现数值失败来源）。
+        no_ball: True 时返回与真实零执行步装配一致的快照：X/球历史各含一帧
+            初态且 ``history_includes_initial_state=True``，U/tau/TCP 为空列表
+            （执行组件从未 execute），评价不得凭空出现数值失败来源。
     """
-    frames = 0 if no_ball else _N
-    sim_component = SimpleNamespace(
-        X_history=[row.copy() for row in _FAKE_X[:frames]],
-        U_history=[row.copy() for row in _FAKE_U[:frames]],
-        ball_pos_history=[row.copy() for row in _FAKE_BALL_POS[:frames]],
-        ball_vel_history=[row.copy() for row in _FAKE_BALL_VEL[:frames]],
-        contact_events=[],
-        tcp_speed_history=_FAKE_TCP_SPEED[:frames].tolist(),
-        tau_history=[row.copy() for row in _FAKE_TAU[:frames]],
-    )
+    if no_ball:
+        sim_component = SimpleNamespace(
+            X_history=[np.zeros(2 * _NQ, dtype=np.float64)],
+            U_history=[],
+            ball_pos_history=[np.zeros(3, dtype=np.float64)],
+            ball_vel_history=[np.zeros(3, dtype=np.float64)],
+            history_includes_initial_state=True,
+            contact_events=[],
+            tcp_speed_history=[],
+            tau_history=[],
+        )
+    else:
+        sim_component = SimpleNamespace(
+            X_history=[row.copy() for row in _FAKE_X],
+            U_history=[row.copy() for row in _FAKE_U],
+            ball_pos_history=[row.copy() for row in _FAKE_BALL_POS],
+            ball_vel_history=[row.copy() for row in _FAKE_BALL_VEL],
+            contact_events=[],
+            tcp_speed_history=_FAKE_TCP_SPEED.tolist(),
+            tau_history=[row.copy() for row in _FAKE_TAU],
+        )
     return SimpleNamespace(
         sim_component=sim_component,
         safety=SimpleNamespace(last_stop_reason=None),
         mpc=SimpleNamespace(ball_unreachable=False),
     )
+
+
+def _with_dependency_manifest(result: V12EpisodeResult) -> V12EpisodeResult:
+    """为 fake 回合结果补真实模型依赖闭包（与真实装配同源推导）。
+
+    真实 ``run_v12_episode`` 从装配 bundle 记录闭包；测试绕过装配，因此用
+    artifacts 层真实推导函数从同一解析配置重建清单，不伪造条目、也不放宽
+    R1D 结果“必须有装配依赖清单”的硬校验。
+    """
+    payload = build_episode_payload(result)
+    entries, missing = _derive_dependency_entries(payload)
+    assert not missing, f"依赖闭包存在无法解析的引用：{missing}"
+    return dataclasses.replace(result, model_dependency_manifest=entries)
+
+
+def _fake_v12_result(
+    config: Any,
+    *,
+    evaluation: dict[str, Any],
+    evidence: Any,
+    trajectory: dict[str, np.ndarray],
+    metrics: dict[str, Any],
+) -> V12EpisodeResult:
+    """构造与真实 ``V12EpisodeResult`` 同字段的 fake 回合结果（供 v2 writer）。
+
+    Args:
+        config: worker 解析后的真实 ``ResolvedV12Config``。
+        evaluation: 真实评分结果字典。
+        evidence: 真实捕获的 ``EvaluationEvidence``。
+        trajectory: ``X/U/ball_pos/ball_vel/time/racket_pos`` 六数组。
+        metrics: 回合指标（JSON 原生值）。
+
+    Returns:
+        已补齐真实装配依赖清单的 ``V12EpisodeResult``。
+    """
+    result = V12EpisodeResult(
+        config=config,
+        robot_id=str(config.robot_id),
+        mode=str(config.actuator_mode),
+        joint_names=tuple(f"joint_{index + 1}" for index in range(_NU)),
+        dt=float(config.dt),
+        racket_id=None,
+        **trajectory,
+        hit_type="miss",
+        hit_step=-1,
+        active_contact=False,
+        passive_contact=False,
+        v_ee_at_hit=None,
+        p_ee_at_hit=None,
+        ball_pos_at_hit=None,
+        ball_out_speed=None,
+        ball_out_vy=None,
+        metrics=dict(metrics),
+        evaluation=evaluation,
+        physics_snapshot=dict(_FAKE_PHYSICS_SNAPSHOT),
+        evaluation_evidence=evidence,
+    )
+    return _with_dependency_manifest(result)
 
 
 def _completion_debug(attempt_dir: Path) -> str:
@@ -344,16 +419,14 @@ def worker_run(
             run_metrics=dict(_RUN_METRICS),
             recovery=recovery,
         )
-        return SimpleNamespace(
+        # 真实 V12EpisodeResult：v2 writer 会因 X 含 NaN/Inf 拒绝物化，worker
+        # 必须显式跳过 v2 而保留科学失败（trajectory.npz 仍保存原始非有限数组）。
+        return _fake_v12_result(
+            config,
             evaluation=evaluation,
-            evaluation_evidence=evidence,
-            physics_snapshot=dict(_FAKE_PHYSICS_SNAPSHOT),
-            X=_FAKE_X,
-            U=_FAKE_U,
-            ball_pos=_FAKE_BALL_POS,
-            ball_vel=_FAKE_BALL_VEL,
-            time=_FAKE_TIME,
-            racket_pos=_FAKE_RACKET_POS,
+            evidence=evidence,
+            trajectory=dict(_TRAJECTORY_FIELDS),
+            metrics=dict(_RUN_METRICS),
         )
 
     fake_run_v12_episode.calls = calls
@@ -411,6 +484,24 @@ def test_worker_numerical_failure_writes_strict_failed_completion(
     # completion 顶层 metrics 携带同一 safety 字典。
     assert completion["metrics"]["safety"]["numerical_failure"] is True
     assert completion["metrics"]["safety"]["numerical_failure_sources"] == sources
+
+    # 非有限数组不可物化 v2：worker 仅捕获专用 NonFiniteArtifactContentError，
+    # 显式跳过并记录原因，保持 failed，不升级为 artifact_integrity_error，
+    # 也不清洗原始非有限数组。
+    v2_artifacts = completion["execution_metadata"]["v2_artifacts"]
+    assert v2_artifacts["written"] is False
+    assert v2_artifacts["reason"].startswith("NonFiniteArtifactContentError: ")
+    assert "含非有限值" in v2_artifacts["reason"]
+    assert not any(
+        key.startswith("v12_episode") for key in completion["artifacts"]
+    ), f"跳过 v2 时 completion 不应声明 v2 产物：{sorted(completion['artifacts'])}"
+    v2_dir = attempt_dir / "v12_episode"
+    produced = (
+        {item.name for item in v2_dir.rglob("*") if item.is_file()}
+        if v2_dir.is_dir()
+        else set()
+    )
+    assert produced == set(), f"跳过 v2 时 v12_episode 下不应有文件：{sorted(produced)}"
 
 
 def test_worker_numerical_failure_preserves_raw_trajectory_nonfinite(
@@ -611,37 +702,46 @@ def worker_no_ball_run(
         )
         calls["recovery"] = recovery.to_dict()
 
-        # 真实链路③：证据捕获与纯评分同源（不得伪造 evidence）。
-        # 零执行步时 capture 的 numpy 转换会退化成 (0,)；证据写出契约要求
-        # 明确的 (0, nq)/(0, nu) 形状，这里只做等价的零步形状归一，不补任何数据。
+        # 真实链路③：证据捕获与纯评分同源（不得伪造/手工 reshape evidence）。
+        # 零步 capture 原样借用装配快照：X/ball 各一帧初态、U/tau/TCP 为空
+        # 列表；空历史规范化为 (0, nu)/(0, 2*nq)/(0, 3) 由真实 writer 负责。
         evaluation, evidence = _fake_evaluation(
             protocol=evaluation_protocol,
             assembly=assembly,
             run_metrics=run_metrics,
             recovery=recovery,
         )
-        evidence = dataclasses.replace(
-            evidence,
-            x_history=np.zeros((0, 2 * _NQ), dtype=np.float64),
-            u_history=np.zeros((0, _NU), dtype=np.float64),
-            ball_pos_history=np.zeros((0, 3), dtype=np.float64),
-            ball_vel_history=np.zeros((0, 3), dtype=np.float64),
-            tcp_speed_history=np.zeros((0,), dtype=np.float64),
-            tau_history=np.zeros((0, _NU), dtype=np.float64),
-        )
+        calls["evidence_shapes"] = {
+            "x_history": np.asarray(evidence.x_history).shape,
+            "u_history": np.asarray(evidence.u_history).shape,
+            "ball_pos_history": np.asarray(evidence.ball_pos_history).shape,
+            "ball_vel_history": np.asarray(evidence.ball_vel_history).shape,
+            "tcp_speed_history": np.asarray(evidence.tcp_speed_history).shape,
+            "tau_history": np.asarray(evidence.tau_history).shape,
+            "history_includes_initial_state": (
+                evidence.history_includes_initial_state
+            ),
+        }
         # 评价只读 run_metrics：原始早退字典不得被回填 mpc_done。
         calls["run_metrics_after_evaluation"] = dict(run_metrics)
         assert "mpc_done" not in run_metrics, f"评价不得回填 mpc_done：{run_metrics!r}"
-        return SimpleNamespace(
+        # 真实零步轨迹形状与 build_result 的零步分支一致。
+        # 真实零步轨迹形状与 build_result 的零步分支一致；fake 结果用真实
+        # V12EpisodeResult 承载，v2 writer 必须成功落盘（数组有限、闭包完整）。
+        zero_step_trajectory = {
+            "X": np.zeros((1, 2 * _NQ), dtype=np.float64),
+            "U": np.zeros((0, _NU), dtype=np.float64),
+            "ball_pos": np.zeros((1, 3), dtype=np.float64),
+            "ball_vel": np.zeros((1, 3), dtype=np.float64),
+            "time": np.zeros((1,), dtype=np.float64),
+            "racket_pos": np.zeros((1, 3), dtype=np.float64),
+        }
+        return _fake_v12_result(
+            config,
             evaluation=evaluation,
-            evaluation_evidence=evidence,
-            physics_snapshot=dict(_FAKE_PHYSICS_SNAPSHOT),
-            X=_FAKE_X,
-            U=_FAKE_U,
-            ball_pos=_FAKE_BALL_POS,
-            ball_vel=_FAKE_BALL_VEL,
-            time=_FAKE_TIME,
-            racket_pos=_FAKE_RACKET_POS,
+            evidence=evidence,
+            trajectory=zero_step_trajectory,
+            metrics=dict(run_metrics),
         )
 
     fake_run_v12_episode.calls = calls
@@ -666,6 +766,7 @@ def test_worker_no_ball_early_exit_writes_structured_failed_completion(
         "input_validation.json",
         "evidence.json",
         "evidence.npz",
+        "v12_episode",
         *(name for _, name in _IMAGE_PATH_KEYS),
     }
     written_names = {item.name for item in attempt_dir.iterdir()}
@@ -724,6 +825,30 @@ def test_worker_no_ball_early_exit_writes_structured_failed_completion(
     assert completion["task_id"] == task.task_id
     assert completion["attempt_id"] == "attempt-0001"
 
+    # 7b) 真实零步空历史：capture 原样给出空列表，writer 按字段角色规范化
+    # 落盘，读回证据形状明确（U/tau→(0,nu)，X/ball 为初态帧，TCP 保持一维）。
+    assert run.calls["evidence_shapes"] == {
+        "x_history": (1, 2 * _NQ),
+        "u_history": (0,),
+        "ball_pos_history": (1, 3),
+        "ball_vel_history": (1, 3),
+        "tcp_speed_history": (0,),
+        "tau_history": (0,),
+        "history_includes_initial_state": True,
+    }
+    with np.load(attempt_dir / "evidence.npz", allow_pickle=False) as stored:
+        assert stored["X"].shape == (1, 2 * _NQ)
+        assert stored["U"].shape == (0, _NU)
+        assert stored["tau"].shape == (0, _NU)
+        assert stored["ball_pos"].shape == (1, 3)
+        assert stored["ball_vel"].shape == (1, 3)
+        assert stored["TCP"].shape == (0,)
+    evidence_payload = _strict_load(attempt_dir / "evidence.json")
+    assert evidence_payload["history_includes_initial_state"] is True
+    assert evidence_payload["arrays_presence"]["U"] is True
+    assert evidence_payload["arrays_presence"]["tau"] is True
+    assert evidence_payload["arrays_presence"]["TCP"] is True
+
     # 8) evaluation v2：真实 no_ball 语义（失败但非数值失败）。
     assert evaluation["schema"] == "r1d_tuning_evaluation_v2"
     assert evaluation["status"] == "failed"
@@ -747,6 +872,37 @@ def test_worker_no_ball_early_exit_writes_structured_failed_completion(
 
     # 10) completion 顶层 metrics 携带与 evaluation 同源的 safety 字典。
     assert completion["metrics"]["safety"] == safety
+
+    # 11) 有限零步回合必须成功写 v2 产物（显式记录 written=True），且 JSON/NPZ
+    #     与 completion artifact 清单闭合；v2 是独立于证据链的回合快照。
+    assert completion["execution_metadata"]["v2_artifacts"] == {"written": True}
+    v2_dir = attempt_dir / "v12_episode"
+    v2_json_path = v2_dir / "v12_episode.json"
+    v2_npz_path = v2_dir / "v12_episode.npz"
+    v2_snapshot_path = v2_dir / "snapshot" / "manifest.json"
+    for path in (v2_json_path, v2_npz_path, v2_snapshot_path):
+        assert path.is_file(), f"v2 产物缺失：{path}"
+    v2_payload = _strict_load(v2_json_path)
+    assert v2_payload["schema"] == "v12_episode_v2"
+    assert v2_payload["robot_id"] == "unitree_r1d"
+    assert v2_payload["input_sha256"], "v2 payload 必须记录输入闭包摘要"
+    with np.load(v2_npz_path, allow_pickle=False) as v2_arrays:
+        assert v2_arrays["X"].shape == (1, 2 * _NQ)
+        assert v2_arrays["U"].shape == (0, _NU)
+        assert v2_arrays["ball_pos"].shape == (1, 3)
+        assert v2_arrays["ball_vel"].shape == (1, 3)
+        assert v2_arrays["time"].shape == (1,)
+        assert v2_arrays["racket_pos"].shape == (1, 3)
+    for key, relative in (
+        ("v12_episode", "v12_episode/v12_episode.json"),
+        ("v12_episode_npz", "v12_episode/v12_episode.npz"),
+        ("v12_episode_snapshot", "v12_episode/snapshot/manifest.json"),
+    ):
+        entry = completion["artifacts"][key]
+        path = attempt_dir / relative
+        assert entry["path"] == relative
+        assert entry["size"] == path.stat().st_size
+        assert entry["sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 def test_worker_unreachable_episode_writes_kind_unreachable_evidence(
@@ -1015,16 +1171,14 @@ def _fake_success_episode() -> Any:
             run_metrics=dict(_RUN_METRICS),
             recovery=recovery,
         )
-        return SimpleNamespace(
+        # 真实 V12EpisodeResult：v2 writer 会因 X 含 NaN/Inf 拒绝物化，worker
+        # 必须显式跳过 v2 而保留科学失败（trajectory.npz 仍保存原始非有限数组）。
+        return _fake_v12_result(
+            config,
             evaluation=evaluation,
-            evaluation_evidence=evidence,
-            physics_snapshot=dict(_FAKE_PHYSICS_SNAPSHOT),
-            X=_FAKE_X,
-            U=_FAKE_U,
-            ball_pos=_FAKE_BALL_POS,
-            ball_vel=_FAKE_BALL_VEL,
-            time=_FAKE_TIME,
-            racket_pos=_FAKE_RACKET_POS,
+            evidence=evidence,
+            trajectory=dict(_TRAJECTORY_FIELDS),
+            metrics=dict(_RUN_METRICS),
         )
 
     return fake_run_v12_episode

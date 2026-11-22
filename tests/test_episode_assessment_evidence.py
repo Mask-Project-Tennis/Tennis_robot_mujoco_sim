@@ -7,6 +7,8 @@
   采集前后内容与 ``writeable`` flags 不变；
 * NaN/Inf 在 history/限位/接触事件中原样保留（借用对象用位级 ``tobytes``）；
 * 接触事件不筛选/不合并/不重排，Mapping 与对象两种输入归一一致；
+* ``step`` 与其他浮点字段一样保留原始值（坏字符串/None/非整数/映射原样），
+  缺键取父缺省 -1；提前 ``int()`` 会抢在父消费顺序之前改变异常分类（RV1-SP03）；
 * 采集不调用 ``execute``/``filter``/``get_arm_state``/模型 API；
 * ``run_metrics`` 六键存在键投影为独立小快照，缺失键不发明默认值；
 * 缺失 optional history 保持 ``None``，并由评分层抛父同款 ``ValueError``；
@@ -741,6 +743,59 @@ def test_capture_defers_physical_face_none_to_scoring(
     assert contact.step == 0
     assert contact.physical_contact is True
     assert contact.surface_kind == "face"
+
+
+@pytest.mark.parametrize(
+    "malformed_step",
+    ["bad", None, 2.5, {"nested": 1}],
+    ids=["bad_str", "none", "float", "mapping"],
+)
+def test_capture_preserves_malformed_step_raw_for_scoring(
+    malformed_step: Any,
+) -> None:
+    """RV1-SP03：``step`` 与其他字段一样保留原始值，采集层不得提前 int()。
+
+    父 ``evaluate_episode`` 只在 contact_success（物理 face）与
+    evidence_issues 循环（全部事件）里 int(step)，晚于协议/run_metrics/history
+    门禁与更靠前事件的字段转换；采集期强转会抢在父的消费顺序之前改变异常
+    分类。坏值必须原样进入证据小快照（不清洗、不丢弃、不臆造 -1）。
+    """
+    events = [_non_physical_event(step=malformed_step)]
+    evidence = _capture(_sim_with_events(events))
+
+    assert len(evidence.contact_events) == 1
+    contact = evidence.contact_events[0]
+    if malformed_step is None:
+        assert contact.step is None
+    elif isinstance(malformed_step, dict):
+        assert contact.step is malformed_step
+    else:
+        assert contact.step == malformed_step
+
+
+def test_capture_missing_step_keeps_parent_default() -> None:
+    """缺 step 键：采集层沿用父缺省 -1（不是提前转换失败）。"""
+    evidence = _capture(
+        _sim_with_events([{"physical_contact": False, "time_s": 0.0}])
+    )
+    assert evidence.contact_events[0].step == -1
+
+
+def _non_physical_event(**overrides: Any) -> dict[str, Any]:
+    """构造非物理接触事件模板（用于验证“父会跳过”的字段仍原样保留）。"""
+    event: dict[str, Any] = {
+        "step": 0,
+        "time_s": 0.0,
+        "ball_geom_name": "ball",
+        "other_geom_name": "net",
+        "surface_kind": "box",
+        "distance_m": None,
+        "face_speed_m_s": 0.0,
+        "physical_contact": False,
+        "hit_type": "miss",
+    }
+    event.update(overrides)
+    return event
 
 
 @pytest.mark.parametrize(

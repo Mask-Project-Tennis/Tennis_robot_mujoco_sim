@@ -16,6 +16,15 @@ S1 产物集成（冻结合同见 s0-contract §3）：
   home/step 之前拒绝，绝不改初始 config 迁就。
 - 扫频执行期间点必须落在同一个运行：显式 ``run_context`` 与构造上下文
   矛盾时拒绝；``_active_sweep_context`` 优先于构造上下文解析点归属。
+- 扫频作用域由 ``RunContext.allocate_sweep`` 打开、``end_sweep`` 关闭：本轮
+  扫频结束（正常返回/绘图失败/KeyboardInterrupt）后 ``run_sweep`` 在
+  ``finally`` 中关闭作用域，后续单点不再继承旧 ``sweep_id``；关闭失败不得
+  覆盖正在传播的首个异常。上一轮作用域未关闭时拒绝嵌套启动扫频。
+- 本轮将产出 Bode 时，``run_sweep`` 在分配 sweep/回零/运动之前用
+  :meth:`RunContext.validate_sweep_requirements` 核对运行级
+  ``required_artifacts`` 已冻结声明；共享上下文不得绕过该清单。
+- 运行级元数据统一由 :func:`src.joint_test.artifacts.build_run_metadata`
+  构造（experiment 不维护第二份必需产物推导）。
 - ``save_png`` 同时控制点级 PNG 与扫频汇总 PNG；``print_metrics`` 只控制
   终端打印；``realtime_plot`` 只控制弹窗（弹窗不落盘）。全部关闭时仍写
   manifest/config/metrics 等 JSON 元数据。
@@ -24,6 +33,7 @@ S1 产物集成（冻结合同见 s0-contract §3）：
 from __future__ import annotations
 
 import logging
+import sys
 import time
 from collections.abc import Callable, Mapping, MutableMapping, Sequence
 from dataclasses import asdict, replace
@@ -37,6 +47,7 @@ from src.joint_test.artifacts import (
     PointContext,
     RunContext,
     build_point_plan_entry,
+    build_run_metadata,
     create_run,
 )
 from src.joint_test.parameters import (
@@ -398,6 +409,13 @@ class TrackingExperiment:
                 "实验已在另一个扫频上下文中执行，"
                 "禁止嵌套扫频或矛盾注入运行上下文"
             )
+        if context is not None and context.current_sweep_id is not None:
+            # A01：上一轮扫频作用域未关闭时拒绝嵌套，避免本轮的点被错误
+            # 归属到旧 sweep_id；清理责任在上一轮 run_sweep 的 finally。
+            raise ValueError(
+                "检测到未结束的扫频作用域 "
+                f"{context.current_sweep_id!r}，拒绝嵌套启动扫频"
+            )
         # 本扫频统一使用的输出开关（元数据与运动前校验共用同一份声明）。
         sweep_output_options = {
             "save_npz": bool(save_npz),
@@ -430,16 +448,11 @@ class TrackingExperiment:
                 )
                 for planned in plan
             ]
-            required_artifacts: list[dict[str, Any]] = []
-            if save_png and len(plan) > 0:
-                required_artifacts.append(
-                    {"name": "bode", "sweep_index": 1},
-                )
             metadata = self._build_run_metadata(
                 mode="sweep",
                 plan=entries,
                 output_options=sweep_output_options,
-                required_artifacts=required_artifacts,
+                sweep_point_counts=(len(plan),),
             )
             # output_dir 在 legacy 分支已排除 None，这里必然存在
             assert output_dir is not None
@@ -466,6 +479,14 @@ class TrackingExperiment:
                 point_offset=offset,
             )
 
+        # R6/A02：本轮将产出 Bode 时，必须在分配 sweep/回零/step 之前确认
+        # 运行级 required_artifacts 已冻结声明；共享上下文也不得绕过清单。
+        context.validate_sweep_requirements(
+            point_count=len(plan),
+            save_png=bool(save_png),
+        )
+
+        sweep_id: str | None = None
         try:
             sweep_id, sweep_dir = context.allocate_sweep(joint_idx)
             individual_metrics: list[Metrics] = []
@@ -544,6 +565,9 @@ class TrackingExperiment:
                     error=str(exc) or type(exc).__name__,
                 )
             raise
+        finally:
+            if sweep_id is not None:
+                self._end_sweep_cleanup(context, sweep_id)
 
     # ── 运行上下文与元数据 ──
 
@@ -580,7 +604,6 @@ class TrackingExperiment:
             mode="single",
             plan=[entry],
             output_options=self._config_output_options(config),
-            required_artifacts=[],
         )
         return create_run(output_dir, metadata), True
 
@@ -590,17 +613,39 @@ class TrackingExperiment:
         mode: str,
         plan: Sequence[Mapping[str, Any]],
         output_options: Mapping[str, bool],
-        required_artifacts: Sequence[Mapping[str, Any]],
+        sweep_point_counts: Sequence[int] = (),
+        batch_config_source: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """构造 create_run 所需的运行级元数据（分析配置取自实际分析器）。"""
-        return {
-            "mode": mode,
-            "plan": [dict(entry) for entry in plan],
-            "output_options": dict(output_options),
-            "base_q": self._base_q.tolist(),
-            "analysis_config": asdict(self._analyzer.config),
-            "required_artifacts": [dict(item) for item in required_artifacts],
-        }
+        """委托共享 builder 构造运行级元数据（M01 单点实现）。
+
+        分析配置与实际基础角取自本实验对象；``required_artifacts`` 由
+        :func:`build_run_metadata` 按 mode/输出开关/sweep 点数统一推导，
+        本类不再维护第二份推导。
+        """
+        return build_run_metadata(
+            mode=mode,
+            plan=plan,
+            output_options=output_options,
+            base_q=self._base_q,
+            analysis_config=asdict(self._analyzer.config),
+            sweep_point_counts=sweep_point_counts,
+            batch_config_source=batch_config_source,
+        )
+
+    @staticmethod
+    def _end_sweep_cleanup(context: RunContext, sweep_id: str) -> None:
+        """尽力关闭扫频作用域，且绝不覆盖正在传播的首个异常。"""
+        in_flight = sys.exc_info()[1]
+        try:
+            context.end_sweep(sweep_id)
+        except Exception:
+            if in_flight is None:
+                raise
+            logger.exception(
+                "关闭扫频作用域失败（保留首个异常 %s）: sweep_id=%s",
+                type(in_flight).__name__,
+                sweep_id,
+            )
 
     @staticmethod
     def _relative_artifact_path(

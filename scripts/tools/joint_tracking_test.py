@@ -38,7 +38,6 @@ from __future__ import annotations
 import argparse
 import logging
 import sys
-from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
@@ -51,6 +50,7 @@ from src.joint_test.analyzer import MetricsAnalyzer
 from src.joint_test.artifacts import (
     RunContext,
     build_point_plan_entry,
+    build_run_metadata,
     create_run,
 )
 from src.joint_test.experiment import TrackingExperiment
@@ -259,9 +259,6 @@ def _build_real_run_metadata(
         build_point_plan_entry(config, backend, DT, args.speed)
         for config in planned
     ]
-    required_artifacts: list[dict[str, Any]] = []
-    if args.sweep and args.save_png and planned:
-        required_artifacts.append({"name": "bode", "sweep_index": 1})
     # 扫频模式没有逐点弹窗语义：experiment.run_sweep 的 sweep_output_options
     # 固定 realtime_plot=False，声明必须与之一致，否则会在运动前被
     # validate_execution 以“输出开关不一致”误拒。单次模式保持原实参。
@@ -270,20 +267,22 @@ def _build_real_run_metadata(
         if args.sweep
         else bool(args.realtime and not args.no_plot)
     )
-    return {
-        "mode": "sweep" if args.sweep else "single",
-        "plan": plan_entries,
-        "output_options": {
+    # 运行级元数据（含必需产物声明）统一由共享 builder 推导：sweep 且
+    # save_png 时声明该 sweep 的 bode，single 无汇总产物。R6-12/M01。
+    return build_run_metadata(
+        mode="sweep" if args.sweep else "single",
+        plan=plan_entries,
+        output_options={
             "save_npz": bool(args.save_npz),
             "save_csv": bool(args.save_csv),
             "save_png": bool(args.save_png),
             "print_metrics": not args.no_metrics,
             "realtime_plot": realtime_plot,
         },
-        "base_q": base_q.tolist(),
-        "analysis_config": asdict(analyzer.config),
-        "required_artifacts": required_artifacts,
-    }
+        base_q=base_q,
+        analysis_config=analyzer.config,
+        sweep_point_counts=(len(plan_entries),) if args.sweep else (),
+    )
 
 
 def _finish_run_best_effort(
@@ -302,6 +301,40 @@ def _finish_run_best_effort(
         context.finish(status=status, error=error)
     except (OSError, ValueError, RuntimeError) as exc:
         logger.error("运行上下文结束失败 (status=%s): %s", status, exc)
+
+
+def _finish_run_required(
+    context: RunContext,
+    status: str,
+    error: str,
+) -> None:
+    """严格结束外部注入的运行上下文（持久化失败必须上抛）。
+
+    用于用户主动取消等必须落盘的终态：若 ``finish`` 写盘失败，异常传播到
+    main 并转为非零退出码，避免 CLI 以 0 退出而 manifest 仍停在 running。
+
+    Args:
+        context: 已创建的运行上下文。
+        status: 目标终态（``aborted``）。
+        error: 记录到 manifest 的错误/取消原因。
+    """
+    context.finish(status=status, error=error)
+
+
+def _sweep_completion_message(point_count: int, *, save_png: bool) -> str:
+    """构造扫频完成提示，仅在确实请求保存 PNG 时才声称 Bode 图已保存。
+
+    Args:
+        point_count: 扫频频点数量。
+        save_png: 本次运行是否启用 PNG 保存。
+
+    Returns:
+        终端提示文本；``save_png=False`` 时不包含“Bode 图已保存”。
+    """
+    message = f"\n扫频完成: {point_count} 个频率点"
+    if save_png:
+        message += "，Bode 图已保存"
+    return message
 
 
 def _run_real_backend(args: argparse.Namespace) -> None:
@@ -335,6 +368,9 @@ def _run_real_backend(args: argparse.Namespace) -> None:
     # ① 连接（此后任何异常都必须经过 finally 安全断开）
     ri, cfg = load_and_connect(args.config)
     run_context: RunContext | None = None
+    # 终态是否已提交（成功 finish 或严格 aborted 落盘）：一旦提交，后续异常
+    # 处理不得再用 best-effort 写 failed 覆盖已持久化的终态。
+    context_settled = False
     try:
         # ② 连接后、任何归位/运动前：整组参数解析 + guard 构造 + 全点预检
         base_q = INIT_Q_REAL.copy()
@@ -375,7 +411,8 @@ def _run_real_backend(args: argparse.Namespace) -> None:
             "\n即将归位到 INIT_Q_REAL 并运行跟踪实验，输入 YES 确认: "
         )
         if confirm.strip().upper() != "YES":
-            _finish_run_best_effort(
+            context_settled = True
+            _finish_run_required(
                 run_context, "aborted", "用户取消（未归位，无运动）",
             )
             return
@@ -398,7 +435,8 @@ def _run_real_backend(args: argparse.Namespace) -> None:
                 f"持续 {resolved.duration_s}s. 输入 YES 确认: "
             )
             if confirm2.strip().upper() != "YES":
-                _finish_run_best_effort(
+                context_settled = True
+                _finish_run_required(
                     run_context, "aborted", "用户取消（已归位、未运行实验）",
                 )
                 return
@@ -431,8 +469,9 @@ def _run_real_backend(args: argparse.Namespace) -> None:
                 step_target_rad=args.step_target,
             )
             print(
-                f"\n扫频完成: {len(sweep.frequencies_hz)} 个频率点，"
-                "Bode 图已保存"
+                _sweep_completion_message(
+                    len(sweep.frequencies_hz), save_png=args.save_png
+                )
             )
             for f, rmse in zip(sweep.frequencies_hz, sweep.rmses_rad):
                 print(f"  f={f:.3f} Hz  RMSE={rmse:.6f} rad")
@@ -453,14 +492,15 @@ def _run_real_backend(args: argparse.Namespace) -> None:
 
         # ⑩ 运行成功：完成运行记录（注入上下文时由调用方本函数负责 finish）
         run_context.finish(status="completed")
+        context_settled = True
     except KeyboardInterrupt:
-        if run_context is not None:
+        if run_context is not None and not context_settled:
             _finish_run_best_effort(
                 run_context, "aborted", "用户中断（KeyboardInterrupt）",
             )
         raise
     except BaseException as exc:  # 尽力记录后原样抛出，不掩蔽原始异常
-        if run_context is not None:
+        if run_context is not None and not context_settled:
             _finish_run_best_effort(
                 run_context, "failed", f"{type(exc).__name__}: {exc}",
             )
@@ -519,7 +559,9 @@ def _run_sim_backend(args: argparse.Namespace) -> None:
             step_target_rad=args.step_target,
         )
         print(
-            f"\n扫频完成: {len(sweep.frequencies_hz)} 个频率点，Bode 图已保存"
+            _sweep_completion_message(
+                len(sweep.frequencies_hz), save_png=args.save_png
+            )
         )
         for f, rmse in zip(sweep.frequencies_hz, sweep.rmses_rad):
             print(f"  f={f:.3f} Hz  RMSE={rmse:.6f} rad")

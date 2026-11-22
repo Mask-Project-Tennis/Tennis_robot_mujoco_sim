@@ -1143,7 +1143,16 @@ class TestSharedRunContext:
         entries = _plan_entries(first_plan + second_plan)
         context = create_run(
             tmp_path / "runs",
-            _make_metadata(entries, mode="sweep", output_options={"save_png": True}),
+            _make_metadata(
+                entries,
+                mode="sweep",
+                output_options={"save_png": True},
+                # A02：每轮扫频的 Bode 必须在首次运动前冻结声明。
+                required_artifacts=[
+                    {"name": "bode", "sweep_index": 1},
+                    {"name": "bode", "sweep_index": 2},
+                ],
+            ),
         )
         experiment, plotter, _ = _make_experiment(
             tmp_path, run_context=context,
@@ -2740,3 +2749,238 @@ def test_manifest_code_sha_matches_worktree_head(
 _ = ANALYSIS_CONTRACT_VERSION
 _ = PointContext
 _ = sys
+
+
+class TestBuildRunMetadata:
+    """R6/M01：build_run_metadata 是运行级元数据的单点构造入口。"""
+
+    @staticmethod
+    def _output_options(*, save_png: bool = False) -> dict[str, bool]:
+        """五项输出开关（仅 save_png 可覆盖）。"""
+        options = _default_output_options()
+        options["save_png"] = save_png
+        return options
+
+    def test_single_mode_contract_is_bitwise_stable(self) -> None:
+        """single：返回结构与既有 experiment 手工构造逐位一致。"""
+        entry = _plan_entries([_waveform_config()])[0]
+        metadata = artifacts.build_run_metadata(
+            mode="single",
+            plan=[entry],
+            output_options=self._output_options(),
+            base_q=BASE_Q,
+            analysis_config=AnalysisConfig.from_yaml(),
+        )
+        assert list(metadata) == [
+            "mode",
+            "plan",
+            "output_options",
+            "base_q",
+            "analysis_config",
+            "required_artifacts",
+        ]
+        assert metadata == {
+            "mode": "single",
+            "plan": [entry],
+            "output_options": self._output_options(),
+            "base_q": BASE_Q.tolist(),
+            "analysis_config": asdict(AnalysisConfig.from_yaml()),
+            "required_artifacts": [],
+        }
+
+    def test_sweep_mode_declares_bode_only_when_png_and_points(
+        self,
+    ) -> None:
+        """sweep：PNG 开且有点数才要求 sweep_index=1 的 Bode。"""
+        entries = _plan_entries(
+            [_waveform_config(frequency_hz=2.0), _waveform_config(frequency_hz=3.0)]
+        )
+        declared = artifacts.build_run_metadata(
+            mode="sweep",
+            plan=entries,
+            output_options=self._output_options(save_png=True),
+            base_q=BASE_Q.tolist(),
+            analysis_config=asdict(AnalysisConfig.from_yaml()),
+            sweep_point_counts=(2,),
+        )
+        assert declared["required_artifacts"] == [
+            {"name": "bode", "sweep_index": 1},
+        ]
+        off = artifacts.build_run_metadata(
+            mode="sweep",
+            plan=entries,
+            output_options=self._output_options(save_png=False),
+            base_q=BASE_Q.tolist(),
+            analysis_config=asdict(AnalysisConfig.from_yaml()),
+            sweep_point_counts=(2,),
+        )
+        assert off["required_artifacts"] == []
+        empty = artifacts.build_run_metadata(
+            mode="sweep",
+            plan=[],
+            output_options=self._output_options(save_png=True),
+            base_q=BASE_Q,
+            analysis_config=AnalysisConfig.from_yaml(),
+        )
+        assert empty["required_artifacts"] == []
+
+    def test_batch_mode_uses_existing_artifact_names(self) -> None:
+        """batch：results_csv + 两张汇总图 + 每个非空 sweep 的 Bode。"""
+        entries = _plan_entries(
+            [
+                _waveform_config(joint_idx=2, frequency_hz=1.0),
+                _waveform_config(joint_idx=2, frequency_hz=2.0),
+                _waveform_config(joint_idx=3, frequency_hz=1.0),
+            ]
+        )
+        metadata = artifacts.build_run_metadata(
+            mode="batch",
+            plan=entries,
+            output_options=self._output_options(save_png=True),
+            base_q=BASE_Q,
+            analysis_config=AnalysisConfig.from_yaml(),
+            sweep_point_counts=(2, 0, 1),
+            batch_config_source={
+                "path": "configs/batch.yaml",
+                "overrides": {"duration_s": 0.1},
+            },
+        )
+        assert list(metadata) == [
+            "mode",
+            "plan",
+            "output_options",
+            "base_q",
+            "analysis_config",
+            "batch_config_source",
+            "required_artifacts",
+        ]
+        assert metadata["required_artifacts"] == [
+            {"name": "results_csv", "sweep_index": None},
+            {"name": "all_joints_bode", "sweep_index": None},
+            {"name": "bandwidth_summary", "sweep_index": None},
+            {"name": "bode", "sweep_index": 1},
+            {"name": "bode", "sweep_index": 3},
+        ]
+        no_png = artifacts.build_run_metadata(
+            mode="batch",
+            plan=entries,
+            output_options=self._output_options(save_png=False),
+            base_q=BASE_Q,
+            analysis_config=AnalysisConfig.from_yaml(),
+            sweep_point_counts=(2, 0, 1),
+        )
+        assert no_png["required_artifacts"] == [
+            {"name": "results_csv", "sweep_index": None},
+        ]
+
+    def test_plan_copy_does_not_alias_caller(self) -> None:
+        """builder 深复制计划条目，调用方后续修改不会污染 metadata。"""
+        entry = _plan_entries([_waveform_config()])[0]
+        metadata = artifacts.build_run_metadata(
+            mode="single",
+            plan=[entry],
+            output_options=self._output_options(),
+            base_q=BASE_Q,
+            analysis_config=AnalysisConfig.from_yaml(),
+        )
+        assert metadata["plan"] is not entry
+        entry["effective_config"]["joint_idx"] = 5
+        entry["speed_ratio"] = 2.0
+        assert metadata["plan"][0]["effective_config"]["joint_idx"] == 2
+        assert metadata["plan"][0]["speed_ratio"] == 1.0
+
+    def test_invalid_mode_counts_and_batch_source_rejected(self) -> None:
+        """非法 mode/点数/非 batch 的 batch_config_source 必须拒绝。"""
+        entries = _plan_entries([_waveform_config()])
+        with pytest.raises(ValueError, match="mode"):
+            artifacts.build_run_metadata(
+                mode="unsupported",
+                plan=entries,
+                output_options=self._output_options(),
+                base_q=BASE_Q,
+                analysis_config=AnalysisConfig.from_yaml(),
+            )
+        with pytest.raises(ValueError, match="sweep_point_counts"):
+            artifacts.build_run_metadata(
+                mode="single",
+                plan=entries,
+                output_options=self._output_options(),
+                base_q=BASE_Q,
+                analysis_config=AnalysisConfig.from_yaml(),
+                sweep_point_counts=(2,),
+            )
+        with pytest.raises(ValueError, match="batch"):
+            artifacts.build_run_metadata(
+                mode="batch",
+                plan=entries,
+                output_options=self._output_options(),
+                base_q=BASE_Q,
+                analysis_config=AnalysisConfig.from_yaml(),
+            )
+        with pytest.raises(ValueError, match="batch_config_source"):
+            artifacts.build_run_metadata(
+                mode="single",
+                plan=entries,
+                output_options=self._output_options(),
+                base_q=BASE_Q,
+                analysis_config=AnalysisConfig.from_yaml(),
+                batch_config_source={"path": "x.yaml"},
+            )
+        with pytest.raises(ValueError):
+            artifacts.build_run_metadata(
+                mode="sweep",
+                plan=entries,
+                output_options=self._output_options(),
+                base_q=BASE_Q,
+                analysis_config=AnalysisConfig.from_yaml(),
+                sweep_point_counts=(-1,),
+            )
+
+    def test_builder_output_is_accepted_by_create_run(
+        self, tmp_path: Path,
+    ) -> None:
+        """builder 输出可被 create_run 直接消费并冻结到 config.json。"""
+        entries = _plan_entries(
+            [_waveform_config(frequency_hz=2.0), _waveform_config(frequency_hz=3.0)]
+        )
+        metadata = artifacts.build_run_metadata(
+            mode="sweep",
+            plan=entries,
+            output_options=self._output_options(save_png=True),
+            base_q=BASE_Q,
+            analysis_config=AnalysisConfig.from_yaml(),
+            sweep_point_counts=(2,),
+        )
+        context = create_run(tmp_path / "runs", metadata)
+        config = _load_config(context.path)
+        assert config["required_artifacts"] == [
+            {"name": "bode", "sweep_index": 1},
+        ]
+        assert config["output_options"]["save_png"] is True
+
+    def test_experiment_delegates_to_shared_builder(
+        self, tmp_path: Path,
+    ) -> None:
+        """experiment._build_run_metadata 委托共享 builder，不再二次推导。"""
+        entries = _plan_entries(
+            [_waveform_config(frequency_hz=2.0), _waveform_config(frequency_hz=3.0)]
+        )
+        experiment, _, _ = _make_experiment(tmp_path)
+        delegated = experiment._build_run_metadata(
+            mode="sweep",
+            plan=entries,
+            output_options=self._output_options(save_png=True),
+            sweep_point_counts=(2,),
+        )
+        expected = artifacts.build_run_metadata(
+            mode="sweep",
+            plan=entries,
+            output_options=self._output_options(save_png=True),
+            base_q=BASE_Q,
+            analysis_config=asdict(experiment._analyzer.config),
+            sweep_point_counts=(2,),
+        )
+        assert delegated == expected
+        assert delegated["required_artifacts"] == [
+            {"name": "bode", "sweep_index": 1},
+        ]

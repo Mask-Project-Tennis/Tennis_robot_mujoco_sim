@@ -7,8 +7,12 @@
 
 把校验通过的快照模型物化为临时 XML + 临时 profile（Windows 非 ASCII
 路径映射到 ASCII 副本），临时目录生命周期绑定 bundle（``weakref.finalize``
-兜底）。依赖图位置：``types ← encoding ← config_codec ← source_paths ←
-serialization ← dependencies ← validation ← materialization``。
+兜底）。
+
+本模块的运行期直接依赖为 :mod:`types`、:mod:`encoding`、:mod:`config_codec`、
+:mod:`source_paths`、:mod:`dependencies` 与 :mod:`validation`（``V12RobotBundle``
+仅作类型检查引用）。完整依赖图与包级禁入入口以
+``src/sim/artifacts/README.md`` 为唯一事实来源。
 """
 
 from __future__ import annotations

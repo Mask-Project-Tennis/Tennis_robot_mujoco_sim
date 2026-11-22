@@ -672,36 +672,86 @@ def _array_values_of_evidence(
     }
 
 
+def _written_history_width(name: str, *, nq: int, nu: int) -> int | None:
+    """返回写盘历史字段的存储列宽；TCP 保持一维、非历史字段返回 ``None``。
+
+    ``X``/``U``/``tau``/``ball_pos``/``ball_vel`` 在 NPZ 中以二维
+    ``(帧数, 列宽)`` 独立数组存储，列宽由 nq/nu 和字段角色唯一确定。
+    ``TCP`` 按合同保持一维 ``(帧数,)``，``q_lower``/``q_upper``/``qdot_max``
+    是单帧限位向量，均不参与空历史规范化。
+    """
+    if name == "X":
+        return 2 * nq
+    if name in ("U", "tau"):
+        return nu
+    if name in ("ball_pos", "ball_vel"):
+        return 3
+    return None
+
+
+def _normalize_empty_history(
+    array: np.ndarray, *, name: str, nq: int, nu: int
+) -> np.ndarray:
+    """把合法的一维空历史规范化为明确的二维存储形状（仅写端执行）。
+
+    生产侧零执行步的 ``U_history=[]``/``tau_history=[]`` 经
+    ``_as_float_array`` 得到一维 ``(0,)``，其列宽本身不可判定（E01）。写盘时
+    按字段角色和 nq/nu 把它规范化为 ``(0, 列宽)`` 的独立二维数组；返回的是
+    新数组，借用自 ``EvaluationEvidence`` 的原输入对象保持不变。非空数组、
+    已是二维的空数组以及 TCP/限位字段一律原样返回：``(1,0)``、``(0,错误列数)``
+    和维度不明的空数组仍由 ``_validate_array_shapes`` 严格拒绝，不做补零或
+    reshape。
+
+    Args:
+        array: 经 ``_to_storage_array`` 转换后的待存数组。
+        name: 证据数组名（``READ_EVIDENCE_ARRAY_NAMES`` 之一）。
+        nq: 广义坐标维数。
+        nu: 控制维数。
+
+    Returns:
+        可写入 NPZ 的数组；仅一维空历史会被替换为新构造的二维空数组。
+    """
+    width = _written_history_width(name, nq=nq, nu=nu)
+    if width is None:
+        return array
+    if array.size == 0 and array.ndim == 1:
+        return np.zeros((0, width), dtype=array.dtype)
+    return array
+
+
 def _validate_array_shapes(
     arrays: Mapping[str, np.ndarray], *, nq: int, nu: int, what: str
 ) -> None:
-    """校验数组维数与 nq/nu 绑定一致。"""
+    """严格校验数组维数与 nq/nu/字段角色一致（空历史也必须维度明确）。
+
+    写端在调用本函数前会先把合法一维空历史规范化为二维存储（见
+    ``_normalize_empty_history``）；读端不做任何规范化，因此 ``(0,)`` 冒充
+    历史数组、``(1,0)``、``(0,错误列数)`` 或维度不明的数组都会被拒绝。
+    """
     for name, array in arrays.items():
         if name == "X":
-            if array.ndim != 2 or array.shape[1] != 2 * nq:
-                raise ValueError(
-                    f"{what} X 形状必须为 (N,{2 * nq})：{array.shape}"
-                )
+            width = 2 * nq
+            if array.ndim != 2 or array.shape[1] != width:
+                raise ValueError(f"{what} X 形状必须为 (N,{width})：{array.shape}")
         elif name == "U":
             if array.ndim != 2 or array.shape[1] != nu:
                 raise ValueError(f"{what} U 形状必须为 (N,{nu})：{array.shape}")
         elif name == "tau":
             if array.ndim != 2 or array.shape[1] != nu:
-                raise ValueError(
-                    f"{what} tau 形状必须为 (N,{nu})：{array.shape}"
-                )
+                raise ValueError(f"{what} tau 形状必须为 (N,{nu})：{array.shape}")
         elif name in ("q_lower", "q_upper", "qdot_max"):
             if array.ndim != 1 or array.shape[0] != nq:
                 raise ValueError(
                     f"{what} {name} 形状必须为 ({nq},)：{array.shape}"
                 )
         elif name in ("ball_pos", "ball_vel"):
-            if array.ndim != 2:
+            if array.ndim != 2 or array.shape[1] != 3:
                 raise ValueError(
-                    f"{what} {name} 必须是二维数组：{array.shape}"
+                    f"{what} {name} 形状必须为 (N,3)：{array.shape}"
                 )
-        elif name == "TCP" and array.ndim != 1:
-            raise ValueError(f"{what} TCP 必须是一维数组：{array.shape}")
+        elif name == "TCP":
+            if array.ndim != 1:
+                raise ValueError(f"{what} TCP 必须是一维数组：{array.shape}")
 
 
 def _encode_contact_event(event: ContactEvidence) -> dict[str, Any]:
@@ -995,6 +1045,9 @@ def write_evaluation_evidence(
             arrays_presence[name] = False
             continue
         array = _to_storage_array(value, name=name)
+        # E01：合法一维空历史先按字段角色规范化为明确二维存储，再严格校验；
+        # 规范化只作用于写出的独立数组，不含借用自证据对象的原输入。
+        array = _normalize_empty_history(array, name=name, nq=nq, nu=nu)
         _validate_array_shapes({name: array}, nq=nq, nu=nu, what="写入证据时")
         arrays[name] = array
         arrays_presence[name] = True

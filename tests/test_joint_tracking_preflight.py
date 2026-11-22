@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 from typing import Any
 
@@ -23,7 +24,7 @@ from src.joint_test.experiment import TrackingExperiment
 from src.joint_test.parameters import resolve_waveform_config
 from src.joint_test.plotter import ResultPlotter
 from src.joint_test.robot_adapter import RobotAdapter
-from src.joint_test.safety import JointSafetyGuard
+from src.joint_test.safety import JointSafetyGuard, _step_velocity_reason
 from src.joint_test.types import (
     BackendType,
     SweepResult,
@@ -404,6 +405,185 @@ class TestPreconditionsStep:
         assert not any("频率" in r for r in reasons), reasons
 
 
+    # ── PT-R6-01：STEP 等值边界只吸收同源浮点舍入（ulp 预算） ──
+
+    @pytest.mark.parametrize("offset", [-0.236, 0.236, 0.0])
+    @pytest.mark.parametrize(
+        "target_factory",
+        [
+            lambda offset: offset + 0.01,
+            lambda offset: offset - 0.01,
+            None,  # 默认入口：step_target=None → offset + amplitude_rad
+        ],
+        ids=["explicit_positive", "explicit_negative", "default_target"],
+    )
+    def test_step_nonzero_offset_equal_amplitude_allowed(
+        self,
+        offset: float,
+        target_factory: Any,
+    ) -> None:
+        """非零 offset 下 "等于上限" 的跳变不得因浮点舍入被误拒。
+
+        0.01 rad 在 offset=-0.236 处会算成 0.010000000000000009；ulp 预算
+        必须吸收该机器舍入，且正负方向与默认 target 入口一致放行。
+        """
+        guard = _make_guard(
+            q_lower=np.full(6, -2.5),
+            q_upper=np.full(6, 2.5),
+            max_amplitude_rad=0.01,
+            qdot_max=np.full(6, 100.0),
+        )
+        if target_factory is None:
+            cfg = _make_step_cfg(
+                amplitude_rad=0.01,
+                offset_rad=offset,
+                step_target_rad=None,
+            )
+        else:
+            cfg = _make_step_cfg(
+                amplitude_rad=0.0,
+                offset_rad=offset,
+                step_target_rad=target_factory(offset),
+            )
+        reasons = guard.check_preconditions(cfg, dt=DT)
+        assert reasons == [], f"等值幅值被误拒: {reasons}"
+
+    @pytest.mark.parametrize("direction", [1.0, -1.0])
+    @pytest.mark.parametrize("over", [1e-10, 0.001])
+    def test_step_substantive_overlimit_rejected(
+        self, direction: float, over: float
+    ) -> None:
+        """实质超限（1e-10 rad 或 0.001 rad）仍必须被拒绝。"""
+        offset = -0.236
+        target = offset + direction * (0.01 + over)
+        guard = _make_guard(
+            q_lower=np.full(6, -2.5),
+            q_upper=np.full(6, 2.5),
+            max_amplitude_rad=0.01,
+            qdot_max=np.full(6, 100.0),
+        )
+        cfg = _make_step_cfg(
+            amplitude_rad=0.0,
+            offset_rad=offset,
+            step_target_rad=target,
+        )
+        reasons = guard.check_preconditions(cfg, dt=DT)
+        assert reasons, "实质超限必须被拒绝"
+        assert any("跳变" in r for r in reasons), reasons
+
+    def test_step_zero_limit_rejects_nonzero_jump(self) -> None:
+        """max_A=0 时任何非零跳变都被拒绝，零跳变仍放行。"""
+        guard = _make_guard(
+            q_lower=np.full(6, -2.5),
+            q_upper=np.full(6, 2.5),
+            max_amplitude_rad=0.0,
+            qdot_max=np.full(6, 100.0),
+        )
+        # amplitude=0、显式 target 超限：真实跳变必须被识别
+        over = guard.check_preconditions(
+            _make_step_cfg(
+                amplitude_rad=0.0, offset_rad=0.0, step_target_rad=1e-12
+            ),
+            dt=DT,
+        )
+        assert any("跳变" in r for r in over), over
+        # 非零 offset 下零跳变（target==offset）合法
+        exact = guard.check_preconditions(
+            _make_step_cfg(
+                amplitude_rad=0.0, offset_rad=0.236, step_target_rad=0.236
+            ),
+            dt=DT,
+        )
+        assert exact == [], exact
+
+    @pytest.mark.parametrize("direction", [1.0, -1.0])
+    def test_step_velocity_equality_and_overlimit(self, direction: float) -> None:
+        """速度等值允许（同源舍入传播），实质超限拒绝。"""
+        dt = 0.01
+        limit_delta = 0.01
+        qdot_max = limit_delta / dt  # = 1.0 rad/s
+        guard = _make_guard(
+            q_lower=np.full(6, -2.5),
+            q_upper=np.full(6, 2.5),
+            max_amplitude_rad=0.02,  # 隔离速度检查
+            qdot_max=np.full(6, qdot_max),
+        )
+        offset = -0.236
+        equal = guard.check_preconditions(
+            _make_step_cfg(
+                amplitude_rad=0.0,
+                offset_rad=offset,
+                step_target_rad=offset + direction * limit_delta,
+            ),
+            dt=dt,
+        )
+        assert not any("速度" in r for r in equal), equal
+        over = guard.check_preconditions(
+            _make_step_cfg(
+                amplitude_rad=0.0,
+                offset_rad=offset,
+                step_target_rad=offset + direction * (limit_delta + 0.001),
+            ),
+            dt=dt,
+        )
+        assert any("速度" in r for r in over), over
+
+    # ── RV1-SP04：非有限派生量/预算必须在舍入容差比较前显式拒绝 ──
+
+    def test_step_velocity_derived_overflow_rejected(self) -> None:
+        """RV1-SP04 反例：有限配置派生 inf 跳变速度时必须拒绝，不得假放行。
+
+        精确复现 review-r1 探针：STEP offset=0、target=0.01、max_A=0.01、
+        dt=1e-311、duration_s=2e-311、关节限位 [-1,1]、qdot_max=3。
+        修复前 ``approx_qdot=0.01/1e-311=inf``、``math.ulp(inf)=inf``，
+        ``inf > 3+inf`` 为假，check_preconditions 返回 ``[]`` 放行；
+        修复后必须在舍入容差比较前识别非有限派生量并给出原因。
+        """
+        guard = _make_guard(
+            q_lower=np.full(6, -1.0),
+            q_upper=np.full(6, 1.0),
+            max_amplitude_rad=0.01,
+            qdot_max=QDOT_MAX.copy(),
+        )
+        cfg = _make_step_cfg(
+            amplitude_rad=0.0,
+            offset_rad=0.0,
+            step_target_rad=0.01,
+            duration_s=2e-311,
+        )
+        reasons = guard.check_preconditions(cfg, dt=1e-311)
+        assert reasons, "有限输入的派生 inf 速度不得被放行"
+        assert any("非有限" in r for r in reasons), reasons
+
+    def test_step_velocity_nonfinite_budget_rejected(self) -> None:
+        """RV1-SP04 预算分支：派生速度有限但 ulp 预算溢出也必须拒绝。
+
+        offset=1.0、target=1.0+1ulp 时 ``delta_budget`` 约为跳变量的 12 倍；
+        dt 取最小次正规量级后 ``delta_budget/dt`` 溢出为 inf，而
+        ``delta/dt`` 仍有限（≈4.5e307）。修复前 ``有限 > 3+inf`` 为假放行，
+        修复后必须按“非有限预算无法证明安全”拒绝。
+        """
+        offset = 1.0
+        target = 1.0000000000000002  # 1.0 + 1 ulp，跳变仍远小于 max_A
+        dt = 5e-324
+        duration_s = 1e-322  # int(duration_s/dt)=20，resolve 通过
+        guard = _make_guard(
+            q_lower=np.full(6, -1.1),
+            q_upper=np.full(6, 1.1),
+            max_amplitude_rad=1.0,
+            qdot_max=QDOT_MAX.copy(),
+        )
+        cfg = _make_step_cfg(
+            amplitude_rad=0.0,
+            offset_rad=offset,
+            step_target_rad=target,
+            duration_s=duration_s,
+        )
+        reasons = guard.check_preconditions(cfg, dt=dt)
+        assert reasons, "非有限舍入预算不得被放行"
+        assert any("非有限" in r for r in reasons), reasons
+
+
 # ---------------------------------------------------------------------------
 # D. check_preconditions：CHIRP / 非 STEP 回归
 # ---------------------------------------------------------------------------
@@ -615,6 +795,36 @@ class TestRunSinglePreflight:
         )
         with pytest.raises(ValueError):
             exp.run_single(cfg)
+        assert adapter.step_calls == 0
+
+    def test_guard_rejects_nonfinite_derived_velocity_before_step(
+        self, tmp_path: Path,
+    ) -> None:
+        """RV1-SP04 接线：极小时长配置派生 inf 速度时，run_single 预检拒绝且不 step。
+
+        与 check_preconditions 的精确反例同源，验证非法 Step 在实验编排层
+        于任何 reset/step 之前失败，并透出“非有限”原因。
+        """
+        guard = _make_guard(
+            q_lower=np.full(6, -1.0),
+            q_upper=np.full(6, 1.0),
+            max_amplitude_rad=0.01,
+            qdot_max=QDOT_MAX.copy(),
+        )
+        adapter = _make_adapter(BackendType.FAKE, guard=guard)
+        exp = _make_experiment(
+            adapter, backend=BackendType.FAKE, tmp_path=tmp_path, dt=1e-311,
+        )
+        raw = _make_step_cfg(
+            amplitude_rad=0.0,
+            offset_rad=0.0,
+            step_target_rad=0.01,
+            duration_s=2e-311,
+        )
+        cfg = _single_config(BackendType.FAKE, raw)
+        with pytest.raises(ValueError, match="非有限"):
+            exp.run_single(cfg)
+        assert adapter.reset_calls == 0
         assert adapter.step_calls == 0
 
     def test_fake_legal_single_uses_resolved_config(self, tmp_path: Path) -> None:
@@ -941,3 +1151,86 @@ class TestRunSweepPreflight:
         assert len(sweep.individual_metrics) == 2
         assert len(home_calls) == 2
         assert adapter.step_calls == 40
+
+
+class TestStepVelocityReason:
+    """``_step_velocity_reason`` 纯函数边界：非有限拒绝、等值放行、超限拒绝。"""
+
+    def test_rejects_nan_derived_velocity(self) -> None:
+        """派生速度为 NaN 时必须拒绝（公开入口因 resolve 校验不可达，此处直测分支）。"""
+        reason = _step_velocity_reason(
+            step_delta=0.01,
+            dt=0.01,
+            approx_qdot=math.nan,
+            velocity_budget=1e-14,
+            qdot_max=3.0,
+            joint_idx=JOINT,
+        )
+        assert reason is not None
+        assert "非有限" in reason
+
+    def test_rejects_nan_velocity_budget(self) -> None:
+        """舍入预算为 NaN 时必须拒绝，避免 NaN 比较恒假造成假放行。"""
+        reason = _step_velocity_reason(
+            step_delta=0.01,
+            dt=0.01,
+            approx_qdot=1.0,
+            velocity_budget=math.nan,
+            qdot_max=3.0,
+            joint_idx=JOINT,
+        )
+        assert reason is not None
+        assert "非有限" in reason
+
+    @pytest.mark.parametrize("bad", [math.inf, -math.inf])
+    def test_rejects_infinite_derived_velocity(self, bad: float) -> None:
+        """派生速度为 ±inf 时必须拒绝（dt 下溢溢出的真实可达路径）。"""
+        reason = _step_velocity_reason(
+            step_delta=0.01,
+            dt=1e-311,
+            approx_qdot=bad,
+            velocity_budget=math.inf,
+            qdot_max=3.0,
+            joint_idx=JOINT,
+        )
+        assert reason is not None
+        assert "非有限" in reason
+
+    def test_equal_velocity_allowed(self) -> None:
+        """有限且恰好等于上限时必须放行（保持等值允许语义）。"""
+        reason = _step_velocity_reason(
+            step_delta=0.01,
+            dt=0.01,
+            approx_qdot=1.0,
+            velocity_budget=1e-14,
+            qdot_max=1.0,
+            joint_idx=JOINT,
+        )
+        assert reason is None
+
+    def test_ulp_budget_absorbs_same_source_rounding(self) -> None:
+        """有限速度仅超出同源舍入预算以内时仍放行。"""
+        reason = _step_velocity_reason(
+            step_delta=0.010000000000000009,
+            dt=0.01,
+            approx_qdot=1.0000000000000009,
+            velocity_budget=1e-12,
+            qdot_max=1.0,
+            joint_idx=JOINT,
+        )
+        assert reason is None
+
+    def test_substantive_overlimit_rejected(self) -> None:
+        """有限速度实质超限时必须拒绝，且原因保留关节与上限信息。"""
+        reason = _step_velocity_reason(
+            step_delta=0.05,
+            dt=0.01,
+            approx_qdot=5.0,
+            velocity_budget=1e-14,
+            qdot_max=3.0,
+            joint_idx=JOINT,
+        )
+        assert reason is not None
+        assert "非有限" not in reason
+        assert "超关节" in reason
+        assert "3.0" in reason

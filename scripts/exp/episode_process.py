@@ -23,6 +23,7 @@ import logging
 import os
 import signal
 import subprocess
+import sys
 import threading
 import time
 from collections.abc import Mapping, Sequence
@@ -87,10 +88,16 @@ class ProcessOutcome:
 
 
 class ProcessRegistry:
-    """记录本协调器拥有的子进程，取消时只杀这些进程。"""
+    """记录本协调器拥有的子进程及其所属进程组，取消时只杀这些进程。
+
+    RV2/RV1-SP01 残留：注册项只有在**确认整棵进程树已退出**后才注销；
+    清理无法确认时保留注册（连同捕获到的进程组身份），供协调器后续
+    ``terminate_all`` 重试，不能凭 leader 退出就丢掉唯一可重试身份。
+    """
 
     def __init__(self) -> None:
-        self._processes: set[subprocess.Popen[bytes]] = set()
+        #: 本协调器拥有的子进程 → Popen 成功后捕获的进程组（POSIX；Windows/失败为 None）。
+        self._processes: dict[subprocess.Popen[bytes], int | None] = {}
         #: 协调器主动取消信号：置位后 run_episode_subprocess 会终止子进程树。
         self._cancel_event = threading.Event()
 
@@ -108,23 +115,58 @@ class ProcessRegistry:
         """请求取消；已在等待中的子进程会在 0.1s 轮询内终止。"""
         self._cancel_event.set()
 
-    def register(self, process: subprocess.Popen[bytes]) -> None:
-        """登记一个刚启动的子进程。"""
-        self._processes.add(process)
+    def register(
+        self,
+        process: subprocess.Popen[bytes],
+        *,
+        pgid: int | None = None,
+    ) -> None:
+        """登记一个刚启动的子进程及其所属进程组身份。
+
+        Args:
+            process: 已启动的子进程（POSIX 上通常是 supervisor）。
+            pgid: Popen 成功后立即捕获的进程组 id；None 时在此刻尝试捕获。
+        """
+        if process in self._processes:
+            return
+        self._processes[process] = (
+            pgid if pgid is not None else _capture_process_group(process)
+        )
 
     def unregister(self, process: subprocess.Popen[bytes]) -> None:
-        """子进程等待结束后注销。"""
-        self._processes.discard(process)
+        """确认整棵进程树已退出后注销子进程。"""
+        self._processes.pop(process, None)
 
     def terminate_all(self) -> None:
-        """终止本协调器拥有的全部子进程树（不触碰其他 python 进程）。"""
-        for process in list(self._processes):
-            _terminate_process_tree(process, job=None)
+        """终止本协调器拥有的全部子进程树（不触碰其他 python 进程）。
+
+        清理无法确认（进程组内仍有存活成员或 leader 未被回收）时**保留注册**，
+        使协调器退出路径/下一轮还能重试；只有确认整树退出且 leader 已回收
+        后才注销，避免丢失进程组身份。
+        """
+        for process, pgid in list(self._processes.items()):
+            # 优先使用注册时捕获的进程组身份；leader 退出后 pid 不可再解析。
+            confirmed = _terminate_process_tree(
+                process, job=None, pgid=pgid
+            )
             try:
                 process.wait(timeout=5.0)
             except subprocess.TimeoutExpired:
                 pass
-            self._processes.discard(process)
+            except Exception:  # 单进程等待失败不能中断其它清理
+                _LOGGER.warning(
+                    "协调器退出时等待子进程失败（pid=%s）",
+                    process.pid,
+                    exc_info=True,
+                )
+            reaped = process.poll() is not None
+            if confirmed and reaped:
+                self._processes.pop(process, None)
+                continue
+            _LOGGER.warning(
+                "协调器退出时进程树清理未确认（pid=%s），保留注册以便重试",
+                process.pid,
+            )
 
 
 def _utc_now() -> str:
@@ -167,27 +209,170 @@ def build_episode_command(
     ]
 
 
-def _terminate_process_tree(
-    process: subprocess.Popen[bytes], *, job: Any | None
-) -> None:
-    """终止子进程及其派生进程；只作用于本次启动的进程树。"""
+#: 进程树清理宽限：先 SIGTERM 让协作进程退出，再 SIGKILL 清理顽固后代。
+#: 必须覆盖 supervisor 自身的清理窗口（worker 先退出 / 父死亡路径），
+#: 否则协调器可能在 supervisor 还在清理时就误判“整树已退出”。
+_TREE_TERM_GRACE_S = 1.5
+_TREE_KILL_GRACE_S = 1.0
+_TREE_POLL_S = 0.02
+
+
+def _capture_process_group(process: subprocess.Popen[bytes]) -> int | None:
+    """捕获本次启动子进程所属的进程组 id（POSIX）。
+
+    ``start_new_session=True`` 使 supervisor 成为独立 session/进程组 leader，
+    worker 及其后代默认继承该组；这就是“本次所属进程树”的所有权边界。
+
+    Returns:
+        进程组 id；Windows、无法解析、或解析结果竟是协调器自身进程组时
+        返回 None（调用方必须按“无法确认”处理，不能凭 leader 退出判整树退出）。
+    """
     if os.name == "nt":
-        if job is not None:
-            job.terminate()
-        if process.poll() is None:
-            process.kill()
-        return
+        return None
     try:
-        os.killpg(os.getpgid(process.pid), signal.SIGTERM)
-    except (ProcessLookupError, PermissionError):
-        return
+        pgid = os.getpgid(process.pid)
+    except (ProcessLookupError, PermissionError, OSError):
+        return None
+    if pgid <= 0 or pgid == os.getpgrp():
+        # 防御：绝不把协调器自身进程组当成本次清理目标。
+        return None
+    return pgid
+
+
+def _process_group_exists(pgid: int) -> bool:
+    """进程组是否仍有成员（信号 0 探测）。"""
     try:
-        process.wait(timeout=2.0)
-    except subprocess.TimeoutExpired:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return True
+    return True
+
+
+def _process_group_members(pgid: int) -> list[int] | None:
+    """扫描 ``/proc`` 返回进程组内的存活成员 pid（僵尸不算存活）。
+
+    Returns:
+        存活成员 pid 列表；平台无法枚举（非 Linux）时返回 None，
+        调用方必须保守处理，不能当作“已清空”。
+    """
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return None
+    members: list[int] = []
+    for entry in entries:
+        if not entry.isdigit():
+            continue
         try:
-            os.killpg(os.getpgid(process.pid), signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            pass
+            stat = Path(f"/proc/{entry}/stat").read_text(encoding="utf-8")
+        except OSError:
+            continue
+        # comm 可能含空格/括号：取最后一个 ')' 之后的字段，
+        # 即 state(0) ppid(1) pgrp(2) session(3) ...
+        tail = stat.rsplit(")", 1)[-1].split()
+        if len(tail) < 3:
+            continue
+        try:
+            state = tail[0]
+            group = int(tail[2])
+        except (IndexError, ValueError):
+            continue
+        if group != pgid or state == "Z":
+            continue
+        members.append(int(entry))
+    return members
+
+
+def _process_group_is_gone(pgid: int) -> bool:
+    """进程组是否已无存活成员。
+
+    组存在但无法枚举成员时按“未确认”返回 False（保守），
+    绝不因为“看不见”就宣布清理完成。
+    """
+    if not _process_group_exists(pgid):
+        return True
+    members = _process_group_members(pgid)
+    if members is None:
+        return False
+    return not members
+
+
+def _wait_process_group_gone(pgid: int, timeout_s: float) -> bool:
+    """在给定宽限内轮询等待进程组清空。"""
+    deadline = time.monotonic() + max(0.0, timeout_s)
+    while True:
+        if _process_group_is_gone(pgid):
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(_TREE_POLL_S)
+
+
+def _signal_process_group(pgid: int, sig: int) -> bool:
+    """向指定进程组发信号；拒绝非法 id 与协调器自身进程组。"""
+    if isinstance(pgid, bool) or not isinstance(pgid, int) or pgid <= 0:
+        return False
+    if os.name == "nt" or pgid == os.getpgrp():
+        return False
+    try:
+        os.killpg(pgid, sig)
+    except (ProcessLookupError, PermissionError, OSError):
+        return False
+    return True
+
+
+def _terminate_process_tree(
+    process: subprocess.Popen[bytes],
+    *,
+    job: Any | None,
+    pgid: int | None = None,
+) -> bool:
+    """终止本次启动的进程树，并确认整组退出。
+
+    清理语义（RV1-SP01）：只对 Popen 时创建的独立进程组（或显式传入的
+    ``pgid``）发信号，先 SIGTERM、宽限后升级 SIGKILL；**leader 退出不等于
+    整树退出**，必须确认组内无存活成员才算完成。
+
+    Args:
+        process: 已启动的子进程（POSIX 上通常是 supervisor）。
+        job: Windows Job Object；POSIX 传 None。
+        pgid: Popen 成功后捕获的进程组 id；None 时尝试重新解析。
+
+    Returns:
+        是否**确认**整组已无存活成员。Windows 返回 True（Job Object 合同，
+        原生分支未在本仓库 Linux CI 实测）；POSIX 上无法解析进程组或宽限内
+        仍无法确认时返回 False，调用方不得据此写“清理成功”。
+    """
+    if os.name == "nt":
+        # 合同保持不变：Job Object（KILL_ON_JOB_CLOSE）承担整树清理；
+        # 原生 Windows 分支未实测，无法枚举确认，按合同返回 True。
+        try:
+            if job is not None:
+                job.terminate()
+        except Exception:
+            _LOGGER.warning("终止 Windows Job Object 失败", exc_info=True)
+        if process.poll() is None:
+            try:
+                process.kill()
+            except OSError:
+                pass
+        return True
+    if pgid is None:
+        pgid = _capture_process_group(process)
+    if pgid is None:
+        # 无法解析本次所属进程组：不能凭 leader 退出判整树退出。
+        return False
+    if _process_group_is_gone(pgid):
+        return True
+    _signal_process_group(pgid, signal.SIGTERM)
+    if _wait_process_group_gone(pgid, _TREE_TERM_GRACE_S):
+        return True
+    _signal_process_group(pgid, signal.SIGKILL)
+    return _wait_process_group_gone(pgid, _TREE_KILL_GRACE_S)
 
 
 class _WindowsJob:
@@ -274,14 +459,315 @@ class _WindowsJob:
             self._handle = None
 
 
-def _wait_process_exit(
-    process: subprocess.Popen[bytes], timeout_s: float
-) -> None:
-    """等待已终止进程退出；超时仍不强杀（树已被 terminate）只记录。"""
+# ---------------------------------------------------------------------------
+# POSIX 父死亡守护（T10 / PT-R4-02 / RV1-SP01）
+# ---------------------------------------------------------------------------
+#
+# 协调器被 SIGKILL 后，普通子进程会变成孤儿继续运行，导致旧 attempt 的
+# 进程在恢复时仍占用 attempt 目录。POSIX 上没有可移植的 PDEATHSIG，因此
+# 用一个极轻量的 supervisor 作为协调器的直接子进程：
+#
+# - 协调器在 Popen 前创建一条管道，把读端继承给 supervisor（写端只留在
+#   协调器进程里，不传给任何后代）；
+# - supervisor 在独立 session/进程组中启动 worker，worker 及其后代默认
+#   继承同一进程组；
+# - supervisor 的 watchdog 线程阻塞读管道：协调器一旦死亡（无论正常退出
+#   还是 SIGKILL），内核关闭写端 → read 返回 EOF → supervisor 向自己所在
+#   进程组发 SIGTERM（supervisor 自身忽略）以清理 worker 及全部后代，
+#   宽限内未清空再发 SIGKILL；
+# - worker 先正常退出时，supervisor 也必须先清掉 worker 留下的后代再退出，
+#   不能只转发退出码；
+# - 清理完成以“进程组内除 supervisor 外无存活成员（僵尸不算）”为准；
+#   ``/proc`` 不可用无法枚举时保留说明并交由协调器在 leader 退出后复核。
+#
+# 该脚本通过 ``python -c`` 运行，只使用标准库。Windows 继续使用 Job Object。
+_POSIX_SUPERVISOR_SOURCE = r"""
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
+
+_TERM_GRACE_S = 0.5
+_KILL_GRACE_S = 1.0
+_POLL_S = 0.02
+
+
+def _watch_parent(read_fd, dead):
+    # 阻塞读协调器管道；EOF/读错误都表示协调器已消失。
+    try:
+        while True:
+            chunk = os.read(read_fd, 4096)
+            if not chunk:
+                break
+    except OSError:
+        pass
+    finally:
+        dead.set()
+
+
+def _group_members_excluding_self(pgid):
+    # 返回进程组 pgid 中除 supervisor 自身外的存活成员；无法枚举返回 None。
+    self_pid = os.getpid()
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return None
+    members = []
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        if pid == self_pid:
+            continue
+        try:
+            with open("/proc/" + entry + "/stat", "r", encoding="utf-8") as fh:
+                stat = fh.read()
+        except OSError:
+            continue
+        # comm 可能含空格/括号：取最后一个 ')' 之后的字段，
+        # 即 state(0) ppid(1) pgrp(2) session(3) ...
+        tail = stat.rsplit(")", 1)[-1].split()
+        if len(tail) < 3:
+            continue
+        try:
+            state = tail[0]
+            group = int(tail[2])
+        except (IndexError, ValueError):
+            continue
+        if group != pgid or state == "Z":
+            continue
+        members.append(pid)
+    return members
+
+
+def _group_gone(pgid):
+    # True=已空；False=仍有存活成员；None=无法枚举（非 /proc 平台）。
+    members = _group_members_excluding_self(pgid)
+    if members is None:
+        return None
+    return not members
+
+
+def _wait_group_gone(pgid, timeout_s):
+    deadline = time.monotonic() + timeout_s
+    while True:
+        state = _group_gone(pgid)
+        if state is not False:
+            return state
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(_POLL_S)
+
+
+def _kill_group(pgid, sig):
+    # 向整组发信号；只用于父死亡路径的最后兜底（supervisor 自身也会被杀）。
+    try:
+        os.killpg(pgid, sig)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+
+
+def _kill_group_members(pgid, sig):
+    # 逐个向组内除自身外的成员发信号。不能对整组 SIGKILL：supervisor 自身
+    # 也在组内，会把自己杀掉而无法把 worker 退出码转发给协调器。
+    members = _group_members_excluding_self(pgid)
+    if members is None:
+        return None
+    for pid in members:
+        try:
+            os.kill(pid, sig)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+    return members
+
+
+def _cleanup_group(pgid):
+    # 清理进程组内除自身外的全部成员；返回 True/False/None。
+    state = _group_gone(pgid)
+    if state is not False:
+        return state
+    _kill_group_members(pgid, signal.SIGTERM)
+    state = _wait_group_gone(pgid, _TERM_GRACE_S)
+    if state is not False:
+        return state
+    _kill_group_members(pgid, signal.SIGKILL)
+    return _wait_group_gone(pgid, _KILL_GRACE_S)
+
+
+def main():
+    if len(sys.argv) < 3:
+        return 127
+    read_fd = int(sys.argv[1])
+    command = sys.argv[2:]
+    pgid = os.getpgrp()
+    # 收到协调器终止进程树的 SIGTERM 时先置位，再走与父死亡相同的清理路径。
+    # 这里必须用 Python 处理器而不是 SIG_IGN：被 exec 的 worker 会继承“忽略”
+    # 语义而无法被 SIGTERM 清理，Python 处理器在 exec 后会恢复默认 SIGTERM。
+    stop = threading.Event()
+
+    def _on_term(signum, frame):
+        stop.set()
+
+    signal.signal(signal.SIGTERM, _on_term)
+    dead = threading.Event()
+    watchdog = threading.Thread(
+        target=_watch_parent, args=(read_fd, dead), daemon=True
+    )
+    watchdog.start()
+    if dead.is_set():
+        return 0
+    try:
+        worker = subprocess.Popen(command)
+    except OSError as exc:
+        sys.stderr.write("supervisor 启动 worker 失败：%s\n" % (exc,))
+        return 127
+    while True:
+        returncode = worker.poll()
+        if returncode is not None:
+            # worker 先退出时它可能留下后代：先清理整组再转发退出码，
+            # 不能因为 leader 退出就认为本次进程树已结束。
+            state = _cleanup_group(pgid)
+            if state is not True:
+                sys.stderr.write(
+                    "supervisor 无法确认进程组已退出（worker 已先退出）\n"
+                )
+            # 负值表示被信号杀死，映射成 shell 约定退出码，便于审计。
+            return returncode if returncode >= 0 else 128 - returncode
+        if dead.is_set() or stop.is_set():
+            break
+        time.sleep(0.05)
+    # 清理原因：协调器已死亡或协调器请求终止本进程组；清理 worker 及后代。
+    state = _cleanup_group(pgid)
+    if state is True:
+        return 143
+    if state is None:
+        # 无法枚举（非 /proc 平台）：退化为旧行为，确保全组退出。
+        try:
+            worker.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            pass
+        _kill_group(pgid, signal.SIGKILL)
+        return 137
+    sys.stderr.write("supervisor 无法确认进程组已退出（协调器已死亡）\n")
+    # 父死亡场景没有协调器兜底：对整组 SIGKILL（supervisor 自身也会被杀），
+    # 确保不留下孤儿后代。
+    _kill_group(pgid, signal.SIGKILL)
+    return 137
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+"""
+
+
+def _posix_supervisor_command(
+    command: Sequence[str], read_fd: int
+) -> list[str] | None:
+    """把 worker 命令包进父死亡守护 supervisor。
+
+    Returns:
+        完整命令行；``sys.executable`` 不可用（极少数嵌入式环境）时返回 None，
+        此时回退为直接启动 worker（父死亡检测不可用，只记录告警）。
+    """
+    executable = sys.executable
+    if not executable:
+        return None
+    return [
+        executable,
+        "-c",
+        _POSIX_SUPERVISOR_SOURCE,
+        str(read_fd),
+        *[str(item) for item in command],
+    ]
+
+
+def _reap_started_process(
+    process: subprocess.Popen[bytes],
+    *,
+    job: Any | None,
+    pgid: int | None = None,
+    timeout_s: float = 5.0,
+) -> tuple[bool, str | None]:
+    """终止 Popen 成功后的进程树，并确认**整组**退出且 leader 已回收。
+
+    清理异常只收集不抛出，由调用方决定写真实终态还是抛首个异常。
+
+    Args:
+        process: 已启动的子进程（POSIX 上通常是 supervisor）。
+        job: Windows Job Object；POSIX 传 None。
+        pgid: Popen 成功后捕获的本次进程组 id；None 时尝试重新解析。
+        timeout_s: 等待 leader 退出的宽限。
+
+    Returns:
+        ``(是否确认整棵树已退出, 清理错误文本或 None)``；“确认”要求进程组
+        内无存活成员 **且** leader 已被 wait 回收，不能只看 leader 退出。
+    """
+    errors: list[str] = []
+    tree_confirmed = False
+    try:
+        tree_confirmed = _terminate_process_tree(
+            process, job=job, pgid=pgid
+        )
+    except (KeyboardInterrupt, SystemExit):
+        raise
+    except BaseException as exc:  # noqa: BLE001 - 清理错误不能掩盖首个异常
+        errors.append(f"终止进程树失败：{exc!r}")
+    if not tree_confirmed and not errors:
+        errors.append("进程组内仍有存活进程或无法确认整树退出")
     try:
         process.wait(timeout=timeout_s)
     except subprocess.TimeoutExpired:
-        _LOGGER.warning("终止后进程仍未退出（pid=%s）", process.pid)
+        errors.append(
+            f"等待进程退出超时（pid={process.pid}，{timeout_s:.1f}s）"
+        )
+        tree_confirmed = False
+    except (KeyboardInterrupt, SystemExit):
+        raise
+    except Exception as exc:  # noqa: BLE001
+        errors.append(f"等待进程退出失败：{exc!r}")
+    reaped = process.poll() is not None
+    return reaped and tree_confirmed, ("；".join(errors) if errors else None)
+
+
+def _safe_unregister(
+    registry: ProcessRegistry | None, process: subprocess.Popen[bytes]
+) -> None:
+    """注销子进程；注销失败只告警，绝不掩盖首个异常。"""
+    if registry is None:
+        return
+    try:
+        registry.unregister(process)
+    except Exception:
+        _LOGGER.warning(
+            "注销子进程失败（pid=%s）", process.pid, exc_info=True
+        )
+
+
+def _assign_windows_job(
+    process: subprocess.Popen[bytes],
+) -> _WindowsJob | None:
+    """Windows 上创建并绑定 Job Object；其它平台返回 None。
+
+    独立成函数是为了让测试可以注入 Job Object 创建/绑定失败（E03）；
+    Windows 原生分支未在本仓库的 Linux CI 上实测。
+    """
+    if os.name != "nt":
+        return None
+    job = _WindowsJob()
+    job.assign(process.pid)
+    return job
+
+
+def _close_windows_job(job: Any | None) -> None:
+    """关闭 Job Object 句柄；关闭失败只告警。"""
+    if job is None:
+        return
+    try:
+        job.close()
+    except Exception:
+        _LOGGER.warning("关闭 Windows Job Object 失败", exc_info=True)
 
 
 def run_episode_subprocess(
@@ -306,6 +792,22 @@ def run_episode_subprocess(
     ``registry.cancel_event``）后，0.1s 轮询会终止子进程树、等待退出、
     以 ``interrupted=True`` 写 ``process.json`` 终态并返回主动中断结果；
     ``KeyboardInterrupt`` 同样收尾后重新抛出，绝不留 running marker。
+
+    父进程死亡语义（PT-R4-02）：POSIX 上 worker 由轻量 supervisor 包裹，
+    协调器被 SIGKILL/崩溃时管道 EOF 会触发 supervisor 清理整个进程组，
+    worker 及其后代不会变成孤儿；Windows 上由 Job Object 的
+    ``KILL_ON_JOB_CLOSE`` 承担同样的责任。
+
+    清理语义（PT-R4-03 / RV1-SP01）：Popen 成功后立即进入清理保护。
+    POSIX 上立即捕获本次独立进程组，把它作为“本次所属进程树”的所有权边界；
+    ``registry.register`` / ``process.json`` 启动标记 / Job Object 创建或
+    绑定失败时要清理该进程组，取消、timeout、worker 先退出、正常退出同样
+    必须确认组内无存活成员。清理无法确认（leader 已退出但组内仍有顽固后代，
+    或无法解析进程组）时记录 ``state="running"`` + 真实 pid/pgid + 清理错误，
+    绝不凭 leader 退出伪造成 finished/pid=None；此时 **registry 保留该子进程
+    注册**，供协调器后续 ``terminate_all``/下一轮重试，确认整树退出后才注销。
+    OSError 类设置失败转为 ``ProcessOutcome.error`` 返回；其它异常在清理后
+    携带清理错误重新抛出，保留首个异常。
     """
     started_utc = _utc_now()
     started = time.monotonic()
@@ -313,9 +815,14 @@ def run_episode_subprocess(
     stderr_path.parent.mkdir(parents=True, exist_ok=True)
     process: subprocess.Popen[bytes] | None = None
     job: _WindowsJob | None = None
+    #: Popen 成功后捕获的本次进程组（POSIX）；所有清理路径都以它为准。
+    process_group: int | None = None
+    parent_read_fd: int | None = None
+    parent_write_fd: int | None = None
     timed_out = False
     interrupted = False
     finished_written = False
+    cleanup_confirmed = True
     error: str | None = None
     exit_code: int | None = None
     if cancel_event is None and registry is not None:
@@ -331,67 +838,212 @@ def run_episode_subprocess(
                 "stdout": stdout_file,
                 "stderr": stderr_file,
             }
+            command_list = [str(item) for item in command]
             if os.name == "nt":
                 popen_kwargs["creationflags"] = (
                     subprocess.CREATE_NEW_PROCESS_GROUP
                 )
             else:
+                parent_read_fd, parent_write_fd = os.pipe()
                 popen_kwargs["start_new_session"] = True
-            process = subprocess.Popen(list(command), **popen_kwargs)
-            if registry is not None:
-                registry.register(process)
-            _write_process_started(attempt_dir, process.pid, started_utc)
-            if os.name == "nt":
-                job = _WindowsJob()
-                job.assign(process.pid)
-            try:
-                deadline = time.monotonic() + max(0.001, float(timeout_s))
-                while True:
-                    if cancel_event is not None and cancel_event.is_set():
-                        interrupted = True
-                        error = "interrupted"
-                        _terminate_process_tree(process, job=job)
-                        _wait_process_exit(process, 5.0)
-                        exit_code = process.returncode
-                        break
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0.0:
-                        timed_out = True
-                        error = f"timeout after {timeout_s:.3f}s"
-                        _terminate_process_tree(process, job=job)
-                        _wait_process_exit(process, 5.0)
-                        exit_code = process.returncode
-                        break
-                    try:
-                        exit_code = process.wait(timeout=min(0.1, remaining))
-                        break
-                    except subprocess.TimeoutExpired:
-                        continue
-            except KeyboardInterrupt:
-                interrupted = True
-                error = "interrupted"
-                _terminate_process_tree(process, job=job)
-                _wait_process_exit(process, 5.0)
-                exit_code = process.returncode
-                _write_process_finished(
-                    attempt_dir,
-                    exit_code=exit_code,
-                    timed_out=False,
-                    wall_time_s=time.monotonic() - started,
-                    error=error,
-                    started_utc=started_utc,
-                    interrupted=True,
+                popen_kwargs["pass_fds"] = (parent_read_fd,)
+                supervisor_command = _posix_supervisor_command(
+                    command_list, parent_read_fd
                 )
-                finished_written = True
-                raise
+                if supervisor_command is not None:
+                    command_list = supervisor_command
+                else:  # pragma: no cover - 仅在无 sys.executable 的嵌入式环境
+                    _LOGGER.warning(
+                        "sys.executable 不可用，跳过 POSIX 父死亡守护"
+                    )
+            try:
+                process = subprocess.Popen(command_list, **popen_kwargs)
+            except OSError as exc:
+                # Popen 自身失败：没有已启动子进程，无需清理。
+                error = f"启动子进程失败：{exc}"
             finally:
-                if registry is not None:
-                    registry.unregister(process)
+                if parent_read_fd is not None:
+                    try:
+                        os.close(parent_read_fd)
+                    except OSError:  # pragma: no cover - 双关闭兜底
+                        pass
+                    parent_read_fd = None
+            if process is not None:
+                # Popen 成功：从这里开始任何设置失败都必须先清理已启动进程树。
+                # 先捕获本次独立进程组，作为后续所有清理/确认的所有权边界。
+                process_group = _capture_process_group(process)
+                # 在确认整树退出之前一律按“清理未确认”保守处理：只有某条路径
+                # 明确确认后才置回 True；未确认时 registry 保留注册可重试。
+                cleanup_confirmed = False
+                try:
+                    if registry is not None:
+                        registry.register(process, pgid=process_group)
+                    _write_process_started(
+                        attempt_dir,
+                        process.pid,
+                        started_utc,
+                        pgid=process_group,
+                    )
+                    job = _assign_windows_job(process)
+                    deadline = (
+                        time.monotonic() + max(0.001, float(timeout_s))
+                    )
+                    while True:
+                        if cancel_event is not None and cancel_event.is_set():
+                            interrupted = True
+                            error = "interrupted"
+                            reaped, cleanup_error = _reap_started_process(
+                                process, job=job, pgid=process_group
+                            )
+                            exit_code = process.returncode
+                            cleanup_confirmed = reaped
+                            if not reaped:
+                                error = f"{error}；进程清理未确认"
+                                if cleanup_error:
+                                    error = f"{error}：{cleanup_error}"
+                            break
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0.0:
+                            timed_out = True
+                            error = f"timeout after {timeout_s:.3f}s"
+                            reaped, cleanup_error = _reap_started_process(
+                                process, job=job, pgid=process_group
+                            )
+                            exit_code = process.returncode
+                            cleanup_confirmed = reaped
+                            if not reaped:
+                                error = f"{error}；进程清理未确认"
+                                if cleanup_error:
+                                    error = f"{error}：{cleanup_error}"
+                            break
+                        try:
+                            exit_code = process.wait(
+                                timeout=min(0.1, remaining)
+                            )
+                            break
+                        except subprocess.TimeoutExpired:
+                            continue
+                    # RV1-SP01：正常退出（非取消/超时）同样必须确认整棵树结束；
+                    # leader（supervisor）退出不代表它留下的后代已退出。
+                    if not interrupted and not timed_out:
+                        tree_confirmed = _terminate_process_tree(
+                            process, job=job, pgid=process_group
+                        )
+                        cleanup_confirmed = tree_confirmed
+                        if not tree_confirmed:
+                            error = (
+                                "进程树清理未确认（leader 退出后仍有存活后代）"
+                            )
+                except KeyboardInterrupt:
+                    interrupted = True
+                    error = "interrupted"
+                    reaped, cleanup_error = _reap_started_process(
+                        process, job=job, pgid=process_group
+                    )
+                    exit_code = process.returncode
+                    cleanup_confirmed = reaped
+                    if not reaped:
+                        error = f"{error}；进程清理未确认"
+                        if cleanup_error:
+                            error = f"{error}：{cleanup_error}"
+                    _write_process_finished(
+                        attempt_dir,
+                        exit_code=exit_code,
+                        timed_out=False,
+                        wall_time_s=time.monotonic() - started,
+                        error=error,
+                        started_utc=started_utc,
+                        interrupted=True,
+                        pid=process.pid,
+                        pgid=process_group,
+                        cleanup_confirmed=reaped,
+                    )
+                    finished_written = True
+                    raise
+                except Exception as exc:  # 首异常必须保留
+                    # PT-R4-03：启动后设置失败（register / started marker /
+                    # Windows Job 创建与绑定 / 等待循环内的 OSError）。
+                    reaped, cleanup_error = _reap_started_process(
+                        process, job=job, pgid=process_group
+                    )
+                    exit_code = process.returncode
+                    # RV1-SP01：只有确认整树退出才允许注销注册；未确认时由
+                    # finally 保留注册，供后续 terminate_all/下一轮重试。
+                    cleanup_confirmed = reaped
+                    if reaped:
+                        error = f"启动后设置失败：{exc}"
+                        if cleanup_error:
+                            error = (
+                                f"{error}；进程清理异常：{cleanup_error}"
+                            )
+                        _write_process_finished(
+                            attempt_dir,
+                            exit_code=exit_code,
+                            timed_out=False,
+                            wall_time_s=time.monotonic() - started,
+                            error=error,
+                            started_utc=started_utc,
+                            pid=process.pid,
+                            pgid=process_group,
+                        )
+                    else:
+                        # 清理无法确认：保留可追踪身份与真实原因，不写 finished。
+                        error = f"启动后设置失败：{exc}；进程清理未确认"
+                        if cleanup_error:
+                            error = f"{error}：{cleanup_error}"
+                        _write_process_finished(
+                            attempt_dir,
+                            exit_code=exit_code,
+                            timed_out=False,
+                            wall_time_s=time.monotonic() - started,
+                            error=error,
+                            started_utc=started_utc,
+                            pid=process.pid,
+                            pgid=process_group,
+                            cleanup_confirmed=False,
+                        )
+                    finished_written = True
+                    if not isinstance(exc, OSError):
+                        # 非 OSError：清理后重新抛出首异常，附清理错误。
+                        if cleanup_error:
+                            exc.add_note(f"进程清理异常：{cleanup_error}")
+                        raise
+                finally:
+                    if cleanup_confirmed:
+                        _safe_unregister(registry, process)
+                    else:
+                        # RV1-SP01：未确认清理时保留注册（不注销），协调器
+                        # 后续 terminate_all 或下一轮重试仍能追踪该进程树。
+                        _LOGGER.warning(
+                            "进程树清理未确认，保留子进程注册以便后续重试（pid=%s）",
+                            process.pid,
+                        )
     except OSError as exc:
-        error = f"启动子进程失败：{exc}"
+        # 仅 Popen 之前的文件打开失败会到这里（Popen 后的 OSError 已在
+        # 清理保护内处理）；仍做兜底清理，避免任何路径留下无主进程。
+        if process is None:
+            error = f"启动子进程失败：{exc}"
+        else:  # pragma: no cover - 保护内的异常不会传播到这里
+            reaped, cleanup_error = _reap_started_process(
+                process, job=job, pgid=process_group
+            )
+            exit_code = process.returncode
+            cleanup_confirmed = reaped
+            if cleanup_confirmed:
+                _safe_unregister(registry, process)
+            error = f"启动后设置失败：{exc}"
+            if cleanup_error:
+                error = f"{error}；进程清理异常：{cleanup_error}"
+            if not reaped:
+                error = f"{error}；进程清理未确认"
     finally:
-        if job is not None:
-            job.close()
+        if parent_write_fd is not None:
+            try:
+                os.close(parent_write_fd)
+            except OSError:  # pragma: no cover
+                pass
+            parent_write_fd = None
+        _close_windows_job(job)
     wall = time.monotonic() - started
     if not finished_written:
         if error is None and not timed_out and exit_code not in (0, None):
@@ -404,6 +1056,9 @@ def run_episode_subprocess(
             error=error,
             started_utc=started_utc,
             interrupted=interrupted,
+            pid=process.pid if process is not None else None,
+            pgid=process_group,
+            cleanup_confirmed=cleanup_confirmed,
         )
     return ProcessOutcome(
         exit_code=exit_code,
@@ -637,22 +1292,135 @@ def _pid_is_alive(pid: int) -> bool:
     return True
 
 
+def _valid_pid(value: Any) -> int | None:
+    """把记录里的 pid 字段规范成正整数；非法/缺失返回 None。"""
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        return None
+    return value
+
+
+def _valid_pgid(value: Any) -> int | None:
+    """把记录里的进程组字段规范成正整数；非法/缺失返回 None。"""
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        return None
+    return value
+
+
+def _has_explicit_cleanup_error(process: Mapping[str, Any]) -> bool:
+    """判断记录是否带有非空字符串的显式 ``cleanup_error``（清理未确认）。"""
+    cleanup_error = process.get("cleanup_error")
+    return isinstance(cleanup_error, str) and bool(cleanup_error.strip())
+
+
+def _attempt_process_block_reason(process: Mapping[str, Any] | None) -> str | None:
+    """判断 ``process.json`` 是否仍因存活/未确认清理的进程树而必须阻断恢复。
+
+    门禁语义（RV2/RV1-SP01 + RV3-SP01 收口）：只有 ``state == "running"`` 才
+    代表上一次协调器**没有确认清理完成**（正常结束会写 ``finished``）；并且
+    只有能**证明整棵进程树已结束**时才允许返回 None（放行）。分支：
+
+    - ``state != "running"``（如 ``finished``）→ 已确认清理，放行；
+    - 记录带 ``pgid`` 字段：先校验身份，``bool``/``<=0``/非 int/显式 null
+      等非法值 → 保守阻断，绝不静默回退 leader pid（坏身份无法证明进程组
+      已退出）；POSIX 且 ``pgid`` 合法 → 只按真实所属进程组判断，组内仍有
+      存活成员或无法枚举确认时阻断，组确认消失才放行（leader 已死不能单独
+      作为放行依据，后代可能仍在运行）；
+    - 无可用 ``pgid``（旧 marker / Windows 原生路径）：leader pid 仍存活 →
+      阻断；否则若存在显式非空 ``cleanup_error`` → 阻断（没有进程组身份、
+      清理未确认，即使 leader 已退出也无法证明后代已退出）；两者都不满足
+      时（无 cleanup_error 的历史 running marker）→ 回退 leader pid，保持
+      旧合同、不误伤历史 attempt。
+
+    Args:
+        process: :func:`read_process_record` 的返回值（可为 None）。
+
+    Returns:
+        阻断原因文本；None 表示能证明进程树已结束（可继续恢复/复用判定）。
+    """
+    if not isinstance(process, Mapping):
+        return None
+    if process.get("state") != "running":
+        return None
+    pid = _valid_pid(process.get("pid"))
+    if "pgid" in process:
+        pgid = _valid_pgid(process.get("pgid"))
+        if pgid is None:
+            # 字段存在但身份非法：不能证明整树退出，保守阻断（不回退 leader）。
+            return (
+                "进程组身份非法或缺失，无法确认整棵进程树退出"
+                f"（pgid={process.get('pgid')!r}，leader pid={process.get('pid')}）"
+            )
+        if os.name != "nt":
+            if not _process_group_is_gone(pgid):
+                return f"进程组仍存活或无法确认退出（pgid={pgid}，leader pid={process.get('pid')}）"
+            return None
+    if pid is not None and _pid_is_alive(pid):
+        return f"存活进程仍占用 attempt（pid={pid}）"
+    if _has_explicit_cleanup_error(process):
+        # 无可用进程组身份且清理未确认：leader 退出不能证明整棵进程树退出。
+        return (
+            "进程清理未确认且无可用进程组身份，无法证明整棵进程树已退出"
+            f"（leader pid={process.get('pid')}，cleanup_error={process.get('cleanup_error')}）"
+        )
+    return None
+
+
+def attempt_process_block_reason(attempt_dir: Path | None) -> str | None:
+    """读取 attempt 的 ``process.json``，返回阻断恢复/复用的原因（None=可继续）。
+
+    RV2/RV1-SP01 残留接线：``scan_existing_attempt`` 已在读取既有
+    ``attempt_resolution.json`` 之前做存活/未确认清理门禁，但调度器在
+    resolution 已存在时不会调用 scan，而是直接消费既有判定。复用既有判定的
+    入口同样必须经过这道门禁，否则“leader 已死但后代仍活 + 旧 resolution”
+    的历史组合仍会被放行。本函数把同一门禁暴露给调度器 resume 扫描。
+
+    Args:
+        attempt_dir: attempt 目录；None 时返回 None（无目录无可阻断）。
+
+    Returns:
+        阻断原因文本；None 表示没有证据表明进程树仍存活（可继续复用判定）。
+
+    Raises:
+        无；``process.json`` 不可解析/损坏时返回保守阻断原因。
+    """
+    if attempt_dir is None:
+        return None
+    try:
+        process = read_process_record(Path(attempt_dir))
+    except (OSError, ValueError, TypeError) as exc:
+        return f"process.json 不可读，无法确认清理状态：{exc}"
+    return _attempt_process_block_reason(process)
+
+
 def _write_process_started(
-    attempt_dir: Path | None, pid: int, started_utc: str
+    attempt_dir: Path | None,
+    pid: int,
+    started_utc: str,
+    pgid: int | None = None,
 ) -> None:
-    """Popen 成功后写 ``process.json``（state=running）；失败只告警不中断回合。"""
+    """Popen 成功后写 ``process.json``（state=running）。
+
+    ``pgid`` 是本次独立进程组的真实身份（POSIX）；写入后崩溃恢复可据此判断
+    “leader 已死但后代仍活”，不能只看 leader pid。旧记录没有该字段时读取端
+    回退 leader pid 检查（兼容历史 attempt），因此这里保留可选字段，不升级
+    schema 版本。
+
+    写入失败必须向上抛 ``OSError``：调用方已经启动了真实子进程，若不清理
+    就会留下没有记录、不受本协调器控制的进程树（E03）。错误本身由调用方
+    记录并保留清理结果，不再在这里吞掉。
+    """
     if attempt_dir is None:
         return
-    payload = {
+    payload: dict[str, Any] = {
         "schema": PROCESS_SCHEMA,
         "pid": pid,
         "started_utc": started_utc,
         "state": "running",
     }
-    try:
-        atomic_write_json(process_record_path(attempt_dir), payload)
-    except OSError as exc:  # 审计记录写失败不应掩盖仿真本身的失败路径
-        _LOGGER.warning("写 process.json 失败：%s（%s）", attempt_dir, exc)
+    normalized_pgid = _valid_pgid(pgid)
+    if normalized_pgid is not None:
+        payload["pgid"] = normalized_pgid
+    atomic_write_json(process_record_path(attempt_dir), payload)
 
 
 def _write_process_finished(
@@ -664,13 +1432,25 @@ def _write_process_finished(
     error: str | None,
     started_utc: str,
     interrupted: bool = False,
+    pid: int | None = None,
+    pgid: int | None = None,
+    cleanup_confirmed: bool = True,
 ) -> None:
-    """把 ``process.json`` 更新为终态；保留 pid 供崩溃恢复判断。"""
+    """把 ``process.json`` 更新为终态；保留真实 pid/pgid 供崩溃恢复判断。
+
+    ``pid``/``pgid`` 未显式传入时从已有 running 记录读取（记录损坏则保持
+    None）。``cleanup_confirmed=False`` 表示无法确认进程树已退出：此时保留
+    ``state="running"`` 与真实 pid/pgid，绝不伪造 finished/pid=None 冒充已停止；
+    读取端据此按**所属进程组**判断是否仍存活，而不是只看 leader。
+
+    终态记录写失败仍然只告警：该函数常出现在 ``KeyboardInterrupt``/清理
+    路径上，抛异常会掩盖真正的失败原因。
+    """
     if attempt_dir is None:
         return
     payload: dict[str, Any] = {
         "schema": PROCESS_SCHEMA,
-        "pid": None,
+        "pid": pid,
         "started_utc": started_utc,
         "state": "finished",
         "finished_utc": _utc_now(),
@@ -680,9 +1460,22 @@ def _write_process_finished(
         "wall_time_s": float(wall_time_s),
         "error": error,
     }
-    started = read_process_record(attempt_dir)
-    if started is not None and isinstance(started.get("pid"), int):
-        payload["pid"] = started["pid"]
+    normalized_pgid = _valid_pgid(pgid)
+    if normalized_pgid is not None:
+        payload["pgid"] = normalized_pgid
+    if pid is None or normalized_pgid is None:
+        try:
+            started = read_process_record(attempt_dir)
+        except (OSError, ValueError, TypeError):
+            started = None
+        if isinstance(started, dict):
+            if pid is None and _valid_pid(started.get("pid")) is not None:
+                payload["pid"] = started["pid"]
+            if normalized_pgid is None and _valid_pgid(started.get("pgid")) is not None:
+                payload["pgid"] = started["pgid"]
+    if not cleanup_confirmed:
+        payload["state"] = "running"
+        payload["cleanup_error"] = error
     try:
         atomic_write_json(process_record_path(attempt_dir), payload)
     except OSError as exc:
@@ -952,6 +1745,12 @@ def resolve_attempt_outcome(
 ) -> AttemptResult:
     """按合同 §4.2 严格优先级写一次不可变运行判定并返回调度器用结果。
 
+    RV1-SP01：写判定前先检查 ``process.json``。只要进程/进程组仍存活或清理
+    未确认（``cleanup_confirmed=False`` 保留的 ``state="running"``），就抛
+    ``ConcurrentAttemptError`` 拒绝写判定，保持阻断；确认整树退出后才继续。
+    该门禁同时覆盖“已有 attempt_resolution.json”的复用路径，避免调用方在
+    未确认清理时凭既有判定续跑。
+
     优先级（高→低）：
 
     1. 已有 ``attempt_resolution.json`` → 身份校验后复用（不可覆盖）；
@@ -980,12 +1779,22 @@ def resolve_attempt_outcome(
 
     Raises:
         ValueError: 任务不可执行或目录名不合规。
+        ConcurrentAttemptError: attempt 仍有存活进程或清理未确认，拒绝写判定。
         EvidenceIdentityError/EvidenceIntegrityError: 既有判定损坏或身份冲突。
         AttemptResolutionError: 既有判定不可覆盖且无法解析。
     """
     attempt_dir = Path(attempt_dir)
     attempt_id = _attempt_identifier(attempt_dir)
     assert_task_executable(task)
+    # RV1-SP01：未确认清理/存活进程时禁止写判定。调度器在已有 resolution 时
+    # 不会走 scan，因此复用既有判定的入口也必须经过同一道进程门禁。
+    process = read_process_record(attempt_dir)
+    block_reason = _attempt_process_block_reason(process)
+    if block_reason is not None:
+        raise ConcurrentAttemptError(
+            "attempt 仍有未确认清理或存活进程占用，拒绝写运行判定"
+            f"（{block_reason}）：{attempt_dir}"
+        )
     existing = read_attempt_resolution(attempt_dir)
     if existing is not None:
         _check_resolution_identity(existing, task, attempt_id)
@@ -1174,10 +1983,11 @@ def resolve_attempt_outcome(
 
 
 def scan_existing_attempt(task: TaskSpec, attempt_dir: Path) -> AttemptResult:
-    """崩溃恢复扫描：读取既有判定，或在确认无存活进程后写 interrupted 判定。
+    """崩溃恢复扫描：确认进程树全退后，读取既有判定或写 interrupted 判定。
 
+    - ``process.json`` 指示的进程/进程组仍存活或清理未确认 → 抛
+      ``ConcurrentAttemptError`` 拒绝恢复（即使已有 resolution 也不放行）；
     - 已有 ``attempt_resolution.json`` → 读取校验后返回（invalid 仍是 invalid）；
-    - ``process.json`` 指示的进程仍存活 → 抛 ``ConcurrentAttemptError`` 拒绝并发；
     - input_validation 损坏或 ``validated=False`` → 写 ``invalid`` +
       ``input_integrity_error``（与 ``resolve_attempt_outcome`` 一致，保留原文件）；
     - completion 损坏 → 写 ``invalid`` + ``artifact_integrity_error``；
@@ -1189,18 +1999,22 @@ def scan_existing_attempt(task: TaskSpec, attempt_dir: Path) -> AttemptResult:
     attempt_dir = Path(attempt_dir)
     attempt_id = _attempt_identifier(attempt_dir)
     assert_task_executable(task)
+    # RV1-SP01：门禁必须先于既有判定的返回。leader（supervisor/worker）退出
+    # 不代表所属进程组结束，只查 leader pid 会把“leader 已死但后代仍活”的
+    # attempt 误判为可恢复；这里按 process.json 的 state/pgid 判断整棵树是否
+    # 确认退出，无法确认时保持阻断（ConcurrentAttemptError），确认后才允许
+    # 读取既有判定继续。
+    process = read_process_record(attempt_dir)
+    block_reason = _attempt_process_block_reason(process)
+    if block_reason is not None:
+        raise ConcurrentAttemptError(
+            f"attempt 仍有未确认清理或存活进程占用（{block_reason}）：{attempt_dir}"
+        )
+
     existing = read_attempt_resolution(attempt_dir)
     if existing is not None:
         _check_resolution_identity(existing, task, attempt_id)
         return _attempt_result_from_resolution(task, attempt_id, existing)
-
-    process = read_process_record(attempt_dir)
-    if process is not None and process.get("state") == "running":
-        pid = process.get("pid")
-        if _pid_is_alive(pid):  # type: ignore[arg-type]
-            raise ConcurrentAttemptError(
-                f"attempt 仍被存活进程占用（pid={pid}）：{attempt_dir}"
-            )
     has_marker = (
         (attempt_dir / INPUT_VALIDATION_NAME).exists()
         or (attempt_dir / "completion.json").exists()

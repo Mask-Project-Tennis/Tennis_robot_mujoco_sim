@@ -30,11 +30,14 @@ records/evaluation/writing ──×──> src.real.r1d_diagnostics     （禁�
 - 行类型（`TypedDict`）：`SampleRecord`（12 键，含完整 35 槽帧与错误降级列）、
   `SendRecord`、`PublishRecord`、`StatusEvent`、`StopInfo`；`None` 表示该类证据不可得，
   不编造数值。
-- `DiagnosticRecords`（frozen dataclass）：行容器为 `tuple`，行 `dict`、嵌套
-  `ndarray`、`stop_info` 全部为快照独立副本；数组只读（写入抛 `ValueError`）；
+- `DiagnosticRecords`（frozen dataclass）：字段绑定冻结、行容器为 `tuple`；
+  `snapshot_records(...)` 对每行做一份**新的行 `dict`**，其中 `ndarray` 值复制并
+  置只读（写入抛 `ValueError`），其他值原样保留（不承诺任意层级深复制，嵌套可变
+  对象仍可能与源共享）；行 `dict` 本身可改（改行不影响源证据），消费方约定
+  按只读使用。`stop_info` 同样经 `_copy_row` 处理；
   `reasons`/`notes` 保序不去重；中止、未完成、时钟共享、完整帧可用与帧对齐标志随快照冻结。
-- `snapshot_records(...)`：**唯一的快照构造入口**。调用后源容器/源数组变化不影响
-  快照；重复评估不累积、不改写输入。
+- `snapshot_records(...)`：**唯一的快照构造入口**。调用后源容器/源数组的后续改动
+  不影响快照中的行集合与数组内容；重复评估不累积、不改写输入。
 - `DiagnosticConfigView`（`runtime_checkable` Protocol）：只读 16 字段 +
   `expected_target_span_rad()`，evaluation/writing 不依赖具体配置类。
 - `DiagnosticEvaluation`（冻结判定结果：`publish_metrics` / `tracking_metrics` /
@@ -49,7 +52,9 @@ records/evaluation/writing ──×──> src.real.r1d_diagnostics     （禁�
 - `evaluate_diagnostic(records, config) -> DiagnosticEvaluation`：按旧 `finalize()`
   的阈值与原因顺序组装判定——aborted 最高优先且中止说明置首；发布间隔超期
   （严格 `> 1.5×期限 + 1e-9`）；仅成功且目标有限的 `active` 记录 >= 2 条才比较实际
-  目标跨度（`< 0.5×expected` 失败，等于边界不失败）；缺阈值不通过；无配对样本
+  目标跨度——跨度直接取发布记录中的 **SDK 侧原值**（不按 sign/offset 换算），
+  `< 0.5×expected` 失败、等于边界不失败；sign/offset 只用于把 SDK 侧目标换算成
+  模型序目标以计算配对跟踪误差；缺阈值不通过；无配对样本
   `unavailable` 不得以零误差通过；停止延迟只认反馈侧口径。`reasons` 为局部副本
   逐项追加，不去重、不写回；`notes` 不参与判定。
 - 本层不接触文件、时钟、arm、Git：阈值/边界测试可完全手工构造证据。
@@ -59,7 +64,11 @@ records/evaluation/writing ──×──> src.real.r1d_diagnostics     （禁�
 - `build_summary(records, config, evaluation, provenance, *, send_accepted_code)`：
   纯组装旧 `finalize()` 的 JSON 摘要（根键 `schema/generated_at_utc/verdict/reasons/
   mode/config/provenance/session/counts/publish_metrics/tracking_metrics/stop/npz_notes`），
-  `send_accepted_code` 显式注入，不导入驱动、不查询 Git/时间。
+  `send_accepted_code` 显式注入，不导入驱动、不查询 Git/时间。返回**普通可变
+  `dict`**（调用方可在写盘前追加字段/降级 verdict）：`publish_metrics` /
+  `tracking_metrics` / `stop` 三组只是对 `DiagnosticEvaluation` 对应指标的
+  `dict()` 浅拷贝，嵌套结构（如 `per_joint` 列表、`status_events` 元素）仍与
+  evaluation 共享，消费方按只读约定使用、不就地修改共享部分。
 - `write_raw_artifacts(output_dir, records, *, send_code_names)`：写 3 个 CSV
   （publish / samples / send；列序、`None` 空串、浮点 `repr`、`success` 0/1 与旧一致）
   与 NPZ（20 键固定顺序；矩阵 `(N,7)`/`(N,35)`，空 `(0,7)`/`(0,35)`，`float64`/`int64`，
@@ -84,6 +93,13 @@ records/evaluation/writing ──×──> src.real.r1d_diagnostics     （禁�
 
 失败/异常/Ctrl+C 一律先 cleanup 后 finalize；`read_only` 不 activate、不 send，
 出现实际发布记录即失败——这些驱动与停止所有权**未迁移**，仍由旧模块持有。
+
+日志兼容（A07）：拆分前阈值判定经 `self.fail()` 先记 `logger.error("诊断失败原因：%s")`
+再追加原因；拆分后阈值原因由纯评估层生成，**旧模块 `finalize()` 在评估后把这批
+新产生的失败原因逐条补记同一 ERROR 日志**（logger 仍为 `src.real.r1d_diagnostics`），
+顺序与 `summary["reasons"]` 中对应项一致。采集/停止阶段已由 `fail()` 记录的原因
+不重复记录；`abort()` 的中止说明与「内部错误」兜底原因在拆分前也不经 `fail()`，
+故不补记。纯 `evaluation.py` / `writing.py` 不写日志。
 
 ## 边界与验收状态
 

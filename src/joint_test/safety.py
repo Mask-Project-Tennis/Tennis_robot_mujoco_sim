@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import logging
+import math
 
 import numpy as np
 
@@ -15,6 +16,72 @@ from src.joint_test.types import WaveformConfig, WaveformType
 from src.robot.constants import DT
 
 logger = logging.getLogger(__name__)
+
+# STEP 等值边界只吸收同源浮点舍入误差（ulp 预算，~1e-16 rad 量级）。
+# 这是机器舍入容差，不是用户可调的安全容差：任何真实超限（>=1e-10 rad）
+# 仍会被拒绝，一般安全上限不放宽。
+_STEP_ROUNDING_TERMS = 4
+
+
+def _ulp_rounding_budget(*values: float) -> float:
+    """计算同源浮点运算的 ulp 舍入预算（仅用于等值边界比较）。
+
+    STEP 的 ``|target - offset|`` 由两个同源浮点值相减得到，非零 offset
+    时真实的 0.01 幅值可能算出 0.010000000000000009；本函数按参与运算的
+    值各取 4 个 ulp 之和作为预算，只吸收这类机器舍入误差。
+
+    Args:
+        *values: 参与同源运算的有限浮点值。
+
+    Returns:
+        舍入预算（>= 0）；Math.ulp 对 0.0 返回最小次正规数，不影响比较。
+    """
+    total = 0.0
+    for value in values:
+        total += math.ulp(float(value))
+    return _STEP_ROUNDING_TERMS * total
+
+
+def _step_velocity_reason(
+    *,
+    step_delta: float,
+    dt: float,
+    approx_qdot: float,
+    velocity_budget: float,
+    qdot_max: float,
+    joint_idx: int,
+) -> str | None:
+    """判定 STEP 跳变速度预估是否超限，返回中文原因或 None。
+
+    比较前必须先确认 ``approx_qdot`` 与 ``velocity_budget`` 有限：dt 极小时
+    除法可能溢出为 inf，而 ``math.ulp(inf)`` 也是 inf，``inf > max + inf``
+    为假会假放行。非有限派生量/预算无法证明速度安全，一律拒绝运行。
+    有限时保持原语义：叠加 ulp 舍入预算后严格大于才判超限（等值放行）。
+
+    Args:
+        step_delta: STEP 真实跳变幅值 [rad]。
+        dt: 实际控制步长 [s]。
+        approx_qdot: 跳变幅值除以 dt 得到的预估速度 [rad/s]。
+        velocity_budget: 传播到速度的 ulp 舍入预算 [rad/s]。
+        qdot_max: 该关节速度上限 [rad/s]。
+        joint_idx: 关节索引（用于消息）。
+
+    Returns:
+        超限或非法时的中文原因；安全时返回 None。
+    """
+    if not math.isfinite(approx_qdot) or not math.isfinite(velocity_budget):
+        return (
+            f"STEP 跳变 {step_delta:.3g} rad 在 dt={dt:.4g}s 下的速度预估 "
+            f"~{approx_qdot:.3g} rad/s、舍入预算 {velocity_budget:.3g} rad/s "
+            f"必须为有限值（非有限派生量无法证明安全），拒绝运行"
+        )
+    if approx_qdot > qdot_max + velocity_budget:
+        return (
+            f"STEP 跳变 {step_delta:.3f} rad 在 dt={dt:.4f}s 下产生 "
+            f"~{approx_qdot:.1f} rad/s 速度，超关节 {joint_idx} 上限 "
+            f"{qdot_max:.1f} rad/s"
+        )
+    return None
 
 
 class JointSafetyGuard:
@@ -109,11 +176,13 @@ class JointSafetyGuard:
         配置检查幅值、关节范围、频率与 STEP 跳变速度。
 
         检查项:
-            1. 幅值：非 STEP 用 amplitude_rad；STEP 用真实 |target-offset|
+            1. 幅值：非 STEP 用 amplitude_rad；STEP 用真实 |target-offset|，
+               仅对等值边界吸收同源浮点舍入（ulp 预算；max_A=0 时要求严格 0）
             2. 关节范围：非 STEP 用 offset±amplitude；STEP 用 min/max(offset, target)
             3. 频率：非 STEP 用 frequency_hz（CHIRP 取解析后 f0/f1 最大值）；
                STEP 的 frequency_hz 仅作标签，不做上限检查
-            4. 速度：仅 STEP，用 |target-offset|/dt 与 qdot_max 比较
+            4. 速度：仅 STEP，用 |target-offset|/dt 与 qdot_max 比较；
+               舍入预算按 dt 传播并叠加除法 ulp，不放宽真实上限
 
         Args:
             config: 波形配置（允许未规范化，内部先 resolve）。
@@ -136,7 +205,15 @@ class JointSafetyGuard:
         if resolved.waveform == WaveformType.STEP:
             step_target = float(resolved.step_target_rad)
             amplitude = abs(step_target - offset)
-            if amplitude > self._max_A:
+            if self._max_A == 0.0:
+                # 零上限不允许任何非零跳变（含机器舍入误差外的微小跳变）
+                over_limit = amplitude != 0.0
+            else:
+                # 只吸收同源减法/比较的 ulp 舍入误差，真实超限仍拒绝
+                over_limit = amplitude > self._max_A + _ulp_rounding_budget(
+                    offset, step_target, self._max_A
+                )
+            if over_limit:
                 warnings.append(
                     f"STEP 跳变幅值 {amplitude:.3f} rad "
                     f"(offset={offset:.3f}, target={step_target:.3f}) "
@@ -178,16 +255,29 @@ class JointSafetyGuard:
                 f"[{self._q_lo[j]:.3f}, {self._q_hi[j]:.3f}] rad"
             )
 
-        # 检查 4: STEP 跳变速度预估（使用实际 dt，等值允许）
+        # 检查 4: STEP 跳变速度预估（使用实际 dt，等值允许；非有限量拒绝）
         if resolved.waveform == WaveformType.STEP and step_target is not None:
             step_delta = amplitude
             approx_qdot = step_delta / dt
-            if approx_qdot > self._qdot_max[j]:
-                warnings.append(
-                    f"STEP 跳变 {step_delta:.3f} rad 在 dt={dt:.4f}s 下产生 "
-                    f"~{approx_qdot:.1f} rad/s 速度，超关节 {j} 上限 "
-                    f"{self._qdot_max[j]:.1f} rad/s"
-                )
+            # 与幅值同源的机器舍入预算按 dt 传播到速度，再叠加除法结果的
+            # 若干 ulp；只吸收机器舍入，不放宽真实速度上限。
+            delta_budget = _ulp_rounding_budget(
+                offset, step_target, self._max_A
+            )
+            velocity_budget = (
+                delta_budget / dt
+                + _STEP_ROUNDING_TERMS * math.ulp(approx_qdot)
+            )
+            reason = _step_velocity_reason(
+                step_delta=step_delta,
+                dt=dt,
+                approx_qdot=approx_qdot,
+                velocity_budget=velocity_budget,
+                qdot_max=float(self._qdot_max[j]),
+                joint_idx=j,
+            )
+            if reason is not None:
+                warnings.append(reason)
 
         return warnings
 

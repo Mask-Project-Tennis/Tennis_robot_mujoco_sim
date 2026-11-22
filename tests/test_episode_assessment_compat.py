@@ -107,6 +107,136 @@ def _small_protocol(total_steps: int) -> EvaluationProtocol:
 
 
 # ---------------------------------------------------------------------------
+# 父契约快照（R2-04）
+# ---------------------------------------------------------------------------
+
+# 父实现 74267764e92ac6a8c5b0407507c7b9576e94ad71 的公共入口调用契约快照。
+# 获取方法（只读，不 checkout）：
+#   git show 7426776:src/sim/episode/evaluation.py > /tmp/parent_evaluation.py
+# 再按参数名/种类/默认值投影（默认值取 ``ast.unparse``）。快照只冻结调用契约，
+# 不比较注解：父入口的 prep/assembly 注解为 Any，新实现收窄为具体类型，属于
+# 静态类型改进，不改变任何调用要求，也不放宽父契约。
+_PARENT_SHA = "74267764e92ac6a8c5b0407507c7b9576e94ad71"
+
+_PARENT_SIGNATURES: dict[str, dict[str, Any]] = {
+    "_require_evaluation_protocol": {
+        "pos": ["protocol"],
+        "defaults": [],
+        "kwonly": [],
+        "kw_defaults": [],
+        "vararg": None,
+        "kwarg": None,
+    },
+    "contact_success": {
+        "pos": ["contact_events", "protocol"],
+        "defaults": [],
+        "kwonly": [],
+        "kw_defaults": [],
+        "vararg": None,
+        "kwarg": None,
+    },
+    "_hold_control": {
+        "pos": [],
+        "defaults": [],
+        "kwonly": ["prep", "q_ref", "arm_state", "nq", "nu"],
+        "kw_defaults": [None, None, None, None, None],
+        "vararg": None,
+        "kwarg": None,
+    },
+    "run_recovery_hold": {
+        "pos": [],
+        "defaults": [],
+        "kwonly": ["prep", "assembly", "protocol", "run_metrics", "start_step"],
+        "kw_defaults": [None, None, None, None, "None"],
+        "vararg": None,
+        "kwarg": None,
+    },
+    "evaluate_episode": {
+        "pos": [],
+        "defaults": [],
+        "kwonly": [
+            "prep",
+            "assembly",
+            "run_metrics",
+            "protocol",
+            "recovery",
+            "wall_time_s",
+        ],
+        "kw_defaults": [None, None, None, None, None, "None"],
+        "vararg": None,
+        "kwarg": None,
+    },
+    "evaluate_unreachable": {
+        "pos": ["protocol", "reason"],
+        "defaults": ["'ball_unreachable'"],
+        "kwonly": [],
+        "kw_defaults": [],
+        "vararg": None,
+        "kwarg": None,
+    },
+}
+
+# 旧 facade 仍导出的私有 helper 中，父/新输入要求确有差异的清单（R2-04 显式记录）。
+# 这些差异是 S3 拆分（评分输入改为只读 EvaluationEvidence）的已知后果，不属于
+# 公共入口契约；这里冻结父/新参数名，防止静默漂移或被再次破坏。
+_HELPER_INPUT_CONTRACT_DIFFERENCES: dict[str, dict[str, Any]] = {
+    "_validate_evaluation_inputs": {
+        "parent_params": ("prep", "nq"),
+        "current_params": ("evidence", "nq"),
+        "note": "父从 prep 读取 dt/限位；新实现从只读 EvaluationEvidence 读取",
+    },
+    "_validate_history_shapes": {
+        "parent_params": ("sim_component", "nq", "nu"),
+        "current_params": ("evidence", "nq", "nu"),
+        "note": "父从 sim_component 读取六类 history；新实现从 EvaluationEvidence 读取",
+    },
+}
+
+
+def _signature_contract(func: Any) -> dict[str, Any]:
+    """把函数签名投影成与父快照同形的调用契约（忽略注解与别名）。"""
+    params = list(inspect.signature(func).parameters.values())
+    positional = [
+        parameter
+        for parameter in params
+        if parameter.kind
+        in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    ]
+    keyword_only = [
+        parameter
+        for parameter in params
+        if parameter.kind is inspect.Parameter.KEYWORD_ONLY
+    ]
+    varargs = [
+        parameter
+        for parameter in params
+        if parameter.kind is inspect.Parameter.VAR_POSITIONAL
+    ]
+    varkw = [
+        parameter
+        for parameter in params
+        if parameter.kind is inspect.Parameter.VAR_KEYWORD
+    ]
+    return {
+        "pos": [parameter.name for parameter in positional],
+        "defaults": [
+            repr(parameter.default)
+            for parameter in positional
+            if parameter.default is not inspect.Parameter.empty
+        ],
+        "kwonly": [parameter.name for parameter in keyword_only],
+        "kw_defaults": [
+            None
+            if parameter.default is inspect.Parameter.empty
+            else repr(parameter.default)
+            for parameter in keyword_only
+        ],
+        "vararg": varargs[0].name if varargs else None,
+        "kwarg": varkw[0].name if varkw else None,
+    }
+
+
+# ---------------------------------------------------------------------------
 # 1) facade 导出面与同一性
 # ---------------------------------------------------------------------------
 
@@ -130,12 +260,8 @@ def test_facade_exports_are_same_objects() -> None:
     assert actual == set(_FACADE_SOURCES) | {"annotations"}
     assert not hasattr(evaluation_module, "__all__")
 
-    # 签名逐字一致（wrapper 会改变签名，因此这里是反 wrapper 断言）。
-    for name in _SIGNATURE_NAMES:
-        source_module = _FACADE_SOURCES[name]
-        assert inspect.signature(getattr(evaluation_module, name)) == inspect.signature(
-            getattr(source_module, name)
-        ), name
+    # 签名不自证：旧入口调用契约由 ``test_facade_signatures_match_parent_contract``
+    # 对照父 7426776 固定快照逐项验证（同一对象比对不能证明与父兼容）。
 
     # 历史 logger 名不变（caplog 契约）。
     assert evaluation_module.logger.name == "src.sim.episode.evaluation"
@@ -159,28 +285,102 @@ def test_facade_does_not_export_new_assessment_names() -> None:
     assert evaluation_module.evaluate_episode is evidence_module.evaluate_episode
 
 
+def test_facade_signatures_match_parent_contract() -> None:
+    """R2-04：旧公共入口契约对照父 7426776 固定快照，不对同一对象自证。
+
+    快照只比较调用契约（参数名/种类/默认值）：父入口的 ``prep``/``assembly``
+    注解是 ``Any``，新实现收窄为具体类型；这是静态类型改进，不改变调用要求，
+    因此不纳入兼容性比较项。父/新私有 helper 的输入差异见
+    ``_HELPER_INPUT_CONTRACT_DIFFERENCES``。
+    """
+    for name, expected in _PARENT_SIGNATURES.items():
+        facade_fn = getattr(evaluation_module, name)
+        source_fn = getattr(_FACADE_SOURCES[name], name)
+        # facade 仍必须是同一对象转发（反 wrapper），但兼容性证据来自父快照。
+        assert facade_fn is source_fn, name
+        actual = _signature_contract(facade_fn)
+        assert actual == expected, (
+            f"{name} 调用契约偏离父 {_PARENT_SHA}：{actual} != {expected}"
+        )
+
+
+def test_exported_helper_input_contract_differences_are_recorded() -> None:
+    """R2-04：旧导出 helper 的父/新输入要求差异必须显式记录且与现状一致。"""
+    for name, record in _HELPER_INPUT_CONTRACT_DIFFERENCES.items():
+        func = getattr(evaluation_module, name)
+        current_params = tuple(inspect.signature(func).parameters)
+        assert current_params == record["current_params"], (
+            f"{name} 输入要求已漂移：{current_params} != {record['current_params']}"
+        )
+        # 差异是真实的（父/新不同），且必须写明原因。
+        assert record["parent_params"] != record["current_params"], name
+        assert record["note"], name
+        assert _FACADE_SOURCES[name] is scoring_module, name
+
+
 # ---------------------------------------------------------------------------
 # 2) 无第二份实现 / 依赖方向
 # ---------------------------------------------------------------------------
 
 
-def test_no_duplicate_implementations() -> None:
-    """facade 只有 import 转发；execution 只从新实现模块 import。"""
-    facade_source = (_ROOT / "src/sim/episode/evaluation.py").read_text(encoding="utf-8")
-    for forbidden in (
-        "def run_recovery_hold",
-        "def _hold_control",
-        "def evaluate_episode",
-        "def contact_success",
-        "def evaluate_unreachable",
-        "def evaluate_evidence",
-        "def capture_evaluation_evidence",
-        "@dataclass",
-        "class RecoveryOutcome",
-        "EVALUATION_SCHEMA =",
-        "INDEX_CONVENTION =",
+# execution 中不得复活的本地实现/旧入口（AST 判定，不依赖源码排版）。
+_EXECUTION_LOCAL_NAMES = (
+    "evaluate_episode",
+    "contact_success",
+    "evaluate_unreachable",
+    "run_recovery_hold",
+    "capture_evaluation_evidence",
+    "evaluate_evidence",
+)
+
+
+def _imported_symbols(tree: ast.AST) -> set[tuple[str, str]]:
+    """收集 ``from module import name`` 的全部符号（含函数内 import）。"""
+    symbols: set[tuple[str, str]] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module:
+            for imported in node.names:
+                symbols.add((node.module, imported.name))
+    return symbols
+
+
+def _assessment_import_surface(source: str) -> list[str]:
+    """返回从 assessment 包导入的符号（module.name），与 import 排版无关。"""
+    return sorted(
+        f"{module}.{name}"
+        for module, name in _imported_symbols(ast.parse(source))
+        if module.startswith("src.sim.episode.assessment")
+    )
+
+
+def _execution_import_violations(source: str) -> list[str]:
+    """返回 execution 结构违规项：旧 facade 依赖 / 旧评分入口 / 本地重复实现。"""
+    tree = ast.parse(source)
+    violations: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module == "src.sim.episode.evaluation":
+            violations.append("from src.sim.episode.evaluation import ...")
+        if isinstance(node, ast.Import):
+            for imported in node.names:
+                if imported.name == "src.sim.episode.evaluation":
+                    violations.append("import src.sim.episode.evaluation")
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and (
+            node.name in _EXECUTION_LOCAL_NAMES
+        ):
+            violations.append(f"def {node.name}")
+    symbols = _imported_symbols(tree)
+    for module, name in (
+        ("src.sim.episode.assessment.evidence", "evaluate_episode"),
+        ("src.sim.episode.assessment.scoring", "evaluate_evidence"),
     ):
-        assert forbidden not in facade_source, forbidden
+        if (module, name) in symbols:
+            violations.append(f"from {module} import {name}")
+    return violations
+
+
+def test_no_duplicate_implementations() -> None:
+    """facade 只有 import 转发；execution 只从新实现模块 import（AST 检查）。"""
+    facade_source = (_ROOT / "src/sim/episode/evaluation.py").read_text(encoding="utf-8")
     facade_tree = ast.parse(facade_source)
     for node in facade_tree.body:
         assert not isinstance(
@@ -191,35 +391,65 @@ def test_no_duplicate_implementations() -> None:
     execution_source = (_ROOT / "src/sim/episode/execution.py").read_text(
         encoding="utf-8"
     )
-    assert "from src.sim.episode.evaluation import" not in execution_source
-    for expected in (
+    assert _execution_import_violations(execution_source) == []
+    tree = ast.parse(execution_source)
+    symbols = _imported_symbols(tree)
+    required = {
         # 采集/评分必须以模块属性调用（E2d 合同 D：单次捕获→同对象评分；
         # 模块属性延迟解析，便于替换 assessment 入口做契约测试）。
-        "from src.sim.episode.assessment import evidence as evidence_module",
-        "from src.sim.episode.assessment import scoring as scoring_module",
-        "from src.sim.episode.assessment.recovery import run_recovery_hold",
-        "from src.sim.episode.assessment.scoring import evaluate_unreachable",
-        "from src.sim.episode.evaluation_protocol import EvaluationProtocol",
-        "evidence_module.capture_evaluation_evidence(",
-        "scoring_module.evaluate_evidence(",
-    ):
-        assert expected in execution_source, expected
-    # 旧接缝（evaluate_episode 直接 import）不得复活：双份评分入口会破坏
+        ("src.sim.episode.assessment", "evidence"),
+        ("src.sim.episode.assessment", "scoring"),
+        ("src.sim.episode.assessment.recovery", "run_recovery_hold"),
+        ("src.sim.episode.assessment.scoring", "evaluate_unreachable"),
+        ("src.sim.episode.evaluation_protocol", "EvaluationProtocol"),
+    }
+    assert required <= symbols, required - symbols
+    # 旧接缝不得复活：评分入口只能经模块属性延迟解析，避免双份入口破坏
     # “单次捕获 / 同一对象评分”契约。
-    assert "from src.sim.episode.assessment.evidence import evaluate_episode" not in (
-        execution_source
+    assert ("src.sim.episode.assessment.evidence", "evaluate_episode") not in symbols
+    assert ("src.sim.episode.assessment.scoring", "evaluate_evidence") not in symbols
+    calls = {
+        (node.func.value.id, node.func.attr)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and isinstance(node.func.value, ast.Name)
+    }
+    assert ("evidence_module", "capture_evaluation_evidence") in calls
+    assert ("scoring_module", "evaluate_evidence") in calls
+
+
+def test_execution_import_structure_is_ast_based() -> None:
+    """R2-05：结构检查不绑定单行 import 排版，负例由 AST/对象身份拒绝。"""
+    single_line = "from src.sim.episode.assessment import evidence as evidence_module\n"
+    parenthesized = (
+        "from src.sim.episode.assessment import (\n"
+        "    evidence as evidence_module,\n"
+        "    scoring as scoring_module,\n"
+        ")\n"
     )
-    assert "from src.sim.episode.assessment.scoring import evaluate_evidence" not in (
-        execution_source
+    # 两种等价排版都必须通过（源码子串匹配只认其中一种）。
+    assert _execution_import_violations(single_line) == []
+    assert _execution_import_violations(parenthesized) == []
+    assert _assessment_import_surface(single_line) == [
+        "src.sim.episode.assessment.evidence"
+    ]
+    assert _assessment_import_surface(parenthesized) == [
+        "src.sim.episode.assessment.evidence",
+        "src.sim.episode.assessment.scoring",
+    ]
+    # 负例：旧 facade 依赖（任意排版/函数内 import 都要被 AST 检出）。
+    assert _execution_import_violations(
+        "from src.sim.episode.evaluation import evaluate_episode\n"
     )
-    for forbidden in (
-        "def run_recovery_hold",
-        "def evaluate_episode",
-        "def evaluate_unreachable",
-        "def capture_evaluation_evidence",
-        "def evaluate_evidence",
-    ):
-        assert forbidden not in execution_source, forbidden
+    assert _execution_import_violations(
+        "def helper():\n    from src.sim.episode.evaluation import contact_success\n"
+    )
+    # 负例：反向 facade 会复制实现（本地 def）以及旧评分入口直连。
+    assert _execution_import_violations("def run_recovery_hold():\n    pass\n")
+    assert _execution_import_violations(
+        "from src.sim.episode.assessment.scoring import evaluate_evidence as evaluate_evidence\n"
+    )
 
 
 def test_recovery_module_dependency_direction() -> None:
@@ -720,6 +950,9 @@ def _build_recovery_harness(
         bundle=SimpleNamespace(
             hold_kp=None if hold_kp is None else np.asarray(hold_kp, dtype=np.float64),
             hold_kd=None if hold_kd is None else np.asarray(hold_kd, dtype=np.float64),
+            # PT-R1-01：恢复保持前馈按 bundle 绑定的主动 dof 地址取力；
+            # 本 golden 的执行模型为 7 个主动关节（无球自由关节），地址即 0..6。
+            active_dof_indices=np.arange(_NU, dtype=np.int64),
         ),
         execution=execution,
         dt=golden["dt"],

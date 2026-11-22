@@ -1134,14 +1134,21 @@ def test_evaluation_control_then_recovery_respects_total_budget(
     assert mpc.stop.__func__ is MPCController.stop
 
     controller_us: list[np.ndarray] = []
+    controller_k_hits: list[int] = []
 
     def _record_controller_step(ctx: object) -> None:
-        """post_plan hook：记录真实 Controller.step 返回的 u_cmd 与结果类型。"""
+        """post_plan hook：只记录公开 MPCStepResult 的 u_cmd 副本与 k_hit。
+
+        不读取 Controller 私有属性（``_step_count``/``_U_buffer`` 等）；
+        ``k_hit`` 是公开结果字段，用它的序列证明真实 step 推进。
+        """
         step_result = getattr(ctx, "mpc_result", None)
         assert isinstance(step_result, MPCStepResult)
         controller_us.append(
             np.asarray(step_result.u_cmd, dtype=np.float64).copy()
         )
+        assert step_result.k_hit is not None
+        controller_k_hits.append(int(step_result.k_hit))
 
     assembly, safety, sim = _s4_assembly(
         mpc, executor=audited, post_plan_hooks=[_record_controller_step]
@@ -1240,10 +1247,9 @@ def test_evaluation_control_then_recovery_respects_total_budget(
     assert np.array_equal(np.stack(controller_us), _S4_REAL_MPC_U_ROWS)
     assert np.array_equal(stub_u, _S4_REAL_MPC_U_ROWS)
     assert np.array_equal(main_u, np.stack(controller_us))
-    # 真实 Controller 内部状态确实由 3 次 step 推进
-    assert mpc._step_count == 3
-    assert mpc._k_hit == 7
-    assert np.array_equal(mpc._U_buffer, _S4_REAL_MPC_U_ROWS)
+    # 真实 Controller 的公开推进证据：3 次 step 返回的公开 k_hit 序列
+    # （不再断言私有 _step_count/_k_hit/_U_buffer，避免绑定内部实现细节）
+    assert controller_k_hits == [9, 8, 7]
 
     # X 历史逐行按确定性规则增量演进（与 execute 的浮点运算逐位一致）
     expected_x_rows = [_S4_AUDITED_X_BASE.copy()]
@@ -1320,12 +1326,11 @@ def test_evaluation_control_then_recovery_respects_total_budget(
             assert not np.shares_memory(recovery_row, main_row)
         for controller_row in controller_us:
             assert not np.shares_memory(recovery_row, controller_row)
-        assert not np.shares_memory(recovery_row, mpc._U_buffer)
+        assert not np.shares_memory(recovery_row, stub_u)
         assert not np.shares_memory(recovery_row, sim.x_history[3])
         assert not np.shares_memory(recovery_row, q_ref)
         assert not np.shares_memory(recovery_row, prepared_execution_state)
     for index in range(3):
-        assert not np.shares_memory(sim.u_history[index], mpc._U_buffer)
         assert not np.shares_memory(sim.u_history[index], stub_u)
         assert not np.shares_memory(sim.u_history[index], controller_us[index])
 

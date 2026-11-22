@@ -218,7 +218,7 @@ L703-1480）。B2 把它拆成下列阶段模块；旧路径只保留 facade：
 
 | 缺陷 | 修复前 | 修复后 | 钉住测试 |
 |---|---|---|---|
-| F03 触后观察 | 用 `N - event.step`：500 步时 event 400 报 100 且可成功；初始帧可被当作执行步/充 settle 窗口 | 用 `N - (step+1)`：event 399→100 合格、400→99 不合格；初始帧不计执行步、不进 settle 窗口；越界事件 failed | `test_completed_contact_index_boundaries`、`test_initial_frame_does_not_count_as_step`、`test_settle_window_excludes_initial_frame`、`test_out_of_range_event_cannot_succeed`、`test_legacy_contact_event_is_unchanged` |
+| F03 触后观察 | 用 `N - event.step` 的接触完成步偏差（比真实完成步大 1）：500 步时 event 400 报 100（实际完成步 99），边界判定随之放宽；初始帧仍可能进入 settle 窗口 | 用 `N - (step+1)`：event 399→100 合格、400→99 不合格；初始帧不计执行步、不进 settle 窗口；越界事件 failed | `test_completed_contact_index_boundaries`、`test_initial_frame_does_not_count_as_step`、`test_settle_window_excludes_initial_frame`、`test_out_of_range_event_cannot_succeed`、`test_legacy_contact_event_is_unchanged` |
 | F04 非有限 | 只查部分 history，TCP/tau 非有限仍可能成功；指标可含 NaN 导致 `allow_nan=False` 落盘失败并退化为 worker 通用 error | 全来源扫描与 `numerical_failure_sources`；受污染指标 None；严格 JSON；worker 落 `status=failed` 而非 error，原始非有限轨迹保留 | `test_nonfinite_evidence_is_serializable_failure`、`test_nonfinite_failure_keeps_primary_reason`、`test_finite_metric_overflow_is_failure`、`test_missing_optional_values_are_not_nan`、`tests/test_r1d_tuning_worker_numerical.py` |
 | F05 协议重复 | src 与 scripts 各一份 `EvaluationProtocol`，默认值相同但校验规则不同（v2 被 scripts 接受、k_hit=0、零阈值差异） | 唯一 `evaluation_protocol.py`，两旧路径同对象转发；统一严格类型/有限性/交叉校验，默认 dict/hash 冻结不变 | `test_evaluation_protocol_is_single_object`、`test_protocol_default_hash_frozen`、`test_protocol_validation_matrix`、`test_protocol_from_dict_ignores_unknown_keys` |
 

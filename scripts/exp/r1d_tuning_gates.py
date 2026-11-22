@@ -58,6 +58,7 @@ from scripts.exp.r1d_tuning_schema import (
     collect_code_identity,
     compute_physics_model_hash,
     load_json,
+    normalize_p4_selection,
     read_tasks,
     sha256_file,
     sha256_payload,
@@ -1758,9 +1759,11 @@ def _candidate_manifest_modes(
 def build_candidate_manifest(campaign: Any) -> dict[str, Any]:
     """构建候选清单：每模式 48 个候选按 ``candidate_id`` 排序。
 
-    本函数延迟导入 ``scripts.exp.r1d_tuning_cases``（gates 不反向依赖其
-    模块级导入），使用真实 ``generate_candidates`` 生成候选，保证清单与
-    运行器实际展开的候选完全一致。
+    本函数延迟导入 ``scripts.exp.r1d_tuning_candidates``（候选生成器的
+    唯一实现；``cases`` 只保留同对象 facade），使用真实
+    ``generate_candidates`` 生成候选，保证清单与运行器实际展开的候选
+    完全一致。延迟导入只用于避免 import 期依赖环，不掩盖真实依赖方向：
+    冻结校验消费候选生成器，方向为 ``gates → candidates``。
 
     Args:
         campaign: 真实 ``CampaignConfig``。
@@ -1772,7 +1775,7 @@ def build_candidate_manifest(campaign: Any) -> dict[str, Any]:
     Raises:
         FreezeError: 候选生成失败或清单自检失败。
     """
-    from scripts.exp.r1d_tuning_cases import (
+    from scripts.exp.r1d_tuning_candidates import (
         CANDIDATE_GENERATOR_VERSION,
         generate_candidates,
     )
@@ -3292,7 +3295,12 @@ def _load_candidate_meta(
 
 
 def _baseline_candidate_ids(config: Any, root: Path) -> dict[str, str]:
-    """确定两模式的 baseline 候选 id（优先候选清单，否则延迟生成）。"""
+    """确定两模式的 baseline 候选 id（优先候选清单，否则从生成器延迟生成）。
+
+    生成器从 ``scripts.exp.r1d_tuning_candidates`` 延迟导入（唯一实现），
+    候选清单缺失时按冻结时的同一生成器推导 baseline，避免 ``gates`` 反向
+    依赖 ``cases`` facade。
+    """
     loaded = _read_candidate_manifest_loose(config, root)
     if loaded is not None:
         baselines = dict(loaded["baselines"])
@@ -3302,7 +3310,7 @@ def _baseline_candidate_ids(config: Any, root: Path) -> dict[str, str]:
             )
         return baselines
     try:
-        from scripts.exp.r1d_tuning_cases import generate_candidates
+        from scripts.exp.r1d_tuning_candidates import generate_candidates
 
         generated = generate_candidates(config)
     except Exception as exc:
@@ -3406,7 +3414,20 @@ def _check_p4_lock(
     tasks: Sequence[TaskSpec],
     decision: Mapping[str, Any],
 ) -> dict[str, Any]:
-    """校验 P4 锁参文件存在且与 P3 经验证决策不矛盾。"""
+    """校验 P4 锁参文件存在且与 P3 经验证决策不矛盾。
+
+    锁参形状解析与结果提取器共用
+    :func:`scripts.exp.r1d_tuning_schema.normalize_p4_selection`（唯一实现），
+    因此门禁与提取对同一 ``decisions/P4_lock.json`` 得到一致的候选集合：
+    支持直接 mode 映射与 ``{"selected": ...}`` 包裹两种写法，``None``/
+    空列表表示该模式不锁参，单元素字符串列表解包为字符串；未知 mode、
+    两项及以上的列表、非字符串值等坏形状统一转成 ``GateError``。
+
+    形状函数不做授权判断，本函数继续保留阶段语义校验：锁参必须是 P3
+    经验证决策 selected 中的候选（该 mode 已停止时不得锁参），且锁参候选
+    必须出现在 P4 任务清单中，最后返回 ``lock_path``/``lock_sha256`` 与
+    规范化后的 ``lock``。
+    """
     decisions_dir = root / _config_path(config, "decisions", "decisions")
     lock_path = decisions_dir / "P4_lock.json"
     if not lock_path.is_file():
@@ -3415,48 +3436,24 @@ def _check_p4_lock(
         payload = load_json(lock_path)
     except (OSError, ValueError, TypeError) as exc:
         raise GateError(f"P4 锁参文件损坏：{lock_path}：{exc}") from exc
-    if not isinstance(payload, Mapping):
-        raise GateError("P4 锁参顶层必须是对象")
-    raw_selected = payload.get("selected", payload)
-    if not isinstance(raw_selected, Mapping):
-        raise GateError("P4 锁参缺少 selected 映射")
-    normalized: dict[str, str | None] = {}
-    for mode, value in raw_selected.items():
-        mode_name = str(mode)
-        if mode_name not in MODES:
-            raise GateError(f"P4 锁参含未知 mode：{mode_name!r}")
-        candidate: str | None
-        if value is None:
-            candidate = None
-        elif isinstance(value, str):
-            candidate = value
-        elif isinstance(value, list):
-            if len(value) == 0:
-                candidate = None
-            elif len(value) == 1 and isinstance(value[0], str):
-                candidate = value[0]
-            else:
-                raise GateError(
-                    f"P4 锁参 {mode_name!r} 的 selected 列表必须为 0/1 项："
-                    f"{value!r}"
-                )
-        else:
+    try:
+        normalized = normalize_p4_selection(payload)
+    except ValueError as exc:
+        raise GateError(f"P4 锁参形状不合法：{exc}") from exc
+    for mode, candidate in normalized.items():
+        allowed = set(_decision_selected_list(decision, mode))
+        if candidate is None:
+            continue
+        if not allowed:
             raise GateError(
-                f"P4 锁参 {mode_name!r} 的值类型不支持：{value!r}"
+                f"P4 锁参选择了 {mode}/{candidate}，但 P3 决策该 "
+                f"mode 已停止，不能继续比较"
             )
-        allowed = set(_decision_selected_list(decision, mode_name))
-        if candidate is not None:
-            if not allowed:
-                raise GateError(
-                    f"P4 锁参选择了 {mode_name}/{candidate}，但 P3 决策该 "
-                    f"mode 已停止，不能继续比较"
-                )
-            if candidate not in allowed:
-                raise GateError(
-                    f"P4 锁参候选与 P3 决策不一致："
-                    f"{mode_name}/{candidate} 不在 {sorted(allowed)} 中"
-                )
-        normalized[mode_name] = candidate
+        if candidate not in allowed:
+            raise GateError(
+                f"P4 锁参候选与 P3 决策不一致："
+                f"{mode}/{candidate} 不在 {sorted(allowed)} 中"
+            )
     lock_candidates = {
         value for value in normalized.values() if value is not None
     }
@@ -3510,6 +3507,52 @@ def _verify_p0_identity(
     }
 
 
+def _validate_start_freeze(
+    config: Any,
+    root: Path,
+    campaign: str,
+    *,
+    repo_root: Path,
+) -> tuple[Path, dict[str, Any]]:
+    """P1–P4 阶段启动统一核验 Q0 冻结记录与当前代码/环境身份。
+
+    所有就绪阶段（P1、P2、P3、P4）在启动任何子进程前都必须以
+    ``validate_freeze(..., verify_current=True)`` 全量核验冻结记录：冻结
+    缺失/损坏、当前 checkout 与冻结代码身份不一致（含 dirty）、解释器
+    环境漂移、固定输入清单或候选清单重算不一致都会抛 ``FreezeError``
+    （``GateError`` 子类）。resume、dry-run 与合法空任务计划一律不豁免。
+
+    P0 是冻结的产出阶段，不调用本函数；P1 专属的 workers/timeout 与 P0
+    证据摘要校验仍在 :func:`validate_phase_start` 内完成，不套用到 P2–P4。
+
+    Args:
+        config: 真实 ``CampaignConfig``（读取 paths）。
+        root: campaign 根目录。
+        campaign: 本次启动的 campaign id。
+        repo_root: 仓库根目录（worktree 根）。
+
+    Returns:
+        ``(freeze_path, freeze)``：冻结文件路径与已校验 payload。
+
+    Raises:
+        FreezeError: 冻结记录缺失、损坏或与当前代码/环境不一致。
+    """
+    freeze_path = (
+        Path(root)
+        / _config_path(config, "reports", "reports")
+        / "freeze.json"
+    )
+    freeze = validate_freeze(
+        freeze_path,
+        campaign_id=campaign,
+        campaign=config,
+        campaign_root=Path(root),
+        repo_root=Path(repo_root),
+        verify_current=True,
+    )
+    return freeze_path, freeze
+
+
 def validate_phase_start(
     config: Any,
     root: Path,
@@ -3531,9 +3574,13 @@ def validate_phase_start(
     - P1：``validate_freeze(verify_current=True)`` 全量校验，冻结
       workers/timeout 必须与本次一致，``tasks`` 代码身份等于冻结值，
       P0 任务清单与 P0 摘要文件摘要等于冻结值；
-    - P2/P3/P4：必须存在前序决策与任务清单，必须提供 ``previous_rows``
-      真实重算证据摘要（拒绝只核 hash 外形），前序决策 selected∪baseline
-      必须恰等于本次任务候选集合；P4 额外要求锁参文件。
+    - P2/P3/P4：与 P1 一样先做 ``validate_freeze(verify_current=True)``
+      全量校验（resume/dry-run/空任务计划都不豁免，且先于任何子进程
+      启动）；通过后才校验阶段特有前置：必须存在前序决策与任务清单，
+      必须提供 ``previous_rows`` 真实重算证据摘要（拒绝只核 hash 外形），
+      前序决策 selected∪baseline 必须恰等于本次任务候选集合；P4 额外
+      要求锁参文件。P1 专属的 workers/timeout 与 P0 证据摘要校验不
+      套用到 P2–P4。
 
     Args:
         config: 真实 ``CampaignConfig``（读取 campaign_id 与 paths）。
@@ -3576,14 +3623,8 @@ def validate_phase_start(
 
     if phase == "P1":
         reports_dir = root / _config_path(config, "reports", "reports")
-        freeze_path = reports_dir / "freeze.json"
-        freeze = validate_freeze(
-            freeze_path,
-            campaign_id=campaign,
-            campaign=config,
-            campaign_root=root,
-            repo_root=Path(repo_root),
-            verify_current=True,
+        freeze_path, freeze = _validate_start_freeze(
+            config, root, campaign, repo_root=Path(repo_root)
         )
         frozen_run = freeze["run_parameters"]
         if frozen_run["workers"] != worker_count:
@@ -3642,6 +3683,25 @@ def validate_phase_start(
         )
         return result
 
+    # P2–P4 与 P1 共用同一条阶段启动身份前置：Q0 冻结记录与当前代码/
+    # 环境必须一致（verify_current=True）。该全局冻结校验先于任何阶段
+    # 特有约束，也先于运行器对“空任务计划直接成功”的短路（运行器在
+    # _run_locked 之前调用本函数），因此 resume/dry-run/空计划都不豁免。
+    freeze_path, freeze = _validate_start_freeze(
+        config, root, campaign, repo_root=Path(repo_root)
+    )
+    result.update(
+        {
+            "freeze_path": freeze_path,
+            "freeze_sha256": sha256_file(freeze_path),
+            "environment": dict(freeze.get("environment") or {}),
+            "code_identity_hash": str(
+                freeze.get("code_identity_hash") or ""
+            ).lower(),
+            "code_commit": freeze.get("code_commit"),
+            "checks": sorted(FREEZE_CHECKS),
+        }
+    )
     previous = _check_previous_decision(
         config,
         root,

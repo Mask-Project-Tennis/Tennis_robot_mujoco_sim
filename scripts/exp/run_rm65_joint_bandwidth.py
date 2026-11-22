@@ -32,7 +32,7 @@ import logging
 import math
 import sys
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final, Literal
 
@@ -51,6 +51,7 @@ from src.joint_test.analyzer import MetricsAnalyzer
 from src.joint_test.artifacts import (
     RunContext,
     build_point_plan_entry,
+    build_run_metadata,
     create_run,
 )
 from src.joint_test.batch_config import (
@@ -69,6 +70,7 @@ from src.joint_test.plotter import (
     describe_metric,
     frequency_axis_label,
     metric_text,
+    sweep_analysis_versions,
     sweep_metric_array,
     sweep_timebase,
 )
@@ -623,6 +625,48 @@ def _combined_timebase(sweeps: list[SweepResult]) -> str:
     return "mixed"
 
 
+# 当前分析契约版本；纯该版本的汇总图不附加来源标签，避免误标。
+_V2_ANALYSIS_VERSION = "joint_tracking_v2"
+
+
+def _sweep_source_label(sweep: SweepResult) -> str:
+    """返回扫频的指标来源标注文本（纯 v2 返回空串）。
+
+    纯 ``joint_tracking_v2`` 不标注（不能把新数据误标成旧数据）；纯 legacy、
+    未知版本或同一 sweep 内混合版本时返回实际版本标签（去重排序，以
+    ``" / "`` 连接），便于在 legend/tick 上定位来源。
+
+    Args:
+        sweep: 单个关节的扫频结果。
+
+    Returns:
+        来源标注文本；纯 v2 时为空字符串。
+    """
+    versions = sweep_analysis_versions(sweep)
+    if versions == (_V2_ANALYSIS_VERSION,):
+        return ""
+    return " / ".join(versions)
+
+
+def _source_notes(sweeps: list[SweepResult]) -> list[str]:
+    """生成汇总图的图级指标来源说明（无异常来源时返回空列表）。
+
+    Args:
+        sweeps: 各关节扫频结果。
+
+    Returns:
+        需要追加到 Figure 的说明文本行。
+    """
+    parts = [
+        f"J{sweep.joint_idx}={label}"
+        for sweep in sweeps
+        if (label := _sweep_source_label(sweep))
+    ]
+    if not parts:
+        return []
+    return ["指标来源（analysis_version）: " + "; ".join(parts)]
+
+
 def _plot_all_joints_bode(
     sweeps: list[SweepResult], out_path: Path
 ) -> Path:
@@ -641,7 +685,8 @@ def _plot_all_joints_bode(
 
     for index, sweep in enumerate(sweeps):
         color = colors(index % 10)
-        label = f"J{sweep.joint_idx}"
+        source = _sweep_source_label(sweep)
+        label = f"J{sweep.joint_idx}" + (f" [{source}]" if source else "")
         amplitudes = sweep_metric_array(sweep, "amplitude_ratio")
         phases = sweep_metric_array(sweep, "phase_lag_deg")
         ax1.plot(
@@ -684,6 +729,7 @@ def _plot_all_joints_bode(
     configure_frequency_axis(ax2, all_freqs)
 
     notes = ["仅绘制观测穿越点；缺失/不可得频点已断开，不视为 0"]
+    notes.extend(_source_notes(sweeps))
     if timebase == "sample_paired_only":
         notes.append(
             "Command frequency axis: physical response unavailable "
@@ -718,7 +764,10 @@ def _plot_bandwidth_summary(
     phase_status: list[str] = []
     for sweep in sweeps:
         amplitude_estimate, phase_estimate = _sweep_cutoffs(sweep)
-        labels.append(f"J{sweep.joint_idx}")
+        source = _sweep_source_label(sweep)
+        labels.append(
+            f"J{sweep.joint_idx}" + (f"\n{source}" if source else "")
+        )
         amplitude_heights.append(
             np.nan
             if amplitude_estimate.status != CUTOFF_CROSSED
@@ -785,12 +834,13 @@ def _plot_bandwidth_summary(
     )
     ax.legend()
     ax.grid(True, axis="y", alpha=0.3)
-    fig.text(
-        0.5, 0.01,
+    notes = [
         "缺失/不适用柱留空并标注状态；单侧穿越频率不代表完整物理带宽",
-        ha="center", fontsize=8,
-    )
-    plt.tight_layout(rect=(0.0, 0.04, 1.0, 1.0))
+        *_source_notes(sweeps),
+    ]
+    for index, note in enumerate(notes):
+        fig.text(0.5, 0.01 + 0.022 * index, note, ha="center", fontsize=8)
+    plt.tight_layout(rect=(0.0, 0.03 + 0.03 * len(notes), 1.0, 1.0))
     out_path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(str(out_path), dpi=150, bbox_inches="tight")
     plt.close(fig)
@@ -1014,46 +1064,32 @@ def run_bandwidth_batch(
         "print_metrics": bool(print_metrics),
         "realtime_plot": False,
     }
-    # 运行级必需产物：results.csv 总是必需；save_png 时两张汇总图必须登记。
-    # 每个 sweep（含重复关节对应的独立 sweep）在 save_png 且该 sweep 频点
-    # 非空时还要求登记该 sweep 的 bode——完成门槛覆盖全部启用产物，不在
-    # 保存阶段临时降低要求（R7）。
-    required_artifacts: list[dict[str, Any]] = [
-        {"name": _RESULTS_CSV_ARTIFACT, "sweep_index": None}
-    ]
-    if save_png:
-        required_artifacts.extend(
-            [
-                {"name": _ALL_JOINTS_BODE_ARTIFACT, "sweep_index": None},
-                {"name": _BANDWIDTH_SUMMARY_ARTIFACT, "sweep_index": None},
-            ]
-        )
-        if frequency_list:
-            required_artifacts.extend(
-                {"name": "bode", "sweep_index": sweep_index}
-                for sweep_index in range(1, len(joint_list) + 1)
-            )
-    metadata: dict[str, Any] = {
-        "mode": "batch",
-        "plan": plan_entries,
-        "output_options": output_options,
-        "base_q": [float(value) for value in base_q_array],
-        "analysis_config": asdict(resolved_analysis),
-        "batch_config_source": (
-            None if batch_config_source is None else dict(batch_config_source)
-        ),
-        "required_artifacts": required_artifacts,
-    }
+    # 运行级元数据（含必需产物声明）统一由共享 builder 推导：
+    # results.csv 恒必需；save_png 时两张汇总图 + 每个非空 sweep 的 bode。
+    # 每个关节对应一个独立 sweep，点数按频率列表给出（R6-12/M01 单点实现）。
+    metadata = build_run_metadata(
+        mode="batch",
+        plan=plan_entries,
+        output_options=output_options,
+        base_q=base_q_array,
+        analysis_config=resolved_analysis,
+        sweep_point_counts=[len(frequency_list) for _ in joint_list],
+        batch_config_source=batch_config_source,
+    )
 
     ctx = create_run(Path(output_root), metadata)
-    experiment_type = TrackingExperiment if experiment_cls is None else experiment_cls
-    analyzer = MetricsAnalyzer(resolved_analysis)
-    plotter = ResultPlotter(Path(output_root), backend="Agg")
-    resolved_model_path = _MODEL_PATH if model_path is None else model_path
 
+    # create_run 成功后，后续所有初始化也必须在异常保护内完成：plotter/analyzer
+    # 构造或 KeyboardInterrupt 都不得让 manifest 停留在 running（R6-09）。
     sweeps: list[SweepResult] = []
     rows: list[dict[str, str | int]] = []
     try:
+        experiment_type = (
+            TrackingExperiment if experiment_cls is None else experiment_cls
+        )
+        analyzer = MetricsAnalyzer(resolved_analysis)
+        plotter = ResultPlotter(Path(output_root), backend="Agg")
+        resolved_model_path = _MODEL_PATH if model_path is None else model_path
         adapter = _build_adapter(
             backend,
             dt=dt,

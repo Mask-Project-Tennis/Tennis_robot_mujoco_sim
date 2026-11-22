@@ -775,3 +775,29 @@ def test_recovery_filter_error_propagates() -> None:
 
     assert exc_info.value is sentinel
     assert sim.execute_invocations == 0
+
+
+def test_recovery_bias_uses_active_dofs() -> None:
+    """力矩恢复前馈按主动 dof 地址取 mj_rne 偏置；球 dof 不混入（R1D 布局）。
+
+    主体 fake 与等价覆盖见 tests/test_active_dof_addressing.py（PT-R1-01）；
+    本 node 名与计划验收（tuning:T01）一致。
+    """
+    from test_active_dof_addressing import _recovery_prep, _reference_bias
+
+    from src.sim.episode.assessment.recovery import _hold_control
+
+    prep, model, data = _recovery_prep(active_dof_indices=(6, 7))
+    q_ref = np.array([0.55, -0.10], dtype=np.float64)
+    arm_state = np.array([0.40, -0.30, 0.0, 0.0], dtype=np.float64)
+    control = _hold_control(
+        prep=prep, q_ref=q_ref, arm_state=arm_state, nq=2, nu=2,
+    )
+
+    bias = _reference_bias(model, data)
+    expected = 10.0 * (q_ref - arm_state[:2]) + bias[[6, 7]]
+    ctrl_range = np.asarray(model.actuator_ctrlrange[:2], dtype=np.float64)
+    expected = np.clip(expected, ctrl_range[:, 0], ctrl_range[:, 1])
+    np.testing.assert_allclose(control, expected, rtol=0.0, atol=1e-12)
+    # 鉴别力：球 dof 0,1 偏置与主动 dof 6,7 偏置必须可区分。
+    assert not np.allclose(bias[[0, 1]], bias[[6, 7]])

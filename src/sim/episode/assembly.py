@@ -346,6 +346,9 @@ def assemble_episode(
         ball_radius=ball_radius,
         racket_radius=racket_radius,
         proximity_margin=proximity_margin,
+        # PT-R1-01：主动关节 dof 地址由绑定事实显式注入（R1D 球 dof 0..5
+        # 在前、主动关节 dof 6..12），执行层不得用 `[:nu]` 前缀取广义力。
+        active_dof_indices=bundle.active_dof_indices,
     )
     sim_component.X_history = [prep.x0.copy()]
     sim_component.history_includes_initial_state = True

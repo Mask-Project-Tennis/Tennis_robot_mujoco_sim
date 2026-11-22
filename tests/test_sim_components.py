@@ -189,3 +189,34 @@ class TestBasicSafetyFilterWarning:
                 q_lower=-np.ones(6), q_upper=np.ones(6),
                 max_qdot=np.ones(6) * 10,
             )
+
+
+# ── PT-R1-01：执行层广义力按绑定主动 dof 地址采集 ──────────────────────
+
+
+def test_effort_excludes_ball_and_inactive_dofs() -> None:
+    """tau_history 只取主动关节 dof；球/非主动 dof 不得混入（R1D 执行布局）。
+
+    主体 fake 与等价覆盖见 tests/test_active_dof_addressing.py（PT-R1-01）；
+    本 node 名与计划验收（tuning:T01）一致。
+    """
+    from test_active_dof_addressing import (
+        _ACTIVE_DOF_INDICES,
+        _NU,
+        _FakeR1DExecutionEnv,
+        _fill_effort,
+        _sim,
+    )
+
+    env = _FakeR1DExecutionEnv()
+    actuator, applied = _fill_effort(env)
+    component = _sim(env)
+    component.execute(np.zeros(_NU, dtype=np.float64))
+
+    expected = (
+        actuator[list(_ACTIVE_DOF_INDICES)] + applied[list(_ACTIVE_DOF_INDICES)]
+    )
+    np.testing.assert_array_equal(component.tau_history[0], expected)
+    # 鉴别力：旧 [:nu] 前缀会把球 dof 0..6 的广义力混入，结果不同。
+    prefix_expected = actuator[:_NU] + applied[:_NU]
+    assert not np.array_equal(expected, prefix_expected)

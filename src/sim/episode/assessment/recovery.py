@@ -41,6 +41,52 @@ logger: logging.Logger = _LOGGER
 """搬运段内 ``logger.exception`` 使用的模块级别名（与 ``_LOGGER`` 同一对象）。"""
 
 
+def _require_active_dof_indices(
+    prep: Any,
+    *,
+    model: Any,
+    nu: int,
+) -> np.ndarray:
+    """读取并校验恢复保持前馈使用的主动关节 dof 地址。
+
+    地址是冻结在 ``bundle.active_dof_indices`` 上的绑定事实（PT-R1-01）：
+    torque 评价模式的 ``mj_rne`` 偏置必须按该地址索引，禁止 ``[:nu]``
+    前缀切片（R1D 执行模型球自由关节 dof 0..5 在前）。缺失时明确报错，
+    不得静默前缀回退。
+
+    Args:
+        prep: ``EpisodePreparation``（提供 bundle 冻结事实）。
+        model: MuJoCo 执行模型（提供 ``nv`` 范围）。
+        nu: 执行环境控制维数。
+
+    Returns:
+        主动关节 dof 地址（``(nu,)`` int 数组，绑定顺序）。
+
+    Raises:
+        ValueError: bundle 未提供地址、长度/重复/范围不合法。
+    """
+    active_dof_indices = getattr(prep.bundle, "active_dof_indices", None)
+    if active_dof_indices is None:
+        raise ValueError(
+            "torque 评价模式需要 bundle.active_dof_indices（冻结主动关节 "
+            "dof 地址），当前 bundle 未提供"
+        )
+    indices = np.asarray(active_dof_indices, dtype=np.int64).reshape(-1)
+    if indices.shape != (nu,):
+        raise ValueError(
+            f"active_dof_indices 形状必须为 ({nu},)，收到 {indices.shape}"
+        )
+    if np.unique(indices).size != indices.size:
+        raise ValueError(f"active_dof_indices 存在重复地址：{indices.tolist()}")
+    nv = int(model.nv)
+    if np.any((indices < 0) | (indices >= nv)):
+        raise ValueError(
+            f"active_dof_indices 超出执行模型 dof 范围 nv={nv}："
+            f"{indices.tolist()}"
+        )
+    return indices
+
+
 def _hold_control(
     *,
     prep: Any,
@@ -72,10 +118,17 @@ def _hold_control(
     execution = prep.execution
     model = execution.model
     data = execution.data
+    active_dof_indices = _require_active_dof_indices(prep, model=model, nu=nu)
     data.qacc[:] = 0.0
     tau_bias = np.zeros(int(model.nv), dtype=np.float64)
     mujoco.mj_rne(model, data, 0, tau_bias)
-    control = kp * (q_ref - q) - kd * qdot + tau_bias[:nu]
+    # PT-R1-01：前馈偏置按绑定主动 dof 地址取，禁止 `[:nu]` 前缀切片
+    # （R1D 执行模型球自由关节 dof 0..5 在前、主动关节 dof 6..12）。
+    control = (
+        kp * (q_ref - q)
+        - kd * qdot
+        + tau_bias[active_dof_indices]
+    )
     ctrl_range = np.asarray(model.actuator_ctrlrange[:nu], dtype=np.float64)
     return np.clip(control, ctrl_range[:, 0], ctrl_range[:, 1])
 

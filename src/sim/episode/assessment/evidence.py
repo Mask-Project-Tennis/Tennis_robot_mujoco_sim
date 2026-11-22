@@ -30,9 +30,14 @@
 
 接触事件与指标字段的“缺省语义”与父实现一致：缺失键使用父缺省值，显式
 ``None`` 与缺失键区分处理，NaN/Inf 原样保留（不在采集层清洗）。其中
-``time_s``/``face_speed_m_s`` 的显式 ``None`` 必须原样保留到证据，由评分层
-在与父实现相同的消费时机（物理 ``face`` 接触判定）抛父同款错误；采集层
-不得把 ``None`` 洗成 0.0，否则会改变事件可评性或掩盖父行为。
+``time_s``/``distance_m``/``face_speed_m_s`` 与 ``step`` 都必须原样保留到
+证据，由评分层在父实现相同的消费时机转换：浮点字段只在物理 ``face`` 事件
+payload / 有限性扫描时 ``float()``，``step`` 只在 ``contact_success``（首个
+物理 face 事件）与 evidence_issues 循环（全部事件）时 ``int()``。采集层
+提前转换会改变父的异常分类与顺序：例如首事件物理 face/time_s=None 在父先抛
+``TypeError``，若采集期对全部事件先 ``int(step)``，其后的非物理坏 step 会抢成
+``ValueError``（RV1-SP03）。因此采集层不得把 ``None`` 洗成 0.0/-1，也不得
+提前把坏 step 转成 int 或丢弃坏事件。
 """
 
 from __future__ import annotations
@@ -104,14 +109,15 @@ def _provided_distance_raw(event: object) -> Any:
     return getattr(event, "distance_m", None)
 
 
-def _nullable_float(event: object, name: str, default: float = 0.0) -> float | None:
-    """读取接触事件的浮点字段，并原样保留显式 ``None``。
+def _raw_float_field(event: object, name: str, default: float = 0.0) -> Any:
+    """读取接触事件浮点字段的原始值，采集层不提前 ``float()``。
 
     父评分层在真正消费字段时才做 ``float(...)``：显式 ``None`` 在物理
-    ``face`` 接触判定路径会抛 ``TypeError``，在非物理/非 face 路径则被跳过。
-    采集层若提前 ``float(None)`` 会改变抛错时机与可评性（review R1-01），
-    因此这里只做“缺失键取父缺省值、显式 None 保留、其余转 float”的最小
-    归一化；NaN/Inf 经 ``float`` 后按位保留，由评分层决定是否计入数值失败。
+    ``face`` 接触判定路径会抛 ``TypeError``，在非物理/非 face 路径则被跳过；
+    NaN/Inf 与坏对象同样只在父消费时机暴露（review E05/R1-01）。采集层若
+    提前 ``float()`` 会改变异常类型/时机（例如对全部事件提前转换后，父实现
+    在“首个非有限值即返回”的短路之后根本不会触碰的事件也会先抛错），因此
+    这里只做“缺失键取父缺省值、显式 None 与其余原始值原样返回”的读取。
 
     Args:
         event: 接触事件对象或映射。
@@ -119,12 +125,9 @@ def _nullable_float(event: object, name: str, default: float = 0.0) -> float | N
         default: 字段缺失时的父缺省值（不用于显式 ``None``）。
 
     Returns:
-        字段的 ``float`` 值、显式 ``None`` 或缺失键的 ``default`` 转换值。
+        字段原始值；缺失键返回 ``default``；显式 ``None`` 原样返回。
     """
-    raw = _event_field(event, name, default)
-    if raw is None:
-        return None
-    return float(raw)
+    return _event_field(event, name, default)
 
 
 def _contact_evidence_from_event(event: object) -> ContactEvidence:
@@ -132,26 +135,35 @@ def _contact_evidence_from_event(event: object) -> ContactEvidence:
 
     字段缺省值严格对照父消费语义：``step=-1``、``time_s=0.0``、名称类为空
     串、``distance_m`` 未提供为 ``None``、``face_speed_m_s=0.0``、
-    ``physical_contact=False``、``hit_type="miss"``。显式 ``None`` 对
-    ``time_s``/``face_speed_m_s`` 原样保留（父消费时才可能抛错，见
-    :func:`_nullable_float`）；实际提供的 NaN/Inf 原样保留；不筛选、不合并、
-    不重排事件。
+    ``physical_contact=False``、``hit_type="miss"``。浮点字段（``time_s``/
+    ``distance_m``/``face_speed_m_s``）与 ``step`` 均保留原始值，不在采集期
+    ``float()``/``int()``：显式 ``None``、NaN/Inf 与坏对象均由评分层在父相同
+    消费时机转换（见 :func:`_raw_float_field`）；不筛选、不合并、不重排事件。
+
+    ``step`` 不提前 ``int()`` 是 RV1-SP03 的硬要求：父 ``evaluate_episode``
+    先按事件顺序跑 ``contact_success``（首个物理 face 事件才 ``int(step)``，
+    其余字段转换在其后），全部事件处理完才在 evidence_issues 循环对每个事件
+    ``int(step)``。若采集期先转换，像“首事件物理 face/time_s=None，次事件
+    非物理/step='bad'”的反例就会从父的 ``TypeError(float None)`` 变成
+    ``ValueError(int bad)``；单个坏 step 父同样报错，因此只推迟转换、不吞错。
 
     Args:
         event: 接触事件对象或映射。
 
     Returns:
-        独立的标量接触证据。
+        独立的标量接触证据；``step`` 运行期可能为 ``_event_field`` 返回的
+        原始值（含缺失键时的 -1），类型注解仍按正常事件的 ``int`` 书写。
     """
     distance_raw = _provided_distance_raw(event)
     return ContactEvidence(
-        step=int(_event_field(event, "step", -1)),
-        time_s=_nullable_float(event, "time_s"),
+        # 原样保留 step（含缺失键的父缺省 -1），int() 留给评分层父消费点。
+        step=_event_field(event, "step", -1),
+        time_s=_raw_float_field(event, "time_s"),
         ball_geom_name=str(_event_field(event, "ball_geom_name", "")),
         other_geom_name=str(_event_field(event, "other_geom_name", "")),
         surface_kind=str(_event_field(event, "surface_kind", "")),
-        distance_m=None if distance_raw is None else float(distance_raw),
-        face_speed_m_s=_nullable_float(event, "face_speed_m_s"),
+        distance_m=distance_raw,
+        face_speed_m_s=_raw_float_field(event, "face_speed_m_s"),
         physical_contact=bool(_event_field(event, "physical_contact", False)),
         hit_type=str(_event_field(event, "hit_type", "miss")),
     )
