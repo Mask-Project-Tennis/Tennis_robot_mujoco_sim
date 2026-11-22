@@ -1,6 +1,7 @@
 """单关节跟踪实验模块（生成与预检共用同一有效 WaveformConfig）。"""
 
 from src.joint_test.types import (
+    AnalysisConfig,
     BackendType,
     Metrics,
     SweepResult,
@@ -26,6 +27,7 @@ __all__ = [
     "Metrics",
     "SweepResult",
     "TestConfig",
+    "AnalysisConfig",
     "WaveformGenerator",
     "build_sweep_plan",
     "resolve_waveform_config",

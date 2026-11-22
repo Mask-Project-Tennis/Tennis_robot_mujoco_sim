@@ -1,0 +1,30 @@
+# 单关节跟踪实验指标分析配置（J2a）
+#
+# 本文件是下列分析门限的唯一默认值来源：AnalysisConfig 的 Python 构造函数要求
+# 显式传入全部字段，不在代码中保留第二份默认值，避免默认值漂移。
+# 修改本文件即改变 MetricsAnalyzer() 无参构造时的分析行为；这些数值只是本计划的
+# 工程设计选择，不代表科学普适标准。
+#
+# 字段语义：
+#   sine_discard_cycles          分析时排除的起始周期数
+#   sine_min_cycles              分析窗口内要求的最少完整周期跨度
+#   sine_min_samples             分析窗口最少采样点数
+#   sine_min_samples_per_cycle   每周期最少采样数门槛（检查 f * max(dt)）
+#   fit_condition_max            正余弦设计矩阵允许的最大条件数
+#   fit_residual_rtol            拟合残差 RMS 相对拟合幅值的容限
+#   signal_atol_rad              输入振荡/零阶跃/指令平台的绝对判定容限（弧度）
+#   step_settling_band_fraction  稳定带宽相对指令跳变量的比例
+#   step_confirmation_s          最终连续入带后要求的最短持续时间（秒）
+#   step_confirmation_samples    最终连续入带段要求的最少样本数
+#   time_atol_s                  时间窗口端点浮点比较容限（秒，不容忍重复时间）
+sine_discard_cycles: 1.0
+sine_min_cycles: 3.0
+sine_min_samples: 32
+sine_min_samples_per_cycle: 10.0
+fit_condition_max: 1.0e+6
+fit_residual_rtol: 0.1
+signal_atol_rad: 1.0e-9
+step_settling_band_fraction: 0.02
+step_confirmation_s: 0.2
+step_confirmation_samples: 5
+time_atol_s: 1.0e-9

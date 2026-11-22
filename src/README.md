@@ -12,7 +12,7 @@
 | `perception/` | 球状态估计（6D 卡尔曼滤波 + 观测门控） | `ball_estimator.py`, `ball_obs_gate.py` | 31 |
 | `tennis/` | 网球抛物线预测 + 击打点计算 + 球拍接触判断 | `ball.py`, `hitting.py` | 24 |
 | `real/` | 真机边界层（RM65 真机路径 + R1D 阶段 4 单臂驱动栈；不含 MuJoCo 仿真；边界见 [real/README.md](real/README.md)） | `robot_interface.py`, `config.py`, `safety_monitor.py`, `ball_sensor.py`, `r1d_types.py`, `unitree_r1d_interface.py`, `r1d_factory.py` | 35（阶段 4 前口径；新增 9 个 `r1d_*` 驱动模块未计入） |
-| `joint_test/` | RM65 六关节跟踪实验（历史实现；安全预检、指标与产物技术债待修复） | `experiment.py`, `robot_adapter.py`, `safety.py`, `analyzer.py`, `recorder.py` | — |
+| `joint_test/` | RM65 六关节跟踪实验（J1 整组波形预检 + J2a v2 指标契约：SINE 带常数项最小二乘频响、STEP 观测阶跃响应、六项指标状态/原因与缺失值传播；旧 Metrics 字段顺序与默认保持） | `types.py`, `analyzer.py`, `experiment.py`, `plotter.py`, `safety.py`, `waveform.py`, `recorder.py` | — |
 | `utils/` | 通用工具（跨平台模型加载、噪声注入、数学） | `mujoco_loader.py`, `noise.py`, `math_utils.py` | 32 |
 
 ### 各模块深入阅读（单一维护位置）

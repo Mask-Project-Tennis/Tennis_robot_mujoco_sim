@@ -368,8 +368,14 @@ class TrackingExperiment:
 
             _, m = self.run_single(cfg)
             individual_metrics.append(m)
-            amp_ratios.append(m.amplitude_ratio if m.amplitude_ratio is not None else 0.0)
-            phase_lags.append(m.phase_lag_deg if m.phase_lag_deg is not None else 0.0)
+            # 缺失指标用 NaN 占位（绘图断点），真实零保持 0.0；individual_metrics
+            # 始终是状态/原因的事实来源，聚合数组长度与频点严格一致。
+            amp_ratios.append(
+                np.nan if m.amplitude_ratio is None else float(m.amplitude_ratio)
+            )
+            phase_lags.append(
+                np.nan if m.phase_lag_deg is None else float(m.phase_lag_deg)
+            )
             rmses.append(m.rmse_rad)
 
         sweep = SweepResult(
