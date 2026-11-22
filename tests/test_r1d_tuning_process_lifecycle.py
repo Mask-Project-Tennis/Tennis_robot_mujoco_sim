@@ -209,6 +209,10 @@ def test_sigkill_coordinator_terminates_worker_tree(tmp_path: Path) -> None:
         _wait_file(tmp_path / "ready", timeout_s=30.0)
         _wait_file(tmp_path / "heartbeat", timeout_s=10.0)
         worker_pid = _read_int(tmp_path / "worker_pid")
+        # 孙进程 pid 文件由 fork 出的子进程写、父进程不等待它；ready/heartbeat
+        # 只能证明父子握手，不能证明孙进程已完成写入，故此处再做有界等待
+        # （避免调度抖动导致偶发 FileNotFoundError，不改变任何后续断言）。
+        _wait_file(tmp_path / "grandchild_pid", timeout_s=10.0)
         grandchild_pid = _read_int(tmp_path / "grandchild_pid")
         # 死亡前：worker/后代存活，process.json 标记 running 且 pid 存活。
         assert not _pid_gone(worker_pid)
@@ -276,6 +280,10 @@ def test_sigkill_coordinator_terminates_term_resistant_tree(tmp_path: Path) -> N
         _wait_file(tmp_path / "ready", timeout_s=30.0)
         _wait_file(tmp_path / "heartbeat", timeout_s=10.0)
         worker_pid = _read_int(tmp_path / "worker_pid")
+        # 孙进程 pid 文件由 fork 出的子进程写、父进程不等待它；ready/heartbeat
+        # 只能证明父子握手，不能证明孙进程已完成写入，故此处再做有界等待
+        # （避免调度抖动导致偶发 FileNotFoundError，不改变任何后续断言）。
+        _wait_file(tmp_path / "grandchild_pid", timeout_s=10.0)
         grandchild_pid = _read_int(tmp_path / "grandchild_pid")
         assert not _pid_gone(worker_pid)
         assert not _pid_gone(grandchild_pid)
