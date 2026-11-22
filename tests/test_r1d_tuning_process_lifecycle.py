@@ -15,6 +15,7 @@ import signal
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -116,7 +117,9 @@ while True:
 '''
 
 
-def _wait_until(predicate, *, timeout_s: float = 20.0, interval_s: float = 0.02) -> None:
+def _wait_until(
+    predicate: Callable[[], bool], *, timeout_s: float = 20.0, interval_s: float = 0.02
+) -> None:
     """有界轮询等待条件成立；超时抛 AssertionError。"""
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
@@ -186,7 +189,7 @@ def _find_residual_processes(marker: str) -> list[int]:
     return found
 
 
-def test_sigkill_coordinator_terminates_worker_tree(tmp_path):
+def test_sigkill_coordinator_terminates_worker_tree(tmp_path: Path) -> None:
     """PT-R4-02：SIGKILL 协调器后 worker+后代退出、无残留、旧 pid 记录不阻塞恢复。"""
     worker = tmp_path / "worker.py"
     worker.write_text(WORKER_SOURCE, encoding="utf-8")
@@ -249,7 +252,7 @@ def test_sigkill_coordinator_terminates_worker_tree(tmp_path):
         _force_cleanup(known)
 
 
-def test_sigkill_coordinator_terminates_term_resistant_tree(tmp_path):
+def test_sigkill_coordinator_terminates_term_resistant_tree(tmp_path: Path) -> None:
     """RV1-SP01：SIGKILL 协调器后，忽略 SIGTERM 的孙进程也必须退出。
 
     红测：旧 supervisor 发完 SIGTERM、等 worker 退出就返回，孙进程存活；

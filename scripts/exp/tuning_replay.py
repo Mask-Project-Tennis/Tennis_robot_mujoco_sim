@@ -22,6 +22,9 @@
 - **依赖方向**：``src`` 不得 import ``scripts``；本模块位于 ``scripts`` 层，可 import ``src``。
 - **旧 attempt 显式拒绝**：``<attempt>/v12_episode/`` 是 v2 产物边界；没有该目录的
   旧 attempt 直接报错，绝不回退读取原输入伪装成功（legacy 边界见错误信息）。
+- **校验路径即消费路径**：completion 中 v2 JSON/NPZ/snapshot 的已校验路径必须与
+  固定布局 ``<attempt>/v12_episode/`` 的真实消费路径一致，否则在模型构建前拒绝；
+  不允许“校验一份副本、消费另一份被替换文件”。
 
 命令行入口（只读，不写 attempt 目录）::
 
@@ -66,6 +69,15 @@ _V12_JSON_NAME = "v12_episode.json"
 _V12_NPZ_NAME = "v12_episode.npz"
 _V12_SNAPSHOT_MANIFEST = Path("snapshot") / "manifest.json"
 
+#: completion 中 v2 三件产物的 artifact 名 → 固定布局（attempt 内）消费路径。
+#: 回放真实消费入口固定读取 ``attempt/v12_episode/``，completion 记录的已校验
+#: 路径必须与这里一致，否则会“校验一份副本、消费另一份文件”（见 F-SP01）。
+_V2_CONSUMED_ARTIFACTS: dict[str, Path] = {
+    "v12_episode": Path(_V12_JSON_NAME),
+    "v12_episode_npz": Path(_V12_NPZ_NAME),
+    "v12_episode_snapshot": _V12_SNAPSHOT_MANIFEST,
+}
+
 #: 物理快照每个模型段的旧版必填键（T7 起即存在）。
 LEGACY_SECTION_KEYS = (
     "dof_damping",
@@ -92,7 +104,10 @@ class TuningReplayError(RuntimeError):
 
 @dataclasses.dataclass(frozen=True)
 class TuningReplay:
-    """一次 attempt 的只读回放重建结果。
+    """一次 attempt 的回放重建结果。
+
+    回放不写 attempt/campaign 目录、不修改既有产物；但重建模型时可能把 v2
+    快照中的模型依赖文件物化到进程临时目录（随重建 ``bundle`` 生命周期清理）。
 
     Attributes:
         attempt_dir: 已解析的 attempt 绝对目录。
@@ -100,12 +115,14 @@ class TuningReplay:
         campaign: 从 ``campaign_root/config.yaml`` 恢复的冻结配置。
         task: 在 campaign 任务清单中唯一定位的冻结任务。
         physics_override: 由任务身份恢复的 P3 物理覆盖条件。
-        config: 按任务 argv 恢复的解析后配置（不依赖 CLI 默认值重新推导）。
+        config: 由保存的 v2 payload ``config`` 段经 ``config_from_dict`` 恢复的解析后配置；
+            ``task.argv`` 只用于身份/证据核对，不用于重读原 YAML。
         bundle: 重建并恢复保存物理参数后的 V12 机器人。
         completion: attempt 的 ``AttemptResult``（已校验 schema/身份/artifacts 摘要）。
         physics_snapshot: 已校验自摘要的物理快照字典。
         trajectory: 若存在 ``trajectory.npz`` 则为其数组字典，否则 ``None``。
-        model_dependency_source: 模型依赖闭包校验来源（``freeze`` / ``physics_model_hash``）。
+        model_dependency_source: 模型依赖闭包校验来源：存在冻结记录时为 ``freeze``；
+            无冻结记录时仅 P0 任务可用 ``v2_manifest``（其他阶段直接报错）。
         summary: 供 CLI/报告使用的重建摘要。
     """
 
@@ -960,9 +977,13 @@ def _load_trajectory_evidence(
 def _v2_skip_hint(completion: AttemptResult) -> str:
     """返回 producer 显式跳过 v2 写入的原因（无跳过信息时返回空串）。
 
-    worker 对“内容上不可物化 v2”（非有限数组、缺失依赖清单）按科学失败优先
-    显式跳过并在 ``execution_metadata.v2_artifacts`` 记录原因；回放侧据此给出
-    可诊断错误，而不是把它误报成摘要/结构损坏。
+    worker 只对 ``NonFiniteArtifactContentError``（科学结果含 NaN/Inf、无法物化
+    v2 数组）显式跳过写入：保留原回合 status 与 ``failure_reason``，并在
+    ``execution_metadata.v2_artifacts`` 记录 ``written=false`` 与原因。其余 v2
+    写入异常（缺失/为空依赖清单、形状不一致、复制后摘要漂移、坏配置
+    ``ValueError``、``OSError``）属产物完整性错误，worker 标记
+    ``artifact_integrity_error``，不得降级为科学失败。回放侧据此给出可诊断错误，
+    而不是把它误报成摘要/结构损坏。
     """
     metadata = getattr(completion, "execution_metadata", None) or {}
     if not isinstance(metadata, Mapping):
@@ -985,6 +1006,55 @@ def _resolve_v2_dir(attempt_dir: Path) -> Path:
             "伪装成功。请消费接入 v2 writer 的新 attempt。"
         )
     return v2_dir
+
+
+def _verify_v2_consumption_binding(
+    v2_dir: Path,
+    verified_artifacts: Mapping[str, Mapping[str, Any]],
+) -> None:
+    """把 completion 已校验的 v2 产物路径绑定到回放真实消费的固定布局路径。
+
+    ``_verify_artifacts`` 只保证“completion 记录的 path→sha256/size 自洽”；
+    ``_load_v2_artifacts``（经 ``load_episode_artifacts`` / ``build_replay_bundle``）
+    却固定消费 ``<attempt>/v12_episode/`` 下的 JSON/NPZ/snapshot manifest。两者
+    不绑定时，可以让 completion 指向一份哈希正确的副本、同时替换固定目录里的
+    真实消费文件，回放仍会接受未经摘要校验的内容（F-SP01）。
+
+    校验方式：三件产物的已校验解析路径必须与 ``v2_dir`` 下规范路径解析后相等；
+    任一缺失、无法解析或不一致即拒绝，且必须发生在模型构建之前。
+
+    Args:
+        v2_dir: 真实消费的 v2 产物目录（``<attempt>/v12_episode``）。
+        verified_artifacts: ``_verify_artifacts`` 返回的已校验条目表。
+
+    Raises:
+        TuningReplayError: 条目缺失、路径无法解析或与固定消费路径不一致。
+    """
+    for name, relative in _V2_CONSUMED_ARTIFACTS.items():
+        entry = verified_artifacts.get(name)
+        if entry is None:
+            raise TuningReplayError(
+                f"completion.artifacts 缺少 {name} 条目，无法绑定 v2 产物消费路径"
+            )
+        raw_path = entry.get("path")
+        if raw_path is None:
+            raise TuningReplayError(
+                f"completion artifact {name!r} 未记录已校验路径，无法绑定消费路径"
+            )
+        try:
+            actual = Path(raw_path).resolve()
+            expected = (v2_dir / relative).resolve()
+        except (OSError, RuntimeError, TypeError, ValueError) as exc:
+            raise TuningReplayError(
+                f"v2 产物消费路径绑定失败：{name!r} 路径无法解析：{exc}"
+            ) from exc
+        if actual != expected:
+            raise TuningReplayError(
+                "v2 产物消费路径绑定失败：completion artifact "
+                f"{name!r} 的已校验路径不是回放真实消费路径：{actual} != "
+                f"{expected}（固定布局为 {_V12_EPISODE_DIR_NAME}/"
+                f"{relative.as_posix()}；拒绝“校验副本、消费被替换文件”）"
+            )
 
 
 def _load_v2_artifacts(v2_dir: Path) -> SimpleNamespace:
@@ -1173,7 +1243,8 @@ def load_tuning_replay(attempt_dir: Path | str) -> TuningReplay:
     """从 attempt 证据只读重建回放机器人并校验保存物理参数。
 
     流程：校验 attempt 目录结构 → 加载/校验 ``completion.json`` 与 artifacts
-    摘要 → 要求 ``v12_episode/`` v2 产物（旧 attempt 显式拒绝）→ 用
+    摘要 → 要求 ``v12_episode/`` v2 产物（旧 attempt 显式拒绝）并把 completion
+    已校验的三件 v2 产物路径绑定到固定布局真实消费路径 → 用
     ``load_episode_artifacts`` / ``build_replay_bundle`` 从保存配置、输入快照与
     模型依赖闭包重建 → 在 ``tasks/<phase>.jsonl`` 唯一定位任务并核对身份 →
     核对 v2 身份/数组宽度/时间轴 → 用保存闭包与冻结记录比对 → 比较规划侧标称
@@ -1190,8 +1261,10 @@ def load_tuning_replay(attempt_dir: Path | str) -> TuningReplay:
         TuningReplayError: attempt 结构/摘要/身份/v2 产物/物理恢复任一校验失败。
 
     Note:
-        本函数只读 attempt/campaign 文件并构造模型，不写文件、不执行回合、
-        不重新积分；不宣称逐位复现当时的仿真终态。
+        本函数只读 attempt/campaign 文件并构造模型：不写 attempt/campaign 目录、
+        不修改既有产物、不执行回合、不重新积分；但模型构建可能把 v2 快照中的
+        模型依赖文件物化到进程临时目录（随重建 ``bundle`` 生命周期清理）。
+        不宣称逐位复现当时的仿真终态。
     """
     modules = _load_scripts_modules()
     schema = modules.schema
@@ -1234,6 +1307,8 @@ def load_tuning_replay(attempt_dir: Path | str) -> TuningReplay:
 
     # SP02：v2 产物是唯一重建来源；旧 attempt 在这里被显式拒绝。
     v2_dir = _resolve_v2_dir(resolved)
+    # F-SP01：把已校验路径绑定到真实消费路径，且必须在模型构建之前完成。
+    _verify_v2_consumption_binding(v2_dir, verified_artifacts)
     v2 = _load_v2_artifacts(v2_dir)
     payload = v2.payload
     config = v2.config

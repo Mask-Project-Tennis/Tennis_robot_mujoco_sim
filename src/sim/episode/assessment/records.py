@@ -79,15 +79,16 @@ class ContactEvidence:
     ``face_speed_m_s`` 缺省为 0.0，名称类字段缺省为空串，``distance_m``
     缺省为 ``None``（键缺失与显式 ``None`` 都不得伪装成 NaN/0）。
 
-    浮点字段（``time_s``/``distance_m``/``face_speed_m_s``）保持采集时的
-    **原始值**：采集层不提前 ``float()``，显式 ``None``、NaN/Inf 与任何非数值
-    原始对象均原样保留，由评分层在父实现相同的消费时机转换并抛出与父同类型的
-    异常（例如物理 ``face`` 路径的 ``TypeError``、非有限扫描“首个坏值即返回”
-    的短路顺序）；缺失键仍取父缺省值。非浮点结构字段（``step``/名称/布尔）
-    仍按父语义当场归一。
+    浮点字段（``time_s``/``distance_m``/``face_speed_m_s``）与 ``step`` 保持采集
+    时的**原始值**：采集层不提前 ``float()``/``int()``，显式 ``None``、NaN/Inf
+    与任何非数值原始对象均原样保留，由评分层在父实现相同的消费时机转换并抛出与
+    父同类型的异常（例如物理 ``face`` 路径的 ``TypeError``、非有限扫描“首个坏值
+    即返回”的短路顺序）；缺失键仍取父缺省值。只有名称类字段用 ``str()``、布尔
+    字段用 ``bool()`` 按父语义当场归一。
 
     Attributes:
-        step: 事件零基 POST-step；``-1`` 表示缺失索引。
+        step: 事件零基 POST-step 的原始值；缺失键为父缺省 ``-1``，显式坏值
+            （``None``/字符串/浮点/映射等）原样保留，评分层才 ``int()``。
         time_s: 旧版接触时间（秒）的原始值；缺失键 0.0，显式 ``None``、
             NaN/Inf/非数值对象原样保留，评分层才 ``float()``。
         ball_geom_name: 球侧 geom 名，缺失为空串。
@@ -101,7 +102,7 @@ class ContactEvidence:
         hit_type: 命中类型，缺省 ``"miss"``。
     """
 
-    step: int = -1
+    step: RawContactField = -1
     time_s: RawContactField = 0.0
     ball_geom_name: str = ""
     other_geom_name: str = ""

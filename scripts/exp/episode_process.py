@@ -27,6 +27,7 @@ import sys
 import threading
 import time
 from collections.abc import Mapping, Sequence
+from ctypes import wintypes
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -87,6 +88,20 @@ class ProcessOutcome:
     interrupted: bool = False
 
 
+@dataclass
+class _RegisteredProcess:
+    """注册表条目：本次进程的进程组身份与 Windows Job 所有权。
+
+    只有确认整棵进程树退出后才允许丢弃该条目/关闭 Job 句柄；清理未确认时
+    必须保留它，供 :meth:`ProcessRegistry.terminate_all` 重试（唯一可重试身份）。
+    """
+
+    #: POSIX 独立进程组 id；Windows 或捕获失败时为 None。
+    pgid: int | None = None
+    #: 本次进程绑定的 Windows Job Object；POSIX 上恒为 None。
+    job: _WindowsJob | None = None
+
+
 class ProcessRegistry:
     """记录本协调器拥有的子进程及其所属进程组，取消时只杀这些进程。
 
@@ -96,8 +111,10 @@ class ProcessRegistry:
     """
 
     def __init__(self) -> None:
-        #: 本协调器拥有的子进程 → Popen 成功后捕获的进程组（POSIX；Windows/失败为 None）。
-        self._processes: dict[subprocess.Popen[bytes], int | None] = {}
+        #: 本协调器拥有的子进程 → 进程组身份与 Windows Job 所有权。
+        self._processes: dict[
+            subprocess.Popen[bytes], _RegisteredProcess
+        ] = {}
         #: 协调器主动取消信号：置位后 run_episode_subprocess 会终止子进程树。
         self._cancel_event = threading.Event()
 
@@ -129,25 +146,44 @@ class ProcessRegistry:
         """
         if process in self._processes:
             return
-        self._processes[process] = (
-            pgid if pgid is not None else _capture_process_group(process)
-        )
+        captured = pgid if pgid is not None else _capture_process_group(process)
+        self._processes[process] = _RegisteredProcess(pgid=captured)
 
     def unregister(self, process: subprocess.Popen[bytes]) -> None:
         """确认整棵进程树已退出后注销子进程。"""
         self._processes.pop(process, None)
 
+    def attach_job(self, process: subprocess.Popen[bytes], job: _WindowsJob) -> None:
+        """把本次进程绑定的 Windows Job Object 所有权登记到注册条目。
+
+        只有该 Job 句柄能在协调器退出/重试时确认整树是否清空；清理未确认时
+        必须保留它，不能随 ``run_episode_subprocess`` 外层 finally 关闭。
+
+        Args:
+            process: 已注册的子进程。
+            job: 成功创建并绑定本次子进程（``assigned=True``）的 Job Object。
+        """
+        entry = self._processes.get(process)
+        if entry is None:
+            _LOGGER.warning(
+                "注册表缺少该子进程，无法登记 Windows Job Object（pid=%s）",
+                process.pid,
+            )
+            return
+        entry.job = job
+
     def terminate_all(self) -> None:
         """终止本协调器拥有的全部子进程树（不触碰其他 python 进程）。
 
-        清理无法确认（进程组内仍有存活成员或 leader 未被回收）时**保留注册**，
-        使协调器退出路径/下一轮还能重试；只有确认整树退出且 leader 已回收
-        后才注销，避免丢失进程组身份。
+        清理无法确认（进程组内仍有存活成员、Windows Job 未清空、或 leader
+        未被回收）时**保留注册（含 Job 句柄）**，使协调器退出路径/下一轮还能
+        重试；只有确认整树退出且 leader 已回收后才注销并关闭 Job 句柄，
+        避免丢失唯一可重试身份。
         """
-        for process, pgid in list(self._processes.items()):
+        for process, entry in list(self._processes.items()):
             # 优先使用注册时捕获的进程组身份；leader 退出后 pid 不可再解析。
-            confirmed = _terminate_process_tree(
-                process, job=None, pgid=pgid
+            confirmed, cleanup_error = _terminate_process_tree_detailed(
+                process, job=entry.job, pgid=entry.pgid
             )
             try:
                 process.wait(timeout=5.0)
@@ -162,10 +198,13 @@ class ProcessRegistry:
             reaped = process.poll() is not None
             if confirmed and reaped:
                 self._processes.pop(process, None)
+                _close_windows_job(entry.job)
                 continue
+            detail = f"：{cleanup_error}" if cleanup_error else ""
             _LOGGER.warning(
-                "协调器退出时进程树清理未确认（pid=%s），保留注册以便重试",
+                "协调器退出时进程树清理未确认（pid=%s）%s，保留注册以便重试",
                 process.pid,
+                detail,
             )
 
 
@@ -216,6 +255,27 @@ _TREE_TERM_GRACE_S = 1.5
 _TREE_KILL_GRACE_S = 1.0
 _TREE_POLL_S = 0.02
 
+#: Windows Job Object 整树确认：活动进程数轮询上限与间隔。
+#: 超时即视为“未确认”，绝不宣布清理完成（保守失败）。
+_WINDOWS_JOB_EMPTY_TIMEOUT_S = 2.0
+_WINDOWS_JOB_POLL_S = 0.02
+#: Job Object / OpenProcess 的 Win32 常量（数值来自 Windows SDK 头文件）。
+_JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
+_JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION = 1
+_JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
+_PROCESS_SET_QUOTA = 0x0100
+_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+
+
+def _is_windows() -> bool:
+    """是否运行在 Windows 上（平台分支的统一可注入判定点）。
+
+    拆成函数而不是直接读 ``os.name``，是为了让单测能在 POSIX 上注入
+    Windows 分支（用假 kernel32/假 Job），**不篡改全局 os.name** 影响其它
+    测试；生产语义与 ``os.name == "nt"`` 完全一致。
+    """
+    return os.name == "nt"
+
 
 def _capture_process_group(process: subprocess.Popen[bytes]) -> int | None:
     """捕获本次启动子进程所属的进程组 id（POSIX）。
@@ -227,7 +287,7 @@ def _capture_process_group(process: subprocess.Popen[bytes]) -> int | None:
         进程组 id；Windows、无法解析、或解析结果竟是协调器自身进程组时
         返回 None（调用方必须按“无法确认”处理，不能凭 leader 退出判整树退出）。
     """
-    if os.name == "nt":
+    if _is_windows():
         return None
     try:
         pgid = os.getpgid(process.pid)
@@ -316,7 +376,7 @@ def _signal_process_group(pgid: int, sig: int) -> bool:
     """向指定进程组发信号；拒绝非法 id 与协调器自身进程组。"""
     if isinstance(pgid, bool) or not isinstance(pgid, int) or pgid <= 0:
         return False
-    if os.name == "nt" or pgid == os.getpgrp():
+    if _is_windows() or pgid == os.getpgrp():
         return False
     try:
         os.killpg(pgid, sig)
@@ -325,42 +385,19 @@ def _signal_process_group(pgid: int, sig: int) -> bool:
     return True
 
 
-def _terminate_process_tree(
-    process: subprocess.Popen[bytes],
-    *,
-    job: Any | None,
-    pgid: int | None = None,
+def _terminate_posix_tree(
+    process: subprocess.Popen[bytes], *, pgid: int | None
 ) -> bool:
-    """终止本次启动的进程树，并确认整组退出。
-
-    清理语义（RV1-SP01）：只对 Popen 时创建的独立进程组（或显式传入的
-    ``pgid``）发信号，先 SIGTERM、宽限后升级 SIGKILL；**leader 退出不等于
-    整树退出**，必须确认组内无存活成员才算完成。
+    """终止 POSIX 独立进程组并确认组内无存活成员（RV1-SP01 原语义）。
 
     Args:
         process: 已启动的子进程（POSIX 上通常是 supervisor）。
-        job: Windows Job Object；POSIX 传 None。
         pgid: Popen 成功后捕获的进程组 id；None 时尝试重新解析。
 
     Returns:
-        是否**确认**整组已无存活成员。Windows 返回 True（Job Object 合同，
-        原生分支未在本仓库 Linux CI 实测）；POSIX 上无法解析进程组或宽限内
-        仍无法确认时返回 False，调用方不得据此写“清理成功”。
+        是否确认整组已无存活成员；无法解析进程组或宽限内仍无法确认时
+        返回 False，调用方不得据此写“清理成功”。
     """
-    if os.name == "nt":
-        # 合同保持不变：Job Object（KILL_ON_JOB_CLOSE）承担整树清理；
-        # 原生 Windows 分支未实测，无法枚举确认，按合同返回 True。
-        try:
-            if job is not None:
-                job.terminate()
-        except Exception:
-            _LOGGER.warning("终止 Windows Job Object 失败", exc_info=True)
-        if process.poll() is None:
-            try:
-                process.kill()
-            except OSError:
-                pass
-        return True
     if pgid is None:
         pgid = _capture_process_group(process)
     if pgid is None:
@@ -375,88 +412,450 @@ def _terminate_process_tree(
     return _wait_process_group_gone(pgid, _TREE_KILL_GRACE_S)
 
 
+def _terminate_windows_tree(
+    process: subprocess.Popen[bytes], job: Any | None
+) -> tuple[bool, str | None]:
+    """终止 Windows Job Object 并确认整树清空（仅处理本次拥有的进程）。
+
+    整树确认三要件（缺一不可）：
+    (a) 本次进程拥有有效绑定的 Job（句柄存在且 ``assigned=True``）；
+    (b) ``TerminateJobObject`` 返回 BOOL 非零；
+    (c) 轮询 ``QueryInformationJobObject`` 确认 ``ActiveProcesses`` 归零。
+    job=None、未绑定、终止失败/异常、未清空、查询失败/超时一律返回 False；
+    三者齐全才返回 True。绝不使用全局 taskkill，也不凭 leader 退出推断
+    整树完成。
+
+    Args:
+        process: 已启动的子进程；确认失败时只尽力终止该 leader（不宣称完成）。
+        job: 本次进程绑定成功的 Job Object；None 表示创建/绑定失败。
+
+    Returns:
+        ``(是否确认整树已退出, 未确认原因或 None)``。
+    """
+    reasons: list[str] = []
+    job_owned = job is not None and bool(getattr(job, "assigned", False))
+    terminate_ok = False
+    empty_confirmed = False
+    if job is None:
+        reasons.append("没有 Job Object 句柄，无法确认整树退出")
+    elif not job_owned:
+        reasons.append(
+            "Job Object 未绑定本次进程（assigned=False），无法确认整树退出"
+        )
+    else:
+        try:
+            terminate_ok = bool(job.terminate())
+        except Exception as exc:  # noqa: BLE001 - 清理异常必须转为未确认
+            reasons.append(f"TerminateJobObject 调用异常：{exc!r}")
+        if terminate_ok:
+            try:
+                empty_confirmed = bool(
+                    job.wait_empty(_WINDOWS_JOB_EMPTY_TIMEOUT_S)
+                )
+            except Exception as exc:  # noqa: BLE001
+                reasons.append(f"查询 Job Object 活动进程异常：{exc!r}")
+            if not empty_confirmed and not reasons:
+                reasons.append(
+                    "Job Object 内仍有活动进程或查询未确认"
+                    f"（超时 {_WINDOWS_JOB_EMPTY_TIMEOUT_S:.1f}s）"
+                )
+        elif not reasons:
+            reasons.append("TerminateJobObject 返回失败，无法确认整树已终止")
+    # 兜底：只终止本次 Popen 的 leader；终止失败不代表整树完成，也不触碰
+    # 其它进程（禁止全局 taskkill /T）。
+    if process.poll() is None:
+        try:
+            process.kill()
+        except OSError:
+            pass
+    confirmed = job_owned and terminate_ok and empty_confirmed
+    return confirmed, ("；".join(reasons) if reasons else None)
+
+
+def _terminate_process_tree_detailed(
+    process: subprocess.Popen[bytes],
+    *,
+    job: Any | None,
+    pgid: int | None = None,
+) -> tuple[bool, str | None]:
+    """终止本次启动的进程树，返回 ``(是否确认整树退出, 未确认原因)``。
+
+    Windows 走 Job Object 三要件确认（见 :func:`_terminate_windows_tree`）；
+    其它平台保持 RV1-SP01 的独立进程组 SIGTERM→SIGKILL 语义。
+
+    Args:
+        process: 已启动的子进程（POSIX 上通常是 supervisor）。
+        job: Windows Job Object；POSIX 传 None。
+        pgid: Popen 成功后捕获的进程组 id；None 时尝试重新解析。
+
+    Returns:
+        ``(确认结果, 原因)``；确认成功时原因为 None。调用方不得把未确认
+        结果写成“清理成功”。
+    """
+    if _is_windows():
+        return _terminate_windows_tree(process, job)
+    return _terminate_posix_tree(process, pgid=pgid), None
+
+
+def _terminate_process_tree(
+    process: subprocess.Popen[bytes],
+    *,
+    job: Any | None,
+    pgid: int | None = None,
+) -> bool:
+    """终止本次启动的进程树并返回是否**确认**整树退出（兼容入口）。
+
+    详细未确认原因见 :func:`_terminate_process_tree_detailed`。
+
+    Args:
+        process: 已启动的子进程（POSIX 上通常是 supervisor）。
+        job: Windows Job Object；POSIX 传 None。
+        pgid: Popen 成功后捕获的进程组 id；None 时尝试重新解析。
+
+    Returns:
+        是否确认整树已退出；Windows 需 Job 绑定+终止成功+活动进程归零，
+        POSIX 需进程组内无存活成员。
+    """
+    confirmed, _reason = _terminate_process_tree_detailed(
+        process, job=job, pgid=pgid
+    )
+    return confirmed
+
+
+class _JobBasicLimits(ctypes.Structure):
+    """JOBOBJECT_BASIC_LIMIT_INFORMATION 结构（Job Object 配置入参）。"""
+
+    _fields_ = [
+        ("PerProcessUserTimeLimit", ctypes.c_longlong),
+        ("PerJobUserTimeLimit", ctypes.c_longlong),
+        ("LimitFlags", wintypes.DWORD),
+        ("MinimumWorkingSetSize", ctypes.c_size_t),
+        ("MaximumWorkingSetSize", ctypes.c_size_t),
+        ("ActiveProcessLimit", wintypes.DWORD),
+        ("Affinity", ctypes.c_size_t),
+        ("PriorityClass", wintypes.DWORD),
+        ("SchedulingClass", wintypes.DWORD),
+    ]
+
+
+class _JobIoCounters(ctypes.Structure):
+    """IO_COUNTERS 结构（ExtendedLimitInformation 内的 I/O 统计）。"""
+
+    _fields_ = [
+        ("ReadOperationCount", ctypes.c_ulonglong),
+        ("WriteOperationCount", ctypes.c_ulonglong),
+        ("OtherOperationCount", ctypes.c_ulonglong),
+        ("ReadTransferCount", ctypes.c_ulonglong),
+        ("WriteTransferCount", ctypes.c_ulonglong),
+        ("OtherTransferCount", ctypes.c_ulonglong),
+    ]
+
+
+class _JobExtendedLimits(ctypes.Structure):
+    """JOBOBJECT_EXTENDED_LIMIT_INFORMATION 结构（SetInformationJobObject 入参）。"""
+
+    _fields_ = [
+        ("BasicLimitInformation", _JobBasicLimits),
+        ("IoInfo", _JobIoCounters),
+        ("ProcessMemoryLimit", ctypes.c_size_t),
+        ("JobMemoryLimit", ctypes.c_size_t),
+        ("PeakProcessMemoryUsed", ctypes.c_size_t),
+        ("PeakJobMemoryUsed", ctypes.c_size_t),
+    ]
+
+
+class _JobBasicAccounting(ctypes.Structure):
+    """JOBOBJECT_BASIC_ACCOUNTING_INFORMATION 结构（整树确认查询出参）。
+
+    ``ActiveProcesses`` 是 Windows 整树确认的第三要件：只有它归零才说明
+    Job 内已无活动进程；查询失败/超时一律按“未确认”处理。
+    """
+
+    _fields_ = [
+        ("TotalUserTime", ctypes.c_longlong),
+        ("TotalKernelTime", ctypes.c_longlong),
+        ("ThisPeriodTotalUserTime", ctypes.c_longlong),
+        ("ThisPeriodTotalKernelTime", ctypes.c_longlong),
+        ("TotalPageFaultCount", wintypes.DWORD),
+        ("TotalProcesses", wintypes.DWORD),
+        ("ActiveProcesses", wintypes.DWORD),
+        ("TotalTerminatedProcesses", wintypes.DWORD),
+    ]
+
+
+def _windows_last_error_code() -> int:
+    """读取最近一次 Win32 错误码；平台不支持或读取失败返回 0。"""
+    getter = getattr(ctypes, "get_last_error", None)
+    if getter is None:
+        return 0
+    try:
+        return int(getter())
+    except Exception:  # noqa: BLE001 - 错误码读取失败不能掩盖 API 失败
+        return 0
+
+
+def _windows_error(action: str) -> OSError:
+    """构造 Win32 API 失败异常（契约统一且可跨平台单测）。
+
+    运行时（Windows）：返回 ``OSError``（实际为 ``ctypes.WinError``，带
+    ``winerror`` 属性/错误码）。POSIX 单测注入假 kernel32 时平台没有
+    ``ctypes.WinError``，退化为带错误码文本的 ``OSError``，便于断言 action。
+
+    Args:
+        action: 失败的 API 名称，写入异常文本便于定位。
+
+    Returns:
+        待抛出的 ``OSError`` 实例。
+    """
+    code = _windows_last_error_code()
+    message = f"{action} 失败（Win32 错误码 {code}）"
+    factory = getattr(ctypes, "WinError", None)
+    if factory is not None:
+        try:
+            return factory(code)
+        except Exception:  # noqa: BLE001 - 退化为普通 OSError
+            return OSError(message)
+    return OSError(message)
+
+
+def _configure_kernel32(kernel32: Any) -> None:
+    """为 kernel32 入口标注 restype/argtypes（HANDLE/BOOL 语义显式化）。
+
+    ctypes 默认按 C int 处理返回值：64 位 HANDLE 会被截断，BOOL 也需要固定
+    按 4 字节判断。这里一次性标注，避免调用点各自猜测。
+
+    Args:
+        kernel32: ``ctypes.WinDLL("kernel32")`` 或单测替身。
+    """
+    kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+    kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+    kernel32.SetInformationJobObject.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+    ]
+    kernel32.SetInformationJobObject.restype = wintypes.BOOL
+    kernel32.AssignProcessToJobObject.argtypes = [
+        wintypes.HANDLE,
+        wintypes.HANDLE,
+    ]
+    kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+    kernel32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    kernel32.TerminateJobObject.restype = wintypes.BOOL
+    kernel32.QueryInformationJobObject.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    kernel32.QueryInformationJobObject.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    kernel32.OpenProcess.argtypes = [
+        wintypes.DWORD,
+        wintypes.BOOL,
+        wintypes.DWORD,
+    ]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+
+
+def _load_kernel32() -> Any:
+    """加载并配置 kernel32（仅 Windows）。
+
+    Raises:
+        OSError: 非 Windows 平台，或运行时缺少 ``ctypes.WinDLL``（极罕见）。
+    """
+    if not _is_windows():
+        raise OSError("Job Object 只能在 Windows 上创建")
+    factory = getattr(ctypes, "WinDLL", None)
+    if factory is None:
+        raise OSError(
+            "当前 Python 运行时缺少 ctypes.WinDLL，无法创建 Job Object"
+        )
+    kernel32 = factory("kernel32", use_last_error=True)
+    _configure_kernel32(kernel32)
+    return kernel32
+
+
 class _WindowsJob:
-    """带 KILL_ON_JOB_CLOSE 的 Windows Job Object（仅 Windows 使用）。"""
+    """带 KILL_ON_JOB_CLOSE 的 Windows Job Object（仅 Windows 使用）。
 
-    def __init__(self) -> None:
-        if os.name != "nt":
-            raise OSError("Job Object 只能在 Windows 上创建")
-        from ctypes import wintypes
+    失败契约（统一并文档化）：
+    - 创建/配置/绑定失败抛 ``OSError``（Windows 上为 ``ctypes.WinError``）；
+    - ``terminate()`` / ``wait_empty()`` 返回 ``bool``：API 失败、查询异常、
+      超时一律 False（保守，不宣布整树已清理）；
+    - ``close()`` 幂等，重复调用不会重复 CloseHandle。
+    """
 
-        self._kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        self._handle = self._kernel32.CreateJobObjectW(None, None)
+    def __init__(self, *, kernel32: Any | None = None) -> None:
+        """创建并配置 Job Object。
+
+        Args:
+            kernel32: 可注入的 kernel32 替身（单测用）；None 时加载真实
+                ``ctypes.WinDLL("kernel32", use_last_error=True)`` 并标注契约。
+
+        Raises:
+            OSError: 非 Windows 平台（且未注入 kernel32），或创建/配置失败。
+        """
+        self._kernel32: Any = (
+            kernel32 if kernel32 is not None else _load_kernel32()
+        )
+        self._assigned = False
+        self._handle: Any | None = self._kernel32.CreateJobObjectW(None, None)
         if not self._handle:
-            raise ctypes.WinError(ctypes.get_last_error())
-
-        class _BasicLimits(ctypes.Structure):
-            _fields_ = [
-                ("PerProcessUserTimeLimit", ctypes.c_longlong),
-                ("PerJobUserTimeLimit", ctypes.c_longlong),
-                ("LimitFlags", wintypes.DWORD),
-                ("MinimumWorkingSetSize", ctypes.c_size_t),
-                ("MaximumWorkingSetSize", ctypes.c_size_t),
-                ("ActiveProcessLimit", wintypes.DWORD),
-                ("Affinity", ctypes.c_size_t),
-                ("PriorityClass", wintypes.DWORD),
-                ("SchedulingClass", wintypes.DWORD),
-            ]
-
-        class _IoCounters(ctypes.Structure):
-            _fields_ = [
-                ("ReadOperationCount", ctypes.c_ulonglong),
-                ("WriteOperationCount", ctypes.c_ulonglong),
-                ("OtherOperationCount", ctypes.c_ulonglong),
-                ("ReadTransferCount", ctypes.c_ulonglong),
-                ("WriteTransferCount", ctypes.c_ulonglong),
-                ("OtherTransferCount", ctypes.c_ulonglong),
-            ]
-
-        class _ExtendedLimits(ctypes.Structure):
-            _fields_ = [
-                ("BasicLimitInformation", _BasicLimits),
-                ("IoInfo", _IoCounters),
-                ("ProcessMemoryLimit", ctypes.c_size_t),
-                ("JobMemoryLimit", ctypes.c_size_t),
-                ("PeakProcessMemoryUsed", ctypes.c_size_t),
-                ("PeakJobMemoryUsed", ctypes.c_size_t),
-            ]
-
-        info = _ExtendedLimits()
-        info.BasicLimitInformation.LimitFlags = 0x2000  # KILL_ON_JOB_CLOSE
+            raise _windows_error("CreateJobObjectW")
+        info = _JobExtendedLimits()
+        info.BasicLimitInformation.LimitFlags = (
+            _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        )
         ok = self._kernel32.SetInformationJobObject(
             self._handle,
-            9,  # JobObjectExtendedLimitInformation
+            _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
             ctypes.byref(info),
             ctypes.sizeof(info),
         )
         if not ok:
-            self._kernel32.CloseHandle(self._handle)
-            raise ctypes.WinError(ctypes.get_last_error())
+            handle = self._handle
+            self._handle = None
+            self._kernel32.CloseHandle(handle)
+            raise _windows_error("SetInformationJobObject")
+
+    @property
+    def handle(self) -> Any | None:
+        """当前 Job 句柄；关闭后为 None。"""
+        return self._handle
+
+    @property
+    def assigned(self) -> bool:
+        """是否已成功绑定本次子进程（未绑定不得作为整树确认依据）。"""
+        return self._assigned and self._handle is not None
 
     def assign(self, pid: int) -> None:
-        """把子进程加入 Job Object；失败时关闭容器并抛错。"""
-        process_handle = self._kernel32.OpenProcess(0x0100 | 0x1000, False, pid)
+        """把子进程加入 Job Object，成功后置 ``assigned=True``。
+
+        失败只关闭 ``OpenProcess`` 得到的进程句柄；Job 容器本身仍有效，由
+        调用方（:func:`_assign_windows_job`）决定是否关闭半成品容器。
+
+        Args:
+            pid: 本次 Popen 启动的子进程 pid。
+
+        Raises:
+            OSError: 句柄已关闭、OpenProcess 或 AssignProcessToJobObject 失败。
+        """
+        if self._handle is None:
+            raise OSError("Job Object 句柄已关闭，无法绑定进程")
+        process_handle = self._kernel32.OpenProcess(
+            _PROCESS_SET_QUOTA | _PROCESS_QUERY_LIMITED_INFORMATION,
+            False,
+            pid,
+        )
         if not process_handle:
-            raise ctypes.WinError(ctypes.get_last_error())
+            raise _windows_error("OpenProcess")
         try:
             ok = self._kernel32.AssignProcessToJobObject(
                 self._handle, process_handle
             )
             if not ok:
-                raise ctypes.WinError(ctypes.get_last_error())
+                raise _windows_error("AssignProcessToJobObject")
         finally:
             self._kernel32.CloseHandle(process_handle)
+        self._assigned = True
 
-    def terminate(self) -> None:
-        """终止 Job Object 中的全部进程。"""
-        if self._handle:
-            self._kernel32.TerminateJobObject(self._handle, 1)
+    def terminate(self) -> bool:
+        """终止 Job 内全部进程；返回 TerminateJobObject 的 BOOL 结果。
+
+        Returns:
+            API 成功（BOOL 非零）返回 True；句柄已关闭、调用异常或返回 0
+            一律 False（调用方必须继续做清空确认）。
+        """
+        if self._handle is None:
+            _LOGGER.warning("Job Object 句柄已关闭，无法终止")
+            return False
+        try:
+            ok = self._kernel32.TerminateJobObject(self._handle, 1)
+        except Exception:  # 调用异常按失败返回
+            _LOGGER.warning("TerminateJobObject 调用异常", exc_info=True)
+            return False
+        if not ok:
+            _LOGGER.warning(
+                "TerminateJobObject 返回失败（Win32 错误码=%s）",
+                _windows_last_error_code(),
+            )
+            return False
+        return True
+
+    def _query_active_processes(self) -> int | None:
+        """查询 Job 内活动进程数；句柄关闭/API 失败/异常返回 None。"""
+        if self._handle is None:
+            return None
+        info = _JobBasicAccounting()
+        try:
+            ok = self._kernel32.QueryInformationJobObject(
+                self._handle,
+                _JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION,
+                ctypes.byref(info),
+                ctypes.sizeof(info),
+                None,
+            )
+        except Exception:  # 查询异常按未确认返回
+            _LOGGER.warning("QueryInformationJobObject 调用异常", exc_info=True)
+            return None
+        if not ok:
+            _LOGGER.warning(
+                "QueryInformationJobObject 返回失败（Win32 错误码=%s）",
+                _windows_last_error_code(),
+            )
+            return None
+        return int(info.ActiveProcesses)
+
+    def wait_empty(
+        self, timeout_s: float = _WINDOWS_JOB_EMPTY_TIMEOUT_S
+    ) -> bool:
+        """轮询确认 Job 内活动进程数归零。
+
+        Args:
+            timeout_s: 最长等待秒数（默认 2.0s）；超时按未确认处理。
+
+        Returns:
+            仅当 ``assigned=True`` 且查询确认 ``ActiveProcesses == 0`` 时
+            返回 True；未绑定、查询失败/异常、超时一律 False。
+        """
+        if not self.assigned:
+            return False
+        deadline = time.monotonic() + max(0.0, float(timeout_s))
+        while True:
+            active = self._query_active_processes()
+            if active is None:
+                return False
+            if active == 0:
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(_WINDOWS_JOB_POLL_S)
 
     def close(self) -> None:
-        """关闭句柄；KILL_ON_JOB_CLOSE 会清理仍存活的子进程。"""
-        if self._handle:
-            self._kernel32.CloseHandle(self._handle)
-            self._handle = None
+        """幂等关闭 Job 句柄；KILL_ON_JOB_CLOSE 会清理仍存活的子进程。
+
+        CloseHandle 返回失败只告警（句柄已置 None，不重复关闭）。
+        """
+        handle = self._handle
+        if handle is None:
+            return
+        self._handle = None
+        self._assigned = False
+        try:
+            ok = self._kernel32.CloseHandle(handle)
+        except Exception:  # 关闭异常只告警
+            _LOGGER.warning("CloseHandle 调用异常", exc_info=True)
+            return
+        if not ok:
+            _LOGGER.warning(
+                "CloseHandle 返回失败（句柄=%s，Win32 错误码=%s）",
+                handle,
+                _windows_last_error_code(),
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -488,13 +887,14 @@ import subprocess
 import sys
 import threading
 import time
+import types
 
 _TERM_GRACE_S = 0.5
 _KILL_GRACE_S = 1.0
 _POLL_S = 0.02
 
 
-def _watch_parent(read_fd, dead):
+def _watch_parent(read_fd: int, dead: threading.Event) -> None:
     # 阻塞读协调器管道；EOF/读错误都表示协调器已消失。
     try:
         while True:
@@ -507,7 +907,7 @@ def _watch_parent(read_fd, dead):
         dead.set()
 
 
-def _group_members_excluding_self(pgid):
+def _group_members_excluding_self(pgid: int) -> list[int] | None:
     # 返回进程组 pgid 中除 supervisor 自身外的存活成员；无法枚举返回 None。
     self_pid = os.getpid()
     try:
@@ -542,7 +942,7 @@ def _group_members_excluding_self(pgid):
     return members
 
 
-def _group_gone(pgid):
+def _group_gone(pgid: int) -> bool | None:
     # True=已空；False=仍有存活成员；None=无法枚举（非 /proc 平台）。
     members = _group_members_excluding_self(pgid)
     if members is None:
@@ -550,7 +950,7 @@ def _group_gone(pgid):
     return not members
 
 
-def _wait_group_gone(pgid, timeout_s):
+def _wait_group_gone(pgid: int, timeout_s: float) -> bool | None:
     deadline = time.monotonic() + timeout_s
     while True:
         state = _group_gone(pgid)
@@ -561,7 +961,7 @@ def _wait_group_gone(pgid, timeout_s):
         time.sleep(_POLL_S)
 
 
-def _kill_group(pgid, sig):
+def _kill_group(pgid: int, sig: signal.Signals) -> None:
     # 向整组发信号；只用于父死亡路径的最后兜底（supervisor 自身也会被杀）。
     try:
         os.killpg(pgid, sig)
@@ -569,7 +969,7 @@ def _kill_group(pgid, sig):
         pass
 
 
-def _kill_group_members(pgid, sig):
+def _kill_group_members(pgid: int, sig: signal.Signals) -> list[int] | None:
     # 逐个向组内除自身外的成员发信号。不能对整组 SIGKILL：supervisor 自身
     # 也在组内，会把自己杀掉而无法把 worker 退出码转发给协调器。
     members = _group_members_excluding_self(pgid)
@@ -583,7 +983,7 @@ def _kill_group_members(pgid, sig):
     return members
 
 
-def _cleanup_group(pgid):
+def _cleanup_group(pgid: int) -> bool | None:
     # 清理进程组内除自身外的全部成员；返回 True/False/None。
     state = _group_gone(pgid)
     if state is not False:
@@ -596,7 +996,7 @@ def _cleanup_group(pgid):
     return _wait_group_gone(pgid, _KILL_GRACE_S)
 
 
-def main():
+def main() -> int:
     if len(sys.argv) < 3:
         return 127
     read_fd = int(sys.argv[1])
@@ -607,7 +1007,7 @@ def main():
     # 语义而无法被 SIGTERM 清理，Python 处理器在 exec 后会恢复默认 SIGTERM。
     stop = threading.Event()
 
-    def _on_term(signum, frame):
+    def _on_term(signum: int, frame: types.FrameType | None) -> None:
         stop.set()
 
     signal.signal(signal.SIGTERM, _on_term)
@@ -706,8 +1106,9 @@ def _reap_started_process(
     """
     errors: list[str] = []
     tree_confirmed = False
+    tree_error: str | None = None
     try:
-        tree_confirmed = _terminate_process_tree(
+        tree_confirmed, tree_error = _terminate_process_tree_detailed(
             process, job=job, pgid=pgid
         )
     except (KeyboardInterrupt, SystemExit):
@@ -715,7 +1116,9 @@ def _reap_started_process(
     except BaseException as exc:  # noqa: BLE001 - 清理错误不能掩盖首个异常
         errors.append(f"终止进程树失败：{exc!r}")
     if not tree_confirmed and not errors:
-        errors.append("进程组内仍有存活进程或无法确认整树退出")
+        errors.append(
+            tree_error or "进程组内仍有存活进程或无法确认整树退出"
+        )
     try:
         process.wait(timeout=timeout_s)
     except subprocess.TimeoutExpired:
@@ -752,11 +1155,21 @@ def _assign_windows_job(
 
     独立成函数是为了让测试可以注入 Job Object 创建/绑定失败（E03）；
     Windows 原生分支未在本仓库的 Linux CI 上实测。
+
+    Raises:
+        OSError: Job 创建或绑定失败。绑定失败时先关闭半成品容器再抛出，
+            避免泄漏句柄；调用方必须按“清理未确认”处理（保留 running）。
     """
-    if os.name != "nt":
+    if not _is_windows():
         return None
     job = _WindowsJob()
-    job.assign(process.pid)
+    try:
+        job.assign(process.pid)
+    except BaseException:
+        # 绑定失败时 Job 不能作为整树确认依据：关闭半成品容器
+        # （KILL_ON_JOB_CLOSE 只清理已加入的进程），再向上抛出。
+        job.close()
+        raise
     return job
 
 
@@ -839,9 +1252,11 @@ def run_episode_subprocess(
                 "stderr": stderr_file,
             }
             command_list = [str(item) for item in command]
-            if os.name == "nt":
-                popen_kwargs["creationflags"] = (
-                    subprocess.CREATE_NEW_PROCESS_GROUP
+            if _is_windows():
+                # Linux 单测用 _is_windows seam 模拟 Windows 分支时没有该常量；
+                # 真实 Windows 上它一定存在（取 0 只为可测试性兜底）。
+                popen_kwargs["creationflags"] = getattr(
+                    subprocess, "CREATE_NEW_PROCESS_GROUP", 0
                 )
             else:
                 parent_read_fd, parent_write_fd = os.pipe()
@@ -885,6 +1300,10 @@ def run_episode_subprocess(
                         pgid=process_group,
                     )
                     job = _assign_windows_job(process)
+                    if job is not None and registry is not None:
+                        # 绑定成功后把 Job 所有权登记到注册表：若后续清理
+                        # 未确认，唯一可重试的 Job 句柄由 registry 持有。
+                        registry.attach_job(process, job)
                     deadline = (
                         time.monotonic() + max(0.001, float(timeout_s))
                     )
@@ -926,14 +1345,18 @@ def run_episode_subprocess(
                     # RV1-SP01：正常退出（非取消/超时）同样必须确认整棵树结束；
                     # leader（supervisor）退出不代表它留下的后代已退出。
                     if not interrupted and not timed_out:
-                        tree_confirmed = _terminate_process_tree(
-                            process, job=job, pgid=process_group
+                        tree_confirmed, tree_error = (
+                            _terminate_process_tree_detailed(
+                                process, job=job, pgid=process_group
+                            )
                         )
                         cleanup_confirmed = tree_confirmed
                         if not tree_confirmed:
                             error = (
                                 "进程树清理未确认（leader 退出后仍有存活后代）"
                             )
+                            if tree_error:
+                                error = f"{error}：{tree_error}"
                 except KeyboardInterrupt:
                     interrupted = True
                     error = "interrupted"
@@ -1043,7 +1466,15 @@ def run_episode_subprocess(
             except OSError:  # pragma: no cover
                 pass
             parent_write_fd = None
-        _close_windows_job(job)
+        if cleanup_confirmed:
+            _close_windows_job(job)
+        elif job is not None:
+            # 未确认清理时 Job 所有权留给 registry（若已登记），供后续
+            # terminate_all/下一轮重试；绝不在此关闭唯一可重试的句柄。
+            _LOGGER.warning(
+                "进程树清理未确认，保留 Windows Job Object 句柄以便重试（pid=%s）",
+                process.pid if process is not None else None,
+            )
     wall = time.monotonic() - started
     if not finished_written:
         if error is None and not timed_out and exit_code not in (0, None):
@@ -1274,7 +1705,8 @@ def _pid_is_alive(pid: int) -> bool:
     """判断 pid 是否仍存活；只做存在性探测，不发送任何实际信号。"""
     if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
         return False
-    if os.name == "nt":  # Windows 上 os.kill(pid, 0) 会真的终止进程，不能这样探测
+    if _is_windows():
+        # Windows 上 os.kill(pid, 0) 会真的终止进程，不能这样探测。
         kernel32 = ctypes.windll.kernel32
         handle = kernel32.OpenProcess(0x1000, False, pid)  # QUERY_LIMITED_INFORMATION
         if not handle:
@@ -1350,7 +1782,7 @@ def _attempt_process_block_reason(process: Mapping[str, Any] | None) -> str | No
                 "进程组身份非法或缺失，无法确认整棵进程树退出"
                 f"（pgid={process.get('pgid')!r}，leader pid={process.get('pid')}）"
             )
-        if os.name != "nt":
+        if not _is_windows():
             if not _process_group_is_gone(pgid):
                 return f"进程组仍存活或无法确认退出（pgid={pgid}，leader pid={process.get('pid')}）"
             return None
@@ -1474,7 +1906,9 @@ def _write_process_finished(
             if normalized_pgid is None and _valid_pgid(started.get("pgid")) is not None:
                 payload["pgid"] = started["pgid"]
     if not cleanup_confirmed:
+        # 未确认清理：记录仍是“运行中”，不能带 finished_utc 冒充已结束。
         payload["state"] = "running"
+        payload.pop("finished_utc", None)
         payload["cleanup_error"] = error
     try:
         atomic_write_json(process_record_path(attempt_dir), payload)

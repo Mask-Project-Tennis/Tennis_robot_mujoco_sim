@@ -144,7 +144,7 @@ python scripts/extract/extract_r1d_tuning_results.py \
 
 | 文件 | 语义 |
 |------|------|
-| `input_validation.json` | 执行前输入校验记录（schema `r1d_tuning_input_validation_v1`）：task/attempt、code_identity_hash、task_payload_hash、input_manifest_hash、protocol_hash、validated、validated_utc、record_sha256。只有全部校验通过后才写。 |
+| `input_validation.json` | 执行前输入校验记录（schema `r1d_tuning_input_validation_v1`）：task/attempt、code_identity_hash、task_payload_hash、input_manifest_hash、protocol_hash、validated、validated_utc、record_sha256。全部校验通过后写 `validated=true`；可执行任务校验失败时 worker **尝试**原子写 `validated=false` 隔离记录（写盘失败则可能没有该记录），不写 completion。 |
 | `evidence.json` / `evidence.npz` | 评价证据（schema `r1d_tuning_evidence_v1`）：history/protocol/run_metrics/ContactEvidence/RecoveryOutcome 等与九个数组；completion 的 artifacts 必须显式携带 `evidence_json` / `evidence_npz`。unreachable 只写 `evidence_json`（kind=`unreachable`），不伪造轨迹证据。 |
 | `evaluation.json` / `physics_snapshot.json` / `trajectory.npz` | 评分结果、物理快照与轨迹（文件名与旧约定一致）。 |
 | `v12_episode/` | 同一回合的 v2 产物（`v12_episode.json` / `v12_episode.npz` / `snapshot/manifest.json` 等）：保存解析后配置、输入文件/资产快照与模型依赖闭包，是 `tuning_replay.py` 的唯一重建来源；缺失时回放显式拒绝，不静默回退读原输入。 |
@@ -161,10 +161,11 @@ python scripts/extract/extract_r1d_tuning_results.py \
 - `r1d_tuning_schema.py` / `r1d_tuning_cases.py` 是纯配置层，不导入 MuJoCo；
   `tuning_gates/`、`tuning_evidence/`（含其旧 facade）不反向 import runner/worker/extractor/cases。
 - 新任务（`r1d_tuning_task_v2`）执行前必须通过 `assert_task_executable`；v1 任务只读，
-  执行入口直接拒绝并提示“重新物化”。
+  执行入口直接拒绝并提示“重新物化”（不写任何验证/证据记录，返回码 2）。
 - `_run_r1d_tuning_episode.py` 只写自己的 `raw/<task_id>/attempt-XXXX/`，顺序固定：
   1) 全部执行前校验（argv/mode/effective_config/球初态/协议/physics/代码身份/输入文件摘要）
-     通过后才**原子写** `input_validation.json`（`validated=true`）；
+     通过后才**原子写** `input_validation.json`（`validated=true`）；可执行任务校验失败时
+     改为**尝试**原子写 `validated=false` 隔离记录（写失败则可能没有该记录）；
   2) 运行 V12 评价回合，返回后**同步**序列化证据（无后台 writer）；
   3) 写 `evaluation.json` / `physics_snapshot.json` / `trajectory.npz`、attempt 内
      `v12_episode/` v2 产物（既有 `src.sim.artifacts.write_episode_artifacts`）与 `completion.json`。
@@ -177,7 +178,10 @@ python scripts/extract/extract_r1d_tuning_results.py \
      坏配置等普通 `ValueError`，以及真实写盘 `OSError`）都是**产物完整性错误**：必须向上传播，
      在 `completion.execution_metadata.error_kind` 记 `artifact_integrity_error`（resolver 升级为
      `invalid`），不得降级为科学失败，也不得输出 `ok` completion，且不得清洗数据或伪造依赖闭包。
-  校验失败不写 `input_validation.json`/completion（返回码 2）；已写输入验证后的异常写
+  校验失败不写 completion（返回码 2）：旧 v1 任务不写任何验证/证据记录；可执行任务
+  **尝试**原子写 `validated=false` 的 `input_validation.json` 隔离记录（写盘失败则可能
+  没有该记录），resolver 据此判 `invalid`/`input_integrity_error`（禁止重试）；无记录
+  且非零退出才退化为 `unknown`。已写输入验证后的异常写
   `status=error` completion（返回码 1）。
 - 只读回放：`python scripts/exp/tuning_replay.py --attempt-dir <root>/raw/<task_id>/attempt-XXXX`
   经既有 `load_episode_artifacts` / `build_replay_bundle` 从 v2 保存配置/快照/闭包重建，不读原
