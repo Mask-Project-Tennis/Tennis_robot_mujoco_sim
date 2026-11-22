@@ -1,0 +1,20 @@
+# RM65 六关节跟踪带宽批量实验配置（J2b 正式批量入口默认实验配置）
+#
+# 本文件与 src/joint_test/batch_config.py 的默认键同值；命令行显式项按
+# “默认 < 本文件 < 显式 CLI”覆盖。波形深度校验由 J1 build_sweep_plan 完成，
+# 分析参数只写显式字段（空映射 = 沿用 configs/joint_tracking_analysis.yaml
+# 的 J2a 默认值，不在此复制默认数字）。
+#
+# 保留 3 秒历史时长：低频不足由 J2a 如实标记，不偷偷延长运动。
+backend: sim
+joints: [0, 1, 2, 3, 4, 5]
+frequencies_hz: [0.2, 0.5, 1.0, 2.0, 3.0, 5.0, 8.0, 12.0]
+amplitude_rad: 0.1
+duration_s: 3.0
+dt: 0.005
+speed_ratio: 1.0
+analysis_config: {}
+save_npz: true
+save_csv: false
+save_png: true
+output_root: results/rm65_joint_bandwidth

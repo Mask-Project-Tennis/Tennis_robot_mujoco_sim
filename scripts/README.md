@@ -12,7 +12,7 @@
 |------|------|------|---------|
  | `scripts/` (根) | 8 | 活跃核心脚本 | `python scripts/xxx.py --args` |
 | `sim/` | 5 | 独立仿真（MPC/iLQR/Training/工具） | `python scripts/sim/xxx.py --args` |
-| `exp/` | ~21 + 子包 | 活跃实验基础设施（exp9-15 + R1D 论文 smoke `paper_smoke/`） | `python scripts/exp/xxx.py --args` |
+| `exp/` | ~21 + 子包 | 活跃实验基础设施（exp9-15 + R1D 论文 smoke `paper_smoke/` + T7 调参 `r1d_tuning_*`：证据/门禁/调度） | `python scripts/exp/xxx.py --args` |
 | `extract/` | 10 + 子包 | 结果提取：日志/产物 → CSV/JSON（含 `paired_analysis/`） | `python scripts/extract/xxx.py` |
 | `plot/` | 15 + 子包 | 论文图表生成 + R1D per-case smoke 图（含 `paper/`） | `python scripts/plot/xxx.py` |
 | `tools/` | 22 | 独立工具（查看器·扫描·诊断·可视化·轨迹残影渲染·R1D 模型构建与预览·R1D 只读/低速诊断·R1D 传输发布基准） | `python scripts/tools/xxx.py` |
@@ -160,16 +160,44 @@ python scripts/exp/run_r1d_paper_smoke.py \
 
 ## exp/ — 活跃实验基础设施
 
-- `run_exp17_joint_bandwidth.py`：RM65 单关节带宽历史批处理入口；与当前 exp17a–i 不同，配置快照和测量语义待修复，历史结果见[实验记录](../docs/experiments/design/exp17_joint_bandwidth.md)。
+- `run_rm65_joint_bandwidth.py`：RM65 单关节带宽批量实验正式入口（J2b）。一份 `mode="batch"` 的
+  `RunContext`、运行目录/清单、`results.csv` 与汇总图；默认参数见
+  `configs/experiments/rm65_joint_bandwidth.yaml`，优先级“内置默认 < YAML < 显式 CLI”，只接受 sim/fake，
+  输出到 `results/rm65_joint_bandwidth`，不写历史 `experiment_data/`。
+- `run_exp17_joint_bandwidth.py`：旧带宽批处理入口的兼容 facade；既有常量/`CutoffEstimate`/帮助函数为
+  同对象重导出，`main()` 委托新实现（保留 monkeypatch 接缝），`--experiment-config` 与正式入口同样
+  生效（旧默认参数集只作默认层），历史结果语义见
+  [实验记录](../docs/experiments/design/exp17_joint_bandwidth.md)。
 
 活跃实验脚本（引用 V11/V12 或独立的批量运行器/提取器）。
 完整清单见 `scripts/exp/` 目录。
+
+### R1D T7 调参（证据完整性 E2d；入口见 `scripts/exp/README.md` §R1D T7 调参）
+
+| 文件 | 职责 |
+|------|------|
+| `r1d_tuning_schema.py` | v2 任务身份/科学载荷摘要、候选/case/task/attempt schema |
+| `r1d_tuning_candidates.py` | 候选生成纯入口（`generate_candidates`），供物化/门禁复用，不写文件 |
+| `r1d_tuning_cases.py` | case/task 与阶段物化（同 content_sha256 幂等、不同拒绝覆盖）、上游 decision 消费；候选由 `r1d_tuning_candidates.py` 生成 |
+| `r1d_tuning_evidence.py` | 评价证据 `evidence.json`/`evidence.npz`、`input_validation.json`、不可变 `attempt_resolution.json`、规范行 `verify_attempt_evidence` |
+| `r1d_tuning_gates.py` | 阶段启动门禁 `validate_phase_start`、P0 `freeze.json` 校验（路径来自 `campaign.paths["reports"]`）、phase decision v2 |
+| `_run_r1d_tuning_episode.py` | 单 attempt worker：执行前真实校验→原子写 input_validation→评价回合→同步序列化证据→attempt 内 v2 产物→completion |
+| `run_r1d_tuning.py` | 有界多 worker 调度：gates 消费、resolution/verify 行、CSV 23 列、不可变 run 记录、resume；任务清单缺失时显式报错（不自动生成、不启动） |
+| `tuning_replay.py` | 只读离线回放 `--attempt-dir <...>/attempt-XXXX`：从 v2 保存配置/快照/闭包重建 bundle，不重跑回合、不写 attempt；旧 attempt 无 v2 产物显式拒绝 |
+| `episode_process.py` | 子进程树清理、超时、`process.json`、统一 `resolve_attempt_outcome`/`scan_existing_attempt` |
+
+- 成功判定只认“完整证据 + 有效 input_validation + 有效 resolution”；CSV/仅 completion
+  不得把 timeout/错误输入/completion-without-validation 升级为成功。
+- 旧 `results.csv`（16 列）与 v1 任务（`r1d_tuning_task_v1`）不静默兼容：调度器拒绝
+  旧表头并要求新 campaign root 或重新物化。
+- E1 评价证据契约（`V12EpisodeResult.evaluation_evidence`）见
+  [src/sim/episode/README.md §E2d](../src/sim/episode/README.md#e2d-单次捕获同对象评分结果携带证据executionpy--typespy--resultspy)。
 
 ## tools/ — 独立工具（阶段 2 新增 3 个，阶段 4 新增 2 个）
 
 | 文件 | 用途 |
 |------|------|
-| `joint_tracking_test.py` | RM65 六关节波形/扫频工具（sim/fake/real）；历史实现含安全预检、指标和产物问题，尚未真机验收，不作为 R1D 七关节诊断入口 |
+| `joint_tracking_test.py` | RM65 六关节波形/扫频工具（sim/fake/real）：生成与预检使用同一规范化 `WaveformConfig`，任何归位/运动前先完成整组参数解析与 `JointSafetyGuard` 预检；每次顶层运行在 `--output-dir` 下按 `run_id` 独立创建运行目录并保存有效配置/清单/指标（J2b），`--save-npz/--save-csv/--save-png` 独立生效，`--no-plot` 只关弹窗、`--no-metrics` 只关终端；real 尚未真机验收，不作为 R1D 七关节诊断入口 |
 | `inspect_robot_model.py` | R1D 模型预览与可追溯参数导出（`--robot-config` r1d_left/right.yaml + `--runtime-config` 必传，输出 JSON 报告 + front/side/oblique 三视图，`--render` 可选；异常配置退出 2） |
 | `build_r1d_model.py` | R1D 官方整机 URDF → 双侧裸臂/环境/资产片段导出（字节确定，勿手改产物） |
 | `build_d2_model.py` | D2 历史资产构建（型号更正后保留，不作 R1-A7-D 验收） |
@@ -177,6 +205,10 @@ python scripts/exp/run_r1d_paper_smoke.py \
 | `bench_r1d_transport_publish.py` | R1D 传输层发布路径基准（离线 fake SDK，不加载 unitree_sdk2py/cyclonedds）：对照冻结基线 `9a5b3f7` 旧无锁 publish/close 与当前 `SdkR1DTransport`，测发布 p50/p99、组包+CRC、RLock 开销与 close 在途 Write 等待；强制自检 `write_in_flight_at_close` 基线与当前实现分别为 True/False，失败非零退出。`--pairs/--rounds/--build-iterations/--lock-iterations/--close-block-ms/--json`，非性能门禁、不外推实机 DDS 时序） |
 
 其余 17 个既有工具（查看器·扫描·诊断·可视化·轨迹残影渲染）完整清单见 `scripts/tools/` 目录。
+
+`joint_tracking_test.py` 入口规则：real 后端必须显式 `--i-understand-real-risk`；无关波形组合
+（如 `SINE` + `--end-freq`）、空 `--sweep-freqs`、非法参数或超出 guard 上限的配置，都会在任何归位
+或发送关节命令之前被拒绝（非零退出、无 traceback）；real 路径当前仅 mock 验收，尚未真机验收。
 
 ## archive/ — 已归档（59 个）
 

@@ -233,15 +233,23 @@ tube_cost_k = ½ · s_k · Q_p_tube · max(0, ‖P_⊥(p_ee - p_ball,ref)‖ - r
 - `do_replan` 决策顺序（`src/ilqt/replan_core.py`）：
   1. 由当前球态搜索击打点，更新 `k_hit_new / p_hit_new / v_ball_hit_new / n_des_new`；
   2. 计算 `horizon_full = k_hit_new`、`horizon_plan = min(horizon_full, fixed_horizon)`；
-  3. 远段（`k_hit_new > far_threshold` 且非首次）→ `iters_plan=0`、只返回 JT 控制；
-  4. 计算 sigmoid 权重 scale 与迭代策略（首次/near/其他），选 warm-start
-     （重采样上一轮 U 或后摆轨迹或 JT）；
+  3. 远段（`k_hit_new > far_threshold` 且非首次）→ `iters_plan=0`、只返回 JT 控制，
+     并令 `U_buffer = u_jt[:replan_interval]`、`U_prev` 沿用请求值；
+  4. 计算 sigmoid 权重 scale 与迭代策略（首次/near/其他），选 warm-start：
+     `U_prev` 长度 ≥ `horizon_full // 3` 时按 `horizon_full` 重采样并取前
+     `horizon_plan` 步；否则用 JT 初始化（gain=30）或后摆模式的后摆轨迹
+     （`replan_core.py:380-406`）；
   5. `build_production_cost` 组装代价、设置 R 退火、构建候选窗口与 Tube 代价；
   6. `solve_few_iters` 求解；
-  7. 成功则 `fix_joint5`/截取 `U_prev = U_mpc[replan_interval:]`，失败则 JT fallback
-     （gain=40）。
-- 控制序列缓存：`U_buffer = U_mpc[:replan_interval]` 交给执行层，
-  `U_prev = U_mpc[replan_interval:]` 作为下一次 warm-start。
+  7. 成功则 `fix_joint5` 后更新 `U_prev`：`len(U_mpc) > replan_interval` 取
+     `U_mpc[replan_interval:]`，否则取 `U_mpc[1:]`（短序列，`replan_core.py:534-538`）；
+     失败则 JT fallback（gain=40），`U_buffer = u_jt[:replan_interval]`、`U_prev` 置空
+     （`replan_core.py:551-557`）。
+- 控制序列缓存 `U_buffer` 交给执行层，按阶段与可用长度分档（`buffer_interval =
+  replan_interval`）：`len(U_mpc) ≥ 6×interval` 取 6×；`≥ 4×` 取 4×；
+  `k_hit_new ≤ 30` 且 `≥ 2×` 取 2×；否则取 `min(len(U_mpc), interval)`
+  （`replan_core.py:541-550`）。远段 JT 分支固定取 `replan_interval` 步。
+  `U_prev` 作为下一次 warm-start，见第 4、7 条。
 - 终止：`mpc_done`（击打/随挥完成）、`max_steps`、`no_ball`、`unsafe`
   （`EpisodeRunner.run` 的 `stop_reason`）。
 - 旧 `5_5` 脚本的单步 10 步流程、`k_hit≤10` 解析碰撞窗口属于 **历史脚本口径**；
@@ -264,11 +272,24 @@ tube_cost_k = ½ · s_k · Q_p_tube · max(0, ‖P_⊥(p_ee - p_ball,ref)‖ - r
 1. **X 平面墙层**：臂不越过身体中线，取 `x_wall_limit = -0.1`；按
    `beta = [1.0, 0.6, 0.3, 0.0]` 递降寻找可行控制，仍越界则交下一层。X 墙 body 名由
    `X_WALL_BODY_NAMES` 共享常量提供，缺名时显式 `ValueError`，不静默放行。
-2. **关节约束层**：位置/速度/加速度/力矩四重限制，按
-   `beta = [0.8, 0.6, 0.4, 0.2, 0.0]` 递降（该层不含 1.0，因为层 1 已在 beta=1 检查过关节）。
+2. **关节/制动约束层**：按 `beta = [0.8, 0.6, 0.4, 0.2, 0.0]` 递降
+   （该层不含 1.0，因为层 1 已在 beta=1 检查过关节）。
    力矩模式 `u_try = beta·u`；位置模式 `u_try = q + beta·(u - q)`（beta=0 保持当前角度）。
-   `RobotLimits` 还做逐步 `strict_braking_check` / `check_step_feasibility`
-   （`robot_limits.py:599/460`）。
+   每个候选交给 `RobotLimits.strict_braking_check`（`robot_limits.py:599`），
+   实际检查项按源码为：
+   - 关节位置 `q`：`q_lower/q_upper` 硬拒绝（`robot_limits.py:633-637`）；
+   - 控制/力矩 `u`：仅力矩模式检查 `u_min/u_max`；位置模式下 `|u-q|` 是位置误差，
+     不在此处当速度硬限（源码注释：运动安全由 qdot 检查与 forcerange 覆盖，
+     `robot_limits.py:639-647`）；
+   - 关节速度 `qdot`：制动感知——未超速时不接受新进入超速，已超速时必须减速
+     （`robot_limits.py:652-668`）；
+   - TCP 线速度：传入 `env` 且 `max_tcp_speed` 有限时检查（`robot_limits.py:671-678`）。
+   关节加速度（qddot）**不在**该层：它只由 iLQR 前向传递中的
+   `check_step_feasibility` 记录（`robot_limits.py:552-584`；调用点
+   `src/ilqt/utils.py:187` / `:304`）。`qddot_hard_reject` 默认 `False`
+   （`robot_limits.py:44`），`configs/` 无开启覆盖（`configs/default.yaml:92`
+   显式为 false），故当前超限只记 `[QDDOT_AUDIT]` / `[QDDOT_WARN]` 日志，
+   **不是已启用的硬限制**（Phase1 语义）。
 3. 注入 `contact_checker`（R1D）时，每个候选终态还要验证无禁止接触；无注入（RM65 旧语义）
    跳过该验证。
 
@@ -285,16 +306,33 @@ tube_cost_k = ½ · s_k · Q_p_tube · max(0, ‖P_⊥(p_ee - p_ball,ref)‖ - r
 - 仿真默认 `max_tcp_speed = 1.8 m/s`（`configs/default.yaml` 的 `robot_limits` 节）。
 - 真机部署用 `--limits-config configs/real_robot.yaml`，TCP 上限 1.0 m/s。
 - exp16 重跑（200 seeds/配置，7 m/s，serve-box；共 400 runs）：
-  **TCP 1.8 → 命中率 85.4%（168/199）、拍面速度 1.48 m/s、pos_error 99.2 mm；
-  TCP 1.0 → 命中率 36.4%（72/198）、拍面速度 0.87 m/s、pos_error 110.9 mm**。
+  **TCP 1.8 → 命中率 85.4%、拍面速度 1.48 m/s、pos_error 99.2 mm；
+  TCP 1.0 → 命中率 36.4%、拍面速度 0.87 m/s、pos_error 110.9 mm**
+  （原文括号计数为 168/199 与 72/198，但计数与百分比口径不相容；
+  报告表格中真机 TCP 1.0 行的主动击球计数为 71/198、正文为 72/198，
+  **口径待核实**。此处按历史记录引用，不代表当前复测结果）。
   即 TCP 1.0 把挥拍速度压到 0.87 m/s，命中率显著下降。
-  详见 [2026-09-10 exp16 报告](experiments/reports/2026-09-10_exp16_v12_limits_rerun.md)。
+  详见 [2026-09-10 exp16 报告](experiments/reports/2026-09-10_exp16_v12_limits_rerun.md)（历史报告，未重算）。
 
 ### 6.3 终段豁免与紧急制动（G-054 / G-055）
 
-- `terminal_exempt_steps` 默认 **20** 步（`RobotLimits`）：击球前剩余步数
-  `k_hit_remaining ≤ 20` 时跳过 qdot/TCP 速度检查（`robot_limits.py:649` 的
-  `strict_braking_check`），避免终段加速被安全滤波压掉。
+- 豁免条件：`RobotLimits.strict_braking_check` 读取安全滤波器的
+  `k_hit_remaining`，当 `k_hit_remaining ≤ terminal_exempt_steps` 时跳过
+  qdot/TCP 检查、仅保留 q/u 检查（`robot_limits.py:649-650`）。
+- 两个默认值须分开看：
+  - `terminal_exempt_steps` 默认 **20**（`RobotLimits`，`robot_limits.py:46`；
+    `from_config` 默认同为 20，`robot_limits.py:134`）；
+  - `k_hit_remaining` 是 `PredictiveSafetyFilter` 的属性，初始化默认 **99**
+    （`predictive_safety.py:179`），类 docstring 说明“由上层每拍更新”
+    （`predictive_safety.py:97-100`）。API 支持按击球剩余步更新，但默认 99
+    等于全程不豁免。
+- 当前 V12 主路径**未逐步更新** `k_hit_remaining`：当前 `src/` 内该属性的唯一
+  写入点是评价模式 `src/sim/episode/execution.py:163-165`，把
+  `assembly.safety.k_hit_remaining` 设为 `max(99, terminal_exempt_steps + 1)`，
+  即保持 ≥99（`execution.py:158` 注释“不改 MPC 内部 _k_hit”）。其他 V12/R1D
+  装配（`src/sim/episode/assembly.py:294`、`src/sim/r1d_runner.py:162`）均未写入，
+  保持默认 99。因此终段豁免目前是 API 条件能力，不是 V12 实际生效行为；
+  本轮不建议为复测开启。
 - 所有 beta 均失败时：
   - 力矩模式：施加阻尼力矩 `u = -20·qdot`；
   - 位置模式：保持当前关节角度（hold）。

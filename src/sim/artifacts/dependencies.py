@@ -7,7 +7,8 @@
 
 负责 MJCF 资产扫描、依赖条目归一化/派生、逐文件哈希校验与复制，
 以及 :class:`_DependencyStager`（把依赖闭包物化进临时目录并改写 XML
-内部引用）。依赖图位置：``types ← serialization ← dependencies``。
+内部引用）。依赖图位置：``types ← encoding ← config_codec ← source_paths
+← dependencies``（本模块只从基础定义模块取用，不反向依赖 serialization）。
 
 ``_DependencyStager`` 逐阶段迁移：``stage_model``（收集 include 链）→
 ``stage_sibling_fragments``（兄弟片段）→ ``_rewrite``（改写资产引用）→
@@ -47,12 +48,14 @@ from src.sim.artifacts.types import (
     _INCLUDE_TAG_PATTERN as _INCLUDE_TAG_PATTERN,
     _MAX_INCLUDE_DEPTH as _MAX_INCLUDE_DEPTH,
 )
-from src.sim.artifacts.serialization import (
+from src.sim.artifacts.config_codec import config_from_dict as config_from_dict
+from src.sim.artifacts.encoding import (
     _assets_digest as _assets_digest,
+    _sha256_file as _sha256_file,
+)
+from src.sim.artifacts.source_paths import (
     _repo_root as _repo_root,
     _role_paths as _role_paths,
-    _sha256_file as _sha256_file,
-    config_from_dict as config_from_dict,
 )
 
 _LOGGER = logging.getLogger(__name__)

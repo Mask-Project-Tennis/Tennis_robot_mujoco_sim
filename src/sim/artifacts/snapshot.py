@@ -5,9 +5,14 @@
 
 """产物写入与快照元数据（D1）。
 
-组合 :mod:`serialization`（payload/数组）与 :mod:`dependencies`（依赖
-闭包）落盘 ``v12_episode.json`` / ``v12_episode.npz`` / ``snapshot/``。
-依赖图位置：``types ← serialization ← dependencies ← snapshot``。
+组合 :mod:`serialization`（payload/数组）、:mod:`encoding`（规范化与
+哈希）、:mod:`source_paths`（角色路径）与 :mod:`dependencies`（依赖闭包）
+落盘 ``v12_episode.json`` / ``v12_episode.npz`` / ``snapshot/``。
+
+本模块的运行期直接依赖为 :mod:`types`、:mod:`encoding`、:mod:`serialization`、
+:mod:`source_paths` 与 :mod:`dependencies`（``V12EpisodeResult`` 仅作类型检查
+引用）。完整依赖图与包级禁入入口以 ``src/sim/artifacts/README.md`` 为唯一
+事实来源。
 """
 
 from __future__ import annotations
@@ -35,15 +40,17 @@ from src.sim.artifacts.types import (
     SNAPSHOT_ROLES as SNAPSHOT_ROLES,
     SNAPSHOT_SCENE_NAME as SNAPSHOT_SCENE_NAME,
 )
-from src.sim.artifacts.serialization import (
-    _arrays_from_result as _arrays_from_result,
+from src.sim.artifacts.encoding import (
     _is_eol_normalized_role as _is_eol_normalized_role,
     _read_normalized_text as _read_normalized_text,
-    _role_paths as _role_paths,
     _sha256_bytes as _sha256_bytes,
     _sha256_file as _sha256_file,
+)
+from src.sim.artifacts.serialization import (
+    _arrays_from_result as _arrays_from_result,
     build_episode_payload as build_episode_payload,
 )
+from src.sim.artifacts.source_paths import _role_paths as _role_paths
 from src.sim.artifacts.dependencies import (
     _build_dependency_entries as _build_dependency_entries,
     _snapshot_relative_path as _snapshot_relative_path,
@@ -166,7 +173,10 @@ def write_episode_artifacts(result: V12EpisodeResult, output_dir: Path) -> dict[
         写入的 payload 字典。
 
     Raises:
-        ValueError: 数组形状/对齐/joint_names 不一致，或含非有限值。
+        NonFiniteArtifactContentError: 回合数组含非有限值（科学内容无法物化，
+            调用方可显式跳过写出）。
+        ValueError: 数组形状/对齐/joint_names 不一致，或依赖闭包不完整/
+            摘要漂移等产物完整性错误。
         OSError: 目录/文件写入失败。
     """
     from src.sim.episode.types import V12EpisodeResult  # 延迟导入避免环

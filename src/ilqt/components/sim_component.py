@@ -17,9 +17,9 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from src.ilqt.robot_limits import RobotLimits
-from src.ilqt.tube_types import TubeConfig, HittingTube
 from src.ilqt.mpc_controller import MPCController
+from src.ilqt.robot_limits import RobotLimits
+from src.ilqt.tube_types import HittingTube, TubeConfig
 from src.sim.replay import compute_rebound_velocity
 
 if TYPE_CHECKING:
@@ -38,6 +38,235 @@ DEFAULT_PROXIMITY_MARGIN = 0.03
 # 命中口径规则标识（T6：写入指标/产物，便于跨机器人对照与审计）
 LEGACY_HIT_RULE = "first_ball_racket_contact_in_collision_window"
 PHYSICAL_HIT_RULE = "first_physical_face_contact_face_speed_0p3"
+
+# MuJoCo 关节传动类型编号（``mjtTrn.mjTRN_JOINT``）；模型替身不含该字段时跳过
+# 传动类型检查，避免为了取 dof 地址而在本模块 import mujoco。
+_MJ_TRN_JOINT = 0
+
+
+def _coerce_active_dof_indices(
+    raw: Any,
+    *,
+    source: str,
+) -> tuple[int, ...]:
+    """把地址事实规范为整数元组，拒绝非整数/布尔值（不静默截断）。
+
+    Args:
+        raw: dof 地址序列（显式参数或绑定属性）。
+        source: 来源说明，用于错误信息定位。
+
+    Returns:
+        整数 dof 地址元组，保持传入顺序（绑定顺序可能不是升序）。
+
+    Raises:
+        ValueError: 序列含布尔值或非整数元素。
+    """
+    parsed: list[int] = []
+    for value in raw:
+        if isinstance(value, (bool, np.bool_)) or not isinstance(
+            value, (int, np.integer)
+        ):
+            raise ValueError(  # noqa: TRY004 - PT-R1-01 合同：地址校验统一 ValueError
+                f"{source} 含非整数 dof 地址 {value!r}"
+                f"（类型 {type(value).__name__}）：主动关节地址必须是整数索引"
+            )
+        parsed.append(int(value))
+    return tuple(parsed)
+
+
+def _model_actuated_dof_indices(
+    model: Any,
+    *,
+    nu: int,
+) -> tuple[int, ...]:
+    """从执行模型前 ``nu`` 个关节传动执行器解析主动 dof 地址。
+
+    真实 RM65 模型的右臂 6 个执行器在前（地址 0..5，与旧前缀一致）；
+    R1D 单臂执行模型只有 7 个关节执行器，且球自由关节 dof 在前，主动
+    关节为 6..12（非前缀）。解析只依据 ``actuator_trnid`` /
+    ``actuator_trntype`` / ``jnt_dofadr``，不假设连续前缀。
+
+    Args:
+        model: MuJoCo MjModel（调用方保证 ``actuator_trnid`` 与
+            ``jnt_dofadr`` 同时存在）。
+        nu: 执行环境控制维数。
+
+    Returns:
+        主动关节 dof 地址元组（执行器顺序，长度 ``nu``）。
+
+    Raises:
+        ValueError: 执行器数不足、执行器非关节传动或关节地址非法。
+    """
+    trnid = np.asarray(model.actuator_trnid)
+    jnt_dofadr = np.asarray(model.jnt_dofadr)
+    trntype = getattr(model, "actuator_trntype", None)
+    njnt = int(getattr(model, "njnt", 0) or 0)
+    model_nu = getattr(model, "nu", None)
+    if isinstance(model_nu, (int, np.integer)) and int(model_nu) < nu:
+        raise ValueError(
+            f"执行模型执行器数 nu={int(model_nu)} 少于执行环境 NU={nu}，"
+            "无法从模型事实确定主动关节 dof 地址"
+        )
+    if trnid.shape[0] < nu:
+        raise ValueError(
+            f"执行模型 actuator_trnid 行数 {trnid.shape[0]} 少于执行环境 "
+            f"NU={nu}，无法从模型事实确定主动关节 dof 地址"
+        )
+    indices: list[int] = []
+    for actuator in range(nu):
+        if trntype is not None and int(trntype[actuator]) != _MJ_TRN_JOINT:
+            raise ValueError(
+                f"执行器 {actuator} 不是关节传动"
+                f"（actuator_trntype={int(trntype[actuator])}），"
+                "无法确定主动 dof 地址"
+            )
+        joint = int(trnid[actuator][0])
+        if joint < 0 or joint >= int(jnt_dofadr.shape[0]):
+            raise ValueError(f"执行器 {actuator} 的关节地址非法：{joint}")
+        if njnt > 0 and joint >= njnt:
+            raise ValueError(
+                f"执行器 {actuator} 的关节地址越界（njnt={njnt}）：{joint}"
+            )
+        indices.append(int(jnt_dofadr[joint]))
+    return tuple(indices)
+
+
+def _validate_active_dof_indices(
+    indices: tuple[int, ...],
+    *,
+    nu: int,
+    nv: int,
+    actuated_dofs: frozenset[int] | None = None,
+) -> tuple[int, ...]:
+    """校验主动关节 dof 地址（长度/重复/范围/是否执行器驱动 dof）。
+
+    Args:
+        indices: 主动关节在广义速度/力向量中的 dof 地址（绑定顺序）。
+        nu: 执行环境控制维数。
+        nv: 执行模型广义速度维数；``0`` 表示未知（仅做长度/重复检查）。
+        actuated_dofs: 模型执行器驱动的 dof 集合；提供时拒绝指向球自由
+            关节或其他非执行器 dof 的地址（``None`` 表示模型事实不可用）。
+
+    Returns:
+        原样返回校验通过的地址元组（保留传入顺序，不强制升序）。
+
+    Raises:
+        ValueError: 长度与 ``nu`` 不符、地址重复、为负、越界或不是执行器
+            驱动的关节 dof。
+    """
+    if len(indices) != nu:
+        raise ValueError(
+            f"主动关节 dof 地址长度 {len(indices)} 与 NU={nu} 不符：{indices}"
+        )
+    if len(set(indices)) != len(indices):
+        raise ValueError(f"主动关节 dof 地址存在重复：{indices}")
+    negative = [index for index in indices if index < 0]
+    if negative:
+        raise ValueError(f"主动关节 dof 地址不得为负：{negative}")
+    if nv > 0:
+        out_of_range = [index for index in indices if index >= nv]
+        if out_of_range:
+            raise ValueError(
+                f"主动关节 dof 地址越界（nv={nv}）：{out_of_range}"
+            )
+    if actuated_dofs is not None:
+        non_actuated = [
+            index for index in indices if index not in actuated_dofs
+        ]
+        if non_actuated:
+            raise ValueError(
+                f"主动关节 dof 地址 {non_actuated} 不是执行器驱动的关节 "
+                "dof（可能指向球自由关节或非主动关节）；"
+                f"模型主动 dof={sorted(actuated_dofs)}，收到 {indices}"
+            )
+    return indices
+
+
+def _resolve_active_dof_indices(
+    env: SimExecutionEnv,
+    *,
+    nu: int,
+    explicit: tuple[int, ...] | None,
+) -> tuple[int, ...]:
+    """确定主动关节在广义速度/力向量中的 dof 地址（唯一解析入口）。
+
+    解析顺序（PT-R1-01：真实执行环境必须按绑定/模型取地址，不得假设
+    主动关节位于 ``[:nu]`` 连续前缀）：
+
+    1. 调用方显式传入（V12 assembly 从 ``bundle.active_dof_indices`` 注入）；
+    2. 环境绑定属性 ``env.binding.qvel_indices``（``BoundRobotEnv`` 路径）；
+    3. 执行模型前 ``nu`` 个关节传动执行器的 ``jnt_dofadr`` 目标。
+
+    三者均不可用时**拒绝构造**：生产实现不得为轻量测试替身猜测
+    ``[:nu]`` 前缀地址；测试替身应显式注入地址，或使用真实绑定/模型
+    事实。地址只校验、不重排：绑定顺序（可非升序、非连续）原样保留，
+    保证按地址取力与既有科学行为一致。
+
+    Args:
+        env: 仿真执行环境。
+        nu: 执行环境控制维数。
+        explicit: 调用方显式传入的 dof 地址；``None`` 表示未提供。
+
+    Returns:
+        主动关节 dof 地址元组（长度 ``nu``，绑定顺序）。
+
+    Raises:
+        ValueError: 无法确定地址（缺显式/绑定/模型事实）、模型事实不完整，
+            或地址长度/类型/重复/范围/非执行器 dof 非法。
+    """
+    model = getattr(env, "model", None)
+    nv = 0
+    model_nv = getattr(model, "nv", None)
+    if isinstance(model_nv, (int, np.integer)) and int(model_nv) > 0:
+        nv = int(model_nv)
+    trnid = getattr(model, "actuator_trnid", None)
+    jnt_dofadr = getattr(model, "jnt_dofadr", None)
+    has_model_facts = trnid is not None and jnt_dofadr is not None
+    if has_model_facts:
+        model_indices = _model_actuated_dof_indices(model, nu=nu)
+        actuated_dofs: frozenset[int] | None = frozenset(model_indices)
+    else:
+        model_indices = None
+        actuated_dofs = None
+        if trnid is not None or jnt_dofadr is not None:
+            raise ValueError(
+                f"{type(env).__name__} 的模型事实不完整"
+                "（actuator_trnid 与 jnt_dofadr 必须同时存在），"
+                "无法确定主动关节 dof 地址"
+            )
+    if explicit is not None:
+        return _validate_active_dof_indices(
+            _coerce_active_dof_indices(
+                explicit, source="显式 active_dof_indices",
+            ),
+            nu=nu,
+            nv=nv,
+            actuated_dofs=actuated_dofs,
+        )
+    binding = getattr(env, "binding", None)
+    binding_qvel = (
+        getattr(binding, "qvel_indices", None) if binding is not None else None
+    )
+    if binding_qvel is not None and len(binding_qvel) > 0:
+        return _validate_active_dof_indices(
+            _coerce_active_dof_indices(
+                binding_qvel, source="env.binding.qvel_indices",
+            ),
+            nu=nu,
+            nv=nv,
+            actuated_dofs=actuated_dofs,
+        )
+    if model_indices is not None:
+        return _validate_active_dof_indices(
+            model_indices, nu=nu, nv=nv,
+        )
+    raise ValueError(
+        f"无法确定主动关节 dof 地址：{type(env).__name__} 既没有显式传入的 "
+        "active_dof_indices，也没有真实绑定（binding.qvel_indices）或可验证"
+        "的 MuJoCo 模型事实（model.actuator_trnid + model.jnt_dofadr）。"
+        "生产实现禁止按 [:nu] 前缀猜测地址；请从真实 V12/R1D bundle 注入 "
+        "bundle.active_dof_indices，或使用具备真实绑定/模型事实的执行环境。"
+    )
 
 
 @dataclass(frozen=True)
@@ -139,7 +368,7 @@ class SimComponent:
 
     def __init__(
         self,
-        env: "SimExecutionEnv",
+        env: SimExecutionEnv,
         mpc: MPCController,
         robot_limits: RobotLimits,
         init_q: np.ndarray,
@@ -154,6 +383,7 @@ class SimComponent:
         ball_radius: float = DEFAULT_BALL_RADIUS,
         racket_radius: float = DEFAULT_RACKET_RADIUS,
         proximity_margin: float = DEFAULT_PROXIMITY_MARGIN,
+        active_dof_indices: tuple[int, ...] | None = None,
     ) -> None:
         """初始化仿真组件。
 
@@ -179,10 +409,19 @@ class SimComponent:
             racket_radius: 球拍等效半径 [m]（缺省 0.12 保持 RM65 旧判据；
                 R1D 由 ``bundle.racket.face_semi_axes`` 提供）。
             proximity_margin: 接近门控余量 [m]（缺省 0.03 保持 RM65 旧判据）。
+            active_dof_indices: 主动关节在广义速度/力向量中的 dof 地址
+                （绑定顺序，PT-R1-01）。V12 assembly 从
+                ``bundle.active_dof_indices`` 显式注入；缺省时依次从
+                ``env.binding.qvel_indices``、执行模型关节传动目标推导，
+                不得假设主动关节位于 ``[:nu]`` 连续前缀（R1D 球自由关节
+                dof 0..5 在前）。三者均缺失时拒绝构造，不回退前缀猜测；
+                非法地址（长度/类型/负值/越界/重复/指向球自由关节）拒绝。
 
         Raises:
             ValueError: ball_geom_id 与 racket_geom_ids 只提供其一
-                （接触 ID 配置不完整，不得静默退回子串猜测）。
+                （接触 ID 配置不完整，不得静默退回子串猜测）；或
+                无法确定主动关节 dof 地址（缺显式/绑定/模型事实、模型
+                事实不完整），或 active_dof_indices 非法。
         """
         if (ball_geom_id is None) != (racket_geom_ids is None):
             raise ValueError(
@@ -225,6 +464,11 @@ class SimComponent:
         )
         self._nu = env.NU
         self._nq = env.NQ
+        # PT-R1-01：主动关节 dof 地址在构造时冻结，取广义力/前馈偏置一律
+        # 按该地址索引，禁止 `[:nu]` 前缀假设（R1D 球 dof 在前）。
+        self._active_dof_indices = _resolve_active_dof_indices(
+            env, nu=int(self._nu), explicit=active_dof_indices,
+        )
 
         # history 列表（ball_vel_history 与 ball_pos_history 严格同帧对齐，
         # 见 R07：每逻辑步末追加该步最终球速度，含击球反弹后的速度）
@@ -237,6 +481,9 @@ class SimComponent:
         self.ball_near_history: list[bool] = []
         self.tube_ready_history: list[bool] = []
         self.pos_error_history: list[float] = []
+        # 调参评价协议：逐步 TCP 速度与驱动关节力矩（仅记录，不改变控制）。
+        self.tcp_speed_history: list[float] = []
+        self.tau_history: list[np.ndarray] = []
 
         # 执行层指标
         self.max_qdot_ratio: float = 0.0
@@ -265,6 +512,9 @@ class SimComponent:
         self.physical_hit_step: int = -1
 
         self._step_count: int = 0
+        # assemble_episode 会把初始状态放到 X_history[0]；评价时需扣除
+        # 这一帧，避免把 500 个物理步统计成 501 帧。
+        self.history_includes_initial_state: bool = False
 
     # ── ExecutorComponent Protocol ──────────────────────────────────────
 
@@ -308,7 +558,7 @@ class SimComponent:
         # tube_ready
         is_tube_ready = False
         if self._initial_tube is not None and len(self._initial_tube.p_ball) > 0:
-            window_half_steps = int(round(self._tube_cfg.window_half_ms / 1000.0 / self._dt))
+            window_half_steps = round(self._tube_cfg.window_half_ms / 1000.0 / self._dt)
             tube_center = self._initial_tube.best_k
             if abs(step - tube_center) <= window_half_steps:
                 v_ball_mean = np.mean(self._initial_tube.v_ball, axis=0)
@@ -327,13 +577,12 @@ class SimComponent:
         # --always-collision（chat14 验证）：击球前常开，绕过 k_hit/距离窗口
         # 判定，用于核对"窗口外本会发生的接触被屏蔽"是否改变裁决
         enable_collision = False
-        if not self.ball_was_hit:
-            if self._always_collision:
-                enable_collision = True
-            elif k_hit <= 30 and dist_cur < 0.35:
-                enable_collision = True
-            elif k_hit <= 10:
-                enable_collision = True
+        if not self.ball_was_hit and (
+            self._always_collision
+            or (k_hit <= 30 and dist_cur < 0.35)
+            or k_hit <= 10
+        ):
+            enable_collision = True
         env.set_arm_collision(enable_collision)
 
         # 记录碰撞前的球速度（用于弹性反弹计算，get_ball_vel 已返回 copy）
@@ -433,6 +682,18 @@ class SimComponent:
         # ---- 球速度 history（R07：与 ball_pos 同帧，取本逻辑步最终速度）----
         self.ball_vel_history.append(
             np.asarray(ball_vel_new, dtype=np.float64).copy()
+        )
+
+        # ---- 调参评价 history（只记录，不改变上面任何控制/数值）----
+        self.tcp_speed_history.append(
+            float(np.linalg.norm(env.get_ee_vel()))
+        )
+        active_dofs = list(self._active_dof_indices)
+        self.tau_history.append(
+            (
+                np.asarray(env.data.qfrc_actuator, dtype=np.float64)[active_dofs]
+                + np.asarray(env.data.qfrc_applied, dtype=np.float64)[active_dofs]
+            ).copy()
         )
 
         self._step_count += 1
@@ -627,7 +888,7 @@ class SimComponent:
             实际推进的物理步数。
         """
         env = self._env
-        n_steps = int(round(elapsed_s / self._dt))
+        n_steps = round(elapsed_s / self._dt)
         if n_steps <= 0:
             return 0
         x_current = env.get_arm_state()
@@ -660,6 +921,8 @@ class SimComponent:
             "ball_near_history": self.ball_near_history,
             "tube_ready_history": self.tube_ready_history,
             "pos_error_history": self.pos_error_history,
+            "tcp_speed_history": self.tcp_speed_history,
+            "tau_history": self.tau_history,
             "max_qdot_ratio": self.max_qdot_ratio,
             "max_tcp_speed": self.max_tcp_speed,
             "max_racket_face_speed": self.max_racket_face_speed,

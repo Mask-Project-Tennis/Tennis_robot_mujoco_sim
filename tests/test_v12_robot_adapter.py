@@ -10,13 +10,20 @@
 6. 空 held 集合不读写相邻槽（R1D）与 RM65 左臂槽位不受按名回放影响；
 7. R1D 强制 cpp 后端必须明确 ValueError；两机器人位置模式走同一
    adapter 配置分支。
+8. P3 物理覆盖接线（S2）：共享执行/规划模型在任何 mutation 前拒绝；
+   注入阻尼/armature 后派生常量（dof_M0/dof_invweight0/球拍
+   body_subtreemass/body_invweight0）与 raw ``mj_setConst`` 参考一致；
+   快照含 JSON 可序列化派生字段且 ``arrays_equal_snapshot`` 覆盖新字段。
 """
 
 from __future__ import annotations
 
 import argparse
+import copy
 import dataclasses
+import json
 from pathlib import Path
+from typing import Any
 
 import mujoco
 import numpy as np
@@ -25,6 +32,13 @@ import pytest
 from src.ilqt.components.predictive_safety import X_WALL_BODY_NAMES
 from src.ilqt.profile_planning_env import ProfilePlanningEnv
 from src.robot.constants import INIT_Q, INIT_Q_LEFT
+from src.sim.episode.physics import (
+    PHYSICS_SCHEMA,
+    PhysicsOverride,
+    apply_physics_override,
+    arrays_equal_snapshot,
+    capture_physics_snapshot,
+)
 from src.sim.rm65_env import RM65Env
 from src.sim.v12_config import resolve_v12_config
 from src.sim.v12_robot_adapter import (
@@ -503,3 +517,448 @@ def test_step_from_state_does_not_pollute_live_state(
         assert np.array_equal(data.ctrl, ctrl_before)
         assert float(data.time) == pytest.approx(time_before)
         assert np.allclose(execution.get_arm_state(), x0)
+
+
+# ---------------------------------------------------------------------------
+# 6. P3 物理覆盖接线：派生常量刷新 / 共享模型拒绝 / 快照审计字段
+# ---------------------------------------------------------------------------
+
+#: 快照兼容保留的旧字段（含义不变）。
+_OLD_SNAPSHOT_KEYS = (
+    "dof_damping",
+    "dof_armature",
+    "racket_body_mass",
+    "racket_body_inertia",
+)
+
+#: S2 新增的派生常量审计字段（``mj_setConst`` 输出，JSON 可序列化）。
+_DERIVED_SNAPSHOT_KEYS = (
+    "racket_body_subtreemass",
+    "racket_body_invweight0",
+    "dof_M0",
+    "dof_invweight0",
+)
+
+
+class _EnvProxy:
+    """仅暴露 ``model``/``data`` 的最小环境代理（验证 model identity 守卫）。"""
+
+    def __init__(self, env: SimulationEnv) -> None:
+        self.model = env.model
+        self.data = env.data
+
+
+def _r1d_seeded_config() -> object:
+    """R1D 右臂 resolved 配置（等价 CLI ``--seed 42 --no-plot``）。"""
+    return _resolve(
+        {"robot_config": R1D_PROFILE, "seed": 42, "no_plot": True},
+        {"--robot-config", "--seed", "--no-plot"},
+    )
+
+
+def _joint_dof_indices(model: object, joint_names: tuple[str, ...]) -> list[int]:
+    """按关节名顺序返回模型 qvel 地址。"""
+    dofs: list[int] = []
+    for name in joint_names:
+        joint_id = int(mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, name))
+        assert joint_id >= 0, f"模型缺少关节 {name}"
+        dofs.append(int(model.jnt_dofadr[joint_id]))
+    return dofs
+
+
+def _racket_body_id(model: object) -> int:
+    """返回 R1D 球拍 body id。"""
+    body_id = int(mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "r1d_racket"))
+    assert body_id >= 0, "模型缺少 body r1d_racket"
+    return body_id
+
+
+def _derived_constants(
+    model: object, joint_names: tuple[str, ...]
+) -> dict[str, np.ndarray]:
+    """读 MuJoCo 派生常量（mj_setConst 输出，供 raw 参考比对）。"""
+    dofs = _joint_dof_indices(model, joint_names)
+    body_id = _racket_body_id(model)
+    return {
+        "dof_M0": np.asarray(
+            [model.dof_M0[dof] for dof in dofs], dtype=np.float64  # type: ignore[attr-defined]
+        ),
+        "dof_invweight0": np.asarray(
+            [model.dof_invweight0[dof] for dof in dofs],  # type: ignore[attr-defined]
+            dtype=np.float64,
+        ),
+        "racket_body_subtreemass": np.asarray(
+            model.body_subtreemass[body_id], dtype=np.float64  # type: ignore[attr-defined]
+        ),
+        "racket_body_invweight0": np.asarray(
+            model.body_invweight0[body_id],  # type: ignore[attr-defined]
+            dtype=np.float64,
+        ),
+    }
+
+
+def _assert_derived_constants_fresh(
+    model: object, joint_names: tuple[str, ...]
+) -> None:
+    """断言派生常量与本地 scratch + raw ``mj_setConst`` 参考逐位一致（delta==0）。"""
+    observed = _derived_constants(model, joint_names)
+    scratch = mujoco.MjData(model)
+    mujoco.mj_setConst(model, scratch)
+    reference = _derived_constants(model, joint_names)
+    for key in observed:
+        assert np.array_equal(observed[key], reference[key]), (
+            f"派生常量 {key} 与 raw mj_setConst 参考不一致（stale）："
+            f"observed={observed[key]!r} reference={reference[key]!r}"
+        )
+
+
+def test_physics_override_rejects_shared_execution_planning_model(
+    rm65_bundle: V12RobotBundle,
+) -> None:
+    """共享执行/规划模型必须在任何 mutation 前按 model identity 拒绝。"""
+    execution = rm65_bundle.execution
+    model = execution.model
+    parameters_before = (
+        model.dof_damping.copy(),
+        model.dof_armature.copy(),
+        model.body_mass.copy(),
+        model.body_inertia.copy(),
+    )
+    override = PhysicsOverride(
+        condition_id="shared_env",
+        damping_scale=1.1,
+        armature_scale=2.0,
+        racket_mass_scale=1.1,
+        restitution=0.5,
+    )
+    # RM65：bundle.execution 与 planning 是同一环境对象。
+    with pytest.raises(ValueError, match="独立模型"):
+        apply_physics_override(rm65_bundle, override)
+
+    # 不同环境对象、但共享同一 MjModel 实例也必须拒绝（防污染规划模型）。
+    proxied_bundle = dataclasses.replace(
+        rm65_bundle,
+        planning=_EnvProxy(execution),  # type: ignore[arg-type]
+    )
+    assert proxied_bundle.execution is not proxied_bundle.planning
+    assert proxied_bundle.execution.model is proxied_bundle.planning.model
+    with pytest.raises(ValueError, match="独立模型"):
+        apply_physics_override(proxied_bundle, override)
+
+    # 两条拒绝路径都在 mutation 之前：模型参数逐位不变。
+    for observed, before in zip(
+        (
+            model.dof_damping,
+            model.dof_armature,
+            model.body_mass,
+            model.body_inertia,
+        ),
+        parameters_before,
+    ):
+        assert np.array_equal(observed, before)
+
+
+def test_r1d_derived_constants_fresh_at_build() -> None:
+    """R1D 三入口（执行/规划/工厂）构建后派生常量与当前参数自洽。"""
+    bundle = build_v12_robot(_r1d_seeded_config())  # type: ignore[arg-type]
+    factory_env = bundle.planning_env_factory()
+    for env in (bundle.execution, bundle.planning, factory_env):
+        _assert_derived_constants_fresh(env.model, bundle.joint_names)
+
+
+def test_r1d_apply_physics_override_refreshes_derived_constants() -> None:
+    """覆盖只刷新执行模型派生常量；规划参数/常量与恢复系数语义不变。"""
+    bundle = build_v12_robot(_r1d_seeded_config())  # type: ignore[arg-type]
+    override = PhysicsOverride(
+        condition_id="s2_exec_scale",
+        damping_scale=1.1,
+        armature_scale=2.0,
+        racket_mass_scale=1.1,
+        restitution=0.5,
+    )
+    exec_model = bundle.execution.model
+    plan_model = bundle.planning.model
+    exec_dofs = _joint_dof_indices(exec_model, bundle.joint_names)
+    exec_racket_id = _racket_body_id(exec_model)
+    exec_damping_before = exec_model.dof_damping.copy()
+    exec_armature_before = exec_model.dof_armature.copy()
+    exec_mass_before = float(exec_model.body_mass[exec_racket_id])
+    plan_parameters_before = {
+        "dof_damping": plan_model.dof_damping.copy(),
+        "dof_armature": plan_model.dof_armature.copy(),
+        "body_mass": plan_model.body_mass.copy(),
+        "body_inertia": plan_model.body_inertia.copy(),
+    }
+    plan_derived_before = _derived_constants(plan_model, bundle.joint_names)
+    restitution_before = float(bundle.execution.bounce_restitution)
+
+    # 只读快照同样应含派生字段（捕获在覆盖之前，此时派生常量尚未刷新）。
+    captured = capture_physics_snapshot(bundle, override)
+    for section in ("execution", "planning"):
+        for key in _DERIVED_SNAPSHOT_KEYS:
+            assert key in captured[section], f"只读快照 {section} 缺少 {key}"
+
+    snapshot = apply_physics_override(bundle, override)
+    assert snapshot["schema"] == PHYSICS_SCHEMA
+    assert snapshot["applied_restitution"] == pytest.approx(0.5)
+    assert snapshot["nominal_restitution"] == pytest.approx(0.75)
+    execution_section = snapshot["execution"]
+    planning_section = snapshot["planning"]
+    for section_name, section in (
+        ("execution", execution_section),
+        ("planning", planning_section),
+    ):
+        for key in (*_OLD_SNAPSHOT_KEYS, *_DERIVED_SNAPSHOT_KEYS):
+            assert key in section, f"快照 {section_name} 缺少字段 {key}"
+    # 新字段必须 JSON 原生可序列化（无 NaN / numpy 标量）。
+    json.dumps(snapshot, allow_nan=False)
+
+    # 执行侧：参数按乘数缩放，派生常量刷新后与 raw mj_setConst 参考一致。
+    for dof in exec_dofs:
+        assert float(exec_model.dof_damping[dof]) == pytest.approx(
+            float(exec_damping_before[dof]) * 1.1
+        )
+        assert float(exec_model.dof_armature[dof]) == pytest.approx(
+            float(exec_armature_before[dof]) * 2.0
+        )
+    assert float(exec_model.body_mass[exec_racket_id]) == pytest.approx(
+        exec_mass_before * 1.1
+    )
+    _assert_derived_constants_fresh(exec_model, bundle.joint_names)
+    exec_derived_now = _derived_constants(exec_model, bundle.joint_names)
+    assert np.array_equal(
+        np.asarray(execution_section["dof_M0"], dtype=np.float64),
+        exec_derived_now["dof_M0"],
+    )
+    assert np.array_equal(
+        np.asarray(execution_section["dof_invweight0"], dtype=np.float64),
+        exec_derived_now["dof_invweight0"],
+    )
+    assert np.array_equal(
+        np.asarray(execution_section["racket_body_invweight0"], dtype=np.float64),
+        exec_derived_now["racket_body_invweight0"],
+    )
+    assert float(execution_section["racket_body_subtreemass"]) == pytest.approx(
+        float(exec_derived_now["racket_body_subtreemass"])
+    )
+
+    # 规划侧：模型身份、参数与派生常量逐位不变（不刷新、不改写）。
+    assert plan_model is bundle.planning.model
+    assert np.array_equal(
+        plan_model.dof_damping, plan_parameters_before["dof_damping"]
+    )
+    assert np.array_equal(
+        plan_model.dof_armature, plan_parameters_before["dof_armature"]
+    )
+    assert np.array_equal(plan_model.body_mass, plan_parameters_before["body_mass"])
+    assert np.array_equal(
+        plan_model.body_inertia, plan_parameters_before["body_inertia"]
+    )
+    plan_derived_now = _derived_constants(plan_model, bundle.joint_names)
+    for key, before in plan_derived_before.items():
+        assert np.array_equal(before, plan_derived_now[key]), f"规划派生常量 {key} 被改动"
+        assert np.array_equal(
+            np.asarray(planning_section[key], dtype=np.float64), before
+        ), f"规划快照字段 {key} 与覆盖前不一致"
+
+    # 恢复系数只作用于执行侧；规划侧 BallPredictor 保持标称语义。
+    assert restitution_before == pytest.approx(0.75)
+    assert float(bundle.execution.bounce_restitution) == pytest.approx(0.5)
+    assert not hasattr(bundle.planning, "bounce_restitution")
+
+    # arrays_equal_snapshot 必须比较全部新增派生字段。
+    assert arrays_equal_snapshot(snapshot, copy.deepcopy(snapshot))
+    for key in _DERIVED_SNAPSHOT_KEYS:
+        tampered = copy.deepcopy(snapshot)
+        execution_tampered = tampered["execution"]
+        target = execution_tampered[key]
+        if isinstance(target, list):
+            target[0] = float(target[0]) + 1.0
+        else:
+            execution_tampered[key] = float(target) + 1.0
+        assert not arrays_equal_snapshot(snapshot, tampered), (
+            f"arrays_equal_snapshot 未比较派生字段 {key}"
+        )
+
+
+def test_r1d_nominal_override_refreshes_stale_constants() -> None:
+    """全 1.0 标称覆盖也必须刷新：手动改 armature 制造 stale，覆盖后与 raw 一致。"""
+    bundle = build_v12_robot(_r1d_seeded_config())  # type: ignore[arg-type]
+    model = bundle.execution.model
+    dofs = _joint_dof_indices(model, bundle.joint_names)
+    for dof in dofs:
+        model.dof_armature[dof] = float(model.dof_armature[dof]) * 1.5
+    stale = _derived_constants(model, bundle.joint_names)
+    stale_armature = model.dof_armature.copy()
+
+    snapshot = apply_physics_override(
+        bundle, PhysicsOverride(condition_id="nominal_1.0")
+    )
+    # 标称乘数不改数值参数。
+    assert np.array_equal(model.dof_armature, stale_armature)
+    # 刷新后 dof_M0 已按新 armature 重算（不再等于 stale 值）。
+    refreshed = _derived_constants(model, bundle.joint_names)
+    assert not np.array_equal(stale["dof_M0"], refreshed["dof_M0"])
+    _assert_derived_constants_fresh(model, bundle.joint_names)
+    assert np.array_equal(
+        np.asarray(snapshot["execution"]["dof_M0"], dtype=np.float64),
+        refreshed["dof_M0"],
+    )
+
+
+def test_r1d_invalid_restitution_rejected_before_mutation() -> None:
+    """非法恢复系数必须在 mutation 前拒绝：执行/规划模型零半写入。"""
+    bundle = build_v12_robot(_r1d_seeded_config())  # type: ignore[arg-type]
+    override = PhysicsOverride(condition_id="s2_bad_restitution")
+    rest_before = float(bundle.execution.bounce_restitution)
+    before = capture_physics_snapshot(bundle, override)
+
+    with pytest.raises(ValueError, match="restitution"):
+        apply_physics_override(bundle, override, nominal_restitution=-0.5)
+
+    after = capture_physics_snapshot(bundle, override)
+    for section in ("execution", "planning"):
+        for key in _OLD_SNAPSHOT_KEYS + _DERIVED_SNAPSHOT_KEYS:
+            assert np.array_equal(
+                np.asarray(before[section][key], dtype=np.float64),
+                np.asarray(after[section][key], dtype=np.float64),
+            ), f"异常路径下 {section} 模型字段 {key} 被半写入"
+    assert float(bundle.execution.bounce_restitution) == pytest.approx(rest_before)
+
+
+# ---------------------------------------------------------------------------
+# 7. R1-01 回归：旧 v1 快照（缺新增派生字段）的兼容比较语义
+# ---------------------------------------------------------------------------
+
+
+def _old_v1_snapshot_section() -> dict[str, Any]:
+    """构造 E2c S2 修复前的单侧快照：仅旧四字段 + sha256（值固定，仅用于比较）。"""
+    state: dict[str, Any] = {
+        "dof_damping": [0.11, 0.12, 0.13, 0.14, 0.15, 0.16, 0.17],
+        "dof_armature": [0.01, 0.02, 0.03, 0.04, 0.05, 0.06, 0.07],
+        "racket_body_mass": 0.31,
+        "racket_body_inertia": [0.0011, 0.0022, 0.0033],
+    }
+    return {**state, "sha256": "0" * 64}
+
+
+def _old_v1_snapshot() -> dict[str, Any]:
+    """构造旧 v1 完整快照：schema/condition + 双侧旧四字段 + 各自 sha256。"""
+    return {
+        "schema": PHYSICS_SCHEMA,
+        "condition": {"condition_id": "legacy_v1"},
+        "nominal_restitution": 0.75,
+        "applied_restitution": 0.75,
+        "execution": _old_v1_snapshot_section(),
+        "planning": _old_v1_snapshot_section(),
+    }
+
+
+def _new_snapshot() -> dict[str, Any]:
+    """构造新快照：旧四字段 + S2 四个派生常量审计字段（双侧）。"""
+    snapshot = _old_v1_snapshot()
+    derived: dict[str, Any] = {
+        "racket_body_subtreemass": 1.25,
+        "racket_body_invweight0": [1.0, 2.0, 3.0],
+        "dof_M0": [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7],
+        "dof_invweight0": [7.0, 6.0, 5.0, 4.0, 3.0, 2.0, 1.0],
+    }
+    for section in ("execution", "planning"):
+        snapshot[section].update(derived)
+    return snapshot
+
+
+def _tamper_snapshot_field(
+    snapshot: dict[str, Any], section: str, key: str
+) -> dict[str, Any]:
+    """深拷贝快照并把指定 ``section.key`` 的数值 +1（列表只改首元素）。"""
+    tampered = copy.deepcopy(snapshot)
+    target = tampered[section][key]
+    if isinstance(target, list):
+        target[0] = float(target[0]) + 1.0
+    else:
+        tampered[section][key] = float(target) + 1.0
+    return tampered
+
+
+def test_snapshot_compat_old_v1_self_compare_and_old_field_tamper() -> None:
+    """旧 v1 快照双侧同缺派生字段时可自比较；旧字段差异仍必须可见。"""
+    snapshot = _old_v1_snapshot()
+    assert arrays_equal_snapshot(snapshot, copy.deepcopy(snapshot)), (
+        "旧 v1 快照（execution/planning 均缺新增派生字段）必须能自比较相等"
+    )
+    for section in ("execution", "planning"):
+        for key in _OLD_SNAPSHOT_KEYS:
+            tampered = _tamper_snapshot_field(snapshot, section, key)
+            assert not arrays_equal_snapshot(snapshot, tampered), (
+                f"旧字段 {section}.{key} 差异未被 arrays_equal_snapshot 识别"
+            )
+
+
+def test_snapshot_compat_new_snapshot_and_derived_tamper() -> None:
+    """新快照（旧四 + 新四）可自比较；任一派生字段篡改都必须判不等。"""
+    snapshot = _new_snapshot()
+    assert arrays_equal_snapshot(snapshot, copy.deepcopy(snapshot))
+    for section in ("execution", "planning"):
+        for key in _DERIVED_SNAPSHOT_KEYS:
+            tampered = _tamper_snapshot_field(snapshot, section, key)
+            assert not arrays_equal_snapshot(snapshot, tampered), (
+                f"派生字段 {section}.{key} 差异未被 arrays_equal_snapshot 识别"
+            )
+
+
+def test_snapshot_compat_old_new_mixed_and_derived_one_side_missing() -> None:
+    """旧/新快照混比必为不等；派生字段仅单边缺失也一律判不等。"""
+    old_snapshot = _old_v1_snapshot()
+    new_snapshot = _new_snapshot()
+    assert not arrays_equal_snapshot(old_snapshot, new_snapshot)
+    assert not arrays_equal_snapshot(new_snapshot, old_snapshot)
+    for section in ("execution", "planning"):
+        for key in _DERIVED_SNAPSHOT_KEYS:
+            one_side_missing = copy.deepcopy(new_snapshot)
+            del one_side_missing[section][key]
+            assert not arrays_equal_snapshot(one_side_missing, new_snapshot), (
+                f"派生字段 {section}.{key} 仅左侧缺失时必须判不等"
+            )
+            assert not arrays_equal_snapshot(new_snapshot, one_side_missing), (
+                f"派生字段 {section}.{key} 仅右侧缺失时必须判不等"
+            )
+
+
+def test_snapshot_compat_old_required_fields_not_skipped() -> None:
+    """旧四必填字段缺失不得被普遍跳过：双侧缺失与单侧缺失都必须判不等。"""
+    snapshot = _old_v1_snapshot()
+    for section in ("execution", "planning"):
+        for key in _OLD_SNAPSHOT_KEYS:
+            both_missing = copy.deepcopy(snapshot)
+            del both_missing[section][key]
+            assert not arrays_equal_snapshot(
+                both_missing, copy.deepcopy(both_missing)
+            ), f"旧必填字段 {section}.{key} 双侧缺失时不得被判相等（旧字段未被跳过）"
+            one_side_missing = copy.deepcopy(snapshot)
+            del one_side_missing[section][key]
+            assert not arrays_equal_snapshot(one_side_missing, snapshot), (
+                f"旧必填字段 {section}.{key} 仅左侧缺失时必须判不等"
+            )
+            assert not arrays_equal_snapshot(snapshot, one_side_missing), (
+                f"旧必填字段 {section}.{key} 仅右侧缺失时必须判不等"
+            )
+
+
+def test_bundle_active_dof_indices_follow_binding(
+    rm65_bundle: V12RobotBundle,
+    r1d_bundle: V12RobotBundle,
+) -> None:
+    """PT-R1-01：bundle 暴露由绑定导出的冻结主动关节 dof 地址。
+
+    R1D 执行模型 ``nv=13``：球自由关节 dof ``0..5`` 在前、主动关节 dof
+    ``6..12``；RM65 右臂 dof ``0..5``、球 dof ``12..17``。旧实现按 ``[:nu]``
+    前缀取力时会混入 R1D 球 dof。
+    """
+    assert rm65_bundle.active_dof_indices == (0, 1, 2, 3, 4, 5)
+    assert r1d_bundle.active_dof_indices == (6, 7, 8, 9, 10, 11, 12)
+    assert len(rm65_bundle.active_dof_indices) == int(rm65_bundle.execution.NU) == 6
+    assert len(r1d_bundle.active_dof_indices) == int(r1d_bundle.execution.NU) == 7
+    # 只读冻结事实：属性不可赋值（dataclass 未暴露同名可写字段）。
+    with pytest.raises(AttributeError):
+        r1d_bundle.active_dof_indices = (0,)  # type: ignore[misc]

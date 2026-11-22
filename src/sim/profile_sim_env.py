@@ -34,6 +34,7 @@ site（racket_center）即拍面中心（无额外偏移），拍面线速度 = 
 from __future__ import annotations
 
 import logging
+import math
 
 import mujoco
 import numpy as np
@@ -128,6 +129,10 @@ class ProfileSimEnv(BoundRobotEnv):
             dtype=np.float64,
         )
         self._initial_ball_vel = np.zeros(3, dtype=np.float64)
+
+        # P3 物理失配：执行侧解析弹跳恢复系数。默认仍取模块常量；规划侧
+        # BallPredictor 使用标称值，不受本实例属性影响。
+        self.bounce_restitution = float(BOUNCE_RESTITUTION)
 
         # 球轨迹预测器（解析抛物线，纯数学；与物理球存储分离）
         self._ball_predictor = BallPredictor(
@@ -285,10 +290,29 @@ class ProfileSimEnv(BoundRobotEnv):
 
         if ball_z < self._ball_radius and ball_vz < 0.0:
             self.data.qpos[bq + 2] = self._ball_radius
-            self.data.qvel[bv + 2] = -ball_vz * BOUNCE_RESTITUTION
+            self.data.qvel[bv + 2] = -ball_vz * self.bounce_restitution
             friction_factor = _BOUNCE_TANGENTIAL_FRICTION
             self.data.qvel[bv] *= friction_factor
             self.data.qvel[bv + 1] *= friction_factor
+
+    def set_bounce_restitution(self, value: float) -> None:
+        """设置执行侧解析弹跳恢复系数（P3 物理失配用）。
+
+        只影响本执行实例的 ``_handle_ball_bounce``；规划侧 ``BallPredictor``
+        仍使用构建时的标称值。
+
+        Args:
+            value: 恢复系数，必须为有限非负值。
+
+        Raises:
+            ValueError: 非有限或负数。
+        """
+        restitution = float(value)
+        if not math.isfinite(restitution) or restitution < 0.0:
+            raise ValueError(
+                f"bounce_restitution 必须为非负有限值，收到 {value!r}"
+            )
+        self.bounce_restitution = restitution
 
     def step_full(self, u: Array) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """施加控制并前进一步，返回 (臂状态, 球位置, 球速度)。

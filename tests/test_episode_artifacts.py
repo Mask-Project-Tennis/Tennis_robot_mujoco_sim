@@ -87,6 +87,10 @@ class _FakeData:
         self.ncon = 0
         self.contact: list[object] = []
         self.xpos = np.zeros((size, 3), dtype=np.float64)
+        # execute() 的调参评价 history 会按主动 dof 地址读取这两项；
+        # fake 环境没有执行器/外力，保持全零即可。
+        self.qfrc_actuator = np.zeros(size, dtype=np.float64)
+        self.qfrc_applied = np.zeros(size, dtype=np.float64)
 
 
 class _FakeModel:
@@ -143,6 +147,9 @@ class _FakeEnv:
         self.dt = dt
         self.model = _FakeModel(names)
         self.data = _FakeData(size=n)
+        # fake 环境没有执行器传动事实，按真实 BoundRobotEnv 的绑定形状显式
+        # 注入主动 dof 地址（PT-R1-01 收口后禁止无事实前缀猜测）。
+        self.binding = SimpleNamespace(qvel_indices=tuple(range(n)))
         self._ee_pos = (
             np.asarray(ee_pos, dtype=np.float64)
             if ee_pos is not None

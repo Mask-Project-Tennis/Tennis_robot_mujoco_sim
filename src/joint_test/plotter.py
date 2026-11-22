@@ -2,23 +2,151 @@
 
 提供单次跟踪曲线、Bode 频率响应图、终端指标打印三种输出。
 实时弹窗模式（show_realtime）切换到交互 backend 后阻塞显示。
+
+J2a 消费者契约（本模块为唯一绘图/打印消费者）：
+- 指标有效性以 ``individual_metrics`` 为事实来源；缺失值以 NaN 断点显示，
+  绝不把缺失点画成 0，也不跨缺失段连线。
+- 旧数据（无 v2 元数据）的有限数值可显示，但统一标注 ``legacy_unspecified``；
+  状态与数值冲突时保守遮罩为 ``unavailable``。
+- 相位参考线为 +45°/+90°（相位差正值表示实际滞后于期望，旧 -45°/-90°
+  超前语义不再使用）。
+- 横轴频率的时间基准必须在轴标签中注明：simulation/synthetic frequency；
+  真机只有 command frequency，物理响应不可得。
 """
 from __future__ import annotations
 
-from pathlib import Path
 import logging
+from pathlib import Path
 
-import numpy as np
 import matplotlib
 import matplotlib.pyplot as plt
+import numpy as np
+from matplotlib.axes import Axes
+from matplotlib.figure import Figure
 
+# 指标语义的唯一事实来源（J04）；以下重导出保持旧路径同一对象。
+from src.joint_test.metric_semantics import (
+    _STATUS_TEXT,
+    LEGACY_UNSPECIFIED,
+    METRIC_NAMES,
+    REASON_INCONSISTENT,
+    STATUS_NOT_APPLICABLE,
+    STATUS_UNAVAILABLE,
+    STATUS_VALID,
+    analysis_metadata,
+    describe_metric,
+    metric_text,
+    sweep_analysis_versions,
+    sweep_metric_array,
+    sweep_timebase,
+)
 from src.joint_test.types import (
-    TrackingResult,
     Metrics,
     SweepResult,
+    TrackingResult,
+    WaveformType,
 )
 
+# 旧导入路径兼容：指标语义函数/常量与本地绘图 API 均由此模块公开，
+# 其中指标语义对象与 J04 模块是同一对象（禁止第二份实现）。
+__all__ = [
+    "LEGACY_UNSPECIFIED",
+    "METRIC_NAMES",
+    "REASON_INCONSISTENT",
+    "STATUS_NOT_APPLICABLE",
+    "STATUS_UNAVAILABLE",
+    "STATUS_VALID",
+    "_STATUS_TEXT",
+    "ResultPlotter",
+    "analysis_metadata",
+    "configure_frequency_axis",
+    "describe_metric",
+    "frequency_axis_label",
+    "metric_text",
+    "sweep_analysis_versions",
+    "sweep_metric_array",
+    "sweep_timebase",
+]
+
 logger = logging.getLogger(__name__)
+
+
+def configure_frequency_axis(ax: Axes, freqs: np.ndarray) -> None:
+    """配置频率横轴：log 刻度，并为单点/空数据给出合法范围。
+
+    缺失值不能参与范围计算；当有效频点不足 2 个时，matplotlib 的 log
+    自动缩放会退化为非正值范围并报错，因此显式设置可视范围。
+
+    Args:
+        ax: matplotlib 坐标轴。
+        freqs: 频率数组（可含 NaN，但必须有限正值才参与范围）。
+    """
+    ax.set_xscale("log")
+    values = np.asarray(freqs, dtype=float)
+    positive = values[np.isfinite(values) & (values > 0.0)]
+    if positive.size == 0:
+        # 完全没有有效频率：给出占位范围，避免 log 轴崩溃
+        ax.set_xlim(1.0, 10.0)
+        return
+    low = float(positive.min())
+    high = float(positive.max())
+    if low == high:
+        ax.set_xlim(low / 2.0, high * 2.0)
+    else:
+        ax.set_xlim(low / 1.5, high * 1.5)
+
+
+def frequency_axis_label(timebase: str) -> str:
+    """按时间基准生成频率横轴标签（不得把命令频率说成物理频率）。
+
+    Args:
+        timebase: 分析时间基准字符串。
+
+    Returns:
+        matplotlib 横轴标签。
+    """
+    if timebase == "simulation_time":
+        return "Simulation frequency (Hz)"
+    if timebase == "synthetic_time":
+        return "Synthetic frequency (Hz)"
+    if timebase == "sample_paired_only":
+        return "Command frequency (Hz)"
+    if timebase == "mixed":
+        return "Frequency (Hz) [mixed timebase]"
+    return "Frequency (Hz) [timebase unspecified]"
+
+
+def _any_legacy(sweep: SweepResult) -> bool:
+    """判断扫频中是否含未标注的旧数据指标。"""
+    metrics_list = list(sweep.individual_metrics or [])
+    if not metrics_list:
+        return False
+    return any(
+        analysis_metadata(metric)[0] == LEGACY_UNSPECIFIED
+        for metric in metrics_list
+    )
+
+
+def _step_time_note(metrics: Metrics) -> str:
+    """生成 STEP 图的时间基准说明（依据分析元信息）。
+
+    Args:
+        metrics: STEP 指标对象。
+
+    Returns:
+        Figure 级时间标注文本。
+    """
+    _version, method, timebase = analysis_metadata(metrics)
+    if timebase == "simulation_time":
+        return f"STEP time axis: simulation time (method={method})"
+    if timebase == "synthetic_time":
+        return f"STEP time axis: synthetic time (method={method})"
+    if timebase == "sample_paired_only":
+        return (
+            "STEP time axis: command time — physical response unavailable "
+            f"(method={method})"
+        )
+    return f"STEP time axis: timebase unspecified (method={method})"
 
 
 class ResultPlotter:
@@ -49,8 +177,38 @@ class ResultPlotter:
         result: TrackingResult,
         metrics: Metrics,
         fake_result: TrackingResult | None = None,
+        *,
+        output_path: Path | None = None,
     ) -> Path:
-        """绘制单次测试图：3 子图（指令vs实际、误差、Lissajous 相图）。
+        """绘制单次测试图并保存为 PNG。
+
+        Args:
+            result: 跟踪结果。
+            metrics: 指标。
+            fake_result: 可选，FakeRobot 完美跟踪基准线。
+            output_path: 可选显式输出路径；None 时沿用历史命名写入
+                ``output_dir`` 根目录（兼容既有调用方）。
+
+        Returns:
+            保存的 PNG 文件路径。
+        """
+        if output_path is None:
+            out_path = self._out / self._single_file_name(result)
+        else:
+            out_path = Path(output_path)
+        figure = self._render_single_figure(result, metrics, fake_result)
+        self._save_figure(figure, out_path)
+        return out_path
+
+    def _render_single_figure(
+        self,
+        result: TrackingResult,
+        metrics: Metrics,
+        fake_result: TrackingResult | None = None,
+    ) -> Figure:
+        """构建单次测试图：3 子图（指令vs实际、误差、Lissajous 相图）。
+
+        只负责构建 Figure：不写盘、不弹窗（供 plot_single / show_realtime 复用）。
 
         Args:
             result: 跟踪结果。
@@ -58,7 +216,7 @@ class ResultPlotter:
             fake_result: 可选，FakeRobot 完美跟踪基准线。
 
         Returns:
-            保存的 PNG 文件路径。
+            构建完成的 matplotlib Figure。
         """
         j = result.config.joint_idx
         wf = result.config.waveform
@@ -83,9 +241,14 @@ class ResultPlotter:
         ax1.legend(loc="upper right")
         ax1.grid(True, alpha=0.3)
 
-        # 子图 2: 跟踪误差
+        # 子图 2: 跟踪误差（用当前数组重算配对差，不读 result.tracking_error 缓存，
+        # 避免外部更新 q_desired/q_actual 后轨迹与误差线自相矛盾）
         ax2 = axes[1]
-        ax2.plot(result.time, result.tracking_error, "k-", lw=1.0, label="error")
+        paired_error = result.q_desired[:, j] - result.q_actual[:, j]
+        ax2.plot(
+            result.time, paired_error, "k-", lw=1.0,
+            label="error (q_des-q_act)",
+        )
         ax2.axhline(
             y=metrics.rmse_rad, color="orange", ls="--", lw=0.8,
             label=f"±RMSE={metrics.rmse_rad:.4f}",
@@ -111,32 +274,66 @@ class ResultPlotter:
         ax3.grid(True, alpha=0.3)
         ax3.set_aspect("equal")
 
-        plt.tight_layout()
+        # STEP：时间轴含义必须依据分析元信息标注
+        notes: list[str] = []
+        if wf == WaveformType.STEP:
+            notes.append(_step_time_note(metrics))
+        if analysis_metadata(metrics)[0] == LEGACY_UNSPECIFIED:
+            notes.append(
+                "legacy_unspecified: 旧数据未标注分析元数据，数值仅供参考"
+            )
+        for index, note in enumerate(notes):
+            fig.text(0.5, 0.012 + 0.022 * index, note, ha="center", fontsize=8)
 
-        # 保存
-        fname = (
-            f"tracking_{result.backend.value}_{wf.value}_j{j}_"
-            f"f{result.config.frequency_hz:.2f}_"
-            f"A{result.config.amplitude_rad:.3f}.png"
+        plt.tight_layout(
+            rect=(0.0, 0.03 + 0.03 * len(notes), 1.0, 1.0)
         )
-        out_path = self._out / fname
-        fig.savefig(str(out_path), dpi=120, bbox_inches="tight")
-        plt.close(fig)
+
+        return fig
+
+    def plot_bode(
+        self,
+        sweep: SweepResult,
+        *,
+        output_path: Path | None = None,
+    ) -> Path:
+        """绘制频率响应图并保存为 PNG。
+
+        Args:
+            sweep: 批量扫频结果。
+            output_path: 可选显式输出路径；None 时沿用历史命名
+                ``bode_j<joint>.png`` 写入 ``output_dir`` 根目录。
+
+        Returns:
+            保存的 PNG 文件路径。
+        """
+        if output_path is None:
+            out_path = self._out / f"bode_j{sweep.joint_idx}.png"
+        else:
+            out_path = Path(output_path)
+        figure = self._render_bode_figure(sweep)
+        self._save_figure(figure, out_path)
         return out_path
 
-    def plot_bode(self, sweep: SweepResult) -> Path:
-        """绘制频率响应图：幅频 + 相频。
+    def _render_bode_figure(self, sweep: SweepResult) -> Figure:
+        """构建 Bode 图（幅频 + 相频），不写盘。
 
         Args:
             sweep: 批量扫频结果。
 
         Returns:
-            保存的 PNG 文件路径。
+            构建完成的 matplotlib Figure。
         """
+        freqs = np.asarray(sweep.frequencies_hz, dtype=float)
+        amplitudes = sweep_metric_array(sweep, "amplitude_ratio")
+        phases = sweep_metric_array(sweep, "phase_lag_deg")
+        timebase = sweep_timebase(sweep)
+        legacy = _any_legacy(sweep)
+
         fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(10, 7), sharex=True)
 
-        # 幅频
-        ax1.plot(sweep.frequencies_hz, sweep.amplitude_ratios, "bo-", lw=1.5)
+        # 幅频：NaN 自动保留断点
+        ax1.plot(freqs, amplitudes, "bo-", lw=1.5, label="measured")
         ax1.axhline(
             y=1 / np.sqrt(2), color="r", ls="--", lw=0.8,
             label="-3dB (0.707)",
@@ -148,54 +345,159 @@ class ResultPlotter:
         )
         ax1.legend()
         ax1.grid(True, alpha=0.3)
-        ax1.set_xscale("log")
+        configure_frequency_axis(ax1, freqs)
 
-        # 相频
-        ax2.plot(sweep.frequencies_hz, sweep.phase_lags_deg, "ro-", lw=1.5)
-        ax2.axhline(y=-45, color="gray", ls="--", lw=0.8, label="-45°")
-        ax2.axhline(y=-90, color="gray", ls=":", lw=0.8, label="-90°")
-        ax2.set_xlabel("Frequency (Hz)")
-        ax2.set_ylabel("Phase lag (deg)")
+        # 相频：相位差（正值表示实际滞后于期望），参考线 +45°/+90°
+        ax2.plot(freqs, phases, "ro-", lw=1.5, label="measured")
+        ax2.axhline(y=45.0, color="gray", ls="--", lw=0.8, label="+45°")
+        ax2.axhline(y=90.0, color="gray", ls=":", lw=0.8, label="+90°")
+        ax2.set_xlabel(frequency_axis_label(timebase))
+        ax2.set_ylabel("Phase shift (deg)")
         ax2.legend()
         ax2.grid(True, alpha=0.3)
-        ax2.set_xscale("log")
+        configure_frequency_axis(ax2, freqs)
 
-        plt.tight_layout()
-        out_path = self._out / f"bode_j{sweep.joint_idx}.png"
-        fig.savefig(str(out_path), dpi=120, bbox_inches="tight")
-        plt.close(fig)
-        return out_path
+        notes: list[str] = []
+        if timebase == "sample_paired_only":
+            notes.append(
+                "Command frequency axis: physical response unavailable "
+                "(timebase unverified)"
+            )
+        if legacy:
+            notes.append(
+                "legacy_unspecified: 旧数据未标注有效性，仅显示有限旧值"
+            )
+        if np.isnan(amplitudes).any() or np.isnan(phases).any():
+            notes.append(
+                "不可得/不适用频点已断开显示（不视为 0，不跨缺失连线）"
+            )
+        for index, note in enumerate(notes):
+            fig.text(0.5, 0.012 + 0.022 * index, note, ha="center", fontsize=8)
+
+        plt.tight_layout(
+            rect=(0.0, 0.03 + 0.03 * len(notes), 1.0, 1.0)
+        )
+        return fig
+
+    def _single_file_name(self, result: TrackingResult) -> str:
+        """返回历史单点 PNG 文件名（保持旧命名契约）。"""
+        j = result.config.joint_idx
+        wf = result.config.waveform
+        return (
+            f"tracking_{result.backend.value}_{wf.value}_j{j}_"
+            f"f{result.config.frequency_hz:.2f}_"
+            f"A{result.config.amplitude_rad:.3f}.png"
+        )
+
+    def _save_figure(self, figure: Figure, path: Path) -> None:
+        """保存 Figure 到指定路径并关闭，父目录不存在时自动创建。
+
+        无论保存成功与否都在 ``finally`` 中关闭 Figure，避免保存失败时泄漏
+        未关闭的画布。
+        """
+        path = Path(path)
+        try:
+            # 路径准备与保存必须同一 try/finally：mkdir 失败也不得泄漏 Figure
+            path.parent.mkdir(parents=True, exist_ok=True)
+            figure.savefig(str(path), dpi=120, bbox_inches="tight")
+        finally:
+            plt.close(figure)
 
     def show_realtime(
         self,
         result: TrackingResult,
         metrics: Metrics,
-    ) -> None:
+        fake_result: TrackingResult | None = None,
+        *,
+        output_path: Path | None = None,
+    ) -> Path | None:
         """实验后弹窗显示（阻塞）。
 
-        切换到交互 backend 后调用 plt.show()。
+        默认仅显示、不落盘并返回 None；显式给出 ``output_path`` 时先保存
+        PNG（父目录自动创建）再显示，返回保存路径。实验编排不应传
+        ``output_path``，以保证 realtime 弹窗不产生额外文件。
+
+        Args:
+            result: 跟踪结果。
+            metrics: 指标。
+            fake_result: 可选，FakeRobot 完美跟踪基准线。
+            output_path: 可选保存路径；None 表示仅显示。
+
+        Returns:
+            保存路径；仅显示时返回 None。
         """
-        # 切换 backend（如果当前是 Agg）
+        # 先切换 backend，再创建 Figure：Figure 必须由目标 backend 创建，
+        # 否则 Agg 下的画布在切到交互 backend 后无法正常显示。
         if matplotlib.get_backend().lower() == "agg":
             try:
                 plt.switch_backend(self._backend)
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 - 切换失败仅回退为仅显示
                 logger.warning("无法切换 matplotlib backend: %s", e)
-        self.plot_single(result, metrics)
-        plt.show()  # 阻塞直到用户关闭窗口
+        figure = self._render_single_figure(result, metrics, fake_result)
+        saved_path: Path | None = None
+        try:
+            if output_path is not None:
+                saved_path = Path(output_path)
+                saved_path.parent.mkdir(parents=True, exist_ok=True)
+                figure.savefig(
+                    str(saved_path), dpi=120, bbox_inches="tight",
+                )
+            plt.show()  # 阻塞直到用户关闭窗口
+        finally:
+            # 保存或显示失败也必须关闭 Figure，避免泄漏画布
+            plt.close(figure)
+        return saved_path
+
+    @staticmethod
+    def _print_optional(
+        metrics: Metrics,
+        metric_name: str,
+        label: str,
+        digits: int,
+        unit: str = "",
+    ) -> None:
+        """打印单个可选指标：有值显示数值，缺失显示状态与原因。
+
+        Args:
+            metrics: 指标对象。
+            metric_name: 指标名。
+            label: 中文标签。
+            digits: 小数位数。
+            unit: 数值单位后缀。
+        """
+        value, status, reason = describe_metric(metrics, metric_name)
+        if value is not None:
+            print(f"  {label}: {value:.{digits}f}{unit} [{status}]")
+        else:
+            status_text = _STATUS_TEXT.get(status, "不可得")
+            print(
+                f"  {label}: {status_text} "
+                f"(status={status}, reason={reason})"
+            )
 
     @staticmethod
     def print_metrics(metrics: Metrics) -> None:
-        """格式化打印指标到 stdout。
+        """格式化打印指标到 stdout（含 v2 状态/原因，旧数据标注 legacy）。
 
         参照 scan_joint_safety.py 的输出风格。
+
+        Args:
+            metrics: 指标对象。
         """
+        version, method, timebase = analysis_metadata(metrics)
         print(f"\n{'=' * 60}")
         print(
             f"  跟踪性能指标 — {metrics.waveform.value.upper()} "
             f"@ joint {metrics.target_joint}"
         )
         print(f"{'=' * 60}")
+        print(
+            f"  分析契约: version={version}, method={method}, "
+            f"timebase={timebase}"
+        )
+        window = getattr(metrics, "analysis_window_s", None)
+        if window is not None:
+            print(f"  分析窗口: [{window[0]:.3f}, {window[1]:.3f}] s")
         print(
             f"  RMSE:              {metrics.rmse_rad:.6f} rad "
             f"({np.degrees(metrics.rmse_rad):.4f}°)"
@@ -204,20 +506,36 @@ class ResultPlotter:
             f"  最大误差:          {metrics.max_error_rad:.6f} rad "
             f"({np.degrees(metrics.max_error_rad):.4f}°)"
         )
-        print(f"  平均误差:          {metrics.mean_error_rad:.6f} rad")
+        print(f"  平均误差 (des-act):  {metrics.mean_error_rad:.6f} rad")
 
-        if metrics.amplitude_ratio is not None:
-            print(f"  幅值比 A_act/A_des: {metrics.amplitude_ratio:.4f}")
-        if metrics.phase_lag_deg is not None:
-            print(f"  相位滞后:          {metrics.phase_lag_deg:.2f}°")
-        if metrics.rise_time_s is not None:
-            print(f"  上升时间 (10-90%): {metrics.rise_time_s:.4f} s")
-        if metrics.settling_time_s is not None:
-            print(f"  Settling time (±2%): {metrics.settling_time_s:.4f} s")
-        if metrics.overshoot_pct is not None:
-            print(f"  超调量:            {metrics.overshoot_pct:.2f} %")
-        if metrics.steady_state_error_rad is not None:
-            print(
-                f"  稳态误差:          {metrics.steady_state_error_rad:.6f} rad"
+        waveform = metrics.waveform
+        if waveform in (
+            WaveformType.SINE,
+            WaveformType.TRIANGLE,
+            WaveformType.SQUARE,
+            WaveformType.CHIRP,
+        ):
+            ResultPlotter._print_optional(
+                metrics, "amplitude_ratio", "幅值比 A_act/A_des", 4
+            )
+            ResultPlotter._print_optional(
+                metrics, "phase_lag_deg", "相位滞后", 2, "°"
+            )
+        if waveform == WaveformType.STEP:
+            ResultPlotter._print_optional(
+                metrics, "rise_time_s", "上升时间 (10-90%)", 4, " s"
+            )
+            ResultPlotter._print_optional(
+                metrics, "settling_time_s", "稳定时间 (Settling time)", 4, " s"
+            )
+            ResultPlotter._print_optional(
+                metrics, "overshoot_pct", "超调量", 2, " %"
+            )
+            ResultPlotter._print_optional(
+                metrics,
+                "steady_state_error_rad",
+                "稳态误差 (actual-target)",
+                6,
+                " rad",
             )
         print(f"{'=' * 60}\n")

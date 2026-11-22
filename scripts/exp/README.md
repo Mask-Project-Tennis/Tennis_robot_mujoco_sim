@@ -12,8 +12,19 @@
 |------|------|
 | `paper_smoke/` | R1D 论文 smoke：manifest、task spec、身份指纹、续跑、产物、catalog、CLI |
 | `run_r1d_paper_smoke.py` | paper smoke 兼容入口（委托 `paper_smoke.cli`） |
+| `r1d_tuning_schema.py` | T7 调参 T0：v2 任务身份/载荷摘要、候选/case/task/attempt schema、预检 |
+| `r1d_tuning_candidates.py` | T7 调参 T0：候选生成纯入口（`generate_candidates`），供物化/门禁复用，不写文件 |
+| `r1d_tuning_cases.py` | T7 调参 T0：case/task 与阶段物化（同 content_sha256 幂等、不同拒绝覆盖）、上游 decision 消费与预检；候选由 `r1d_tuning_candidates.py` 生成 |
+| `r1d_tuning_evidence.py` | T7 调参 T1：评价证据（evidence.json/npz）、input_validation、attempt_resolution、规范行 verify |
+| `r1d_tuning_gates.py` | T7 调参 T1：阶段启动门禁、P0 freeze 校验、phase decision v2 校验 |
+| `_run_r1d_tuning_episode.py` | T7 调参 T1：单 task/attempt 子进程入口（输入校验 + 评价证据 + v2 产物 + 产物） |
+| `run_r1d_tuning.py` | T7 调参 T2：有界多 worker 调度、协调器锁、resume、journal/CSV/catalog、不可变 run 记录 |
+| `tuning_replay.py` | T7 调参 T3：只读离线回放（`--attempt-dir`），消费 attempt 内 v2 产物从保存配置/模型闭包重建，不重跑回合、不写 attempt |
+| `episode_process.py` | T7 调参 T2：子进程组/Job Object、超时、process.json、统一 attempt resolution |
 | `batch_runner.py` | 通用批量运行器（子进程、UTF-8 日志、断点） |
 | `run_catalog.py` | 实验/运行目录登记（主代理维护） |
+| `run_rm65_joint_bandwidth.py` | RM65 单关节带宽批量实验正式入口（J2b）：一份 `mode="batch"` 的 `RunContext`、运行目录/清单、`results.csv` 与汇总图 |
+| `run_exp17_joint_bandwidth.py` | 旧批处理入口兼容 facade：既有名字同对象转发到 `run_rm65_joint_bandwidth`，`main()` 委托执行，不再写 `experiment_data/` |
 | `_run_expN_*.py` | 单实验包装：monkey-patch 约束 → 构造 `sys.argv` → 调主脚本 |
 | `run_expN_batch.py` | 参数矩阵遍历 + 子进程 + 日志 |
 | 其余 `exp9`–`exp16` 脚本 | 既有实验设施，保留兼容 |
@@ -55,6 +66,130 @@ from scripts.exp.paper_smoke.cli import main
 
 - 以上名字在旧/新入口为同一对象；不要复制第二份 manifest 解析。
 - `batch_runner.py` / `run_catalog.py` 属主代理独占，改前先确认调用方。
+
+## 单关节跟踪批量实验（J2b）
+
+`run_rm65_joint_bandwidth.py` 是 RM65 单关节带宽批量实验的正式入口；`run_exp17_joint_bandwidth.py`
+保留为兼容 facade（既有常量/`CutoffEstimate`/全部帮助函数的同对象重导出，旧 `main()` 读取自身模块
+全局后委托新实现，monkeypatch 接缝不变）。两个入口共用同一参数解析，`--experiment-config` 在旧入口
+同样生效：旧默认参数集与旧模块全局仅作为“默认层”，优先级“内置默认 < 默认层 < YAML 文件 < 显式 CLI”。
+
+```bash
+PY=/home/fxy/.local/miniforge3/envs/mujoco_tennis/bin/python
+MPLBACKEND=Agg MUJOCO_GL=egl $PY scripts/exp/run_rm65_joint_bandwidth.py \
+    --backend fake --joints 0 --frequencies "0.5,1.0" --duration 0.5 \
+    --output-dir /tmp/jt_batch_demo
+```
+
+- 默认参数在 `configs/experiments/rm65_joint_bandwidth.yaml`（sim、关节 0–5、频率
+  `0.2/0.5/1/2/3/5/8/12` Hz、幅值 0.1 rad、时长 3 s、`dt=DT`、speed 1.0、输出
+  `results/rm65_joint_bandwidth`）；优先级“内置默认 < YAML < 显式 CLI”，未知键拒绝，
+  `SUPPRESS`/`None` 的未提供项不覆盖文件值。批量只接受 sim/fake。
+- 分析配置只来自 YAML：先加载 J2a `AnalysisConfig.from_yaml()` 的唯一默认，再叠加显式字段并重新
+  校验；不复制第二套默认数字。波形合法性仍委托 J1 `build_sweep_plan`。
+- 一次运行共用一份 `mode="batch"` 的 `RunContext`，运行根为
+  `<output_root>/<run_id>/`，内含 `config.json`、`manifest.json`、`results.csv`、`figures/`
+  （`all_joints_bode.png`、`bandwidth_summary.png`，仅 `save_png=True`）以及各点/扫频身份目录；
+  历史 `experiment_data/exp17_joint_bandwidth` 与 V12 exp17a–i 不再写入。
+- 清单严格记录有效配置、完整执行计划、`code_sha`/`code_dirty` 与失败/中止状态；保存开关与单次 CLI
+  一致（NPZ/CSV/PNG 独立），全关仍保留配置/清单/指标 JSON。完整合同见
+  [`src/joint_test/README.md` §运行产物与有效配置追溯](../../src/joint_test/README.md#运行产物与有效配置追溯j2b)。
+## R1D T7 调参（T0–T4）
+
+> 仅用于 `docs/experiments/design/r1d_v12_parallel_tuning.md` 的仿真参数研究；
+> 不修改 `experiment_data/exp*`、T7 冻结配置或 paper。正式 campaign 必须先生成
+> `experiment_data/r1d_v12_tuning/<campaign_id>/`，并完成 P0 gate。
+
+```bash
+# 1) 显式准备前置（本入口任何模式都不会自动生成任务清单）：
+#    把 paths.root 指向全新临时目录后调用既有 materialize_campaign（可重复执行；
+#    同一 content_sha256 幂等复用，已存在且内容不同拒绝覆盖）。P1+ 需先有 P0 冻结，
+#    冻结路径来自 campaign.paths["reports"]（默认 reports/freeze.json）。
+python -c "import dataclasses; from pathlib import Path; \
+from scripts.exp.r1d_tuning_schema import load_campaign; \
+from scripts.exp.r1d_tuning_cases import materialize_campaign; \
+base = load_campaign(Path('configs/experiments/r1d_v12_tuning.yaml')); \
+campaign = dataclasses.replace(base, paths={**base.paths, 'root': '/tmp/r1d_tuning_prepare'}); \
+materialize_campaign(campaign, 'P0')"
+
+# 2) 只校验（配置/门禁/任务清单；不生成任务清单、不启动 worker）：
+#    tasks/<phase>.jsonl 缺失时直接报错并指向第 1 步的安全准备方式。
+python scripts/exp/run_r1d_tuning.py \
+  --config /tmp/r1d_tuning_prepare/<campaign_id>/config.yaml \
+  --phase P0 --workers 1 --dry-run
+
+# 3) 单机小规模真实运行（任务清单必须已由第 1 步准备好）
+python scripts/exp/run_r1d_tuning.py \
+  --config /tmp/r1d_tuning_prepare/<campaign_id>/config.yaml \
+  --phase P0 --workers 1 --limit 2
+
+# 4) 只读离线回放单个 attempt 的 v2 证据（不重跑回合、不写 attempt）
+python scripts/exp/tuning_replay.py \
+  --attempt-dir /tmp/r1d_tuning_prepare/<campaign_id>/raw/<task_id>/attempt-0001
+
+# 提取/统计（RunCatalog v1）
+python scripts/extract/extract_r1d_tuning_results.py \
+  --catalog experiment_data/r1d_v12_tuning/<campaign_id>/catalog.json --phase P0
+```
+
+### attempt 产物与证据
+
+每个 `raw/<task_id>/attempt-XXXX/` 下的文件语义：
+
+| 文件 | 语义 |
+|------|------|
+| `input_validation.json` | 执行前输入校验记录（schema `r1d_tuning_input_validation_v1`）：task/attempt、code_identity_hash、task_payload_hash、input_manifest_hash、protocol_hash、validated、validated_utc、record_sha256。全部校验通过后写 `validated=true`；可执行任务校验失败时 worker **尝试**原子写 `validated=false` 隔离记录（写盘失败则可能没有该记录），不写 completion。 |
+| `evidence.json` / `evidence.npz` | 评价证据（schema `r1d_tuning_evidence_v1`）：history/protocol/run_metrics/ContactEvidence/RecoveryOutcome 等与九个数组；completion 的 artifacts 必须显式携带 `evidence_json` / `evidence_npz`。unreachable 只写 `evidence_json`（kind=`unreachable`），不伪造轨迹证据。 |
+| `evaluation.json` / `physics_snapshot.json` / `trajectory.npz` | 评分结果、物理快照与轨迹（文件名与旧约定一致）。 |
+| `v12_episode/` | 同一回合的 v2 产物（`v12_episode.json` / `v12_episode.npz` / `snapshot/manifest.json` 等）：保存解析后配置、输入文件/资产快照与模型依赖闭包，是 `tuning_replay.py` 的唯一重建来源；缺失时回放显式拒绝，不静默回退读原输入。 |
+| `completion.json` | attempt 终态（`r1d_tuning_attempt_v1`），artifacts 为上述文件的 `path/sha256/size`。 |
+| `attempt_resolution.json` | 调度器写一次不可变的运行判定（schema `r1d_tuning_attempt_resolution_v1`）：input_validation/completion 摘要、exit_code、timed_out、interrupted、effective_status、validation_status、error_kind、reason、record_sha256。CSV/首态/resume 只消费它。 |
+| `process.json` | 子进程存活标记（`r1d_tuning_process_v1`）：pid/state/起止时间；协调器崩溃恢复据此拒绝并发。 |
+| `scheduler_error.json` | 调度器侧隔离/审计记录（不冒充成功）。 |
+
+`results.csv` 在旧 16 列后追加：`validation_status`、`error_kind`、`diagnostic_status`、
+`resolution_sha256`、`input_validation_sha256`、`evidence_sha256`、`task_payload_sha256`。
+旧表头（16 列）会被明确拒绝并提示使用新 campaign root 或重新物化。
+`invalid` 行不计成功且阻断阶段晋级；`timeout`/`error` 即使有完整证据诊断也 `safe_complete_success=0`。
+
+- `r1d_tuning_schema.py` / `r1d_tuning_cases.py` 是纯配置层，不导入 MuJoCo；
+  `r1d_tuning_gates.py` / `r1d_tuning_evidence.py` 不反向 import runner/worker。
+- 新任务（`r1d_tuning_task_v2`）执行前必须通过 `assert_task_executable`；v1 任务只读，
+  执行入口直接拒绝并提示“重新物化”（不写任何验证/证据记录，返回码 2）。
+- `_run_r1d_tuning_episode.py` 只写自己的 `raw/<task_id>/attempt-XXXX/`，顺序固定：
+  1) 全部执行前校验（argv/mode/effective_config/球初态/协议/physics/代码身份/输入文件摘要）
+     通过后才**原子写** `input_validation.json`（`validated=true`）；可执行任务校验失败时
+     改为**尝试**原子写 `validated=false` 隔离记录（写失败则可能没有该记录）；
+  2) 运行 V12 评价回合，返回后**同步**序列化证据（无后台 writer）；
+  3) 写 `evaluation.json` / `physics_snapshot.json` / `trajectory.npz`、attempt 内
+     `v12_episode/` v2 产物（既有 `src.sim.artifacts.write_episode_artifacts`）与 `completion.json`。
+     仅当 v2 writer 因**科学内容不可物化**（回合数组含 NaN/Inf，抛
+     `src.sim.artifacts.types.NonFiniteArtifactContentError`）拒绝时，worker 才显式跳过 v2
+     写出，并在 `completion.execution_metadata.v2_artifacts` 记录 `written=false` + `reason`，
+     保持 evaluation 原有的 `status`/`failure_reason`；该 attempt 没有 v2 回放闭包，
+     `tuning_replay.py` 显式拒绝并带出跳过原因，不回退读原输入伪装成功。
+     其余 v2 writer 异常（缺/为空模型依赖清单、数组/关节形状不一致、依赖复制后摘要漂移、
+     坏配置等普通 `ValueError`，以及真实写盘 `OSError`）都是**产物完整性错误**：必须向上传播，
+     在 `completion.execution_metadata.error_kind` 记 `artifact_integrity_error`（resolver 升级为
+     `invalid`），不得降级为科学失败，也不得输出 `ok` completion，且不得清洗数据或伪造依赖闭包。
+  校验失败不写 completion（返回码 2）：旧 v1 任务不写任何验证/证据记录；可执行任务
+  **尝试**原子写 `validated=false` 的 `input_validation.json` 隔离记录（写盘失败则可能
+  没有该记录），resolver 据此判 `invalid`/`input_integrity_error`（禁止重试）；无记录
+  且非零退出才退化为 `unknown`。已写输入验证后的异常写
+  `status=error` completion（返回码 1）。
+- 只读回放：`python scripts/exp/tuning_replay.py --attempt-dir <root>/raw/<task_id>/attempt-XXXX`
+  经既有 `load_episode_artifacts` / `build_replay_bundle` 从 v2 保存配置/快照/闭包重建，不读原
+  robot/runtime/racket YAML、不重跑回合、不写 attempt；旧 attempt 无 `v12_episode/` 时显式报错
+  （legacy 边界），不回退读原输入伪装成功。
+- 主进程在子进程结束后写**一次不可变** `attempt_resolution.json`（已存在拒绝覆盖），
+  并以它 + `verify_attempt_evidence` 规范行统一决定 CSV/首态/resume，不再只查 completion。
+- `--resume` 只跳过 `validated` 有效终态；`invalid`（输入/产物完整性）不重试且阻断阶段晋级；
+  `unknown`/`interrupted` 在新 attempt 重跑。协调器崩溃留下的无 resolution attempt 由
+  `scan_existing_attempt` 恢复为 `interrupted`（确认无存活进程；不猜正常退出）。
+- 阶段启动门禁 `gates.validate_phase_start`：P1 需要 `<campaign.paths["reports"]>/freeze.json`
+  （P0 冻结，默认 `reports/freeze.json`），`tuning_replay.py` 按同一配置路径定位冻结记录校验模型
+  依赖闭包；P2–P4 需要上一阶段 `decisions/{prev}.json` 通过校验且任务展开集合与 decision 一致。
+- `--workers` 初始 900s 超时；P0 实测前不要假设多 worker 可用（R1D 历史要求 workers=1）。
 
 ## 允许依赖
 

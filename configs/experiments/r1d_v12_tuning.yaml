@@ -1,0 +1,155 @@
+# R1D V12 T7 调参 campaign 的冻结输入（T0）。
+# 本文件只描述控制参数搜索、来球 case、物理失配条件和评价协议；
+# 任何影响科学结果的改动都必须进入新的 campaign_id/task_id。
+schema_version: r1d_tuning_campaign_v1
+campaign_id: auto
+design_source: docs/experiments/design/r1d_v12_parallel_tuning.md
+code_identity: auto
+
+# 固定场景与模型输入；T1 必须把这些文件哈希写进任务身份。
+scenario_path: configs/scenarios/r1d_v12_active.yaml
+robot_profile_path: configs/robots/r1d_right.yaml
+runtime_path: configs/robots/r1d_v12_runtime_right.yaml
+racket_path: configs/rackets/blade100_v9_reference.yaml
+task_config_path: configs/r1d_v12.yaml
+robot_model_path: src/robot/r1d_model_right.xml
+
+# 基线 B：T7 冻结控制参数（两模式分别选参、分别报告）。
+# 所有值都是绝对值；随机候选也先展开成绝对值再写入 candidate 文件。
+baseline:
+  torque:
+    mpc.total_horizon: 270
+    mpc.fixed_horizon: 260
+    mpc.far_threshold: 300
+    mpc.racket_speed: 3.0
+    mpc.target_speed: 3.0
+    mpc.normal_weight: 0.0
+    mpc.no_follow_through: true
+    cost.R: 0.0001
+    cost.Q_du: 0.001
+  position:
+    mpc.total_horizon: 270
+    mpc.fixed_horizon: 260
+    mpc.racket_speed: 1.5
+    mpc.target_speed: 1.5
+    mpc.normal_weight: 0.0
+    mpc.no_follow_through: false
+    cost.R: 0.0001
+    cost.Q_du: 0.001
+    actuator.kp: [400.0, 400.0, 250.0, 120.0, 60.0, 40.0, 40.0]
+    actuator.kd: [12.0, 12.0, 8.0, 5.0, 2.5, 1.5, 1.5]
+
+candidate_generator:
+  seed: 20261120
+  count_per_mode: 48
+
+case_generator:
+  max_retries: 500
+
+# 每个 case 的噪声由 (case_id, 通道, 物理步) 确定；当前基线无噪声。
+noise_protocol: none
+
+phase_seed_ranges:
+  P0: [10000, 10049]
+  P1: [11000, 11039]
+  P2: [20000, 20199]
+  P3: [30000, 30049]
+  P4: [40000, 40499]
+
+# P3 的十个执行侧物理失配条件；规划模型始终保留标称估计。
+physical_conditions:
+  - condition_id: nominal
+    damping_scale: 1.0
+    armature_scale: 1.0
+    racket_mass_scale: 1.0
+    restitution: null
+    notes: 标称
+  - condition_id: damping_x0p5
+    damping_scale: 0.5
+    armature_scale: 1.0
+    racket_mass_scale: 1.0
+    restitution: null
+    notes: 执行侧 damping ×0.5
+  - condition_id: damping_x1p5
+    damping_scale: 1.5
+    armature_scale: 1.0
+    racket_mass_scale: 1.0
+    restitution: null
+    notes: 执行侧 damping ×1.5
+  - condition_id: armature_x0p5
+    damping_scale: 1.0
+    armature_scale: 0.5
+    racket_mass_scale: 1.0
+    restitution: null
+    notes: 执行侧 armature ×0.5
+  - condition_id: armature_x2
+    damping_scale: 1.0
+    armature_scale: 2.0
+    racket_mass_scale: 1.0
+    restitution: null
+    notes: 执行侧 armature ×2
+  - condition_id: racket_mass_x0p9
+    damping_scale: 1.0
+    armature_scale: 1.0
+    racket_mass_scale: 0.9
+    restitution: null
+    notes: 球拍质量 ×0.9
+  - condition_id: racket_mass_x1p1
+    damping_scale: 1.0
+    armature_scale: 1.0
+    racket_mass_scale: 1.1
+    restitution: null
+    notes: 球拍质量 ×1.1
+  - condition_id: restitution_0p65
+    damping_scale: 1.0
+    armature_scale: 1.0
+    racket_mass_scale: 1.0
+    restitution: 0.65
+    notes: 执行侧 restitution=0.65
+  - condition_id: restitution_0p85
+    damping_scale: 1.0
+    armature_scale: 1.0
+    racket_mass_scale: 1.0
+    restitution: 0.85
+    notes: 执行侧 restitution=0.85
+  - condition_id: combined_hardest
+    damping_scale: 0.5
+    armature_scale: 2.0
+    racket_mass_scale: 1.1
+    restitution: 0.85
+    notes: 组合最难：damping ×0.5、armature ×2、质量 ×1.1、restitution=0.85
+
+# 评价协议 v1：500 步、触后至少 100 步、末段 20 步稳定、全程无终段豁免。
+evaluation_protocol:
+  protocol_version: v1
+  total_steps: 500
+  min_post_contact_steps: 100
+  contact_deadline_step: 400
+  settle_window_steps: 20
+  qdot_limit_rad_s: 0.5
+  qdot_ratio_limit: 0.1
+  tcp_limit_m_s: 0.1
+  k_hit_remaining: 99
+  timeout_s: 900.0
+  contact_min_face_speed_m_s: 0.3
+  recovery_hold: true
+  legacy_post_hit_hold_steps: 20
+
+paths:
+  root: experiment_data/r1d_v12_tuning
+  candidates: candidates
+  cases: cases
+  tasks: tasks
+  raw: raw
+  decisions: decisions
+  reports: reports
+  physics: physics
+
+timeout_s: 900.0
+workers_default: 4
+physics_estimates:
+  dof_damping: [2.0, 2.0, 1.0, 0.5, 0.3, 0.2, 0.1]
+  dof_armature: [0.2, 0.2, 0.1, 0.05, 0.03, 0.02, 0.01]
+  bounce_restitution: 0.75
+  bounce_friction: 0.95
+  ball_radius: 0.033

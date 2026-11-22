@@ -29,6 +29,13 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+import numpy as np
+
+if TYPE_CHECKING:
+    from src.sim.episode.evaluation import EvaluationProtocol
+    from src.sim.episode.physics import PhysicsOverride
 
 from src.ilqt import episode_runner as _episode_runner_module
 from src.ilqt.components.sim_component import SimComponent
@@ -112,6 +119,9 @@ def run_v12_episode(
     max_tcp: float | None | UnsetType = UNSET,
     terminal_exempt_steps: int | None | UnsetType = UNSET,
     dq_max_fraction: float | None | UnsetType = UNSET,
+    ball_initial_state: tuple[np.ndarray, np.ndarray] | None = None,
+    evaluation_protocol: EvaluationProtocol | None = None,
+    physics_override: PhysicsOverride | None = None,
 ) -> V12EpisodeResult:
     """运行一次 V12 共享闭环回合。
 
@@ -140,6 +150,11 @@ def run_v12_episode(
         max_tcp: TCP 速度上限覆盖（0 表示不限）；``None`` 清除已保存覆盖。
         terminal_exempt_steps: 终段豁免步数覆盖；``None`` 清除已保存覆盖。
         dq_max_fraction: 关节位置增量上限分数覆盖；``None`` 清除已保存覆盖。
+        ball_initial_state: 显式来球初态 ``(p0, v0)``；提供时跳过发球抽样，
+            供调参 case 复用同一来球。
+        evaluation_protocol: 调参评价协议；提供时启用完整 500 步评价与恢复
+            保持，并禁用旧 20 步未滤波 post-hit 保持。
+        physics_override: P3 执行侧物理覆盖；规划模型保持标称估计。
 
     Returns:
         :class:`V12EpisodeResult`：轨迹、击球事实与指标。
@@ -163,6 +178,9 @@ def run_v12_episode(
         max_tcp=max_tcp,
         terminal_exempt_steps=terminal_exempt_steps,
         dq_max_fraction=dq_max_fraction,
+        ball_initial_state=ball_initial_state,
+        evaluation_protocol=evaluation_protocol,
+        physics_override=physics_override,
         robot_builder=build_v12_robot,
         mpc_controller_cls=MPCController,
         sim_component_cls=SimComponent,
