@@ -66,6 +66,7 @@ from src.sim.env_factory import build_r1d_environments
 from src.sim.rm65_env import RM65Env
 from src.sim.sim_config import SimTaskConfig, load_sim_task_config
 from src.sim.tennis_scene import TennisSceneBundle
+from src.utils.mujoco_model_state import refresh_model_constants
 from src.utils.yaml_utils import load_config
 
 if TYPE_CHECKING:
@@ -286,7 +287,7 @@ class RM65SimulationEnv(RM65Env):
         )
 
     @property
-    def NV(self) -> int:  # noqa: N802 - 协议属性名固定
+    def NV(self) -> int:
         """模型速度维数（RM65 含左臂与球 = 18）。"""
         return int(self.model.nv)
 
@@ -445,6 +446,10 @@ class V12RobotBundle:
     _qvel_indices: tuple[int, ...] = field(default=(), repr=False)
     _ball_qpos_start: int = field(default=-1, repr=False)
     _ball_qvel_start: int = field(default=-1, repr=False)
+    # 调参评价恢复保持用的冻结 runtime PD 增益（position 模式由 actuator 使用；
+    # torque 模式只用于恢复保持，不参与主控制）。旧构造点保持 None。
+    hold_kp: Array | None = None
+    hold_kd: Array | None = None
 
     def reset(self) -> Array:
         """复位执行环境与规划环境，返回执行环境主动臂状态。
@@ -754,6 +759,12 @@ def _apply_r1d_estimated_joint_dynamics(env: SimulationEnv) -> None:
     XML/URDF 资产。数值为 estimated / provisional（URDF 未声明，参考 RM65
     模型同口径延展，见 :data:`_R1D_ESTIMATED_DOF_DAMPING`）。
 
+    注入完成后调用 :func:`src.utils.mujoco_model_state.refresh_model_constants`
+    刷新 ``mj_setConst`` 派生常量（``dof_M0`` / ``dof_invweight0`` /
+    ``body_subtreemass`` / ``body_invweight0``）恰好一次：该函数只建 scratch
+    ``MjData`` 计算，不改注入数值、不重建环境、不推进物理步、不触碰 live
+    ``MjData``。三个调用入口（执行环境/规划环境/规划环境工厂）共享此逻辑。
+
     Args:
         env: R1D 执行环境或规划环境（须带 ``binding`` 与 ``model``）。
 
@@ -776,6 +787,9 @@ def _apply_r1d_estimated_joint_dynamics(env: SimulationEnv) -> None:
         dof = int(env.model.jnt_dofadr[joint_id])
         env.model.dof_damping[dof] = _R1D_ESTIMATED_DOF_DAMPING[index]
         env.model.dof_armature[dof] = _R1D_ESTIMATED_DOF_ARMATURE[index]
+    # 成组赋值完成后刷新派生常量（mj_setConst）一次，保证
+    # dof_M0/dof_invweight0/body_subtreemass/body_invweight0 与注入值自洽。
+    refresh_model_constants(env.model)
 
 
 def _build_rm65_robot_limits(
@@ -1090,6 +1104,8 @@ def _build_r1d_v12_robot(config: ResolvedV12Config) -> V12RobotBundle:
         _qvel_indices=tuple(binding.qvel_indices),
         _ball_qpos_start=int(scene.ball_qpos_start),
         _ball_qvel_start=int(scene.ball_qvel_start),
+        hold_kp=np.asarray(filled.kp, dtype=np.float64).copy(),
+        hold_kd=np.asarray(filled.kd, dtype=np.float64).copy(),
     )
 
 

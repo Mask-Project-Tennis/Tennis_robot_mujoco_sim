@@ -39,7 +39,7 @@
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING
 
 import mujoco
 import numpy as np
@@ -178,9 +178,11 @@ class PredictiveSafetyFilter:
         # 运行时状态（上层每拍更新）
         self.k_hit_remaining: int = 99
         self.emergency_stop_count: int = 0
+        # 最近一次 filter 的拒绝原因（调参评价统计用；不改变返回值语义）。
+        self.last_stop_reason: str | None = None
 
         # X 平面墙 body IDs：启用时构造即解析（缺失即失败，不空真放行）
-        self._x_wall_body_ids: Optional[list[int]] = None
+        self._x_wall_body_ids: list[int] | None = None
         if self._enable_x_wall:
             self._x_wall_body_ids = self._resolve_x_wall_body_ids()
 
@@ -259,9 +261,11 @@ class PredictiveSafetyFilter:
         x_pred = env.step_from_state(arm_state, u_try)  # type: ignore[attr-defined]
         env.set_ball_state(*ball_ref)  # type: ignore[attr-defined]
 
-        if self._contact_checker is not None:
-            if self._contact_checker.has_contact_at_q(x_pred[: self._nq]):
-                return False, "forbidden contact predicted"
+        if (
+            self._contact_checker is not None
+            and self._contact_checker.has_contact_at_q(x_pred[: self._nq])
+        ):
+            return False, "forbidden contact predicted"
         return strict_braking_check(
             arm_state,
             x_pred,
@@ -338,6 +342,7 @@ class PredictiveSafetyFilter:
             is_safe=False（停止回合）。
         """
         env = self._env
+        self.last_stop_reason = None
         q = np.asarray(arm_state[: self._nq], dtype=np.float64)
         ctrl_range = self._control_range()
         ctrl_lo = ctrl_range[:, 0]
@@ -351,15 +356,18 @@ class PredictiveSafetyFilter:
             env.set_ball_state(*ball_save)  # type: ignore[attr-defined]
 
         # ---- 层 0: [注入] 初态禁止对接触检查 ----
-        if self._contact_checker is not None:
-            if self._contact_checker.has_contact_at_q(q):
-                self.emergency_stop_count += 1
-                logger.warning(
-                    "[FORBIDDEN_CONTACT] 初态已存在禁止对接触 → 不安全，"
-                    "停止回合（任何候选控制都无法验证安全）"
-                )
-                _restore()
-                return self._braking_control(arm_state), False
+        if (
+            self._contact_checker is not None
+            and self._contact_checker.has_contact_at_q(q)
+        ):
+            self.emergency_stop_count += 1
+            self.last_stop_reason = "forbidden_contact"
+            logger.warning(
+                "[FORBIDDEN_CONTACT] 初态已存在禁止对接触 → 不安全，"
+                "停止回合（任何候选控制都无法验证安全）"
+            )
+            _restore()
+            return self._braking_control(arm_state), False
 
         # ---- 层 1: X 平面墙预判 ----
         u_xsafe = np.clip(
@@ -403,6 +411,7 @@ class PredictiveSafetyFilter:
 
         # ---- 全部失败 → 紧急制动 ----
         self.emergency_stop_count += 1
+        self.last_stop_reason = reason
         logger.warning(
             "[EMERGENCY_STOP] 安全滤波全 beta 失败: %s, %s",
             reason,

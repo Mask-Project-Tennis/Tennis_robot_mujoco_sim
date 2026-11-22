@@ -348,6 +348,7 @@ def assemble_episode(
         proximity_margin=proximity_margin,
     )
     sim_component.X_history = [prep.x0.copy()]
+    sim_component.history_includes_initial_state = True
     # R07：球位置/速度 history 首帧必须与环境实际初态（p0_real/v0_real）
     # 同源。旧实现用 p0（扰动前）会与 set_ball_state(p0_real, ...) 及产物
     # ball_initial 自相矛盾（ball_speed_perturb_pct≠0 时 p0_real ≠ p0）。

@@ -13,7 +13,7 @@
 | `tennis/` | 网球抛物线预测 + 击打点计算 + 球拍接触判断 | `ball.py`, `hitting.py` | 24 |
 | `real/` | 真机边界层（RM65 真机路径 + R1D 阶段 4 单臂驱动栈；不含 MuJoCo 仿真；边界见 [real/README.md](real/README.md)） | `robot_interface.py`, `config.py`, `safety_monitor.py`, `ball_sensor.py`, `r1d_types.py`, `unitree_r1d_interface.py`, `r1d_factory.py` | 35（阶段 4 前口径；新增 9 个 `r1d_*` 驱动模块未计入） |
 | `joint_test/` | RM65 六关节跟踪实验（J1 整组波形预检 + J2a v2 指标契约：SINE 带常数项最小二乘频响、STEP 观测阶跃响应、六项指标状态/原因与缺失值传播；旧 Metrics 字段顺序与默认保持） | `types.py`, `analyzer.py`, `experiment.py`, `plotter.py`, `safety.py`, `waveform.py`, `recorder.py` | — |
-| `utils/` | 通用工具（跨平台模型加载、噪声注入、数学） | `mujoco_loader.py`, `noise.py`, `math_utils.py` | 32 |
+| `utils/` | 通用工具（跨平台模型加载、噪声注入、数学、MuJoCo 派生常量刷新） | `mujoco_loader.py`, `noise.py`, `math_utils.py`, `mujoco_model_state.py` | 33 |
 
 ### 各模块深入阅读（单一维护位置）
 
@@ -70,6 +70,8 @@ from src.sim.configuration import resolve_v12_config          # V12 配置解析
 from src.sim.v12_robot_adapter import build_v12_robot      # V12RobotBundle/SimulationEnv 双机器人适配（T4）
 from src.sim.episode import V12EpisodeResult  # 结果类型（轻量）
 from src.sim.v12_episode import run_v12_episode  # 兼容 facade（实现已拆到 episode/）
+from src.sim.episode.evaluation import EvaluationProtocol, evaluate_episode  # T1 评价/恢复
+from src.sim.episode.physics import PhysicsOverride, apply_physics_override  # T1 执行侧物理覆盖
 from src.sim.artifacts import write_episode_artifacts  # v2 产物/快照/回放（新入口）
 from src.ilqt.profile_planning_env import ProfilePlanningEnv  # R1D 规划侧环境（虚拟球，阶段 3）
 from src.real.r1d_factory import build_r1d_arm              # R1D 单臂驱动构造工厂（阶段 4，待实机验收）
@@ -212,5 +214,6 @@ from src.real.r1d_factory import build_r1d_arm              # R1D 单臂驱动�
 ### utils/ — 工具
 
 - `mujoco_loader.py`：跨平台安全模型加载（Windows 中文路径自动复制到临时 ASCII 目录）
+- `mujoco_model_state.py`：MuJoCo 派生常量刷新唯一入口——`refresh_model_constants(model)` 用 scratch `MjData` 调 `mj_setConst`，重算 `dof_M0`/`dof_invweight0`/`body_subtreemass`/`body_invweight0` 等派生量；只改 model 派生字段，不重建模型、不推进物理步、不读改写 live `MjData`，幂等且 import 零副作用
 - `noise.py`：噪声注入（观测/力矩/初始关节，per-axis std + Z clamp）
 - `math_utils.py`：通用数学工具
