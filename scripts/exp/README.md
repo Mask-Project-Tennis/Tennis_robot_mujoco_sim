@@ -15,8 +15,10 @@
 | `r1d_tuning_schema.py` | T7 调参 T0：v2 任务身份/载荷摘要、候选/case/task/attempt schema、预检 |
 | `r1d_tuning_candidates.py` | T7 调参 T0：候选生成纯入口（`generate_candidates`），供物化/门禁复用，不写文件 |
 | `r1d_tuning_cases.py` | T7 调参 T0：case/task 与阶段物化（同 content_sha256 幂等、不同拒绝覆盖）、上游 decision 消费与预检；候选由 `r1d_tuning_candidates.py` 生成 |
-| `r1d_tuning_evidence.py` | T7 调参 T1：评价证据（evidence.json/npz）、input_validation、attempt_resolution、规范行 verify |
-| `r1d_tuning_gates.py` | T7 调参 T1：阶段启动门禁、P0 freeze 校验、phase decision v2 校验 |
+| `tuning_evidence/` | T7 调参 T1 深模块：证据 codec/store、attempt 验证、规范结果行、阶段 canonical 行 |
+| `r1d_tuning_evidence.py` | 证据模块兼容 facade（33 项同对象重导出；实现已拆到 `tuning_evidence/`） |
+| `tuning_gates/` | T7 调参 T1 深模块：阶段闭合/决策、冻结身份、阶段启动门禁（实现） |
+| `r1d_tuning_gates.py` | 门禁模块兼容 facade（24 项公开名与 5 个受支持内部入口同对象转发；实现已拆到 `tuning_gates/`） |
 | `_run_r1d_tuning_episode.py` | T7 调参 T1：单 task/attempt 子进程入口（输入校验 + 评价证据 + v2 产物 + 产物） |
 | `run_r1d_tuning.py` | T7 调参 T2：有界多 worker 调度、协调器锁、resume、journal/CSV/catalog、不可变 run 记录 |
 | `tuning_replay.py` | T7 调参 T3：只读离线回放（`--attempt-dir`），消费 attempt 内 v2 产物从保存配置/模型闭包重建，不重跑回合、不写 attempt |
@@ -36,10 +38,14 @@ R1D 论文 smoke 已拆为深子包，旧模块路径保留兼容 facade（同�
 | 关注点 | 推荐入口 | 兼容路径 |
 |---|---|---|
 | 论文 smoke | `scripts.exp.paper_smoke` | `scripts.exp.run_r1d_paper_smoke` |
+| T7 调参证据 | `scripts.exp.tuning_evidence` | `scripts.exp.r1d_tuning_evidence` |
+| T7 调参门禁 | `scripts.exp.tuning_gates` | `scripts.exp.r1d_tuning_gates` |
 
 - 新代码优先 import `scripts.exp.paper_smoke`；改 `run_r1d_paper_smoke.py` 时必须转发到同一对象，禁止第二份 manifest 解析/任务身份实现。
+- T7 证据代码优先 import `scripts.exp.tuning_evidence`；改 `r1d_tuning_evidence.py` 时必须转发到同一对象，禁止第二份证据编解码/结果行实现。详见 [tuning_evidence/README.md](tuning_evidence/README.md)。
+- T7 门禁代码优先 import `scripts.exp.tuning_gates`；改 `r1d_tuning_gates.py` 时必须转发到同一对象，禁止第二份闭包/决策/冻结实现；身份/环境/候选清单三类 patch 经旧 facade 保持有效。详见 [tuning_gates/README.md](tuning_gates/README.md)。
 - 依赖方向：`types ← 实现模块 ← facade`；`src/` 不得 import `scripts/`；import 期不得加载模型/启动仿真/写文件。
-- 完整规则见根 `AGENTS.md`「可维护性子包」，模块职责见 `paper_smoke/README.md`。
+- 完整规则见根 `AGENTS.md`「可维护性子包」，模块职责见 `paper_smoke/README.md`、`tuning_evidence/README.md`、`tuning_gates/README.md`。
 
 ## 稳定入口
 
@@ -153,7 +159,7 @@ python scripts/extract/extract_r1d_tuning_results.py \
 `invalid` 行不计成功且阻断阶段晋级；`timeout`/`error` 即使有完整证据诊断也 `safe_complete_success=0`。
 
 - `r1d_tuning_schema.py` / `r1d_tuning_cases.py` 是纯配置层，不导入 MuJoCo；
-  `r1d_tuning_gates.py` / `r1d_tuning_evidence.py` 不反向 import runner/worker。
+  `tuning_gates/`、`tuning_evidence/`（含其旧 facade）不反向 import runner/worker/extractor/cases。
 - 新任务（`r1d_tuning_task_v2`）执行前必须通过 `assert_task_executable`；v1 任务只读，
   执行入口直接拒绝并提示“重新物化”。
 - `_run_r1d_tuning_episode.py` 只写自己的 `raw/<task_id>/attempt-XXXX/`，顺序固定：

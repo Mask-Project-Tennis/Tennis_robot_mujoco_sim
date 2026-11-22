@@ -16,7 +16,8 @@
 | `v12_config.py` | 配置解析兼容 facade |
 | `v12_episode.py` | `run_v12_episode` 兼容 facade |
 | `episode_artifacts.py` | 产物/回放兼容 facade |
-| `v12_robot_adapter.py` | `build_v12_robot` / `V12RobotBundle` 双机器人适配（主代理维护） |
+| `robot_adapters/` | 双机器人适配深模块：`types`/`rm65`/`r1d`/`factory`，`build_v12_robot` 唯一工厂 |
+| `v12_robot_adapter.py` | 机器人适配兼容 facade（实现已拆到 `robot_adapters/`） |
 | `r1d_runner.py` | 旧 R1D 单臂闭环入口（兼容） |
 | `env.py`、`rm65_env.py` | MuJoCo 环境基类与 RM65 双臂环境 |
 | `r1d_*`、`profile_*`、`env_factory.py` | R1D 七维执行/规划环境 |
@@ -37,7 +38,7 @@ from src.sim.artifacts import (
     replay_episode_artifacts,
     write_episode_artifacts,
 )
-from src.sim.v12_robot_adapter import build_v12_robot
+from src.sim.robot_adapters import build_v12_robot
 ```
 
 - `resolve_v12_config(args=None, explicit_options=None) -> ResolvedV12Config`
@@ -47,7 +48,8 @@ from src.sim.v12_robot_adapter import build_v12_robot
 - `load_episode_artifacts(output_dir) -> EpisodeArtifacts`
 - `build_replay_bundle(output_dir) -> V12RobotBundle`
 - `replay_episode_artifacts(output_dir, *, speed=1.0, viewer=True, bundle=None) -> EpisodeReplayResult`
-- 旧路径 `src.sim.v12_config` / `v12_episode` / `episode_artifacts` 的兼容方式见下文「深子包与兼容 facade」。
+- `build_v12_robot(config, ...) -> V12RobotBundle`（RM65/R1D 双机器人绑定；`V12RobotBundle` 提供 `active_dof_indices` 只读地址视图）
+- 旧路径 `src.sim.v12_config` / `v12_episode` / `episode_artifacts` / `v12_robot_adapter` 的兼容方式见下文「深子包与兼容 facade」。
 
 ## 深子包与兼容 facade
 
@@ -56,9 +58,11 @@ from src.sim.v12_robot_adapter import build_v12_robot
 | V12 配置解析 | `src.sim.configuration` | `src.sim.v12_config` | 5 个公开名同名重导出（`is` 相同） |
 | V12 回合编排 | `src.sim.episode` | `src.sim.v12_episode` | 类型/helper 同名重导出；`run_v12_episode` 由 facade 定义并委托 `episode.execution.run_v12_episode_impl` |
 | 产物/快照/回放 | `src.sim.artifacts` | `src.sim.episode_artifacts` | 公开名同名重导出（`is` 相同） |
+| 双机器人模型装配 | `src.sim.robot_adapters` | `src.sim.v12_robot_adapter` | 7 个公开名同名重导出（`is` 相同）；`_FacadeModule` 把 `_DEFAULT_CONFIG_PATH` 运行期赋值同步到实现（历史 patch 语义） |
 
 - 新代码优先 import 推荐入口；改兼容路径时必须转发同一实现，禁止第二份实现（`configuration`/`artifacts` 是对象同一，`episode` 是 facade 稳定入口 + 调用时委托）。
 - `run_v12_episode` 保留精确旧签名（含 `UNSET` 覆盖参数），并在调用时从 facade 模块读取 `build_v12_robot` / `MPCController` / `SimComponent` 注入实现，旧 monkeypatch 语义不变；新增阶段行为落到 `episode` 对应模块，不要写回 facade。
+- `robot_adapters`：`types ← rm65/r1d ← factory ← __init__`；`types` 只依赖标准库/numpy/`src.robot` 类型，不依赖 `episode` / `artifacts`；`factory` 按 `robot_id` 统一装配 RM65/R1D。
 - 依赖方向：`types ← 实现模块 ← facade`；facade 只做重导出/委托，不承载实现。
 
 ## 允许依赖
@@ -66,6 +70,7 @@ from src.sim.v12_robot_adapter import build_v12_robot
 - `configuration` 是叶子：只依赖标准库、numpy、`src.robot` 的 profile/参数类型；不导入 `episode` / `artifacts`。
 - `episode` 可依赖 `configuration`、`v12_robot_adapter`、`src.ilqt`、`src.robot`；不反向依赖 `artifacts`。
 - `artifacts` 只依赖自身子模块与通用工具；禁止 import 旧 `episode_artifacts` facade 或 `episode.execution`。
+- `robot_adapters` 不得 import `scripts`；import 期不加载 MuJoCo 模型、不启动仿真、不写文件。
 - `src.sim` 不得 import `scripts`；import 期不启动仿真、不写文件、不起线程。
 
 ## 测试
@@ -79,6 +84,8 @@ python -m pytest \
   tests/test_v12_runtime_restore.py \
   tests/test_episode_artifacts.py \
   tests/test_artifact_import_contracts.py \
+  tests/test_v12_robot_adapter.py \
+  tests/test_active_dof_addressing.py \
   tests/test_r1d_v12_acceptance.py -q
 ```
 
@@ -98,4 +105,4 @@ artifacts = load_episode_artifacts(out)
 print(artifacts.payload["schema"])
 ```
 
-更多细节见 `configuration/README.md`、`episode/README.md`、`artifacts/README.md`。
+更多细节见 `configuration/README.md`、`episode/README.md`、`artifacts/README.md`、`robot_adapters/README.md`。

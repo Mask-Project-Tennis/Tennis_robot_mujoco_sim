@@ -94,6 +94,10 @@
 | V12 配置解析 | `src.sim.configuration` | `src.sim.v12_config` |
 | V12 回合编排 | `src.sim.episode` | `src.sim.v12_episode` |
 | 产物/快照/回放 | `src.sim.artifacts` | `src.sim.episode_artifacts` |
+| 双机器人模型装配 | `src.sim.robot_adapters` | `src.sim.v12_robot_adapter` |
+| T7 调参证据/结果行 | `scripts.exp.tuning_evidence` | `scripts.exp.r1d_tuning_evidence` |
+| T7 调参门禁/阶段启动 | `scripts.exp.tuning_gates` | `scripts.exp.r1d_tuning_gates` |
+| 运行产物/RunContext | `src.joint_test.run_artifacts` | `src.joint_test.artifacts` |
 | 论文 smoke | `scripts.exp.paper_smoke` | `scripts.exp.run_r1d_paper_smoke` |
 | 配对统计 | `scripts.extract.paired_analysis` | `scripts.extract.paired_stats` |
 | 论文图表 | `scripts.plot.paper` | `scripts.plot.paper_figs` |

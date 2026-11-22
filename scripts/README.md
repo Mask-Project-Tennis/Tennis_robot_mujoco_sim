@@ -26,10 +26,12 @@
 | 论文 smoke manifest/任务/续跑 | `scripts.exp.paper_smoke` | `scripts/exp/run_r1d_paper_smoke.py` |
 | 配对统计 | `scripts.extract.paired_analysis` | `scripts/extract/paired_stats.py` |
 | 论文图表 | `scripts.plot.paper` | `scripts/plot/paper_figs.py` |
+| T7 调参证据/结果行 | `scripts.exp.tuning_evidence` | `scripts/exp/r1d_tuning_evidence.py` |
+| T7 调参门禁/阶段启动 | `scripts.exp.tuning_gates` | `scripts/exp/r1d_tuning_gates.py` |
 
 - 新代码优先 import 新包；兼容入口必须转发同一对象，禁止第二份实现。
 - `scripts/` 不得被 `src/` 反向 import；`batch_runner.py`/`run_catalog.py` 属主代理独占。
-- 详细说明见各子包 README：[exp/](exp/README.md#深子包与兼容-facade)、[extract/](extract/README.md#深子包与兼容-facade)、[plot/](plot/README.md#深子包与兼容-facade)；论文 smoke 链路见 [exp/README.md §论文 smoke 链路](exp/README.md#论文-smoke-链路)。
+- 详细说明见各子包 README：[exp/](exp/README.md#深子包与兼容-facade)、[extract/](extract/README.md#深子包与兼容-facade)、[plot/](plot/README.md#深子包与兼容-facade)、[tuning_evidence/](exp/tuning_evidence/README.md)、[tuning_gates/](exp/tuning_gates/README.md)；论文 smoke 链路见 [exp/README.md §论文 smoke 链路](exp/README.md#论文-smoke-链路)。
 
 ## 常用命令
 
@@ -179,7 +181,8 @@ python scripts/exp/run_r1d_paper_smoke.py \
 | `r1d_tuning_schema.py` | v2 任务身份/科学载荷摘要、候选/case/task/attempt schema |
 | `r1d_tuning_candidates.py` | 候选生成纯入口（`generate_candidates`），供物化/门禁复用，不写文件 |
 | `r1d_tuning_cases.py` | case/task 与阶段物化（同 content_sha256 幂等、不同拒绝覆盖）、上游 decision 消费；候选由 `r1d_tuning_candidates.py` 生成 |
-| `r1d_tuning_evidence.py` | 评价证据 `evidence.json`/`evidence.npz`、`input_validation.json`、不可变 `attempt_resolution.json`、规范行 `verify_attempt_evidence` |
+| `tuning_evidence/` | 证据深模块：`evidence.json`/`evidence.npz`、`input_validation.json`、不可变 `attempt_resolution.json`、规范行 `verify_attempt_evidence` |
+| `r1d_tuning_evidence.py` | 证据模块兼容 facade（实现已拆到 `tuning_evidence/`） |
 | `r1d_tuning_gates.py` | 阶段启动门禁 `validate_phase_start`、P0 `freeze.json` 校验（路径来自 `campaign.paths["reports"]`）、phase decision v2 |
 | `_run_r1d_tuning_episode.py` | 单 attempt worker：执行前真实校验→原子写 input_validation→评价回合→同步序列化证据→attempt 内 v2 产物→completion |
 | `run_r1d_tuning.py` | 有界多 worker 调度：gates 消费、resolution/verify 行、CSV 23 列、不可变 run 记录、resume；任务清单缺失时显式报错（不自动生成、不启动） |

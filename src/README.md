@@ -5,14 +5,14 @@
 | 模块 | 职责 | 关键文件 | 符号数 |
 |------|------|---------|--------|
 | `robot/` | 机器人模型定义（描述/参数/绑定/依赖闭包/装配 + MuJoCo XML + 运动学） | `model_assets/`, `model_building/`, `model_factory.py`, `robot_profile.py`, `racket_profile.py` | 10+ |
-| `sim/` | MuJoCo 环境封装 + 轨迹回放 + 击打检测 + R1D 单臂仿真栈 + V12 配置/回合/产物（旧入口 facade） | `configuration/`, `episode/`, `artifacts/`, `rm65_env.py`, `env.py`, `viewer.py`, `replay.py`, `hit_detection.py`, `v12_robot_adapter.py` | 120+ |
+| `sim/` | MuJoCo 环境封装 + 轨迹回放 + 击打检测 + R1D 单臂仿真栈 + V12 配置/回合/产物（旧入口 facade） | `configuration/`, `episode/`, `artifacts/`, `rm65_env.py`, `env.py`, `viewer.py`, `replay.py`, `hit_detection.py`, `robot_adapters/`, `v12_robot_adapter.py` | 120+ |
 | `dynamics/` | 动力学线性化（解析/有限差分） | `linearize.py` | 5 |
 | `ilqt/` | iLQR 求解器 + MPCController + EpisodeRunner + 可插拔策略 + 可组合组件 + R1D 规划环境 | `solver.py`, `mpc_controller.py`, `episode_runner.py`, `profile_planning_env.py`, `strategies/`, `components/` | 160 |
 | `cpp/` | C++ 加速模块（pybind11：线性化、前向传递、约束检查） | `solver_cpp.py`, `mujoco_utils.h`, `cost_params.h` | 91 |
 | `perception/` | 球状态估计（6D 卡尔曼滤波 + 观测门控） | `ball_estimator.py`, `ball_obs_gate.py` | 31 |
 | `tennis/` | 网球抛物线预测 + 击打点计算 + 球拍接触判断 | `ball.py`, `hitting.py` | 24 |
 | `real/` | 真机边界层（RM65 真机路径 + R1D 阶段 4 单臂驱动栈；不含 MuJoCo 仿真；边界见 [real/README.md](real/README.md)） | `robot_interface.py`, `config.py`, `safety_monitor.py`, `ball_sensor.py`, `r1d_types.py`, `unitree_r1d_interface.py`, `r1d_factory.py` | 35（阶段 4 前口径；新增 9 个 `r1d_*` 驱动模块未计入） |
-| `joint_test/` | RM65 六关节跟踪实验（J1 整组波形预检 + J2a v2 指标契约：SINE 带常数项最小二乘频响、STEP 观测阶跃响应、六项指标状态/原因与缺失值传播；旧 Metrics 字段顺序与默认保持；J2b 运行产物：`manifest.json`/`config.json`/`results.csv` 与汇总图） | `types.py`, `analyzer.py`, `metric_semantics.py`, `experiment.py`, `plotter.py`, `safety.py`, `waveform.py`, `recorder.py`, `artifacts.py`, `batch_config.py` | — |
+| `joint_test/` | RM65 六关节跟踪实验（J1 整组波形预检 + J2a v2 指标契约：SINE 带常数项最小二乘频响、STEP 观测阶跃响应、六项指标状态/原因与缺失值传播；旧 Metrics 字段顺序与默认保持；J2b 运行产物：`manifest.json`/`config.json`/`results.csv` 与汇总图） | `types.py`, `analyzer.py`, `metric_semantics.py`, `experiment.py`, `plotter.py`, `safety.py`, `waveform.py`, `recorder.py`, `artifacts.py`, `run_artifacts/`, `batch_config.py` | — |
 | `utils/` | 通用工具（跨平台模型加载、噪声注入、数学、MuJoCo 派生常量刷新） | `mujoco_loader.py`, `noise.py`, `math_utils.py`, `mujoco_model_state.py` | 33 |
 
 ### 各模块深入阅读（单一维护位置）
@@ -68,7 +68,7 @@ from src.sim.sim_config import load_sim_task_config, validate_simulation_inputs 
 from src.sim.env_factory import build_r1d_environments     # R1D 执行/规划环境组装（阶段 3）
 from src.sim.r1d_runner import run_r1d_episode             # R1D 旧单臂闭环入口（阶段 3，兼容）
 from src.sim.configuration import resolve_v12_config          # V12 配置解析（新入口）
-from src.sim.v12_robot_adapter import build_v12_robot      # V12RobotBundle/SimulationEnv 双机器人适配（T4）
+from src.sim.robot_adapters import build_v12_robot        # V12RobotBundle/SimulationEnv 双机器人适配（新入口；旧路径 v12_robot_adapter 兼容）
 from src.sim.episode import V12EpisodeResult  # 结果类型（轻量）
 from src.sim.v12_episode import run_v12_episode  # 兼容 facade（实现已拆到 episode/）
 from src.sim.episode.evaluation import EvaluationProtocol, evaluate_episode  # T1 评价/恢复
@@ -112,7 +112,8 @@ from src.real.r1d_factory import build_r1d_arm              # R1D 单臂驱动�
 - `r1d_runner.py`（阶段 3）：`run_r1d_episode(profile_path, runtime_path, task_path, output_dir, *, seed=None)` 旧 R1D 单臂闭环入口（保留兼容；T5 后主路径改走 `v12_episode`）
 - `configuration/`（T3）：V12 配置解析（types/validation/selection/defaults/overrides/resolution）；`resolve_v12_config(args, explicit_options)` → `ResolvedV12Config`；RM65 默认→v5→mpc→CLI 顺序，R1D 显式注册表 + 稀疏覆盖
 - `v12_config.py`（T3）：兼容 facade（`resolve_v12_config`/`R1D_V12_REGISTRY`；实现已拆到 `configuration/`）
-- `v12_robot_adapter.py`（T4）：`SimulationEnv` Protocol + `V12RobotBundle`（execution/planning/limits/init_q/joint_names/几何/保护接触/X 墙/planning_env_factory/backend/racket）+ `build_v12_robot(config)`；R1D 七维地址、异步工厂、estimated joint damping/armature 注入
+- `robot_adapters/`（T4）：`SimulationEnv` Protocol + `V12RobotBundle`（execution/planning/limits/init_q/joint_names/几何/保护接触/X 墙/planning_env_factory/backend/racket）+ `build_v12_robot(config)`；拆为 types/rm65/r1d/factory；R1D 七维地址、异步工厂、estimated joint damping/armature 注入
+- `v12_robot_adapter.py`（T4）：兼容 facade（`build_v12_robot`/`V12RobotBundle` 等同对象；实现已拆到 `robot_adapters/`）
 - `episode/`（T5）：`V12EpisodeResult` + `run_v12_episode(config, ...)` 共享 V12 流程，拆为 preparation/assembly/hooks/post_hit/results/execution 阶段函数；按 bundle 名映射不硬编码 6/7
 - `v12_episode.py`（T5）：兼容 facade（`run_v12_episode`/`V12EpisodeResult`；实现已拆到 `episode/`）
 - `artifacts/`（T6）：`write_episode_artifacts/load_episode_artifacts/build_replay_bundle/replay_episode_artifacts`；`v12_episode_v2` JSON/NPZ、ContactEvent、源配置/模型快照、资源哈希与回放校验
