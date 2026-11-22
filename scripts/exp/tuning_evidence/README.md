@@ -36,7 +36,7 @@ input_validation / attempt_resolution 记录、规范结果行与阶段 canonica
 
 ## 验证
 
-- F 基线：`evidence/C0/F-baseline/baseline.json` C2 5 场景（JSON/NPZ 字节 sha 严格对照）。
 - 测试：`tests/test_r1d_tuning_evidence.py`、`tests/test_r1d_tuning_evidence_pipeline.py`、
   `tests/test_r1d_tuning_worker_numerical.py`、`tests/test_r1d_tuning_zero_step_production.py`、
   `tests/test_episode_assessment_evidence.py`。
+- 迁移前本地过程记录、不随仓库分发、非当前复测依据。

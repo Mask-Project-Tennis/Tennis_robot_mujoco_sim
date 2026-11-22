@@ -35,6 +35,6 @@
 
 ## 验证
 
-- 行为基线：`evidence/C0/F-baseline/baseline.json`（C1 4 场景）由旧实现捕获，拆分后同输入对照。
 - 测试：`tests/test_v12_robot_adapter.py`、`tests/test_active_dof_addressing.py`、
   `tests/test_r1d_tuning_physics.py`、`tests/test_sim_components.py`、`tests/test_safety_contract.py` 等。
+- 迁移前本地过程记录、不随仓库分发、非当前复测依据。

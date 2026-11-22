@@ -39,7 +39,7 @@ patch 语义保持不变；`subprocess` 与 `RunContext.allocate_point` 的 patc
 
 ## 验证
 
-- F 基线：`evidence/C0/F-baseline/baseline.json` C4 5 场景（目录/文件字节与稳定 manifest 摘要对照）。
-- 测试：`tests/test_joint_tracking_artifacts.py`、`test_joint_tracking_run_context.py`、
-  `test_joint_tracking_cli_artifacts.py`、`test_joint_tracking_batch_config.py`、
+- 测试：`tests/test_joint_tracking_artifacts.py`、`tests/test_joint_tracking_run_context.py`、
+  `tests/test_joint_tracking_cli_artifacts.py`、`tests/test_joint_tracking_batch_config.py`、
   `tests/test_joint_tracking_run_artifacts_seams.py`（C-RV1 旧入口时间/写盘注入与单向依赖防退化）等。
+- 迁移前本地过程记录、不随仓库分发、非当前复测依据。
