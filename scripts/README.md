@@ -169,7 +169,7 @@ python scripts/exp/run_r1d_paper_smoke.py \
 
 | 文件 | 用途 |
 |------|------|
-| `joint_tracking_test.py` | RM65 六关节波形/扫频工具（sim/fake/real）；历史实现含安全预检、指标和产物问题，尚未真机验收，不作为 R1D 七关节诊断入口 |
+| `joint_tracking_test.py` | RM65 六关节波形/扫频工具（sim/fake/real）：生成与预检使用同一规范化 `WaveformConfig`，任何归位/运动前先完成整组参数解析与 `JointSafetyGuard` 预检；real 尚未真机验收，不作为 R1D 七关节诊断入口 |
 | `inspect_robot_model.py` | R1D 模型预览与可追溯参数导出（`--robot-config` r1d_left/right.yaml + `--runtime-config` 必传，输出 JSON 报告 + front/side/oblique 三视图，`--render` 可选；异常配置退出 2） |
 | `build_r1d_model.py` | R1D 官方整机 URDF → 双侧裸臂/环境/资产片段导出（字节确定，勿手改产物） |
 | `build_d2_model.py` | D2 历史资产构建（型号更正后保留，不作 R1-A7-D 验收） |
@@ -177,6 +177,10 @@ python scripts/exp/run_r1d_paper_smoke.py \
 | `bench_r1d_transport_publish.py` | R1D 传输层发布路径基准（离线 fake SDK，不加载 unitree_sdk2py/cyclonedds）：对照冻结基线 `9a5b3f7` 旧无锁 publish/close 与当前 `SdkR1DTransport`，测发布 p50/p99、组包+CRC、RLock 开销与 close 在途 Write 等待；强制自检 `write_in_flight_at_close` 基线与当前实现分别为 True/False，失败非零退出。`--pairs/--rounds/--build-iterations/--lock-iterations/--close-block-ms/--json`，非性能门禁、不外推实机 DDS 时序） |
 
 其余 17 个既有工具（查看器·扫描·诊断·可视化·轨迹残影渲染）完整清单见 `scripts/tools/` 目录。
+
+`joint_tracking_test.py` 入口规则：real 后端必须显式 `--i-understand-real-risk`；无关波形组合
+（如 `SINE` + `--end-freq`）、空 `--sweep-freqs`、非法参数或超出 guard 上限的配置，都会在任何归位
+或发送关节命令之前被拒绝（非零退出、无 traceback）；real 路径当前仅 mock 验收，尚未真机验收。
 
 ## archive/ — 已归档（59 个）
 

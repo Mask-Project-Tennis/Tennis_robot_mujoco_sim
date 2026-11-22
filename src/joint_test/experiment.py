@@ -3,25 +3,30 @@ from __future__ import annotations
 
 import logging
 import time
-from typing import Callable
+from collections.abc import Callable, Sequence
+from dataclasses import replace
 
 import numpy as np
-from src.real.adaptive_timer import AdaptiveTimer
 
+from src.joint_test.analyzer import MetricsAnalyzer
+from src.joint_test.parameters import (
+    build_sweep_plan,
+    normalize_joint_idx,
+    resolve_waveform_config,
+)
+from src.joint_test.plotter import ResultPlotter
+from src.joint_test.recorder import TrackingRecorder
+from src.joint_test.robot_adapter import RobotAdapter
 from src.joint_test.types import (
     BackendType,
     Metrics,
     SweepResult,
     TestConfig,
     TrackingResult,
-    WaveformConfig,
     WaveformType,
 )
 from src.joint_test.waveform import WaveformGenerator
-from src.joint_test.robot_adapter import RobotAdapter
-from src.joint_test.recorder import TrackingRecorder
-from src.joint_test.analyzer import MetricsAnalyzer
-from src.joint_test.plotter import ResultPlotter
+from src.real.adaptive_timer import AdaptiveTimer
 
 logger = logging.getLogger(__name__)
 
@@ -49,11 +54,31 @@ class TrackingExperiment:
         analyzer: MetricsAnalyzer,
         plotter: ResultPlotter,
         dt: float,
-        base_q,
+        base_q: np.ndarray | Sequence[float],
         speed_ratio: float = 1.0,
         backend: BackendType = BackendType.SIM,
     ) -> None:
-        """初始化编排器，根据 backend 和 speed_ratio 配置 timer。"""
+        """初始化编排器，先校验参数再配置 timer。"""
+        # 预检 1: dt 必须是有限正数（dt=0 不得进入 1/dt 除法）
+        try:
+            dt_value = float(dt)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"dt 必须是实数，得到 {dt!r}") from exc
+        if not np.isfinite(dt_value) or dt_value <= 0.0:
+            raise ValueError(f"dt 必须是有限正数，得到 {dt_value!r}")
+
+        # 预检 2: base_q 必须是形状 (6,) 的有限向量
+        try:
+            base_q_arr = np.asarray(base_q, dtype=float)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"base_q 必须是数值数组，得到 {base_q!r}") from exc
+        if base_q_arr.shape != (6,):
+            raise ValueError(f"base_q 形状必须为 (6,)，得到 {base_q_arr.shape}")
+        if not np.all(np.isfinite(base_q_arr)):
+            bad = np.where(~np.isfinite(base_q_arr))[0].tolist()
+            raise ValueError(f"base_q 含 NaN/Inf，关节 {bad}")
+
+        # 预检 3: speed_ratio 必须在 (0, 1.0]
         if not 0.0 < speed_ratio <= 1.0:
             raise ValueError(
                 f"speed_ratio 必须在 (0, 1.0]，得到 {speed_ratio}"
@@ -62,19 +87,19 @@ class TrackingExperiment:
         self._adapter = robot_adapter
         self._analyzer = analyzer
         self._plotter = plotter
-        self._dt = dt
-        self._base_q = np.asarray(base_q, dtype=float)
+        self._dt = dt_value
+        self._base_q = base_q_arr
         self._speed_ratio = speed_ratio
         self._backend = backend
         # 根据 backend 和 speed_ratio 配置 AdaptiveTimer
         timer: AdaptiveTimer | None
         if backend == BackendType.REAL:
             # 真机：始终用 AdaptiveTimer（speed_ratio=1.0 即实时）
-            target_hz = (1.0 / dt) * speed_ratio
+            target_hz = (1.0 / dt_value) * speed_ratio
             timer = AdaptiveTimer(target_hz=target_hz)
         elif speed_ratio < 1.0:
             # 仿真 + 慢放：用 AdaptiveTimer
-            target_hz = (1.0 / dt) * speed_ratio
+            target_hz = (1.0 / dt_value) * speed_ratio
             timer = AdaptiveTimer(target_hz=target_hz)
         else:
             # 仿真 + 最大速度：不引入 pacing
@@ -92,6 +117,34 @@ class TrackingExperiment:
         Returns:
             (TrackingResult, Metrics)。
         """
+        # 预检 1: 后端一致性（任何波形生成/step 之前）
+        adapter_backend = self._adapter.backend
+        if not (
+            config.backend == self._backend
+            and self._backend == adapter_backend
+        ):
+            raise ValueError(
+                "后端不一致: TestConfig.backend="
+                f"{config.backend.value}, 实验 backend={self._backend.value}, "
+                f"adapter.backend={adapter_backend.value}"
+            )
+
+        # 预检 2: 先用实验实际 dt 解析出规范化配置（非法配置在此抛 ValueError）
+        resolved = resolve_waveform_config(config.waveform_cfg, self._dt)
+
+        # 预检 3: REAL 必须有 guard；SIM/FAKE 显式提供 guard 时同样执行预检
+        guard = self._adapter.safety_guard
+        if self._backend == BackendType.REAL and guard is None:
+            raise ValueError(
+                "REAL 后端必须配置 safety_guard，拒绝在无安全预检的情况下运行"
+            )
+        if guard is not None:
+            reasons = guard.check_preconditions(resolved, dt=self._dt)
+            if reasons:
+                raise ValueError("安全预检未通过: " + "；".join(reasons))
+
+        # 后续生成/记录/输出统一使用规范化配置
+        config = replace(config, waveform_cfg=resolved)
         wcfg = config.waveform_cfg
 
         # 1. 构造本次实验的组件实例（每次新建，状态隔离）
@@ -205,7 +258,7 @@ class TrackingExperiment:
     def run_sweep(
         self,
         joint_idx: int,
-        frequencies_hz: list[float],
+        frequencies_hz: Sequence[float],
         amplitude_rad: float,
         waveform: WaveformType = WaveformType.SINE,
         duration_s: float = 3.0,
@@ -213,38 +266,94 @@ class TrackingExperiment:
         save_npz: bool = False,
         print_metrics: bool = False,
         pre_sweep_home: Callable[[], None] | None = None,
+        *,
+        offset_rad: float | None = None,
+        end_frequency_hz: float | None = None,
+        step_target_rad: float | None = None,
     ) -> SweepResult:
         """批量扫频，生成 Bode 图数据。
 
+        先整组解析并做安全预检，全部通过后才允许回零与执行；
+        任一点非法（配置或 guard 预检）都会在任何运动之前整体拒绝。
+
         Args:
-            joint_idx: 测试关节 (0-5)。
-            frequencies_hz: 频率列表 (Hz)。
+            joint_idx: 测试关节 (0-5)，接受 Python/NumPy 整数（bool/浮点/越界拒绝）。
+            frequencies_hz: 频率列表 (Hz)，保序且保留重复值。
             amplitude_rad: 幅值 (rad)。
             waveform: 波形类型（默认 SINE）。
             duration_s: 单次持续时间 (s)。
             compare_fake: 是否附加 FakeRobot 基准。
             save_npz: 是否保存 NPZ 数据（扫频默认 False，避免重复写盘）。
             print_metrics: 是否打印单次指标（扫频默认 False，避免日志刷屏）。
+            pre_sweep_home: 真机扫频每频点前的归位回调。
+            offset_rad: 偏置角 (rad)，默认取 base_q[joint_idx]。
+            end_frequency_hz: CHIRP 终止频率 (Hz)，仅 CHIRP 可用。
+            step_target_rad: STEP 目标角 (rad)，仅 STEP 可用。
 
         Returns:
             SweepResult 聚合结果。
         """
+        # 预检 0: 关节索引规范化（接受 Python/NumPy 整数，拒绝 bool/浮点/越界）
+        # 必须在任何 base_q 索引、回调（pre_sweep_home）或运动之前完成
+        joint_idx = normalize_joint_idx(joint_idx)
+
+        # 预检 1: 实验与 adapter 后端必须一致
+        adapter_backend = self._adapter.backend
+        if self._backend != adapter_backend:
+            raise ValueError(
+                "后端不一致: 实验 backend="
+                f"{self._backend.value}, adapter.backend={adapter_backend.value}"
+            )
+
+        # 预检 2: REAL 必须有 guard；SIM/FAKE 显式提供 guard 时同样执行预检
+        guard = self._adapter.safety_guard
+        if self._backend == BackendType.REAL and guard is None:
+            raise ValueError(
+                "REAL 后端必须配置 safety_guard，拒绝在无安全预检的情况下运行"
+            )
+
+        # 计算偏置角：默认沿用旧契约 base_q[joint_idx]
+        if offset_rad is None:
+            offset = float(self._base_q[joint_idx])
+        else:
+            try:
+                offset = float(offset_rad)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"offset_rad 必须是实数，得到 {offset_rad!r}"
+                ) from exc
+
+        # 预检 3: 一次构造整组规范化配置并逐点校验（全空时返回 ()）
+        plan = build_sweep_plan(
+            joint_idx=joint_idx,
+            frequencies_hz=frequencies_hz,
+            amplitude_rad=amplitude_rad,
+            waveform=waveform,
+            duration_s=duration_s,
+            offset_rad=offset,
+            dt=self._dt,
+            end_frequency_hz=end_frequency_hz,
+            step_target_rad=step_target_rad,
+        )
+
+        # 预检 4: 全部频点 guard 预检通过后才允许回零/执行
+        if guard is not None:
+            for index, planned in enumerate(plan):
+                reasons = guard.check_preconditions(planned, dt=self._dt)
+                if reasons:
+                    raise ValueError(
+                        f"扫频第 {index} 个频点安全预检未通过: "
+                        + "；".join(reasons)
+                    )
+
         individual_metrics: list[Metrics] = []
         amp_ratios: list[float] = []
         phase_lags: list[float] = []
         rmses: list[float] = []
 
-        for f in frequencies_hz:
-            wcfg = WaveformConfig(
-                waveform=waveform,
-                joint_idx=joint_idx,
-                frequency_hz=f,
-                amplitude_rad=amplitude_rad,
-                offset_rad=float(self._base_q[joint_idx]),
-                duration_s=duration_s,
-            )
+        for planned in plan:
             cfg = TestConfig(
-                waveform_cfg=wcfg,
+                waveform_cfg=planned,
                 backend=self._backend,
                 realtime_plot=False,
                 save_npz=save_npz,

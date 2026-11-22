@@ -1,4 +1,4 @@
-"""单关节跟踪实验模块。"""
+"""单关节跟踪实验模块（生成与预检共用同一有效 WaveformConfig）。"""
 
 from src.joint_test.types import (
     BackendType,
@@ -10,6 +10,7 @@ from src.joint_test.types import (
     WaveformType,
 )
 from src.joint_test.waveform import WaveformGenerator
+from src.joint_test.parameters import build_sweep_plan, resolve_waveform_config
 from src.joint_test.safety import JointSafetyGuard
 from src.joint_test.recorder import TrackingRecorder
 from src.joint_test.analyzer import MetricsAnalyzer
@@ -26,6 +27,8 @@ __all__ = [
     "SweepResult",
     "TestConfig",
     "WaveformGenerator",
+    "build_sweep_plan",
+    "resolve_waveform_config",
     "JointSafetyGuard",
     "TrackingRecorder",
     "MetricsAnalyzer",

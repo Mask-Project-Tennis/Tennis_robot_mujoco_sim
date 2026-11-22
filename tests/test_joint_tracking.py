@@ -219,13 +219,12 @@ class TestWaveformGenerator:
         traj = gen.generate()
         assert np.allclose(traj[:, 0], 0.7)
 
-    def test_zero_frequency_sine_is_constant(self):
-        """sine f=0 → 全为 offset（sin(0)=0）。"""
+    def test_zero_frequency_sine_rejected(self):
+        """sine f=0 现属非法输入（J1 合同：周期波形频率必须 > 0）。"""
         cfg = WaveformConfig(WaveformType.SINE, joint_idx=0, frequency_hz=0.0,
                              amplitude_rad=0.1, offset_rad=0.3, duration_s=1.0)
-        gen = WaveformGenerator(cfg, np.zeros(6), dt=0.01)
-        traj = gen.generate()
-        assert np.allclose(traj[:, 0], 0.3)
+        with pytest.raises(ValueError):
+            WaveformGenerator(cfg, np.zeros(6), dt=0.01)
 
     def test_only_target_joint_moves(self):
         """其他关节保持 base_q。"""
@@ -277,13 +276,12 @@ class TestWaveformGenerator:
         traj = gen.generate()
         assert np.allclose(traj[:, 0], 0.3)
 
-    def test_duration_zero_returns_empty(self):
-        """duration=0 → 空数组 (0, 6)。"""
+    def test_duration_zero_rejected(self):
+        """duration=0 现属非法输入（样本数 int(duration/dt) 必须 >= 2）。"""
         cfg = WaveformConfig(WaveformType.SINE, joint_idx=0, frequency_hz=1.0,
                              amplitude_rad=0.1, offset_rad=0.0, duration_s=0.0)
-        gen = WaveformGenerator(cfg, np.zeros(6), dt=0.01)
-        traj = gen.generate()
-        assert traj.shape == (0, 6)
+        with pytest.raises(ValueError):
+            WaveformGenerator(cfg, np.zeros(6), dt=0.01)
 
     # ── step_k 边界（M2, 1 test）──
 
@@ -1384,6 +1382,9 @@ class TestTrackingExperiment:
         if base_q is None:
             base_q = np.zeros(6)
         fake = FakeRobot(np.asarray(base_q, dtype=float).copy(), dt=0.005)
+        if backend == BackendType.SIM:
+            # SIM 适配器调用 robot.step()；FakeRobot 无该 API，用 send_joint_command 等价代偿
+            fake.step = fake.send_joint_command  # type: ignore[attr-defined]
         adapter = RobotAdapter(fake, backend=backend)
         analyzer = MetricsAnalyzer()
         plotter = ResultPlotter(Path(tempfile.mkdtemp()), backend="Agg")
@@ -1443,7 +1444,8 @@ class TestTrackingExperiment:
 
     def test_compare_fake_adds_baseline(self):
         """compare_fake=True + backend!=FAKE → _run_fake_baseline 被调用。"""
-        exp = self._make_experiment(backend=BackendType.FAKE)
+        # J1 合同要求 experiment/config/adapter 后端一致：改用 SIM 三处一致组合（FakeRobot 代偿 step）
+        exp = self._make_experiment(backend=BackendType.SIM)
         # 用 monkey-patch spy 验证 _run_fake_baseline 确实被调用
         called = [False]
         original = exp._run_fake_baseline
@@ -1566,13 +1568,23 @@ class TestTrackingExperiment:
         assert exp is not None
 
     def test_run_sweep_pre_sweep_home_callback(self):
-        """pre_sweep_home 回调在扫频中被调用（真机后端）。"""
+        """pre_sweep_home 回调在扫频中被调用（真机后端，注入宽限 guard）。"""
         import numpy as np
         from src.real.fake_robot import FakeRobot
         import tempfile
 
         fake = FakeRobot(np.zeros(6), dt=0.005)
-        adapter = RobotAdapter(fake, backend=BackendType.REAL)
+        # J1 合同：REAL 后端必须配置 safety_guard；用宽限 guard 保持“每频点回调”原验证目的
+        guard = JointSafetyGuard(
+            q_lower=np.full(6, -6.0),
+            q_upper=np.full(6, 6.0),
+            qdot_max=np.full(6, 10.0),
+            max_amplitude_rad=0.5,
+            max_frequency_hz=5.0,
+        )
+        adapter = RobotAdapter(
+            fake, backend=BackendType.REAL, safety_guard=guard,
+        )
         exp = TrackingExperiment(
             adapter, MetricsAnalyzer(),
             ResultPlotter(Path(tempfile.mkdtemp()), backend="Agg"),
@@ -1620,6 +1632,7 @@ class TestTrackingExperiment:
             adapter, MetricsAnalyzer(),
             ResultPlotter(Path(tempfile.mkdtemp()), backend="Agg"),
             dt=0.005, base_q=np.zeros(6),
+            backend=BackendType.FAKE,
         )
         cfg = self._make_test_config()
         exp.run_single(cfg)

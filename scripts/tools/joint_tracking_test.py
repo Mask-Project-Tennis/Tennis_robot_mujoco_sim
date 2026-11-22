@@ -4,6 +4,12 @@
 analyzer/plotter/robot_adapter/experiment），按命令行参数构造对应后端，
 运行单次或扫频跟踪实验，输出 NPZ/CSV/PNG 与终端指标摘要。
 
+任何归位/运动之前都会完成整组参数解析与安全预检：
+  - 波形字段组合、幅值/频率/持续时间、扫频频率列表、偏置角等输入先做
+    合法性校验（非法即中文报错并非零退出，不产生未捕获 traceback）；
+  - 真机路径在连接后、归位前构造 JointSafetyGuard 并对全部计划频点执行
+    check_preconditions，任一失败都拒绝运行。
+
 用法示例:
   # 仿真单次正弦测试
   python scripts/tools/joint_tracking_test.py --backend sim \
@@ -29,9 +35,9 @@ analyzer/plotter/robot_adapter/experiment），按命令行参数构造对应后
 """
 from __future__ import annotations
 
-import sys
 import argparse
 import logging
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -39,18 +45,22 @@ import numpy as np
 # sys.path 注入（参考 rm65_joint_viewer.py / scan_joint_safety.py 风格）
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
 
-from src.joint_test.types import (  # noqa: E402
-    WaveformConfig,
-    WaveformType,
+from src.joint_test.analyzer import MetricsAnalyzer
+from src.joint_test.experiment import TrackingExperiment
+from src.joint_test.parameters import (
+    build_sweep_plan,
+    resolve_waveform_config,
+)
+from src.joint_test.plotter import ResultPlotter
+from src.joint_test.robot_adapter import RobotAdapter
+from src.joint_test.safety import JointSafetyGuard
+from src.joint_test.types import (
     BackendType,
     TestConfig,
+    WaveformConfig,
+    WaveformType,
 )
-from src.joint_test.analyzer import MetricsAnalyzer  # noqa: E402
-from src.joint_test.plotter import ResultPlotter  # noqa: E402
-from src.joint_test.experiment import TrackingExperiment  # noqa: E402
-from src.joint_test.robot_adapter import RobotAdapter  # noqa: E402
-from src.joint_test.safety import JointSafetyGuard  # noqa: E402
-from src.robot.constants import INIT_Q, INIT_Q_REAL, DT, KP, KD  # noqa: E402
+from src.robot.constants import DT, INIT_Q, INIT_Q_REAL, KD, KP
 
 logger = logging.getLogger(__name__)
 
@@ -113,11 +123,116 @@ def build_fake_adapter(dt: float) -> RobotAdapter:
     return RobotAdapter(fake_robot, BackendType.FAKE, safety_guard=None)
 
 
-def _run_real_backend(args: argparse.Namespace) -> None:
-    """真机后端编排：连接 → 预检 → 归位 → 运行实验。
+def _parse_sweep_frequencies(raw: str) -> list[float]:
+    """解析 --sweep-freqs，空列表或含非法数值时抛 ValueError。
 
-    整个真机操作从连接后到断开前被 try/finally 保护，
-    pre_motion_check 的 SystemExit 和 Ctrl+C 都能触发安全断开。
+    Args:
+        raw: 逗号分隔的频率字符串。
+
+    Returns:
+        按输入顺序排列的频率列表（保留重复值）。
+
+    Raises:
+        ValueError: 列表为空、含空项或含非数值项时。
+    """
+    items = [item.strip() for item in raw.split(",")]
+    if len(items) == 0 or any(item == "" for item in items):
+        raise ValueError("--sweep-freqs 不能为空，且不能包含空项")
+    frequencies: list[float] = []
+    for item in items:
+        try:
+            frequencies.append(float(item))
+        except ValueError as exc:
+            raise ValueError(f"--sweep-freqs 含非法数值: {item!r}") from exc
+    return frequencies
+
+
+def _resolve_offset(args: argparse.Namespace, base_q: np.ndarray) -> float:
+    """解析偏置角：显式 --offset 优先，否则取 base_q[joint]。"""
+    if args.offset is not None:
+        return float(args.offset)
+    return float(base_q[args.joint])
+
+
+def _prepare_configs(
+    args: argparse.Namespace,
+    base_q: np.ndarray,
+) -> tuple[list[WaveformConfig], list[float] | None]:
+    """在任何连接/归位/运动前完成整组参数解析与合法性校验。
+
+    扫频模式用 build_sweep_plan 一次构造并校验全部频点；单次模式用
+    resolve_waveform_config 解析出唯一规范化配置。无关字段组合
+    （如 SINE + --end-freq）会由解析函数直接拒绝。
+
+    Args:
+        args: 解析后的命令行参数。
+        base_q: 基础关节角 (6,)，用于计算默认偏置与限位参考。
+
+    Returns:
+        (按序排列的规范化配置列表, 扫频频率列表；单次模式为 None)。
+
+    Raises:
+        ValueError: 任一参数或组合非法时。
+    """
+    waveform = WaveformType(args.waveform)
+    offset = _resolve_offset(args, base_q)
+    if args.sweep:
+        frequencies = _parse_sweep_frequencies(args.sweep_freqs)
+        plan = build_sweep_plan(
+            joint_idx=args.joint,
+            frequencies_hz=frequencies,
+            amplitude_rad=args.amplitude,
+            waveform=waveform,
+            duration_s=args.duration,
+            offset_rad=offset,
+            dt=DT,
+            end_frequency_hz=args.end_freq,
+            step_target_rad=args.step_target,
+        )
+        return list(plan), frequencies
+
+    wave_cfg = WaveformConfig(
+        waveform=waveform,
+        joint_idx=args.joint,
+        frequency_hz=args.freq,
+        amplitude_rad=args.amplitude,
+        offset_rad=offset,
+        duration_s=args.duration,
+        end_frequency_hz=args.end_freq,
+        step_target_rad=args.step_target,
+    )
+    return [resolve_waveform_config(wave_cfg, DT)], None
+
+
+def _check_guard(
+    planned: list[WaveformConfig],
+    guard: JointSafetyGuard,
+) -> None:
+    """对全部计划频点执行 guard 预检，任一失败即抛 ValueError。
+
+    Args:
+        planned: 已解析的规范化波形配置列表。
+        guard: 真机安全防护器。
+
+    Raises:
+        ValueError: 任一频点预检未通过（消息含具体原因）。
+    """
+    for index, wave_cfg in enumerate(planned):
+        reasons = guard.check_preconditions(wave_cfg, dt=DT)
+        if reasons:
+            if len(planned) == 1:
+                prefix = "安全预检未通过"
+            else:
+                prefix = f"第 {index} 个频点安全预检未通过"
+            raise ValueError(prefix + ": " + "；".join(reasons))
+
+
+def _run_real_backend(args: argparse.Namespace) -> None:
+    """真机后端编排：连接 → 参数校验/guard 预检 → 归位 → 运行实验。
+
+    整个真机操作从连接后到断开前被 try/finally 保护；
+    参数/预检失败会抛出 ValueError（由 main 统一转为非零退出），
+    finally 仍会执行 safe_disconnect。
 
     Args:
         args: 解析后的命令行参数。
@@ -128,52 +243,19 @@ def _run_real_backend(args: argparse.Namespace) -> None:
         )
 
     from scripts.tools.test_real_robot._connect import (
-        load_and_connect, init_algo, home_to_pose, safe_disconnect,
+        home_to_pose,
+        init_algo,
+        load_and_connect,
+        safe_disconnect,
     )
     from src.real.safety_monitor import SafetyMonitor
 
-    # ① 连接
+    # ① 连接（此后任何异常都必须经过 finally 安全断开）
     ri, cfg = load_and_connect(args.config)
     try:
-        monitor = SafetyMonitor(cfg, ri)
-        algo = None if args.no_algo_check else init_algo()
-
-        # ② 显示当前角度
-        state = ri.get_arm_state()
-        print(f"\n当前关节角度 (度): {np.degrees(state[:6]).round(2)}")
-
-        # ③ YES 确认（归位）
-        confirm = input(
-            "\n即将归位到 INIT_Q_REAL 并运行跟踪实验，输入 YES 确认: "
-        )
-        if confirm.strip().upper() != "YES":
-            return
-
-        # ④ 归位
+        # ② 连接后、任何归位/运动前：整组参数解析 + guard 构造 + 全点预检
         base_q = INIT_Q_REAL.copy()
-        home_to_pose(ri, monitor, algo, base_q, duration=1.0)
-
-        # ⑤ 确认到位
-        final_state = ri.get_arm_state()
-        error_deg = np.degrees(final_state[:6] - base_q)
-        print(f"\n到位误差 (度): {error_deg.round(2)}")
-
-        # ⑥ 非扫频模式加二次确认
-        if not args.sweep:
-            offset_val = (
-                args.offset if args.offset is not None
-                else float(base_q[args.joint])
-            )
-            confirm2 = input(
-                f"\n即将运行 {args.waveform} J{args.joint} 跟踪, "
-                f"频率 {args.freq} Hz, 幅值 {args.amplitude} rad, "
-                f"偏置 {offset_val:.3f} rad, "
-                f"持续 {args.duration}s. 输入 YES 确认: "
-            )
-            if confirm2.strip().upper() != "YES":
-                return
-
-        # ⑦ 构造组件
+        planned, sweep_freqs = _prepare_configs(args, base_q)
         guard = JointSafetyGuard(
             q_lower=cfg.q_lower,
             q_upper=cfg.q_upper,
@@ -181,9 +263,44 @@ def _run_real_backend(args: argparse.Namespace) -> None:
             max_amplitude_rad=args.max_real_amplitude,
             max_frequency_hz=args.max_real_freq,
         )
-        adapter = RobotAdapter(ri, BackendType.REAL, safety_guard=guard)
+        _check_guard(planned, guard)
 
-        # ⑧ 构造 experiment
+        monitor = SafetyMonitor(cfg, ri)
+        algo = None if args.no_algo_check else init_algo()
+
+        # ③ 显示当前角度
+        state = ri.get_arm_state()
+        print(f"\n当前关节角度 (度): {np.degrees(state[:6]).round(2)}")
+
+        # ④ YES 确认（归位）
+        confirm = input(
+            "\n即将归位到 INIT_Q_REAL 并运行跟踪实验，输入 YES 确认: "
+        )
+        if confirm.strip().upper() != "YES":
+            return
+
+        # ⑤ 归位
+        home_to_pose(ri, monitor, algo, base_q, duration=1.0)
+
+        # ⑥ 确认到位
+        final_state = ri.get_arm_state()
+        error_deg = np.degrees(final_state[:6] - base_q)
+        print(f"\n到位误差 (度): {error_deg.round(2)}")
+
+        # ⑦ 非扫频模式加二次确认（展示的均为已解析规范化配置）
+        if not args.sweep:
+            resolved = planned[0]
+            confirm2 = input(
+                f"\n即将运行 {resolved.waveform.value} J{resolved.joint_idx} 跟踪, "
+                f"频率 {resolved.frequency_hz} Hz, 幅值 {resolved.amplitude_rad} rad, "
+                f"偏置 {resolved.offset_rad:.3f} rad, "
+                f"持续 {resolved.duration_s}s. 输入 YES 确认: "
+            )
+            if confirm2.strip().upper() != "YES":
+                return
+
+        # ⑧ 构造 adapter 与 experiment
+        adapter = RobotAdapter(ri, BackendType.REAL, safety_guard=guard)
         dt = DT
         analyzer = MetricsAnalyzer()
         plotter = ResultPlotter(
@@ -195,65 +312,30 @@ def _run_real_backend(args: argparse.Namespace) -> None:
             speed_ratio=args.speed, backend=BackendType.REAL,
         )
 
-        # ⑨ 运行
+        # ⑨ 运行（显式传递 --offset/--end-freq/--step-target）
         if args.sweep:
-            freqs = [float(x.strip()) for x in args.sweep_freqs.split(",")]
-            offset = float(base_q[args.joint])
-
-            # 扫频预检查：对每个频率做安全校验
-            for f in freqs:
-                wcfg_check = WaveformConfig(
-                    waveform=WaveformType(args.waveform),
-                    joint_idx=args.joint,
-                    frequency_hz=f,
-                    amplitude_rad=args.amplitude,
-                    offset_rad=offset,
-                    duration_s=args.duration,
-                )
-                warnings = guard.check_preconditions(wcfg_check)
-                if warnings:
-                    print(f"\n⚠️  频率 {f} Hz 安全预检查未通过:")
-                    for w in warnings:
-                        print(f"   - {w}")
-                    raise SystemExit("拒绝运行（安全预检查失败）")
-
             sweep = experiment.run_sweep(
                 joint_idx=args.joint,
-                frequencies_hz=freqs,
+                frequencies_hz=sweep_freqs or [],
                 amplitude_rad=args.amplitude,
                 waveform=WaveformType(args.waveform),
                 duration_s=args.duration,
                 compare_fake=args.compare_fake,
                 pre_sweep_home=lambda: home_to_pose(ri, monitor, algo, base_q),
-            )
-            print(f"\n扫频完成: {len(freqs)} 个频率点，Bode 图已保存")
-            for f, rmse in zip(sweep.frequencies_hz, sweep.rmses_rad):
-                print(f"  f={f:.3f} Hz  RMSE={rmse:.6f} rad")
-        else:
-            offset = (
-                args.offset if args.offset is not None
-                else float(base_q[args.joint])
-            )
-            wcfg = WaveformConfig(
-                waveform=WaveformType(args.waveform),
-                joint_idx=args.joint,
-                frequency_hz=args.freq,
-                amplitude_rad=args.amplitude,
-                offset_rad=offset,
-                duration_s=args.duration,
+                offset_rad=planned[0].offset_rad,
                 end_frequency_hz=args.end_freq,
                 step_target_rad=args.step_target,
             )
-            # 单次模式预检查
-            warnings = guard.check_preconditions(wcfg)
-            if warnings:
-                print("\n⚠️  真机安全预检查未通过:")
-                for w in warnings:
-                    print(f"   - {w}")
-                raise SystemExit("拒绝运行（安全预检查失败）")
-
+            print(
+                f"\n扫频完成: {len(sweep.frequencies_hz)} 个频率点，"
+                "Bode 图已保存"
+            )
+            for f, rmse in zip(sweep.frequencies_hz, sweep.rmses_rad):
+                print(f"  f={f:.3f} Hz  RMSE={rmse:.6f} rad")
+        else:
+            resolved = planned[0]
             cfg_test = TestConfig(
-                waveform_cfg=wcfg,
+                waveform_cfg=resolved,
                 backend=BackendType.REAL,
                 realtime_plot=args.realtime and not args.no_plot,
                 save_npz=args.save_npz,
@@ -269,13 +351,18 @@ def _run_real_backend(args: argparse.Namespace) -> None:
 
 
 def _run_sim_backend(args: argparse.Namespace) -> None:
-    """sim/fake 后端编排：构造适配器 → 运行实验。
+    """sim/fake 后端编排：先解析校验参数 → 构造适配器 → 运行实验。
 
     Args:
         args: 解析后的命令行参数。
     """
     dt = DT
     backend = BackendType(args.backend)
+    base_q = INIT_Q.copy()
+
+    # 运动前（环境构造前）完成整组参数解析与合法性校验
+    planned, sweep_freqs = _prepare_configs(args, base_q)
+
     analyzer = MetricsAnalyzer()
     plotter = ResultPlotter(
         Path(args.output_dir),
@@ -286,7 +373,6 @@ def _run_sim_backend(args: argparse.Namespace) -> None:
         build_sim_adapter(dt) if backend == BackendType.SIM
         else build_fake_adapter(dt)
     )
-    base_q = INIT_Q.copy()
 
     experiment = TrackingExperiment(
         adapter, analyzer, plotter, dt,
@@ -296,35 +382,25 @@ def _run_sim_backend(args: argparse.Namespace) -> None:
     )
 
     if args.sweep:
-        freqs = [float(x) for x in args.sweep_freqs.split(",")]
         sweep = experiment.run_sweep(
             joint_idx=args.joint,
-            frequencies_hz=freqs,
+            frequencies_hz=sweep_freqs or [],
             amplitude_rad=args.amplitude,
             waveform=WaveformType(args.waveform),
             duration_s=args.duration,
             compare_fake=args.compare_fake,
-        )
-        print(f"\n扫频完成: {len(freqs)} 个频率点，Bode 图已保存")
-        for f, rmse in zip(sweep.frequencies_hz, sweep.rmses_rad):
-            print(f"  f={f:.3f} Hz  RMSE={rmse:.6f} rad")
-    else:
-        offset = (
-            args.offset if args.offset is not None
-            else float(base_q[args.joint])
-        )
-        wcfg = WaveformConfig(
-            waveform=WaveformType(args.waveform),
-            joint_idx=args.joint,
-            frequency_hz=args.freq,
-            amplitude_rad=args.amplitude,
-            offset_rad=offset,
-            duration_s=args.duration,
+            offset_rad=planned[0].offset_rad,
             end_frequency_hz=args.end_freq,
             step_target_rad=args.step_target,
         )
+        print(
+            f"\n扫频完成: {len(sweep.frequencies_hz)} 个频率点，Bode 图已保存"
+        )
+        for f, rmse in zip(sweep.frequencies_hz, sweep.rmses_rad):
+            print(f"  f={f:.3f} Hz  RMSE={rmse:.6f} rad")
+    else:
         cfg_test = TestConfig(
-            waveform_cfg=wcfg,
+            waveform_cfg=planned[0],
             backend=backend,
             realtime_plot=args.realtime and not args.no_plot,
             save_npz=args.save_npz,
@@ -338,7 +414,12 @@ def _run_sim_backend(args: argparse.Namespace) -> None:
 
 
 def main() -> None:
-    """CLI 主入口：解析参数 → 构造组件 → 运行实验。"""
+    """CLI 主入口：解析参数 → 构造组件 → 运行实验。
+
+    输入/预检类 ValueError 统一转为中文错误提示 + SystemExit(1)，
+    避免把未捕获 traceback 抛给操作员；真机 finally 断开已在
+    _run_real_backend 内部保证。
+    """
     from scripts.tools.test_real_robot import _connect
 
     parser = argparse.ArgumentParser(
@@ -477,10 +558,15 @@ def main() -> None:
         format="%(asctime)s [%(levelname)s] %(message)s",
     )
 
-    if args.backend == "real":
-        _run_real_backend(args)
-    else:
-        _run_sim_backend(args)
+    try:
+        if args.backend == "real":
+            _run_real_backend(args)
+        else:
+            _run_sim_backend(args)
+    except ValueError as exc:
+        # 输入/安全预检错误：中文提示 + 非零退出，不泄漏 traceback
+        print(f"\n❌ 输入或安全预检错误: {exc}")
+        raise SystemExit(1) from None
 
 
 if __name__ == "__main__":
