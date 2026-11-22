@@ -31,9 +31,12 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import src.sim.artifacts as artifacts_pkg
+import src.sim.artifacts.config_codec as artifacts_config_codec
 import src.sim.artifacts.dependencies as artifacts_dependencies
+import src.sim.artifacts.encoding as artifacts_encoding
 import src.sim.artifacts.materialization as artifacts_materialization
 import src.sim.artifacts.serialization as artifacts_serialization
+import src.sim.artifacts.source_paths as artifacts_source_paths
 import src.sim.artifacts.validation as artifacts_validation
 from src.sim import episode_artifacts as legacy
 from src.sim.configuration.resolution import resolve_v12_config
@@ -63,6 +66,38 @@ _PRIVATE_EXPORTS: tuple[tuple[Any, tuple[str, ...]], ...] = (
     (
         artifacts_materialization,
         ("_resolved_model_path", "_materialize_snapshot_model", "_MATERIALIZED_MODEL_PREFIX"),
+    ),
+)
+
+# S1 从 serialization 迁出的 16 个基础函数 → 新定义模块（三处必须同一对象）。
+_MOVED_FOUNDATION_FUNCTIONS: tuple[tuple[Any, tuple[str, ...]], ...] = (
+    (
+        artifacts_encoding,
+        (
+            "_sha256_bytes",
+            "_sha256_file",
+            "_is_eol_normalized_role",
+            "_read_normalized_text",
+            "_role_file_digest",
+            "_jsonable",
+            "_canonical_json",
+            "_assets_digest",
+            "_read_json",
+        ),
+    ),
+    (
+        artifacts_config_codec,
+        ("config_to_dict", "config_from_dict"),
+    ),
+    (
+        artifacts_source_paths,
+        (
+            "_repo_root",
+            "_profile_path_for_config",
+            "_model_path_for_profile",
+            "_role_paths",
+            "_role_paths_from_payload",
+        ),
     ),
 )
 
@@ -396,3 +431,56 @@ def test_source_structure() -> None:
                         node.lineno,
                         module,
                     )
+
+
+def test_moved_foundation_functions_identity_and_module() -> None:
+    """16 个迁移函数在定义模块/旧 serialization/facade 三处为同一对象。"""
+    moved = 0
+    for definition_module, names in _MOVED_FOUNDATION_FUNCTIONS:
+        for name in names:
+            definition = getattr(definition_module, name)
+            assert getattr(artifacts_serialization, name) is definition, name
+            assert getattr(legacy, name) is definition, name
+            assert definition.__module__ == definition_module.__name__, (
+                name,
+                definition.__module__,
+                definition_module.__name__,
+            )
+            moved += 1
+    assert moved == 16, moved
+
+
+def test_foundation_reexports_same_objects() -> None:
+    """包入口与 facade 的基础函数指向定义模块同一对象（不复制实现）。"""
+    assert legacy._repo_root is artifacts_source_paths._repo_root
+    assert legacy.config_from_dict is artifacts_config_codec.config_from_dict
+    assert legacy.config_to_dict is artifacts_config_codec.config_to_dict
+    assert artifacts_pkg.config_from_dict is artifacts_config_codec.config_from_dict
+    assert artifacts_pkg.config_to_dict is artifacts_config_codec.config_to_dict
+
+
+def test_facade_artifact_modules_and_patch_forwarding(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """facade 的 _ARTIFACT_MODULES 含三新模块，属性 patch 转发且撤销后恢复。"""
+    module_objects = tuple(legacy._ARTIFACT_MODULES)
+    assert len(module_objects) == 10, [module.__name__ for module in module_objects]
+    for module in (artifacts_encoding, artifacts_config_codec, artifacts_source_paths):
+        assert module in module_objects, module.__name__
+
+    original = legacy._sha256_bytes
+    assert original is artifacts_encoding._sha256_bytes
+    assert original is artifacts_serialization._sha256_bytes
+
+    def fake_sha256_bytes(data: bytes) -> str:
+        """测试替身：返回固定哨兵值。"""
+        return "sentinel"
+
+    monkeypatch.setattr(legacy, "_sha256_bytes", fake_sha256_bytes)
+    assert artifacts_encoding._sha256_bytes is fake_sha256_bytes
+    assert artifacts_serialization._sha256_bytes is fake_sha256_bytes
+
+    monkeypatch.undo()
+    assert artifacts_encoding._sha256_bytes is original
+    assert artifacts_serialization._sha256_bytes is original
+    assert legacy._sha256_bytes is original

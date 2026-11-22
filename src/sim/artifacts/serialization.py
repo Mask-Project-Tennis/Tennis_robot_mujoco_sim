@@ -1,193 +1,64 @@
-# ruff: noqa: I001, PLC0414, UP035, TRY004
+# ruff: noqa: I001, PLC0414, UP035
 # D1 契约 §6 要求显式 `import X as X` 重导出；生成器保留原文件 typing
-# 导入与分组风格。BLE001/TRY004/SIM102 为拆分前旧代码既有告警，
-# 行为不变，仅在此保留（记入报告）。
+# 导入与分组风格。BLE001/SIM102 为拆分前旧代码既有告警，行为不变，
+# 仅在此保留（记入报告）；TRY004 随 :func:`_read_json` 迁至 encoding.py。
 
-"""产物 JSON/NPZ 序列化、哈希与配置 JSON 往返（D1）。
+"""产物数组映射、场景/命中信息与完整 payload 组装（D1）。
 
-负责 JSON 可序列化转换、规范 JSON、配置字典往返、角色路径解析、输入
-哈希、数组映射、payload 构造与 JSON 读取。依赖图位置：``types ←
-serialization``。
-
-路径红线：本文件位于 ``<root>/src/sim/artifacts/serialization.py``，
-:func:`_repo_root` 使用 ``parents[3]`` 解析仓库根，禁止依赖 CWD。
+保留高层组装职责：数组校验（:func:`_arrays_from_result`）、场景与命中
+信息、``build_episode_payload``。基础能力（哈希/JSON 规范化、配置字典
+往返、仓库根与角色路径解析）已迁至同级模块 :mod:`encoding`、
+:mod:`config_codec`、:mod:`source_paths`；本模块以 ``as`` 显式重导出
+同一对象，旧导入路径不复制实现。依赖图位置：``types ←
+encoding/config_codec/source_paths ← serialization``；另有一条
+``serialization → dependencies``（仅 ``build_episode_payload`` 函数内）
+运行期边。
 
 ``build_episode_payload`` 需要资产快照段（由 :mod:`dependencies` 实现），
-为避免 ``serialization ↔ dependencies`` 模块级循环，函数内延迟导入。
+函数内保留迁移前的 import 位置（只为保持既有函数内引用形式，不承诺
+首次加载时刻：包入口经 replay → materialization 已加载 dependencies），
+不再用于规避模块级循环。
 """
 
 from __future__ import annotations
 
-import logging
 import hashlib
-import json
-import math
-from dataclasses import fields
 from pathlib import Path
-from typing import Any, Mapping, Sequence, TYPE_CHECKING
+from typing import Any, Mapping, TYPE_CHECKING
 
 import numpy as np
 
 if TYPE_CHECKING:  # pragma: no cover - 仅类型检查
     from src.sim.episode.types import V12EpisodeResult
 
+from src.sim.artifacts.config_codec import (
+    config_from_dict as config_from_dict,
+    config_to_dict as config_to_dict,
+)
+from src.sim.artifacts.encoding import (
+    _assets_digest as _assets_digest,
+    _canonical_json as _canonical_json,
+    _is_eol_normalized_role as _is_eol_normalized_role,
+    _jsonable as _jsonable,
+    _read_json as _read_json,
+    _read_normalized_text as _read_normalized_text,
+    _role_file_digest as _role_file_digest,
+    _sha256_bytes as _sha256_bytes,
+    _sha256_file as _sha256_file,
+)
+from src.sim.artifacts.source_paths import (
+    _model_path_for_profile as _model_path_for_profile,
+    _profile_path_for_config as _profile_path_for_config,
+    _repo_root as _repo_root,
+    _role_paths as _role_paths,
+    _role_paths_from_payload as _role_paths_from_payload,
+)
 from src.sim.artifacts.types import (
-    EOL_NORMALIZED_ROLES as EOL_NORMALIZED_ROLES,
     EPISODE_SCHEMA as EPISODE_SCHEMA,
     INPUT_SHA_ROLES as INPUT_SHA_ROLES,
     UNITS as UNITS,
-    _CONFIG_ARRAY_FIELDS as _CONFIG_ARRAY_FIELDS,
-    _CONFIG_PATH_FIELDS as _CONFIG_PATH_FIELDS,
 )
 
-_LOGGER = logging.getLogger(__name__)
-
-def _repo_root() -> Path:
-    """返回仓库根目录（本文件为 ``<root>/src/sim/artifacts/serialization.py``）。"""
-    return Path(__file__).resolve().parents[3]
-def _sha256_bytes(data: bytes) -> str:
-    """计算字节串的 SHA-256 十六进制摘要。"""
-    return hashlib.sha256(data).hexdigest()
-def _sha256_file(path: Path) -> str:
-    """计算文件的 SHA-256 十六进制摘要。"""
-    digest = hashlib.sha256()
-    with Path(path).open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-def _is_eol_normalized_role(role: str) -> bool:
-    """判断角色是否按 LF 归一化计算哈希。"""
-    return role in EOL_NORMALIZED_ROLES
-def _read_normalized_text(path: Path) -> bytes:
-    """读取文本配置文件并把 CRLF 归一化为 LF（其余字节保持不变）。"""
-    return Path(path).read_bytes().replace(b"\r\n", b"\n")
-def _role_file_digest(path: Path, role: str) -> str:
-    """按角色规则计算配置/模型文件的 SHA-256（文本角色归一化行尾）。
-
-    Args:
-        path: 待哈希文件。
-        role: 快照角色（``robot_profile`` / ``runtime`` / ``task`` /
-            ``racket`` / ``model``）。
-
-    Returns:
-        十六进制摘要；文本角色对 LF 归一化后的字节求哈希，其余角色
-        直接对原始字节求哈希。
-    """
-    if _is_eol_normalized_role(role):
-        return _sha256_bytes(_read_normalized_text(path))
-    return _sha256_file(path)
-def _jsonable(value: Any) -> Any:
-    """递归把 numpy/Path/Mapping 等转成 JSON 可序列化对象。
-
-    非有限浮点（``nan`` / ``inf``）统一转成 ``None``：失败回合里
-    ``min_dist`` / ``pos_error`` 等可能为 ``inf``，直接序列化会触发
-    ``json.dumps(..., allow_nan=False)`` 的 ``ValueError``。
-    """
-    if isinstance(value, np.ndarray):
-        return _jsonable(value.tolist())
-    if isinstance(value, np.generic):
-        return _jsonable(value.item())
-    if isinstance(value, (float, np.floating)):
-        number = float(value)
-        return number if math.isfinite(number) else None
-    if isinstance(value, Path):
-        return str(value)
-    if isinstance(value, Mapping):
-        return {str(k): _jsonable(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_jsonable(v) for v in value]
-    if isinstance(value, (set, frozenset)):
-        return sorted(_jsonable(v) for v in value)
-    return value
-def _canonical_json(value: Any) -> str:
-    """生成稳定的（排序键、紧凑、禁用 NaN）JSON 文本，用于哈希。"""
-    return json.dumps(
-        _jsonable(value),
-        sort_keys=True,
-        ensure_ascii=False,
-        separators=(",", ":"),
-        allow_nan=False,
-    )
-def config_to_dict(config: Any) -> dict[str, Any]:
-    """把 ``ResolvedV12Config`` 序列化为 JSON 可序列化字典。"""
-    payload: dict[str, Any] = {}
-    for field in fields(config):
-        value = getattr(config, field.name)
-        if field.name in _CONFIG_PATH_FIELDS:
-            payload[field.name] = None if value is None else str(Path(value))
-        elif field.name in _CONFIG_ARRAY_FIELDS:
-            payload[field.name] = None if value is None else _jsonable(value)
-        elif field.name == "sources":
-            payload[field.name] = {str(k): str(v) for k, v in value.items()}
-        elif field.name == "explicit_options":
-            payload[field.name] = sorted(str(v) for v in value)
-        else:
-            payload[field.name] = _jsonable(value)
-    return payload
-def config_from_dict(payload: Mapping[str, Any]) -> Any:
-    """由 :func:`config_to_dict` 的字典重建 ``ResolvedV12Config``。"""
-    from src.sim.configuration.types import ResolvedV12Config  # 延迟导入避免环
-
-    kwargs: dict[str, Any] = {}
-    for field in fields(ResolvedV12Config):
-        if field.name not in payload:
-            continue
-        value = payload[field.name]
-        if field.name in _CONFIG_PATH_FIELDS:
-            kwargs[field.name] = None if value is None else Path(value)
-        elif field.name in _CONFIG_ARRAY_FIELDS:
-            kwargs[field.name] = None if value is None else np.asarray(value, dtype=float)
-        elif field.name == "explicit_options":
-            kwargs[field.name] = frozenset(value)
-        else:
-            kwargs[field.name] = value
-    return ResolvedV12Config(**kwargs)
-def _profile_path_for_config(config: Any) -> Path | None:
-    """返回机器人描述文件路径（legacy RM65 缺省回退到 rm65.yaml）。"""
-    path = getattr(config, "robot_profile_path", None)
-    if path is not None:
-        return Path(path)
-    from src.sim.v12_robot_adapter import default_rm65_profile_path
-
-    return Path(default_rm65_profile_path())
-def _model_path_for_profile(profile_path: Path) -> Path:
-    """解析机器人描述里 ``model_path`` 的绝对路径。"""
-    from src.robot.robot_profile import load_robot_profile
-
-    return Path(load_robot_profile(profile_path).model_path)
-def _role_paths(config: Any) -> dict[str, Path | None]:
-    """按快照角色解析配置源文件路径（未配置的角色为 None）。"""
-    profile_path = _profile_path_for_config(config)
-    try:
-        model_path: Path | None = (
-            _model_path_for_profile(profile_path) if profile_path else None
-        )
-    except (OSError, ValueError) as exc:  # pragma: no cover - 配置损坏时防御
-        _LOGGER.warning("解析机器人模型路径失败：%s", exc)
-        model_path = None
-    return {
-        "robot_profile": profile_path,
-        "runtime": getattr(config, "runtime_path", None),
-        "task": getattr(config, "task_path", None),
-        "racket": getattr(config, "racket_path", None),
-        "model": model_path,
-    }
-def _role_paths_from_payload(payload: Mapping[str, Any]) -> dict[str, Path | None]:
-    """从 payload 的 config 快照重建角色路径（用于快照/回放校验）。"""
-    from src.sim.configuration.types import ResolvedV12Config  # noqa: F401  (类型校验)
-
-    config = config_from_dict(payload["config"])
-    return _role_paths(config)
-def _assets_digest(entries: Sequence[Mapping[str, Any]]) -> str:
-    """把依赖资产（相对路径 + sha256，排序）聚合为 canonical JSON 的 sha256。"""
-    canonical = [
-        {
-            "relative_path": str(entry["relative_path"]),
-            "sha256": str(entry["sha256"]),
-        }
-        for entry in sorted(entries, key=lambda item: str(item["relative_path"]))
-    ]
-    return hashlib.sha256(_canonical_json(canonical).encode("utf-8")).hexdigest()
 def _arrays_from_result(result: V12EpisodeResult) -> dict[str, np.ndarray]:
     """从回合结果提取并校验产物的全部数组（形状/对齐）。"""
     joint_names = tuple(str(name) for name in result.joint_names)
@@ -342,7 +213,8 @@ def build_episode_payload(result: V12EpisodeResult) -> dict[str, Any]:
         ``v12_episode_v2`` payload 字典（含 ``input_sha256`` 与
         ``scene_snapshot``）。
     """
-    # 延迟导入避免 serialization ↔ dependencies 模块级循环
+    # 保持原有函数内引用位置（不承诺首次加载时刻：
+    # 包入口经 replay → materialization 已加载 dependencies）
     from src.sim.artifacts.dependencies import _assets_section
 
     metrics = result.metrics or {}
@@ -422,9 +294,3 @@ def build_episode_payload(result: V12EpisodeResult) -> dict[str, Any]:
             "为 T6 新增的口径（首帧拍面真实接触 + 0.3 m/s 拍速阈值）。"
         ),
     }
-def _read_json(path: Path) -> dict[str, Any]:
-    """读取 UTF-8 JSON 文件并断言顶层为对象。"""
-    data = json.loads(Path(path).read_text(encoding="utf-8"))
-    if not isinstance(data, dict):
-        raise ValueError(f"JSON 顶层必须是对象：{path}")
-    return data

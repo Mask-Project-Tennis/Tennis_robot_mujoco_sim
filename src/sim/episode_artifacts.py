@@ -57,29 +57,38 @@ from src.sim.artifacts.types import (
     _MAX_INCLUDE_DEPTH as _MAX_INCLUDE_DEPTH,
 )
 
+from src.sim.artifacts.config_codec import (
+    config_from_dict as config_from_dict,
+    config_to_dict as config_to_dict,
+)
+
+from src.sim.artifacts.encoding import (
+    _assets_digest as _assets_digest,
+    _canonical_json as _canonical_json,
+    _is_eol_normalized_role as _is_eol_normalized_role,
+    _jsonable as _jsonable,
+    _read_json as _read_json,
+    _read_normalized_text as _read_normalized_text,
+    _role_file_digest as _role_file_digest,
+    _sha256_bytes as _sha256_bytes,
+    _sha256_file as _sha256_file,
+)
+
 from src.sim.artifacts.serialization import (
     _ROBOT_DISPLAY_NAMES as _ROBOT_DISPLAY_NAMES,
     _arrays_from_result as _arrays_from_result,
-    _assets_digest as _assets_digest,
-    _canonical_json as _canonical_json,
     _hit_section as _hit_section,
-    _is_eol_normalized_role as _is_eol_normalized_role,
-    _jsonable as _jsonable,
+    _robot_display_name as _robot_display_name,
+    _scene_snapshot as _scene_snapshot,
+    build_episode_payload as build_episode_payload,
+)
+
+from src.sim.artifacts.source_paths import (
     _model_path_for_profile as _model_path_for_profile,
     _profile_path_for_config as _profile_path_for_config,
-    _read_json as _read_json,
-    _read_normalized_text as _read_normalized_text,
     _repo_root as _repo_root,
-    _robot_display_name as _robot_display_name,
-    _role_file_digest as _role_file_digest,
     _role_paths as _role_paths,
     _role_paths_from_payload as _role_paths_from_payload,
-    _scene_snapshot as _scene_snapshot,
-    _sha256_bytes as _sha256_bytes,
-    _sha256_file as _sha256_file,
-    build_episode_payload as build_episode_payload,
-    config_from_dict as config_from_dict,
-    config_to_dict as config_to_dict,
 )
 
 from src.sim.artifacts.dependencies import (
@@ -155,16 +164,22 @@ _LOGGER = logging.getLogger(__name__)
 import sys as _sys
 import types as _module_types
 
+from src.sim.artifacts import config_codec as _config_codec_module
 from src.sim.artifacts import dependencies as _dependencies_module
+from src.sim.artifacts import encoding as _encoding_module
 from src.sim.artifacts import materialization as _materialization_module
 from src.sim.artifacts import replay as _replay_module
 from src.sim.artifacts import serialization as _serialization_module
 from src.sim.artifacts import snapshot as _snapshot_module
+from src.sim.artifacts import source_paths as _source_paths_module
 from src.sim.artifacts import types as _types_module
 from src.sim.artifacts import validation as _validation_module
 
 _ARTIFACT_MODULES = (
     _types_module,
+    _encoding_module,
+    _config_codec_module,
+    _source_paths_module,
     _serialization_module,
     _dependencies_module,
     _snapshot_module,

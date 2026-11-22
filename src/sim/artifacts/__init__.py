@@ -7,13 +7,13 @@
 回放函数内延迟导入。
 """
 
+from src.sim.artifacts.config_codec import (
+    config_from_dict as config_from_dict,
+    config_to_dict as config_to_dict,
+)
 from src.sim.artifacts.replay import (
     build_replay_bundle as build_replay_bundle,
     replay_episode_artifacts as replay_episode_artifacts,
-)
-from src.sim.artifacts.serialization import (
-    config_from_dict as config_from_dict,
-    config_to_dict as config_to_dict,
 )
 from src.sim.artifacts.snapshot import (
     write_episode_artifacts as write_episode_artifacts,

@@ -7,7 +7,8 @@
 
 把校验通过的快照模型物化为临时 XML + 临时 profile（Windows 非 ASCII
 路径映射到 ASCII 副本），临时目录生命周期绑定 bundle（``weakref.finalize``
-兜底）。依赖图位置：``... ← validation ← materialization``。
+兜底）。依赖图位置：``types ← encoding ← config_codec ← source_paths ←
+serialization ← dependencies ← validation ← materialization``。
 """
 
 from __future__ import annotations
@@ -31,11 +32,9 @@ from src.sim.artifacts.types import (
     SNAPSHOT_DIR_NAME as SNAPSHOT_DIR_NAME,
     SNAPSHOT_MANIFEST_NAME as SNAPSHOT_MANIFEST_NAME,
 )
-from src.sim.artifacts.serialization import (
-    _read_json as _read_json,
-    _repo_root as _repo_root,
-    config_from_dict as config_from_dict,
-)
+from src.sim.artifacts.config_codec import config_from_dict as config_from_dict
+from src.sim.artifacts.encoding import _read_json as _read_json
+from src.sim.artifacts.source_paths import _repo_root as _repo_root
 from src.sim.artifacts.dependencies import (
     _DependencyStager as _DependencyStager,
     _dependency_entries as _dependency_entries,
