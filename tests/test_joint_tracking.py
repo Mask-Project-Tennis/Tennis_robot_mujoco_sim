@@ -219,13 +219,12 @@ class TestWaveformGenerator:
         traj = gen.generate()
         assert np.allclose(traj[:, 0], 0.7)
 
-    def test_zero_frequency_sine_is_constant(self):
-        """sine f=0 → 全为 offset（sin(0)=0）。"""
+    def test_zero_frequency_sine_rejected(self):
+        """sine f=0 现属非法输入（J1 合同：周期波形频率必须 > 0）。"""
         cfg = WaveformConfig(WaveformType.SINE, joint_idx=0, frequency_hz=0.0,
                              amplitude_rad=0.1, offset_rad=0.3, duration_s=1.0)
-        gen = WaveformGenerator(cfg, np.zeros(6), dt=0.01)
-        traj = gen.generate()
-        assert np.allclose(traj[:, 0], 0.3)
+        with pytest.raises(ValueError):
+            WaveformGenerator(cfg, np.zeros(6), dt=0.01)
 
     def test_only_target_joint_moves(self):
         """其他关节保持 base_q。"""
@@ -277,13 +276,12 @@ class TestWaveformGenerator:
         traj = gen.generate()
         assert np.allclose(traj[:, 0], 0.3)
 
-    def test_duration_zero_returns_empty(self):
-        """duration=0 → 空数组 (0, 6)。"""
+    def test_duration_zero_rejected(self):
+        """duration=0 现属非法输入（样本数 int(duration/dt) 必须 >= 2）。"""
         cfg = WaveformConfig(WaveformType.SINE, joint_idx=0, frequency_hz=1.0,
                              amplitude_rad=0.1, offset_rad=0.0, duration_s=0.0)
-        gen = WaveformGenerator(cfg, np.zeros(6), dt=0.01)
-        traj = gen.generate()
-        assert traj.shape == (0, 6)
+        with pytest.raises(ValueError):
+            WaveformGenerator(cfg, np.zeros(6), dt=0.01)
 
     # ── step_k 边界（M2, 1 test）──
 
@@ -748,27 +746,35 @@ class TestMetricsAnalyzer:
         m = MetricsAnalyzer().analyze(result)
         assert m.rmse_rad < 1e-9
 
-    def test_known_amplitude_recovery(self):
+    def test_known_amplitude_recovery(self) -> None:
         """已知 A_des=0.5, A_act=0.45 → 幅值比 ≈ 0.9。"""
-        t = np.arange(0, 1.0, 0.001)
-        q_des = 0.5 * np.sin(2 * np.pi * 2.0 * t)
-        q_act = 0.45 * np.sin(2 * np.pi * 2.0 * t)
-        result = self._make_result(q_des, q_act, frequency_hz=2.0)
+        # v2 语义先排除 sine_discard_cycles 个首周期并要求剩余 ≥3 周期，
+        # 旧 1s@2Hz 记录窗口不足（0.5s×2Hz=1 周期）会判 insufficient_cycles；
+        # 延长到 4.37s@1.3Hz（窗口 3.6s×1.3=4.68 周期）后用解析比值断言。
+        t = np.arange(0, 4.37, 0.001)
+        f = 1.3
+        q_des = 0.5 * np.sin(2 * np.pi * f * t)
+        q_act = 0.45 * np.sin(2 * np.pi * f * t)
+        result = self._make_result(q_des, q_act, frequency_hz=f)
         m = MetricsAnalyzer().analyze(result)
-        assert abs(m.amplitude_ratio - 0.9) < 0.02
+        assert m.metric_status["amplitude_ratio"] == "valid"
+        assert abs(m.amplitude_ratio - 0.9) < 1e-6
 
-    def test_known_phase_lag_recovery(self):
+    def test_known_phase_lag_recovery(self) -> None:
         """已知相位滞后 45° → 反推误差 < 2°。"""
+        # 同 test_known_amplitude_recovery：延长到 4.37s@1.3Hz 以满足
+        # 排除首周期后 ≥3 周期的最小记录长度，再用解析相位差断言。
         dt = 0.001
-        t = np.arange(0, 1.0, dt)
-        f = 2.0
+        t = np.arange(0, 4.37, dt)
+        f = 1.3
         q_des = 0.5 * np.sin(2 * np.pi * f * t)
         # 相位滞后 45° = π/4
         phase_lag = np.pi / 4
         q_act = 0.5 * np.sin(2 * np.pi * f * t - phase_lag)
         result = self._make_result(q_des, q_act, frequency_hz=f, dt=dt)
         m = MetricsAnalyzer().analyze(result)
-        assert abs(m.phase_lag_deg - 45.0) < 2.0
+        assert m.metric_status["phase_lag_deg"] == "valid"
+        assert abs(m.phase_lag_deg - 45.0) < 1e-6
 
     def test_amplitude_ratio_unit_for_equal_amp(self):
         """A_act=A_des → ratio=1.0。"""
@@ -815,8 +821,8 @@ class TestMetricsAnalyzer:
         m = MetricsAnalyzer().analyze(result)
         assert m.overshoot_pct == 0.0
 
-    def test_step_no_settling_returns_full_duration(self):
-        """不收敛 → settling_time = 全程。"""
+    def test_step_no_settling_returns_unavailable(self) -> None:
+        """不收敛 → settling_time 显式不可估计（not_settled），不再返回全程伪值。"""
         n = 100
         q_des = np.zeros(n)
         q_des[10:] = 1.0
@@ -826,9 +832,11 @@ class TestMetricsAnalyzer:
             frequency_hz=0, amplitude_rad=1.0, dt=0.01,
         )
         m = MetricsAnalyzer().analyze(result)
-        # 最后仍偏离 target=1.0 超过 2%，所以 settle_k = len(q_act)
-        assert m.settling_time_s is not None
-        assert m.settling_time_s >= 0.99  # 接近全程
+        # v2 语义：记录末尾仍未进入 ±2% 稳定带时无法定义稳定时间，
+        # 返回 None + unavailable/not_settled，避免把记录长度当作指标值。
+        assert m.settling_time_s is None
+        assert m.metric_status["settling_time_s"] == "unavailable"
+        assert m.metric_reasons["settling_time_s"] == "not_settled"
 
     # ── 退化情况（4 tests）──
 
@@ -855,16 +863,25 @@ class TestMetricsAnalyzer:
 
     # ── 机器人卡死检测（I7, 1 test）──
 
-    def test_robot_stuck_returns_zero_amplitude_ratio(self):
+    def test_robot_stuck_returns_zero_amplitude_ratio(self) -> None:
         """期望有内容但实际为常量 → amplitude_ratio=0.0（区分 N/A）。"""
-        t = np.arange(0, 1.0, 0.01)
-        q_des = 0.5 * np.sin(2 * np.pi * 2.0 * t)  # 期望正弦
+        # v2 语义要求有效窗口内至少 3 个周期才可估计；旧记录 1s@2Hz
+        # （且 helper 的 time 轴与数据步长不一致）会先被判 insufficient_cycles。
+        # 延长到 4.37s@1.3Hz 使窗口合格：常量输出时幅值比是有效 0，
+        # 相位因输出恒定不可定义，两者语义必须区分开。
+        t = np.arange(0, 4.37, 0.001)
+        f = 1.3
+        q_des = 0.5 * np.sin(2 * np.pi * f * t)  # 期望正弦
         q_act = np.full_like(q_des, 0.0)  # 实际全 0（机器人卡死）
-        result = self._make_result(q_des, q_act, frequency_hz=2.0)
+        result = self._make_result(q_des, q_act, frequency_hz=f)
         m = MetricsAnalyzer().analyze(result)
-        # 修复 I7：以前返回 None（与 N/A 混淆），现在显式返回 0.0
+        # 修复 I7：幅值比显式返回有效 0.0（与 N/A 区分）
         assert m.amplitude_ratio == 0.0
-        assert m.phase_lag_deg is None  # 相位无法计算，仍为 None
+        assert m.metric_status["amplitude_ratio"] == "valid"
+        # 相位无法计算：输出常量，理由固定为 constant_output_phase_undefined
+        assert m.phase_lag_deg is None
+        assert m.metric_status["phase_lag_deg"] == "unavailable"
+        assert m.metric_reasons["phase_lag_deg"] == "constant_output_phase_undefined"
 
     def test_short_signal_fft_handles_low_resolution(self):
         """N<10 短信号 → 不抛异常。"""
@@ -875,20 +892,21 @@ class TestMetricsAnalyzer:
         m = MetricsAnalyzer().analyze(result)
         assert m.rmse_rad >= 0.0  # 仅验证不崩
 
-    def test_phase_wrapping_normalized(self):
+    def test_phase_wrapping_normalized(self) -> None:
         """相位差 >180° → 折回 [-180, 180]。"""
+        # v2 语义需要有效窗口 ≥3 周期；旧 1s@2Hz 不足，延长到
+        # 4.37s@1.3Hz（窗口 4.68 周期）后再断言 200° 折回为 -160°。
         dt = 0.001
-        t = np.arange(0, 1.0, dt)
-        f = 2.0
+        t = np.arange(0, 4.37, dt)
+        f = 1.3
         q_des = 0.5 * np.sin(2 * np.pi * f * t)
         # 相位滞后 200°（应折回为 -160°）
         phase_lag = np.radians(200.0)
         q_act = 0.5 * np.sin(2 * np.pi * f * t - phase_lag)
         result = self._make_result(q_des, q_act, frequency_hz=f, dt=dt)
         m = MetricsAnalyzer().analyze(result)
-        # 200° 折回为 -160°
-        assert m.phase_lag_deg is not None
-        assert -180.0 <= m.phase_lag_deg <= 180.0
+        assert m.metric_status["phase_lag_deg"] == "valid"
+        assert abs(m.phase_lag_deg - (-160.0)) < 1e-6
 
 
 class TestRobotAdapter:
@@ -1384,6 +1402,9 @@ class TestTrackingExperiment:
         if base_q is None:
             base_q = np.zeros(6)
         fake = FakeRobot(np.asarray(base_q, dtype=float).copy(), dt=0.005)
+        if backend == BackendType.SIM:
+            # SIM 适配器调用 robot.step()；FakeRobot 无该 API，用 send_joint_command 等价代偿
+            fake.step = fake.send_joint_command  # type: ignore[attr-defined]
         adapter = RobotAdapter(fake, backend=backend)
         analyzer = MetricsAnalyzer()
         plotter = ResultPlotter(Path(tempfile.mkdtemp()), backend="Agg")
@@ -1443,7 +1464,8 @@ class TestTrackingExperiment:
 
     def test_compare_fake_adds_baseline(self):
         """compare_fake=True + backend!=FAKE → _run_fake_baseline 被调用。"""
-        exp = self._make_experiment(backend=BackendType.FAKE)
+        # J1 合同要求 experiment/config/adapter 后端一致：改用 SIM 三处一致组合（FakeRobot 代偿 step）
+        exp = self._make_experiment(backend=BackendType.SIM)
         # 用 monkey-patch spy 验证 _run_fake_baseline 确实被调用
         called = [False]
         original = exp._run_fake_baseline
@@ -1566,13 +1588,23 @@ class TestTrackingExperiment:
         assert exp is not None
 
     def test_run_sweep_pre_sweep_home_callback(self):
-        """pre_sweep_home 回调在扫频中被调用（真机后端）。"""
+        """pre_sweep_home 回调在扫频中被调用（真机后端，注入宽限 guard）。"""
         import numpy as np
         from src.real.fake_robot import FakeRobot
         import tempfile
 
         fake = FakeRobot(np.zeros(6), dt=0.005)
-        adapter = RobotAdapter(fake, backend=BackendType.REAL)
+        # J1 合同：REAL 后端必须配置 safety_guard；用宽限 guard 保持“每频点回调”原验证目的
+        guard = JointSafetyGuard(
+            q_lower=np.full(6, -6.0),
+            q_upper=np.full(6, 6.0),
+            qdot_max=np.full(6, 10.0),
+            max_amplitude_rad=0.5,
+            max_frequency_hz=5.0,
+        )
+        adapter = RobotAdapter(
+            fake, backend=BackendType.REAL, safety_guard=guard,
+        )
         exp = TrackingExperiment(
             adapter, MetricsAnalyzer(),
             ResultPlotter(Path(tempfile.mkdtemp()), backend="Agg"),
@@ -1620,6 +1652,7 @@ class TestTrackingExperiment:
             adapter, MetricsAnalyzer(),
             ResultPlotter(Path(tempfile.mkdtemp()), backend="Agg"),
             dt=0.005, base_q=np.zeros(6),
+            backend=BackendType.FAKE,
         )
         cfg = self._make_test_config()
         exp.run_single(cfg)

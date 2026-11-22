@@ -10,7 +10,9 @@ import logging
 
 import numpy as np
 
+from src.joint_test.parameters import resolve_waveform_config
 from src.joint_test.types import WaveformConfig, WaveformType
+from src.robot.constants import DT
 
 logger = logging.getLogger(__name__)
 
@@ -41,56 +43,134 @@ class JointSafetyGuard:
         max_amplitude_rad: float = 0.05,
         max_frequency_hz: float = 1.0,
     ) -> None:
-        """初始化安全防护器。"""
-        self._q_lo = np.asarray(q_lower, dtype=float)
-        self._q_hi = np.asarray(q_upper, dtype=float)
-        self._qdot_max = np.asarray(qdot_max, dtype=float)
-        self._max_A = float(max_amplitude_rad)
-        self._max_f = float(max_frequency_hz)
+        """初始化安全防护器（构造期完成全部边界参数校验）。"""
+        q_lo = self._as_joint_vector("q_lower", q_lower)
+        q_hi = self._as_joint_vector("q_upper", q_upper)
+        qdot = self._as_joint_vector("qdot_max", qdot_max)
 
-    def check_preconditions(self, config: WaveformConfig) -> list[str]:
-        """运行前检查，返回警告列表（空列表=通过）。
+        if np.any(q_lo > q_hi):
+            bad = int(np.where(q_lo > q_hi)[0][0])
+            raise ValueError(
+                f"q_lower 必须 <= q_upper，关节 {bad}: "
+                f"{q_lo[bad]:.6f} > {q_hi[bad]:.6f}"
+            )
+        if np.any(qdot <= 0.0):
+            bad = int(np.where(qdot <= 0.0)[0][0])
+            raise ValueError(f"qdot_max 必须 > 0，关节 {bad}: {qdot[bad]:.6f}")
+
+        max_a = self._as_finite_float("max_amplitude_rad", max_amplitude_rad)
+        if max_a < 0.0:
+            raise ValueError(f"max_amplitude_rad 必须 >= 0，得到 {max_a:.6f}")
+        max_f = self._as_finite_float("max_frequency_hz", max_frequency_hz)
+        if max_f <= 0.0:
+            raise ValueError(f"max_frequency_hz 必须 > 0，得到 {max_f:.6f}")
+
+        self._q_lo = q_lo
+        self._q_hi = q_hi
+        self._qdot_max = qdot
+        self._max_A = max_a
+        self._max_f = max_f
+
+    @staticmethod
+    def _as_finite_float(name: str, value: float) -> float:
+        """把标量转换为有限 float，非法时抛中文 ValueError。"""
+        try:
+            result = float(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{name} 必须是实数，得到 {value!r}") from exc
+        if not np.isfinite(result):
+            raise ValueError(f"{name} 必须是有限实数，得到 {result!r}")
+        return result
+
+    @staticmethod
+    def _as_joint_vector(name: str, value: np.ndarray) -> np.ndarray:
+        """把输入转换为形状 (6,) 的有限 float 向量，非法时抛中文 ValueError。"""
+        try:
+            arr = np.asarray(value, dtype=float)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{name} 必须是数值数组，得到 {value!r}") from exc
+        if arr.shape != (6,):
+            raise ValueError(f"{name} 形状必须为 (6,)，得到 {arr.shape}")
+        if not np.all(np.isfinite(arr)):
+            bad = np.where(~np.isfinite(arr))[0].tolist()
+            raise ValueError(f"{name} 含 NaN/Inf，关节 {bad}")
+        return arr.astype(float, copy=True)
+
+    def check_preconditions(
+        self,
+        config: WaveformConfig,
+        *,
+        dt: float = DT,
+    ) -> list[str]:
+        """运行前检查，返回原因列表（空列表=通过）。
+
+        流程：先用 resolve_waveform_config 做规范化与合法性校验，
+        非法配置直接转为原因列表返回（不抛异常）；随后基于规范化后的
+        配置检查幅值、关节范围、频率与 STEP 跳变速度。
 
         检查项:
-            1. 幅值是否超过 max_amplitude_rad
-            2. 频率是否超过 max_frequency_hz（step 波形跳过；chirp 取 f0 与 f1 的最大值）
-            3. 波形范围 [offset-A, offset+A] 是否超出关节限位
+            1. 幅值：非 STEP 用 amplitude_rad；STEP 用真实 |target-offset|
+            2. 关节范围：非 STEP 用 offset±amplitude；STEP 用 min/max(offset, target)
+            3. 频率：非 STEP 用 frequency_hz（CHIRP 取解析后 f0/f1 最大值）；
+               STEP 的 frequency_hz 仅作标签，不做上限检查
+            4. 速度：仅 STEP，用 |target-offset|/dt 与 qdot_max 比较
 
         Args:
-            config: 波形配置。
+            config: 波形配置（允许未规范化，内部先 resolve）。
+            dt: 实验实际控制周期 [s]，默认取全局 DT。
 
         Returns:
-            警告字符串列表，空列表表示全部通过。
+            原因字符串列表，空列表表示全部通过。
         """
+        try:
+            resolved = resolve_waveform_config(config, dt)
+        except (ValueError, TypeError) as exc:
+            return [f"波形配置不合法: {exc}"]
+
         warnings: list[str] = []
-        j = config.joint_idx
+        j = resolved.joint_idx
+        offset = resolved.offset_rad
+        step_target: float | None = None
 
-        # 检查 1: 幅值
-        if config.amplitude_rad > self._max_A:
-            warnings.append(
-                f"幅值 {config.amplitude_rad:.3f} rad > 真机安全上限 {self._max_A:.3f} rad"
-            )
+        # 检查 1: 幅值（STEP 以真实跳变为准，避免 amplitude=0 绕过）
+        if resolved.waveform == WaveformType.STEP:
+            step_target = float(resolved.step_target_rad)
+            amplitude = abs(step_target - offset)
+            if amplitude > self._max_A:
+                warnings.append(
+                    f"STEP 跳变幅值 {amplitude:.3f} rad "
+                    f"(offset={offset:.3f}, target={step_target:.3f}) "
+                    f"> 真机安全上限 {self._max_A:.3f} rad"
+                )
+        else:
+            amplitude = resolved.amplitude_rad
+            if amplitude > self._max_A:
+                warnings.append(
+                    f"幅值 {amplitude:.3f} rad > 真机安全上限 {self._max_A:.3f} rad"
+                )
 
-        # 检查 2: 频率（step 波形不需要频率检查）
-        if config.waveform != WaveformType.STEP:
-            # chirp: 取起始频率与终止频率的最大值参与比较，防止 end_freq 绕过安全上限
-            if config.waveform == WaveformType.CHIRP:
+        # 检查 2: 频率（step 波形只需要标签，跳过频率上限）
+        if resolved.waveform != WaveformType.STEP:
+            if resolved.waveform == WaveformType.CHIRP:
+                # resolve 后 CHIRP 的终频必非 None，取 f0/f1 最大值防绕过
                 effective_freq = max(
-                    config.frequency_hz,
-                    config.end_frequency_hz or config.frequency_hz,
+                    resolved.frequency_hz,
+                    resolved.end_frequency_hz or resolved.frequency_hz,
                 )
             else:
-                effective_freq = config.frequency_hz
+                effective_freq = resolved.frequency_hz
             if effective_freq > self._max_f:
                 warnings.append(
                     f"频率 {effective_freq:.2f} Hz > 真机安全上限 {self._max_f:.2f} Hz"
                 )
 
-        # 检查 3: 波形范围是否超关节限位
-        offset = config.offset_rad
-        A = config.amplitude_rad
-        wave_lo = offset - A
-        wave_hi = offset + A
+        # 检查 3: 波形范围是否超关节限位（STEP 用 offset/target 区间）
+        if resolved.waveform == WaveformType.STEP and step_target is not None:
+            wave_lo = min(offset, step_target)
+            wave_hi = max(offset, step_target)
+        else:
+            wave_lo = offset - resolved.amplitude_rad
+            wave_hi = offset + resolved.amplitude_rad
         if wave_lo < self._q_lo[j] or wave_hi > self._q_hi[j]:
             warnings.append(
                 f"波形范围 [{wave_lo:.3f}, {wave_hi:.3f}] rad "
@@ -98,18 +178,13 @@ class JointSafetyGuard:
                 f"[{self._q_lo[j]:.3f}, {self._q_hi[j]:.3f}] rad"
             )
 
-        # 检查 4: STEP 波形瞬时跳变速度预估（仅真机模式有风险）
-        if config.waveform == WaveformType.STEP and A > 0:
-            step_target = (
-                config.step_target_rad
-                if config.step_target_rad is not None
-                else offset + A
-            )
-            step_delta = abs(step_target - offset)
-            approx_qdot = step_delta / 0.005  # 保守以 dt=5ms 估计一阶差分
+        # 检查 4: STEP 跳变速度预估（使用实际 dt，等值允许）
+        if resolved.waveform == WaveformType.STEP and step_target is not None:
+            step_delta = amplitude
+            approx_qdot = step_delta / dt
             if approx_qdot > self._qdot_max[j]:
                 warnings.append(
-                    f"STEP 幅值跳变 {step_delta:.3f} rad 可能产生 "
+                    f"STEP 跳变 {step_delta:.3f} rad 在 dt={dt:.4f}s 下产生 "
                     f"~{approx_qdot:.1f} rad/s 速度，超关节 {j} 上限 "
                     f"{self._qdot_max[j]:.1f} rad/s"
                 )
