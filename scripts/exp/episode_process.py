@@ -265,6 +265,26 @@ _JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION = 1
 _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
 _PROCESS_SET_QUOTA = 0x0100
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+#: F-R2-SP01：AssignProcessToJobObject 需要目标进程的终止权限；缺该位时
+#: 部分 Windows 配置会直接拒绝绑定，且 Job 无法可靠承担整树终止责任。
+_PROCESS_TERMINATE = 0x0001
+#: 打开目标进程时申请的最小访问掩码：SET_QUOTA | QUERY_LIMITED_INFORMATION |
+#: PROCESS_TERMINATE = 0x1101。
+_WINDOWS_JOB_PROCESS_ACCESS = (
+    _PROCESS_SET_QUOTA
+    | _PROCESS_QUERY_LIMITED_INFORMATION
+    | _PROCESS_TERMINATE
+)
+
+#: Windows 启动闸门协议字节：父进程在 Job 绑定/登记完成后写该字节放行，
+#: 闸门只有在读到它之后才启动真实 worker。
+_WINDOWS_LAUNCH_GATE_GO = b"G"
+#: 闸门未收到 GO（EOF/父进程死亡/绑定失败）时的退出码。
+_WINDOWS_LAUNCH_GATE_NO_GO_EXIT_CODE = 125
+#: 闸门收到 GO 但无法启动真实命令时的退出码。
+_WINDOWS_LAUNCH_GATE_SPAWN_FAILED_EXIT_CODE = 127
+#: 未放行阶段失败的闸门回收宽限（EOF 后闸门应立即退出）。
+_WINDOWS_LAUNCH_GATE_CONFIRM_TIMEOUT_S = 5.0
 
 
 def _is_windows() -> bool:
@@ -746,8 +766,11 @@ class _WindowsJob:
         """
         if self._handle is None:
             raise OSError("Job Object 句柄已关闭，无法绑定进程")
+        # F-R2-SP01：必须同时申请 PROCESS_TERMINATE（0x0001）——仅 SET_QUOTA
+        # 与 QUERY_LIMITED_INFORMATION（旧的 0x1100）不足以保证 Job 能可靠地
+        # 承担整树终止责任，部分 Windows 配置会直接拒绝绑定。
         process_handle = self._kernel32.OpenProcess(
-            _PROCESS_SET_QUOTA | _PROCESS_QUERY_LIMITED_INFORMATION,
+            _WINDOWS_JOB_PROCESS_ACCESS,
             False,
             pid,
         )
@@ -1183,6 +1206,198 @@ def _close_windows_job(job: Any | None) -> None:
         _LOGGER.warning("关闭 Windows Job Object 失败", exc_info=True)
 
 
+#: F-R2-SP03：Windows 启动闸门源码（用 ``sys.executable -I -S -c`` 内嵌执行）。
+#:
+#: 设计动机：Windows 上必须先 ``CreateProcess`` 才能拿到 pid 去绑定 Job，
+#: 而真实 worker 在“启动→绑定”窗口内创建的后代不会被追溯加入 Job，会逃逸
+#: 整树清理。闸门把真实 worker 的启动推迟到父进程确认 Job 已创建、绑定并
+#: 登记之后：闸门自身在等待期间只有一个阻塞读，没有任何后代；收到放行字节
+#: 后它才 ``Popen`` 真实命令，因此真实 worker 及其后代从第一条指令起就在
+#: Job 内。
+#:
+#: 协议（父进程必须是唯一 stdin 写端）：父进程向闸门 stdin 写入单字节
+#: ``b"G"``（然后关闭 stdin）即放行；EOF/父进程死亡/绑定失败导致闸门读不到
+#: GO 时**绝不启动**真实命令，以 125 退出；收到 GO 但无法启动真实命令时写
+#: stderr 并以 127 退出；正常时透传真实 worker 的退出码。
+#:
+#: 使用 ``-I -S`` 隔离：不读取 PYTHONPATH/USER_SITE/用户 ``site`` 代码，
+#: 闸门只依赖标准库 ``sys``/``subprocess``，避免宿主环境影响清理语义。
+_WINDOWS_LAUNCH_GATE_SOURCE = r'''
+"""Windows 启动闸门：等待父进程放行后才启动真实 worker 命令。
+
+用法：``python -I -S -c <本源码> <真实命令...>``。
+"""
+
+import subprocess
+import sys
+
+#: 父进程约定的放行字节（与 episode_process._WINDOWS_LAUNCH_GATE_GO 一致）。
+_GO_BYTE: bytes = b"G"
+
+#: 未收到放行字节（EOF/父进程死亡）时的退出码。
+_NO_GO_EXIT_CODE: int = 125
+
+#: 收到放行字节但无法启动真实命令时的退出码。
+_SPAWN_FAILED_EXIT_CODE: int = 127
+
+
+def _wait_for_go() -> bool:
+    """阻塞读取 stdin 的一个字节；仅当恰为放行字节时返回 True。
+
+    Returns:
+        True 表示父进程已放行；False 表示 EOF 或收到非预期字节，此时绝不
+        启动真实命令。
+    """
+    stdin_buffer = getattr(sys.stdin, "buffer", None)
+    if stdin_buffer is None:  # pragma: no cover - pythonw 等无标准输入场景
+        return False
+    try:
+        received: bytes = stdin_buffer.read(1)
+    except OSError:  # pragma: no cover - 管道异常按未放行处理
+        return False
+    return received == _GO_BYTE
+
+
+def _spawn_and_wait(command: list[str]) -> int:
+    """启动真实命令并透传其退出码；stdout/stderr 继承闸门的产物文件。
+
+    Args:
+        command: 真实 worker 命令行（``sys.argv[1:]``）。
+
+    Returns:
+        真实 worker 的退出码；启动失败返回 127。
+    """
+    try:
+        worker = subprocess.Popen(
+            command,
+            stdin=subprocess.DEVNULL,
+            stdout=None,
+            stderr=None,
+        )
+    except OSError as exc:
+        sys.stderr.write("启动闸门无法启动目标命令：%r\n" % (exc,))
+        sys.stderr.flush()
+        return _SPAWN_FAILED_EXIT_CODE
+    return worker.wait()
+
+
+def main() -> int:
+    """闸门主流程：先等放行，再启动真实命令。
+
+    Returns:
+        闸门进程退出码：未放行 125；启动失败 127；否则为真实命令退出码。
+    """
+    if not _wait_for_go():
+        return _NO_GO_EXIT_CODE
+    return _spawn_and_wait(list(sys.argv[1:]))
+
+
+sys.exit(main())
+'''
+
+
+def _windows_launch_gate_command(
+    command: Sequence[str],
+) -> list[str]:
+    """构造 Windows 启动闸门命令行（闸门源码内嵌在 ``-c`` 参数中）。
+
+    Args:
+        command: 真实 worker 命令（作为闸门 ``sys.argv[1:]`` 原样透传）。
+
+    Returns:
+        可直接交给 :class:`subprocess.Popen` 的命令列表。
+
+    Raises:
+        OSError: 当前解释器没有 ``sys.executable``（嵌入式运行时）。此处选择
+            失败关闭而不是退化为直接启动：没有闸门就无法关闭“启动→绑定”
+            窗口，宁可不启动也不能让后代逃逸。
+    """
+    executable = getattr(sys, "executable", None)
+    if not executable:  # pragma: no cover - 嵌入式解释器无 sys.executable
+        raise OSError(
+            "缺少 sys.executable，无法启动 Windows 启动闸门；"
+            "拒绝退化为直接启动以避免启动-绑定窗口的后代逃逸"
+        )
+    return [
+        str(executable),
+        "-I",
+        "-S",
+        "-c",
+        _WINDOWS_LAUNCH_GATE_SOURCE,
+        *[str(item) for item in command],
+    ]
+
+
+def _close_process_stdin(process: subprocess.Popen[bytes]) -> None:
+    """尽力关闭闸门 stdin（未写 GO 即 EOF），让闸门按未放行路径退出。
+
+    关闭已关闭/已破损的管道属于正常清理结果，只忽略本进程侧错误。
+    """
+    stdin = getattr(process, "stdin", None)
+    if stdin is None:
+        return
+    try:
+        stdin.close()
+    except (OSError, ValueError):
+        pass
+
+
+def _release_windows_launch_gate(
+    process: subprocess.Popen[bytes],
+) -> None:
+    """向闸门 stdin 写入放行字节并关闭管道。
+
+    Raises:
+        OSError: stdin 不可用或写/flush 失败（闸门可能已死亡）。
+    """
+    stdin = getattr(process, "stdin", None)
+    if stdin is None:
+        raise OSError("启动闸门 stdin 不可用，无法放行目标子进程")
+    stdin.write(_WINDOWS_LAUNCH_GATE_GO)
+    stdin.flush()
+    stdin.close()
+
+
+def _abort_unreleased_launch_gate(
+    process: subprocess.Popen[bytes],
+) -> tuple[bool, str | None]:
+    """回收**尚未放行**的 Windows 启动闸门，并确认本次整树已清理。
+
+    未放行时闸门只阻塞读 stdin、没有任何后代，因此“闸门 leader 已确认回收”
+    就足以证明本次没有逃逸后代，不需要也不应要求 Job 确认（Job 可能因绑定
+    失败而根本不存在）。先关闭 stdin 制造 EOF，再在宽限内等待；超时才兜底
+    ``kill``。
+
+    Args:
+        process: 已启动的闸门进程。
+
+    Returns:
+        ``(是否确认整树已清理, 错误文本或 None)``。
+    """
+    _close_process_stdin(process)
+    try:
+        process.wait(timeout=_WINDOWS_LAUNCH_GATE_CONFIRM_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        pass
+    except (KeyboardInterrupt, SystemExit):
+        raise
+    except Exception as exc:  # noqa: BLE001 - 清理错误交由调用方决定语义
+        return False, f"等待启动闸门退出失败：{exc!r}"
+    if process.poll() is None:
+        try:
+            process.kill()
+        except (OSError, ProcessLookupError) as exc:
+            return False, f"无法终止启动闸门：{exc}"
+        try:
+            process.wait(timeout=_TREE_KILL_GRACE_S)
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            return False, f"启动闸门未在超时内退出：{exc}"
+    if process.poll() is None:  # pragma: no cover - 防御：kill 后仍未回收
+        return False, "启动闸门仍未被回收"
+    return True, None
+
+
+
 def run_episode_subprocess(
     command: Sequence[str],
     *,
@@ -1221,7 +1436,35 @@ def run_episode_subprocess(
     注册**，供协调器后续 ``terminate_all``/下一轮重试，确认整树退出后才注销。
     OSError 类设置失败转为 ``ProcessOutcome.error`` 返回；其它异常在清理后
     携带清理错误重新抛出，保留首个异常。
+
+    所有权合同（F-R2-SP02/ST01，Windows 专用）：Windows 上调用方必须提供
+    非 None 的 ``registry``；Job Object 句柄必须由持久 registry 持有，才能在
+    清理未确认时保留唯一可重试句柄（超过函数生命周期的局部变量会随返回丢失
+    native handle）。缺失时在创建任何子进程/文件/Job 之前抛 ``ValueError``。
+    POSIX 仍允许 ``registry=None``（父死亡语义由 supervisor 承担）。
+
+    启动闸门（F-R2-SP03，Windows 专用）：Windows 上 Popen 的是 ``python -I -S
+    -c <闸门源码>`` 启动闸门，它只阻塞读 stdin、没有任何后代；父进程完成
+    Job 创建/绑定并登记到 registry 后才写 ``b"G"`` 放行，闸门这时才启动真实
+    worker，因此真实 worker 及其后代从第一条指令起就处于 Job 内，关闭
+    “启动→绑定”窗口的后代逃逸。未放行阶段失败时闸门无后代，关闭 stdin
+    （EOF）后以 leader 回收作为整树确认；已放行后（含 GO 写入异常）统一走
+    Job/进程组整树确认。确认成功才注销注册并关闭 Job，未确认则保留
+    registry 条目与 Job 句柄供 ``terminate_all``/下一轮重试。
+
+    验证边界：本仓库 CI 是 POSIX；Windows 分支仅通过注入 ``_is_windows`` +
+    假 kernel32/假 Job + 真实轻量 Python 启动闸门做纯 mock 验证，**不代表
+    原生 Windows 已验收**。
     """
+    #: F-R2-SP02/ST01：Windows 前置所有权检查——必须在 mkdir/open/Popen 之前，
+    #: 确保缺失 registry 时不产生任何进程、文件或 Job 句柄。
+    windows_platform = _is_windows()
+    if windows_platform and registry is None:
+        raise ValueError(
+            "Windows 上启动回合子进程需要非 None 的 ProcessRegistry："
+            "Job Object 句柄必须由持久 registry 持有，才能在清理未确认时"
+            "保留唯一句柄并支持 terminate_all/重试；POSIX 仍允许 registry=None"
+        )
     started_utc = _utc_now()
     started = time.monotonic()
     stdout_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1252,12 +1495,16 @@ def run_episode_subprocess(
                 "stderr": stderr_file,
             }
             command_list = [str(item) for item in command]
-            if _is_windows():
+            if windows_platform:
+                # F-R2-SP03：先启动只阻塞读 stdin 的闸门；真实 worker 要等
+                # Job 绑定+登记完成、父进程写入 GO 后才由闸门启动。
                 # Linux 单测用 _is_windows seam 模拟 Windows 分支时没有该常量；
                 # 真实 Windows 上它一定存在（取 0 只为可测试性兜底）。
                 popen_kwargs["creationflags"] = getattr(
                     subprocess, "CREATE_NEW_PROCESS_GROUP", 0
                 )
+                popen_kwargs["stdin"] = subprocess.PIPE
+                command_list = _windows_launch_gate_command(command_list)
             else:
                 parent_read_fd, parent_write_fd = os.pipe()
                 popen_kwargs["start_new_session"] = True
@@ -1285,11 +1532,35 @@ def run_episode_subprocess(
                     parent_read_fd = None
             if process is not None:
                 # Popen 成功：从这里开始任何设置失败都必须先清理已启动进程树。
-                # 先捕获本次独立进程组，作为后续所有清理/确认的所有权边界。
-                process_group = _capture_process_group(process)
+                # F-R2-SP03：Windows 上 Popen 的是启动闸门，此刻它只有阻塞读、
+                # 没有任何后代；真实 worker 尚未启动。
+                process_group = (
+                    None
+                    if windows_platform
+                    else _capture_process_group(process)
+                )
                 # 在确认整树退出之前一律按“清理未确认”保守处理：只有某条路径
                 # 明确确认后才置回 True；未确认时 registry 保留注册可重试。
                 cleanup_confirmed = False
+                #: 是否已尝试向闸门写入 GO。写 GO 之前失败时没有后代可逃逸，
+                #: 可用“闸门 leader 已回收”确认整树；写 GO 之后（含写入/关管道
+                #: 中途异常）必须按已放行处理，走 Job/进程组整树确认。
+                release_attempted = False
+
+                def _cleanup_started() -> tuple[bool, str | None]:
+                    """清理本次启动的闸门/进程树，返回 (整树确认, 清理错误)。
+
+                    Windows 未放行阶段没有后代：关闭 stdin 制造 EOF，以闸门
+                    leader 回收作为整树确认（不要求可能根本不存在的 Job）。
+                    已放行阶段与 POSIX 一致，统一走整树确认。
+                    """
+                    _close_process_stdin(process)
+                    if windows_platform and not release_attempted:
+                        return _abort_unreleased_launch_gate(process)
+                    return _reap_started_process(
+                        process, job=job, pgid=process_group
+                    )
+
                 try:
                     if registry is not None:
                         registry.register(process, pgid=process_group)
@@ -1299,11 +1570,22 @@ def run_episode_subprocess(
                         started_utc,
                         pgid=process_group,
                     )
+                    # 保持与旧实现的注入 seam 一致：POSIX 上该函数返回 None，
+                    # 但测试会替换它来验证“Job/绑定失败→清理”契约，因此必须
+                    # 无条件调用；真正的 Windows 专用要求只在 Windows 分支强制。
                     job = _assign_windows_job(process)
                     if job is not None and registry is not None:
-                        # 绑定成功后把 Job 所有权登记到注册表：若后续清理
-                        # 未确认，唯一可重试的 Job 句柄由 registry 持有。
+                        # F-R2-SP02/ST01：绑定成功后先把 Job 所有权登记到
+                        # registry，再由 registry 持有唯一可重试句柄，最后
+                        # 才放行真实 worker。
                         registry.attach_job(process, job)
+                    if windows_platform:
+                        if job is None:  # pragma: no cover - Windows 分支必有 Job
+                            raise OSError("Windows 分支未创建 Job Object")
+                        # 先置“已尝试放行”再写 GO：若写/关管道中途异常，worker
+                        # 可能已启动，后续清理必须走整树确认而非“无后代”捷径。
+                        release_attempted = True
+                        _release_windows_launch_gate(process)
                     deadline = (
                         time.monotonic() + max(0.001, float(timeout_s))
                     )
@@ -1311,9 +1593,7 @@ def run_episode_subprocess(
                         if cancel_event is not None and cancel_event.is_set():
                             interrupted = True
                             error = "interrupted"
-                            reaped, cleanup_error = _reap_started_process(
-                                process, job=job, pgid=process_group
-                            )
+                            reaped, cleanup_error = _cleanup_started()
                             exit_code = process.returncode
                             cleanup_confirmed = reaped
                             if not reaped:
@@ -1325,9 +1605,7 @@ def run_episode_subprocess(
                         if remaining <= 0.0:
                             timed_out = True
                             error = f"timeout after {timeout_s:.3f}s"
-                            reaped, cleanup_error = _reap_started_process(
-                                process, job=job, pgid=process_group
-                            )
+                            reaped, cleanup_error = _cleanup_started()
                             exit_code = process.returncode
                             cleanup_confirmed = reaped
                             if not reaped:
@@ -1345,6 +1623,9 @@ def run_episode_subprocess(
                     # RV1-SP01：正常退出（非取消/超时）同样必须确认整棵树结束；
                     # leader（supervisor）退出不代表它留下的后代已退出。
                     if not interrupted and not timed_out:
+                        # F-R2-SP03：清理前先关闸门 stdin（已关时幂等），
+                        # 避免未被读取的写端一直悬空。
+                        _close_process_stdin(process)
                         tree_confirmed, tree_error = (
                             _terminate_process_tree_detailed(
                                 process, job=job, pgid=process_group
@@ -1360,9 +1641,7 @@ def run_episode_subprocess(
                 except KeyboardInterrupt:
                     interrupted = True
                     error = "interrupted"
-                    reaped, cleanup_error = _reap_started_process(
-                        process, job=job, pgid=process_group
-                    )
+                    reaped, cleanup_error = _cleanup_started()
                     exit_code = process.returncode
                     cleanup_confirmed = reaped
                     if not reaped:
@@ -1386,9 +1665,7 @@ def run_episode_subprocess(
                 except Exception as exc:  # 首异常必须保留
                     # PT-R4-03：启动后设置失败（register / started marker /
                     # Windows Job 创建与绑定 / 等待循环内的 OSError）。
-                    reaped, cleanup_error = _reap_started_process(
-                        process, job=job, pgid=process_group
-                    )
+                    reaped, cleanup_error = _cleanup_started()
                     exit_code = process.returncode
                     # RV1-SP01：只有确认整树退出才允许注销注册；未确认时由
                     # finally 保留注册，供后续 terminate_all/下一轮重试。

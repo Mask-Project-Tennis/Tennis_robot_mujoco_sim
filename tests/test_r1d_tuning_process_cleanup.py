@@ -1240,15 +1240,136 @@ def test_confirmed_cleanup_unregisters_and_persists_group(tmp_path: Path) -> Non
 
 #: 模拟 Windows 分支时使用的立即退出子进程（忽略 argv，normal-exit 路径用）。
 _QUICK_EXIT_SOURCE = "import sys\nsys.exit(0)\n"
-#: 模拟 Windows 分支时使用的长驻子进程（cancel/timeout 路径用）。
-_QUICK_SLEEP_SOURCE = "import time\ntime.sleep(60.0)\n"
+
+# F-R2-SP03：Windows 启动闸门相关测试用的真实目标脚本（只依赖标准库）。
+#: 先写 ``*.trace`` 再写 marker，最后按 argv 指定退出码退出。
+#: trace 用于在 assign/attach 钩子里证明“真实目标尚未被启动”。
+_MARKER_WORKER_SOURCE = r'''
+import sys
+
+marker, exit_code = sys.argv[1], int(sys.argv[2])
+with open(marker + ".trace", "w", encoding="utf-8") as handle:
+    handle.write("started")
+with open(marker, "w", encoding="utf-8") as handle:
+    handle.write("ran")
+sys.exit(exit_code)
+'''
+
+#: 启动后把自身 pid 写入文件再长睡（取消/timeout 路径；由 fake Job 模拟整树终止）。
+_PID_SLEEP_WORKER_SOURCE = r'''
+import os
+import sys
+import time
+
+pid_path, delay = sys.argv[1], float(sys.argv[2])
+with open(pid_path, "w", encoding="utf-8") as handle:
+    handle.write(str(os.getpid()))
+time.sleep(delay)
+sys.exit(0)
+'''
+
+#: 派生一个真实孙进程后自己立即正常退出（正常退出后的整树确认路径用）。
+_DESCENDANT_EXIT_WORKER_SOURCE = r'''
+import subprocess
+import sys
+
+child_pid_path = sys.argv[1]
+child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60.0)"])
+with open(child_pid_path, "w", encoding="utf-8") as handle:
+    handle.write(str(child.pid))
+sys.exit(0)
+'''
+
+#: 先写 marker/trace（证明真实目标已执行），再写自身 pid 后长睡
+#: （取消/超时在“已放行”后的整树确认路径用）。
+_MARKER_SLEEP_WORKER_SOURCE = r'''
+import os
+import sys
+import time
+
+marker, pid_path, delay = sys.argv[1], sys.argv[2], float(sys.argv[3])
+with open(marker + ".trace", "w", encoding="utf-8") as handle:
+    handle.write("started")
+with open(marker, "w", encoding="utf-8") as handle:
+    handle.write("ran")
+with open(pid_path, "w", encoding="utf-8") as handle:
+    handle.write(str(os.getpid()))
+time.sleep(delay)
+sys.exit(0)
+'''
+
+
+def _kill_pid_file(path: Path) -> None:
+    """读取 pid 文件并 SIGKILL；用于模拟真实 Job 的整树终止（fake Job 无内核能力）。
+
+    fake Job 只模拟“确认”语义；为了测试不遗留真实子进程，用该钩子代替
+    ``TerminateJobObject`` 杀死本测试自己启动的 worker/孙进程。
+    """
+    try:
+        pid = _read_int(path)
+    except (OSError, ValueError):
+        return
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def _wait_pid_file_then_kill(path: Path, *, timeout_s: float = 20.0) -> None:
+    """有界等待 pid 文件出现后 SIGKILL 对应进程（fake Job 的 terminate 钩子）。"""
+    try:
+        _wait_file(path, timeout_s=timeout_s)
+    except AssertionError:
+        return
+    _kill_pid_file(path)
+
+
+def _run_command(
+    tmp_path: Path,
+    command: list[str],
+    *,
+    timeout_s: float,
+    registry: episode_process.ProcessRegistry | None = None,
+    attempt: Path | None = None,
+) -> tuple[episode_process.ProcessOutcome, Path, Path]:
+    """用任意命令行执行一次 run_episode_subprocess。
+
+    Returns:
+        ``(outcome, attempt 目录, stderr 路径)``。
+    """
+    attempt_dir = attempt if attempt is not None else tmp_path / "attempt-0001"
+    attempt_dir.mkdir(parents=True, exist_ok=True)
+    stdout_path = tmp_path / "stdout.log"
+    stderr_path = tmp_path / "stderr.log"
+    outcome = episode_process.run_episode_subprocess(
+        command,
+        cwd=tmp_path,
+        env=dict(os.environ),
+        timeout_s=timeout_s,
+        stdout_path=stdout_path,
+        stderr_path=stderr_path,
+        registry=registry,
+        attempt_dir=attempt_dir,
+    )
+    return outcome, attempt_dir, stderr_path
+
+
+#: F-R2-SP01：``OpenProcess`` 必须申请的完整访问掩码
+#: （``PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION |
+#: PROCESS_TERMINATE`` = 0x1101）。测试侧硬编码该值，避免依赖被测实现常量
+#: 而失去“掩码缺 PROCESS_TERMINATE”回归检测能力。
+_REQUIRED_PROCESS_ACCESS = 0x1101
 
 
 class _FakeKernel32:
-    """假 kernel32：按 ctypes 契约记录调用，并可注入失败/活动进程数。
+    """严格假 kernel32：按 ctypes 契约记录调用，并**实际校验 access mask**。
 
     入口以 lambda（普通函数对象）提供：``_configure_kernel32`` 会在其上标注
     ``restype``/``argtypes``，而绑定方法不支持属性赋值。
+
+    ``OpenProcess`` 默认要求 ``access & 0x1101 == 0x1101``：旧实现漏掉
+    ``PROCESS_TERMINATE``（0x0001）时返回 0，使 ``AssignProcessToJobObject``
+    路径显式失败——这样“access mask 缺位”不会被 fake 静默放过。
     """
 
     def __init__(
@@ -1262,6 +1383,7 @@ class _FakeKernel32:
         active_processes: int = 0,
         query_ok: bool = True,
         query_exception: BaseException | None = None,
+        require_access_mask: int | None = _REQUIRED_PROCESS_ACCESS,
     ) -> None:
         self.create_handle = create_handle
         self.set_info_ok = set_info_ok
@@ -1271,9 +1393,12 @@ class _FakeKernel32:
         self.active_processes = active_processes
         self.query_ok = query_ok
         self.query_exception = query_exception
+        self.require_access_mask = require_access_mask
         self.calls: list[str] = []
         self.closed_handles: list[Any] = []
         self.terminated_handles: list[Any] = []
+        self.open_process_accesses: list[int] = []
+        self.rejected_accesses: list[int] = []
         self.limit_flags: int | None = None
         self.query_count = 0
         self.CreateJobObjectW = lambda _attributes, _name: self._on_create()
@@ -1290,7 +1415,9 @@ class _FakeKernel32:
             lambda handle, info_class, info, size, ret: self._on_query(info)
         )
         self.CloseHandle = lambda handle: self._on_close(handle)
-        self.OpenProcess = lambda access, inherit, pid: self._on_open_process()
+        self.OpenProcess = lambda access, inherit, pid: self._on_open_process(
+            access, inherit, pid
+        )
 
     def _on_create(self) -> int:
         self.calls.append("CreateJobObjectW")
@@ -1331,8 +1458,16 @@ class _FakeKernel32:
         self.closed_handles.append(handle)
         return 1
 
-    def _on_open_process(self) -> int:
+    def _on_open_process(self, access: int, inherit: bool, pid: int) -> int:
+        """校验 access mask：缺任一必需位时返回 0（失败），并记录被拒掩码。"""
         self.calls.append("OpenProcess")
+        self.open_process_accesses.append(access)
+        if (
+            self.require_access_mask is not None
+            and access & self.require_access_mask != self.require_access_mask
+        ):
+            self.rejected_accesses.append(access)
+            return 0
         return self.open_process_handle
 
 
@@ -1365,7 +1500,12 @@ class _FakeWindowsProcess:
 
 
 class _FakeWindowsJob:
-    """假 Job Object：可控 terminate/wait_empty 并记录 close 次数。"""
+    """假 Job Object：可控 terminate/wait_empty 并记录 close 次数。
+
+    ``terminate_hook`` 用于模拟真实 ``TerminateJobObject`` 的整树终止效果：
+    fake Job 没有内核能力，测试用钩子杀掉自己启动的 worker/孙进程，避免
+    模拟 Windows 分支时在 POSIX 上遗留真实进程。
+    """
 
     def __init__(
         self,
@@ -1374,18 +1514,22 @@ class _FakeWindowsJob:
         terminate_ok: bool = True,
         empty: bool = True,
         terminate_error: BaseException | None = None,
+        terminate_hook: Callable[[], None] | None = None,
     ) -> None:
         self.assigned = assigned
         self.terminate_ok = terminate_ok
         self.empty = empty
         self.terminate_error = terminate_error
+        self.terminate_hook = terminate_hook
         self.terminate_calls = 0
         self.wait_empty_timeouts: list[float] = []
         self.close_calls = 0
 
     def terminate(self) -> bool:
-        """模拟 TerminateJobObject。"""
+        """模拟 TerminateJobObject；可先执行整树终止钩子。"""
         self.terminate_calls += 1
+        if self.terminate_hook is not None:
+            self.terminate_hook()
         if self.terminate_error is not None:
             raise self.terminate_error
         return self.terminate_ok
@@ -1400,6 +1544,28 @@ class _FakeWindowsJob:
         self.close_calls += 1
 
 
+class _FakeStdinPipe:
+    """假闸门 stdin 写端：记录 GO 字节/关闭次数（不产生真实管道）。"""
+
+    def __init__(self) -> None:
+        self.written = b""
+        self.flush_calls = 0
+        self.closed = False
+
+    def write(self, data: bytes) -> int:
+        """记录写入的字节。"""
+        self.written += data
+        return len(data)
+
+    def flush(self) -> None:
+        """记录 flush。"""
+        self.flush_calls += 1
+
+    def close(self) -> None:
+        """记录关闭（幂等）。"""
+        self.closed = True
+
+
 class _InterruptOnFirstWaitProcess:
     """模拟等待循环被 KeyboardInterrupt 打断的 Popen 替身。"""
 
@@ -1408,6 +1574,8 @@ class _InterruptOnFirstWaitProcess:
         self.returncode: int | None = None
         self.wait_calls: list[float | None] = []
         self.kill_calls = 0
+        #: 新实现会在 Popen 后写 GO 字节；fake 进程需要提供 stdin 写端。
+        self.stdin = _FakeStdinPipe()
 
     def wait(self, timeout: float | None = None) -> int:
         """第一次等待抛 KeyboardInterrupt，之后正常回收。"""
@@ -1543,6 +1711,35 @@ def test_windows_job_assign_success_and_close_idempotent() -> None:
     assert fake.closed_handles == [fake.open_process_handle, fake.create_handle]
     job.close()
     assert fake.closed_handles.count(fake.create_handle) == 1
+
+
+def test_windows_job_assign_requires_process_terminate_access() -> None:
+    """F-R2-SP01：OpenProcess 掩码必须含 PROCESS_TERMINATE（0x1101）。
+
+    严格 fake kernel 只接受 ``access & 0x1101 == 0x1101``；旧实现的 0x1100
+    会被拒并让 assign 抛错，因此本用例在修复前必然失败（红）。
+    """
+    assert episode_process._PROCESS_TERMINATE == 0x0001
+    assert episode_process._PROCESS_SET_QUOTA == 0x0100
+    assert episode_process._PROCESS_QUERY_LIMITED_INFORMATION == 0x1000
+    fake = _FakeKernel32()
+    job = episode_process._WindowsJob(kernel32=fake)
+    job.assign(9876)
+    assert fake.open_process_accesses == [0x1101]
+    assert fake.rejected_accesses == []
+    assert job.assigned is True
+    job.close()
+
+
+def test_strict_fake_kernel_rejects_access_mask_without_terminate() -> None:
+    """F-R2-SP01 负例：旧 0x1100 掩码在严格 fake kernel 上必须失败。"""
+    fake = _FakeKernel32()
+    # 0x1100 = SET_QUOTA | QUERY_LIMITED_INFORMATION，缺 PROCESS_TERMINATE。
+    assert fake.OpenProcess(0x1100, False, 1) == 0
+    assert fake.rejected_accesses == [0x1100]
+    # 补齐 PROCESS_TERMINATE 后才返回有效句柄。
+    assert fake.OpenProcess(0x1101, False, 1) == fake.open_process_handle
+    assert fake.open_process_accesses == [0x1100, 0x1101]
 
 
 def test_windows_job_terminate_returns_bool() -> None:
@@ -1748,6 +1945,63 @@ def test_assign_windows_job_propagates_creation_failure(monkeypatch: pytest.Monk
     assert fake.closed_handles == []
 
 
+def test_windows_requires_registry_before_creating_any_process_or_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F-R2-SP02/ST01：Windows 缺 registry 必须在任何副作用之前抛 ValueError。
+
+    合同要求：Windows 上 Job 句柄必须有持久 owner（registry）才能支持清理
+    未确认时的重试；缺失时不得创建子进程、stdout/stderr 目录、process.json
+    或 Job Object。用禁止型 fake 证明 Popen/Job 从未被调用。
+    """
+    monkeypatch.setattr(episode_process, "_is_windows", lambda: True)
+    popen_calls: list[object] = []
+    job_calls: list[object] = []
+
+    def forbidden_popen(*args: object, **kwargs: object) -> object:
+        popen_calls.append((args, kwargs))
+        raise AssertionError("缺少 registry 时不得启动子进程")
+
+    def forbidden_job(*args: object, **kwargs: object) -> object:
+        job_calls.append((args, kwargs))
+        raise AssertionError("缺少 registry 时不得创建 Job Object")
+
+    monkeypatch.setattr(episode_process.subprocess, "Popen", forbidden_popen)
+    monkeypatch.setattr(episode_process, "_WindowsJob", forbidden_job)
+    attempt_dir = tmp_path / "attempt-0001"
+    attempt_dir.mkdir()
+    stdout_path = tmp_path / "artifacts" / "stdout.log"
+    stderr_path = tmp_path / "artifacts" / "stderr.log"
+    with pytest.raises(ValueError, match="ProcessRegistry"):
+        episode_process.run_episode_subprocess(
+            [sys.executable, "-c", "pass"],
+            cwd=tmp_path,
+            env=dict(os.environ),
+            timeout_s=1.0,
+            stdout_path=stdout_path,
+            stderr_path=stderr_path,
+            registry=None,
+            attempt_dir=attempt_dir,
+        )
+    assert popen_calls == []
+    assert job_calls == []
+    assert not stdout_path.parent.exists()
+    assert not (attempt_dir / "process.json").exists()
+
+
+def test_posix_registry_none_remains_supported(tmp_path: Path) -> None:
+    """F-R2-SP02：POSIX 仍允许 registry=None（保持既有行为，不回归）。"""
+    worker = tmp_path / "worker.py"
+    worker.write_text(_QUICK_EXIT_SOURCE, encoding="utf-8")
+    outcome, attempt_dir = _run_worker(tmp_path, worker, timeout_s=30.0)
+    record = episode_process.read_process_record(attempt_dir)
+    assert outcome.error is None
+    assert outcome.exit_code == 0
+    assert record is not None
+    assert record["state"] == "finished"
+    assert "cleanup_error" not in record
+
+
 def test_windows_simulated_normal_exit_confirms_and_releases(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1777,29 +2031,55 @@ def test_windows_simulated_normal_exit_confirms_and_releases(
     assert job.terminate_calls == 1
     assert job.close_calls == 1
     assert not registry._processes
+    _wait_until(lambda: _pid_gone(record["pid"]), timeout_s=10.0)
 
 
 def test_windows_simulated_cancel_confirms_and_releases(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """F-SP02（平台分支注入）：取消路径确认成功→finished+释放。"""
-    worker = tmp_path / "worker.py"
-    worker.write_text(_QUICK_SLEEP_SOURCE, encoding="utf-8")
+    """F-SP02/F-R2-SP03（平台分支注入）：放行后取消→整树确认→finished+释放。
+
+    用真实 ``sys.executable -c`` worker 写 pid 后长睡，fake Job 的 terminate
+    钩子按 pid 杀掉 worker（模拟 TerminateJobObject 的整树终止）；只有在
+    worker 真正启动（pid 文件出现）后才触发取消，保证这是“已放行后取消”。
+    """
+    pid_path = tmp_path / "worker_pid"
+    command = [
+        sys.executable,
+        "-c",
+        _PID_SLEEP_WORKER_SOURCE,
+        str(pid_path),
+        "60.0",
+    ]
     registry = episode_process.ProcessRegistry()
-    job = _FakeWindowsJob()
+    job = _FakeWindowsJob(terminate_hook=lambda: _kill_pid_file(pid_path))
     monkeypatch.setattr(episode_process, "_is_windows", lambda: True)
     monkeypatch.setattr(
         episode_process, "_assign_windows_job", lambda process: job
     )
-    timer = threading.Timer(0.5, registry.cancel)
-    timer.start()
+
+    def _cancel_after_worker_starts() -> None:
+        try:
+            _wait_file(pid_path, timeout_s=20.0)
+        except AssertionError:
+            return
+        registry.cancel()
+
+    canceller = threading.Thread(
+        target=_cancel_after_worker_starts, daemon=True
+    )
+    canceller.start()
     try:
-        outcome, attempt_dir = _run_worker(
-            tmp_path, worker, timeout_s=60.0, registry=registry
+        outcome, attempt_dir, _ = _run_command(
+            tmp_path, command, timeout_s=60.0, registry=registry
         )
     finally:
-        timer.cancel()
+        canceller.join(timeout=5.0)
+        # 兜底：测试失败时只杀本测试记录的 worker（fake Windows 分支没有
+        # 独立进程组，绝不能 killpg）。
+        _kill_pid_file(pid_path)
     record = episode_process.read_process_record(attempt_dir)
+    worker_pid = _read_int(pid_path)
     assert outcome.interrupted is True
     assert outcome.error == "interrupted"
     assert record is not None
@@ -1808,24 +2088,35 @@ def test_windows_simulated_cancel_confirms_and_releases(
     assert "cleanup_error" not in record
     assert job.close_calls == 1
     assert not registry._processes
-    assert _pid_gone(record["pid"]) is True
+    _assert_gone([record["pid"], worker_pid])
 
 
 def test_windows_simulated_timeout_confirms_and_releases(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """F-SP02（平台分支注入）：timeout 路径确认成功→finished+释放。"""
-    worker = tmp_path / "worker.py"
-    worker.write_text(_QUICK_SLEEP_SOURCE, encoding="utf-8")
+    """F-SP02/F-R2-SP03（平台分支注入）：放行后 timeout→整树确认→释放。"""
+    pid_path = tmp_path / "worker_pid"
+    command = [
+        sys.executable,
+        "-c",
+        _PID_SLEEP_WORKER_SOURCE,
+        str(pid_path),
+        "60.0",
+    ]
     registry = episode_process.ProcessRegistry()
-    job = _FakeWindowsJob()
+    job = _FakeWindowsJob(
+        terminate_hook=lambda: _wait_pid_file_then_kill(pid_path)
+    )
     monkeypatch.setattr(episode_process, "_is_windows", lambda: True)
     monkeypatch.setattr(
         episode_process, "_assign_windows_job", lambda process: job
     )
-    outcome, attempt_dir = _run_worker(
-        tmp_path, worker, timeout_s=0.5, registry=registry
-    )
+    try:
+        outcome, attempt_dir, _ = _run_command(
+            tmp_path, command, timeout_s=0.5, registry=registry
+        )
+    finally:
+        _kill_pid_file(pid_path)
     record = episode_process.read_process_record(attempt_dir)
     assert outcome.timed_out is True
     assert outcome.error is not None and "timeout after" in outcome.error
@@ -1835,7 +2126,7 @@ def test_windows_simulated_timeout_confirms_and_releases(
     assert "cleanup_error" not in record
     assert job.close_calls == 1
     assert not registry._processes
-    assert _pid_gone(record["pid"]) is True
+    _assert_gone([record["pid"], _read_int(pid_path)])
 
 
 def test_windows_simulated_keyboard_interrupt_confirms_and_releases(
@@ -1844,7 +2135,8 @@ def test_windows_simulated_keyboard_interrupt_confirms_and_releases(
     """F-SP02（平台分支注入）：KeyboardInterrupt 路径确认后写 finished 并释放。
 
     用假 Popen 在首次 wait 时抛 KeyboardInterrupt，验证清理一旦确认仍会
-    写终态、注销注册、关闭 Job，然后重新抛出中断。
+    写终态、注销注册、关闭 Job，然后重新抛出中断。假进程提供 stdin 写端，
+    使启动闸门的 GO 放行路径可被走通。
     """
     registry = episode_process.ProcessRegistry()
     job = _FakeWindowsJob()
@@ -1878,37 +2170,50 @@ def test_windows_simulated_keyboard_interrupt_confirms_and_releases(
     assert not registry._processes
 
 
-def test_windows_simulated_assign_failure_keeps_unconfirmed_record(
+def test_windows_simulated_assign_failure_cleans_unreleased_gate(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """F-SP02（平台分支注入）：Popen 后绑定失败→running+cleanup_error+保留注册。"""
-    worker = tmp_path / "worker.py"
-    worker.write_text(_QUICK_SLEEP_SOURCE, encoding="utf-8")
+    """F-SP02/F-R2-SP03：绑定失败（未放行）→目标未执行+闸门回收+不泄漏。
+
+    未放行阶段没有后代可逃逸：关闭 stdin（EOF）后闸门以 125 退出，leader
+    回收即可作为整树确认，不得因 job=None 而把清理误判为未确认。
+    """
+    marker = tmp_path / "target.marker"
+    trace = Path(str(marker) + ".trace")
+    command = [
+        sys.executable,
+        "-c",
+        _MARKER_WORKER_SOURCE,
+        str(marker),
+        "0",
+    ]
     registry = episode_process.ProcessRegistry()
     observed: dict[str, int] = {}
 
     def failing_assign(process: subprocess.Popen[bytes]) -> None:
         observed["pid"] = process.pid
+        assert not marker.exists()
+        assert not trace.exists()
         raise OSError("注入：AssignProcessToJobObject 失败")
 
     monkeypatch.setattr(episode_process, "_is_windows", lambda: True)
     monkeypatch.setattr(
         episode_process, "_assign_windows_job", failing_assign
     )
-    outcome, attempt_dir = _run_worker(
-        tmp_path, worker, timeout_s=60.0, registry=registry
+    outcome, attempt_dir, _ = _run_command(
+        tmp_path, command, timeout_s=60.0, registry=registry
     )
     record = episode_process.read_process_record(attempt_dir)
+    assert not marker.exists()
+    assert not trace.exists()
     assert outcome.error is not None
     assert "启动后设置失败" in outcome.error
-    assert "进程清理未确认" in outcome.error
+    assert "进程清理未确认" not in outcome.error
     assert record is not None
-    assert record["state"] == "running"
+    assert record["state"] == "finished"
     assert record["pid"] == observed["pid"]
-    assert record["cleanup_error"]
-    assert "finished_utc" not in record
-    # 唯一可重试身份必须保留在注册表中。
-    assert len(registry._processes) == 1
+    assert "cleanup_error" not in record
+    assert not registry._processes
     _wait_until(lambda: _pid_gone(record["pid"]), timeout_s=10.0)
 
 
@@ -1916,17 +2221,29 @@ def test_windows_simulated_unconfirmed_cleanup_keeps_job_for_retry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """F-SP02（平台分支注入）：未确认不关 Job；重试确认后注销+关闭句柄。"""
-    worker = tmp_path / "worker.py"
-    worker.write_text(_QUICK_SLEEP_SOURCE, encoding="utf-8")
+    pid_path = tmp_path / "worker_pid"
+    command = [
+        sys.executable,
+        "-c",
+        _PID_SLEEP_WORKER_SOURCE,
+        str(pid_path),
+        "60.0",
+    ]
     registry = episode_process.ProcessRegistry()
-    job = _FakeWindowsJob(empty=False)
+    job = _FakeWindowsJob(
+        empty=False,
+        terminate_hook=lambda: _wait_pid_file_then_kill(pid_path),
+    )
     monkeypatch.setattr(episode_process, "_is_windows", lambda: True)
     monkeypatch.setattr(
         episode_process, "_assign_windows_job", lambda process: job
     )
-    outcome, attempt_dir = _run_worker(
-        tmp_path, worker, timeout_s=0.5, registry=registry
-    )
+    try:
+        outcome, attempt_dir, _ = _run_command(
+            tmp_path, command, timeout_s=0.5, registry=registry
+        )
+    finally:
+        _kill_pid_file(pid_path)
     record = episode_process.read_process_record(attempt_dir)
     assert outcome.timed_out is True
     assert outcome.error is not None and "进程清理未确认" in outcome.error
@@ -1936,8 +2253,395 @@ def test_windows_simulated_unconfirmed_cleanup_keeps_job_for_retry(
     assert len(registry._processes) == 1
     # 未确认时外层 finally 绝不能关闭唯一可重试的 Job 句柄。
     assert job.close_calls == 0
+    # leader（闸门）必须已被兜底终止，不能因为未确认而留下存活 leader。
+    _wait_until(lambda: _pid_gone(record["pid"]), timeout_s=10.0)
     # 模拟 Job 已清空后协调器重试 terminate_all：确认→注销+关闭。
     job.empty = True
     registry.terminate_all()
     assert not registry._processes
     assert job.close_calls == 1
+
+
+def test_windows_launch_gate_blocks_target_until_job_assigned(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F-R2-SP03：Job 绑定完成前真实目标绝不执行（启动闸门阻塞读 stdin）。"""
+    marker = tmp_path / "target.marker"
+    trace = Path(str(marker) + ".trace")
+    command = [
+        sys.executable,
+        "-c",
+        _MARKER_WORKER_SOURCE,
+        str(marker),
+        "7",
+    ]
+    registry = episode_process.ProcessRegistry()
+    job = _FakeWindowsJob()
+    observed: dict[str, int] = {}
+
+    def blocking_assign(process: subprocess.Popen[bytes]) -> _FakeWindowsJob:
+        observed["pid"] = process.pid
+        # 进入 assign 时闸门必须已启动、仍在阻塞，且真实目标尚未执行。
+        assert process.poll() is None
+        assert not trace.exists()
+        assert not marker.exists()
+        return job
+
+    monkeypatch.setattr(episode_process, "_is_windows", lambda: True)
+    monkeypatch.setattr(
+        episode_process, "_assign_windows_job", blocking_assign
+    )
+    outcome, attempt_dir, _ = _run_command(
+        tmp_path, command, timeout_s=60.0, registry=registry
+    )
+    record = episode_process.read_process_record(attempt_dir)
+    assert trace.exists()
+    assert marker.exists()
+    assert outcome.exit_code == 7
+    assert outcome.error is not None and "退出码 7" in outcome.error
+    assert record is not None
+    assert record["state"] == "finished"
+    assert record["pid"] == observed["pid"]
+    assert job.close_calls == 1
+    assert not registry._processes
+    _wait_until(lambda: _pid_gone(record["pid"]), timeout_s=10.0)
+
+
+def test_windows_launch_gate_releases_after_attach_and_registry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F-R2-SP03：登记(register)→绑定(assign)→attach→GO 的顺序，GO 前无目标。"""
+    marker = tmp_path / "target.marker"
+    trace = Path(str(marker) + ".trace")
+    command = [
+        sys.executable,
+        "-c",
+        _MARKER_WORKER_SOURCE,
+        str(marker),
+        "0",
+    ]
+    attempt_dir = tmp_path / "attempt-0001"
+    registry = episode_process.ProcessRegistry()
+    job = _FakeWindowsJob()
+    events: list[str] = []
+    original_register = registry.register
+    original_attach = registry.attach_job
+
+    def register_spy(
+        process: subprocess.Popen[bytes], *, pgid: int | None = None
+    ) -> None:
+        events.append("register")
+        assert not trace.exists()
+        assert not marker.exists()
+        original_register(process, pgid=pgid)
+
+    def attach_spy(
+        process: subprocess.Popen[bytes], attached_job: object
+    ) -> None:
+        events.append("attach")
+        # attach 发生在 GO 之前：目标未执行、闸门 stdin 尚未关闭。
+        assert not trace.exists()
+        assert not marker.exists()
+        assert process.stdin is not None
+        assert process.stdin.closed is False
+        running_record = episode_process.read_process_record(attempt_dir)
+        assert running_record is not None
+        assert running_record["state"] == "running"
+        original_attach(process, attached_job)
+
+    monkeypatch.setattr(episode_process, "_is_windows", lambda: True)
+    monkeypatch.setattr(
+        episode_process, "_assign_windows_job", lambda process: job
+    )
+    monkeypatch.setattr(registry, "register", register_spy)
+    monkeypatch.setattr(registry, "attach_job", attach_spy)
+    outcome, _attempt_dir, _ = _run_command(
+        tmp_path, command, timeout_s=60.0, registry=registry
+    )
+    record = episode_process.read_process_record(attempt_dir)
+    assert events == ["register", "attach"]
+    assert trace.exists()
+    assert marker.exists()
+    assert outcome.error is None
+    assert outcome.exit_code == 0
+    assert record is not None
+    assert record["state"] == "finished"
+    assert job.close_calls == 1
+    assert not registry._processes
+
+
+def test_windows_launch_gate_eof_before_go_starts_nothing(
+    tmp_path: Path,
+) -> None:
+    """F-R2-SP03：父进程不写 GO 直接 EOF→闸门以 125 退出且绝不启动目标。"""
+    marker = tmp_path / "target.marker"
+    trace = Path(str(marker) + ".trace")
+    command = [
+        sys.executable,
+        "-c",
+        _MARKER_WORKER_SOURCE,
+        str(marker),
+        "0",
+    ]
+    gate_command = episode_process._windows_launch_gate_command(command)
+    assert gate_command[1:4] == ["-I", "-S", "-c"]
+    assert gate_command[5:] == command
+    process = subprocess.Popen(
+        gate_command,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        assert process.stdin is not None
+        # 不写 GO，直接关闭 stdin 模拟父进程死亡/取消/绑定失败。
+        process.stdin.close()
+        assert process.wait(timeout=30.0) == (
+            episode_process._WINDOWS_LAUNCH_GATE_NO_GO_EXIT_CODE
+        )
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=10.0)
+    assert process.stdout is not None
+    assert process.stderr is not None
+    assert process.stdout.read() == b""
+    assert process.stderr.read() == b""
+    assert not trace.exists()
+    assert not marker.exists()
+
+
+def test_windows_launch_gate_go_starts_target_and_passes_exit_code(
+    tmp_path: Path,
+) -> None:
+    """F-R2-SP03：收到 GO 后闸门启动真实目标并透传其退出码。"""
+    marker = tmp_path / "target.marker"
+    trace = Path(str(marker) + ".trace")
+    command = [
+        sys.executable,
+        "-c",
+        _MARKER_WORKER_SOURCE,
+        str(marker),
+        "7",
+    ]
+    gate_command = episode_process._windows_launch_gate_command(command)
+    process = subprocess.Popen(
+        gate_command,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        assert process.stdin is not None
+        process.stdin.write(episode_process._WINDOWS_LAUNCH_GATE_GO)
+        process.stdin.flush()
+        process.stdin.close()
+        assert process.wait(timeout=60.0) == 7
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=10.0)
+    assert process.stdout is not None
+    assert process.stderr is not None
+    assert process.stdout.read() == b""
+    assert process.stderr.read() == b""
+    assert trace.exists()
+    assert marker.exists()
+
+
+def test_windows_real_assign_helper_closes_half_built_job_without_release(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F-R2-SP01/F-R2-SP03：真实 _assign_windows_job 绑定失败→关半成品 Job。
+
+    严格 fake kernel 校验 access mask 必须为 0x1101；``assign_ok=False``
+    让 AssignProcessToJobObject 返回 0，``_assign_windows_job`` 关闭半成品
+    Job 后抛出；编排层按“未放行”清理闸门，真实目标不得执行。
+    """
+    marker = tmp_path / "target.marker"
+    trace = Path(str(marker) + ".trace")
+    command = [
+        sys.executable,
+        "-c",
+        _MARKER_WORKER_SOURCE,
+        str(marker),
+        "0",
+    ]
+    registry = episode_process.ProcessRegistry()
+    fake = _FakeKernel32(assign_ok=False)
+    real_job_class = episode_process._WindowsJob
+
+    monkeypatch.setattr(episode_process, "_is_windows", lambda: True)
+    monkeypatch.setattr(
+        episode_process,
+        "_WindowsJob",
+        lambda: real_job_class(kernel32=fake),
+    )
+    outcome, attempt_dir, _ = _run_command(
+        tmp_path, command, timeout_s=60.0, registry=registry
+    )
+    record = episode_process.read_process_record(attempt_dir)
+    assert not trace.exists()
+    assert not marker.exists()
+    assert fake.open_process_accesses == [0x1101]
+    assert fake.rejected_accesses == []
+    assert fake.closed_handles == [
+        fake.open_process_handle,
+        fake.create_handle,
+    ]
+    assert outcome.error is not None
+    assert "启动后设置失败" in outcome.error
+    assert "进程清理未确认" not in outcome.error
+    assert record is not None
+    assert record["state"] == "finished"
+    assert not registry._processes
+    _wait_until(lambda: _pid_gone(record["pid"]), timeout_s=10.0)
+
+
+def test_windows_registry_register_failure_creates_no_job(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F-R2-SP02：registry.register 失败→不创建 Job、目标不执行、无泄漏。"""
+    marker = tmp_path / "target.marker"
+    trace = Path(str(marker) + ".trace")
+    command = [
+        sys.executable,
+        "-c",
+        _MARKER_WORKER_SOURCE,
+        str(marker),
+        "0",
+    ]
+
+    class _FailingRegistry(episode_process.ProcessRegistry):
+        """register 即失败的注册表（模拟登记阶段设置失败）。"""
+
+        def register(
+            self,
+            process: subprocess.Popen[bytes],
+            *,
+            pgid: int | None = None,
+        ) -> None:
+            raise OSError("注入：registry.register 失败")
+
+    registry = _FailingRegistry()
+    job_calls: list[object] = []
+
+    def forbidden_job(*args: object, **kwargs: object) -> object:
+        job_calls.append((args, kwargs))
+        raise AssertionError("register 失败时不得创建 Job Object")
+
+    monkeypatch.setattr(episode_process, "_is_windows", lambda: True)
+    monkeypatch.setattr(episode_process, "_WindowsJob", forbidden_job)
+    outcome, attempt_dir, _ = _run_command(
+        tmp_path, command, timeout_s=60.0, registry=registry
+    )
+    record = episode_process.read_process_record(attempt_dir)
+    assert job_calls == []
+    assert not trace.exists()
+    assert not marker.exists()
+    assert outcome.error is not None
+    assert "启动后设置失败" in outcome.error
+    assert "进程清理未确认" not in outcome.error
+    assert record is not None
+    assert record["state"] == "finished"
+    assert not registry._processes
+    _wait_until(lambda: _pid_gone(record["pid"]), timeout_s=10.0)
+
+
+def test_windows_cancel_after_release_kills_target_and_confirms_tree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F-R2-SP03：已放行后取消→真实目标已被杀掉、整树确认、registry 清理。"""
+    marker = tmp_path / "target.marker"
+    trace = Path(str(marker) + ".trace")
+    pid_path = tmp_path / "worker_pid"
+    command = [
+        sys.executable,
+        "-c",
+        _MARKER_SLEEP_WORKER_SOURCE,
+        str(marker),
+        str(pid_path),
+        "60.0",
+    ]
+    registry = episode_process.ProcessRegistry()
+    job = _FakeWindowsJob(terminate_hook=lambda: _kill_pid_file(pid_path))
+    monkeypatch.setattr(episode_process, "_is_windows", lambda: True)
+    monkeypatch.setattr(
+        episode_process, "_assign_windows_job", lambda process: job
+    )
+
+    def _cancel_after_target_started() -> None:
+        try:
+            _wait_file(pid_path, timeout_s=20.0)
+        except AssertionError:
+            return
+        registry.cancel()
+
+    canceller = threading.Thread(
+        target=_cancel_after_target_started, daemon=True
+    )
+    canceller.start()
+    try:
+        outcome, attempt_dir, _ = _run_command(
+            tmp_path, command, timeout_s=60.0, registry=registry
+        )
+    finally:
+        canceller.join(timeout=5.0)
+        _kill_pid_file(pid_path)
+    record = episode_process.read_process_record(attempt_dir)
+    # marker 存在证明目标确实在放行之后执行过，随后被整树终止。
+    assert trace.exists()
+    assert marker.exists()
+    assert outcome.interrupted is True
+    assert outcome.error == "interrupted"
+    assert record is not None
+    assert record["state"] == "finished"
+    assert record["interrupted"] is True
+    assert "cleanup_error" not in record
+    assert job.terminate_calls == 1
+    assert job.close_calls == 1
+    assert not registry._processes
+    _assert_gone([record["pid"], _read_int(pid_path)])
+
+
+def test_windows_normal_exit_confirms_descendant_tree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F-R2-SP03：leader 正常退出后仍以后代清理确认整树（真实父子进程）。
+
+    worker 派生一个真实孙进程后立即 exit 0；leader（闸门）随之退出。编排层
+    必须调用 Job 整树确认（fake Job 的 terminate 钩子杀掉孙进程模拟
+    TerminateJobObject），确认成功才写 finished/注销/关闭 Job。
+    """
+    child_pid_path = tmp_path / "grandchild_pid"
+    command = [
+        sys.executable,
+        "-c",
+        _DESCENDANT_EXIT_WORKER_SOURCE,
+        str(child_pid_path),
+    ]
+    registry = episode_process.ProcessRegistry()
+    job = _FakeWindowsJob(
+        terminate_hook=lambda: _wait_pid_file_then_kill(child_pid_path)
+    )
+    monkeypatch.setattr(episode_process, "_is_windows", lambda: True)
+    monkeypatch.setattr(
+        episode_process, "_assign_windows_job", lambda process: job
+    )
+    try:
+        outcome, attempt_dir, _ = _run_command(
+            tmp_path, command, timeout_s=60.0, registry=registry
+        )
+    finally:
+        _kill_pid_file(child_pid_path)
+    record = episode_process.read_process_record(attempt_dir)
+    child_pid = _read_int(child_pid_path)
+    assert outcome.error is None
+    assert outcome.exit_code == 0
+    assert record is not None
+    assert record["state"] == "finished"
+    assert "cleanup_error" not in record
+    assert job.terminate_calls == 1
+    assert job.close_calls == 1
+    assert not registry._processes
+    _assert_gone([record["pid"], child_pid])
