@@ -1397,6 +1397,15 @@ def _abort_unreleased_launch_gate(
     return True, None
 
 
+class _LaunchCancelledBeforeRelease(Exception):
+    """Windows 启动闸门在写 GO 之前发现已取消（F-R3-SP01）。
+
+    此时闸门仍只阻塞读 stdin、还没有任何后代，真实 worker 从未启动，因此
+    不写 GO，改走“未放行闸门回收”路径（关闭 stdin 制造 EOF，只要求闸门
+    leader 回收）；由调用方的专用 ``except`` 分支按主动取消落终态，不进入
+    ``except Exception`` 的“启动后设置失败”语义。
+    """
+
 
 def run_episode_subprocess(
     command: Sequence[str],
@@ -1447,7 +1456,10 @@ def run_episode_subprocess(
     -c <闸门源码>`` 启动闸门，它只阻塞读 stdin、没有任何后代；父进程完成
     Job 创建/绑定并登记到 registry 后才写 ``b"G"`` 放行，闸门这时才启动真实
     worker，因此真实 worker 及其后代从第一条指令起就处于 Job 内，关闭
-    “启动→绑定”窗口的后代逃逸。未放行阶段失败时闸门无后代，关闭 stdin
+    “启动→绑定”窗口的后代逃逸。放行前若取消已置位（调用前、Job 绑定期间
+    或 registry 登记期间取消），绝不写 GO、绝不启动 worker，按“未放行闸门
+    回收”清理并以 ``interrupted=True`` 的主动取消终态返回（F-R3-SP01）。
+    未放行阶段失败时闸门无后代，关闭 stdin
     （EOF）后以 leader 回收作为整树确认；已放行后（含 GO 写入异常）统一走
     Job/进程组整树确认。确认成功才注销注册并关闭 Job，未确认则保留
     registry 条目与 Job 句柄供 ``terminate_all``/下一轮重试。
@@ -1582,6 +1594,15 @@ def run_episode_subprocess(
                     if windows_platform:
                         if job is None:  # pragma: no cover - Windows 分支必有 Job
                             raise OSError("Windows 分支未创建 Job Object")
+                        # F-R3-SP01：Job 绑定/registry 登记期间可能已被取消，
+                        # 而 GO 一旦写出真实 worker 就会启动。因此必须在放行
+                        # 之前检查：命中时闸门仍无后代，抛专用异常走“未放行
+                        # 闸门回收”路径，绝不写 GO、绝不启动 worker。
+                        if (
+                            cancel_event is not None
+                            and cancel_event.is_set()
+                        ):
+                            raise _LaunchCancelledBeforeRelease
                         # 先置“已尝试放行”再写 GO：若写/关管道中途异常，worker
                         # 可能已启动，后续清理必须走整树确认而非“无后代”捷径。
                         release_attempted = True
@@ -1638,6 +1659,32 @@ def run_episode_subprocess(
                             )
                             if tree_error:
                                 error = f"{error}：{tree_error}"
+                except _LaunchCancelledBeforeRelease:
+                    # F-R3-SP01：GO 之前已取消——真实 worker 从未启动，
+                    # 这不是“启动后设置失败”而是主动取消；闸门无后代，走
+                    # 未放行闸门回收（关闭 stdin 制造 EOF → 回收 leader）。
+                    interrupted = True
+                    error = "interrupted"
+                    reaped, cleanup_error = _cleanup_started()
+                    exit_code = process.returncode
+                    cleanup_confirmed = reaped
+                    if not reaped:
+                        error = f"{error}；进程清理未确认"
+                        if cleanup_error:
+                            error = f"{error}：{cleanup_error}"
+                    _write_process_finished(
+                        attempt_dir,
+                        exit_code=exit_code,
+                        timed_out=False,
+                        wall_time_s=time.monotonic() - started,
+                        error=error,
+                        started_utc=started_utc,
+                        interrupted=True,
+                        pid=process.pid,
+                        pgid=process_group,
+                        cleanup_confirmed=reaped,
+                    )
+                    finished_written = True
                 except KeyboardInterrupt:
                     interrupted = True
                     error = "interrupted"

@@ -2645,3 +2645,239 @@ def test_windows_normal_exit_confirms_descendant_tree(
     assert job.close_calls == 1
     assert not registry._processes
     _assert_gone([record["pid"], child_pid])
+
+
+# ---------------------------------------------------------------------------
+# F-R3-SP01/ST01：GO 之前取消绝不写放行字节、绝不启动真实 worker
+# ---------------------------------------------------------------------------
+
+#: GO 之前置位取消的三个确定性时点：调用前 / Job 绑定期间 / registry 登记期间。
+_CANCEL_BEFORE_GO_POINTS = ("pre_call", "during_bind", "during_register")
+
+
+def _run_cancel_before_go_case(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    cancel_point: str,
+) -> SimpleNamespace:
+    """在指定时点置位取消，执行一次真实启动闸门的 Windows 分支。
+
+    使用真实 ``python -I -S -c`` 启动闸门 + 只写 marker 的极小 worker；
+    ``_release_windows_launch_gate`` 替换为“记录调用次数后调用真实实现”的
+    探针：修复前会被调用并真实发送 GO（真实 worker 执行），修复后必须 0 次。
+    取消通过真实 ``registry.cancel()`` 置位（未显式传 cancel_event）。
+
+    Args:
+        tmp_path: 本测试独占目录。
+        monkeypatch: pytest 注入点。
+        cancel_point: ``pre_call`` / ``during_bind`` / ``during_register``。
+
+    Returns:
+        含 ``outcome``、``record``、``registry``、``job``、``marker``、
+        ``trace``、``gate_pid``、``release_calls`` 的命名空间。
+    """
+    assert cancel_point in _CANCEL_BEFORE_GO_POINTS
+    marker = tmp_path / "target.marker"
+    trace = Path(str(marker) + ".trace")
+    command = [
+        sys.executable,
+        "-c",
+        _MARKER_WORKER_SOURCE,
+        str(marker),
+        "0",
+    ]
+    registry = episode_process.ProcessRegistry()
+    job = _FakeWindowsJob()
+    observed: dict[str, Any] = {"gate_pid": None, "release_calls": 0}
+    real_release = episode_process._release_windows_launch_gate
+
+    def release_spy(process: subprocess.Popen[bytes]) -> None:
+        """记录放行尝试；修复前会真实写 GO，修复后不应被调用。"""
+        observed["release_calls"] += 1
+        real_release(process)
+
+    def assign(process: subprocess.Popen[bytes]) -> _FakeWindowsJob:
+        """记录闸门真实 pid；绑定期间时点在此置位取消。"""
+        observed["gate_pid"] = process.pid
+        # 进入绑定时真实目标必须尚未执行（GO 未写），闸门仍在阻塞读。
+        assert process.poll() is None
+        assert not trace.exists()
+        assert not marker.exists()
+        if cancel_point == "during_bind":
+            registry.cancel()
+        return job
+
+    monkeypatch.setattr(episode_process, "_is_windows", lambda: True)
+    monkeypatch.setattr(episode_process, "_assign_windows_job", assign)
+    monkeypatch.setattr(
+        episode_process, "_release_windows_launch_gate", release_spy
+    )
+    if cancel_point == "during_register":
+        original_register = registry.register
+
+        def register_then_cancel(
+            process: subprocess.Popen[bytes], *, pgid: int | None = None
+        ) -> None:
+            """登记完成后立即置位取消（仍在 GO 之前）。"""
+            original_register(process, pgid=pgid)
+            registry.cancel()
+
+        monkeypatch.setattr(registry, "register", register_then_cancel)
+    if cancel_point == "pre_call":
+        registry.cancel()
+    outcome, attempt_dir, _ = _run_command(
+        tmp_path, command, timeout_s=60.0, registry=registry
+    )
+    record = episode_process.read_process_record(attempt_dir)
+    return SimpleNamespace(
+        outcome=outcome,
+        record=record,
+        registry=registry,
+        job=job,
+        marker=marker,
+        trace=trace,
+        gate_pid=observed["gate_pid"],
+        release_calls=observed["release_calls"],
+    )
+
+
+def _assert_cancel_before_go_confirmed(case: SimpleNamespace) -> None:
+    """断言 GO 前取消未放行真实 worker，且清理确认时写主动取消终态。"""
+    worker_started = case.marker.exists()
+    # 单条聚合断言让红证据一次展示“已写 GO + worker 已执行”两个事实。
+    assert case.release_calls == 0 and not worker_started, (
+        "GO 前取消必须不放行："
+        f"release_calls={case.release_calls}，worker_started={worker_started}"
+    )
+    assert not case.trace.exists()
+    assert case.outcome.interrupted is True
+    assert case.outcome.error == "interrupted"
+    record = case.record
+    assert record is not None
+    assert record["state"] == "finished"
+    assert record["interrupted"] is True
+    # 取消不得被伪装成“启动后设置失败”的 setup error。
+    assert record["error"] == "interrupted"
+    assert "启动后设置失败" not in (record["error"] or "")
+    assert "cleanup_error" not in record
+    # PID 为闸门真实 pid；未放行闸门按 EOF 以 125 退出（证明没有收到 GO）。
+    assert record["pid"] == case.gate_pid
+    assert (
+        record["exit_code"]
+        == episode_process._WINDOWS_LAUNCH_GATE_NO_GO_EXIT_CODE
+    )
+    # 未放行路径不依赖 Job 确认（terminate 0 次），确认清理后仍关闭句柄。
+    assert case.job.terminate_calls == 0
+    assert case.job.close_calls == 1
+    assert not case.registry._processes
+    _wait_until(lambda: _pid_gone(record["pid"]), timeout_s=10.0)
+
+
+def test_windows_cancel_before_go_pre_call_never_releases_worker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F-R3-SP01/ST01：调用前已取消→不写 GO、真实 worker 不执行、主动取消。"""
+    case = _run_cancel_before_go_case(
+        tmp_path, monkeypatch, cancel_point="pre_call"
+    )
+    _assert_cancel_before_go_confirmed(case)
+
+
+def test_windows_cancel_during_bind_never_releases_worker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F-R3-SP01/ST01：绑定期间取消→同一调用内 GO 前检查生效、不放行。"""
+    case = _run_cancel_before_go_case(
+        tmp_path, monkeypatch, cancel_point="during_bind"
+    )
+    _assert_cancel_before_go_confirmed(case)
+
+
+def test_windows_cancel_during_register_never_releases_worker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F-R3-SP01/ST01：registry.register 完成后取消→GO 前检查生效、不放行。"""
+    case = _run_cancel_before_go_case(
+        tmp_path, monkeypatch, cancel_point="during_register"
+    )
+    _assert_cancel_before_go_confirmed(case)
+
+
+def test_windows_cancel_before_go_unconfirmed_cleanup_keeps_registry_and_job(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F-R3-SP01/ST01：未放行回收未确认→保留 registry 与 Job（不误关）。
+
+    注入 ``_abort_unreleased_launch_gate`` 返回未确认：终态必须是
+    ``state="running"`` + ``cleanup_error``，registry 保留可重试身份，Job
+    句柄不关闭；随后 ``terminate_all`` 确认后才注销并只关闭一次。
+    """
+    marker = tmp_path / "target.marker"
+    trace = Path(str(marker) + ".trace")
+    command = [
+        sys.executable,
+        "-c",
+        _MARKER_WORKER_SOURCE,
+        str(marker),
+        "0",
+    ]
+    registry = episode_process.ProcessRegistry()
+    job = _FakeWindowsJob()
+    observed: dict[str, Any] = {"gate_pid": None, "release_calls": 0}
+    real_release = episode_process._release_windows_launch_gate
+
+    def release_spy(process: subprocess.Popen[bytes]) -> None:
+        """记录放行尝试；修复后不应被调用。"""
+        observed["release_calls"] += 1
+        real_release(process)
+
+    def assign(process: subprocess.Popen[bytes]) -> _FakeWindowsJob:
+        """记录闸门真实 pid 并返回假 Job。"""
+        observed["gate_pid"] = process.pid
+        return job
+
+    def unconfirmed_abort(
+        process: subprocess.Popen[bytes],
+    ) -> tuple[bool, str | None]:
+        """模拟未放行闸门未能回收（不等待进程）。"""
+        return False, "注入：闸门回收未确认"
+
+    monkeypatch.setattr(episode_process, "_is_windows", lambda: True)
+    monkeypatch.setattr(episode_process, "_assign_windows_job", assign)
+    monkeypatch.setattr(
+        episode_process, "_release_windows_launch_gate", release_spy
+    )
+    monkeypatch.setattr(
+        episode_process, "_abort_unreleased_launch_gate", unconfirmed_abort
+    )
+    registry.cancel()
+    outcome, attempt_dir, _ = _run_command(
+        tmp_path, command, timeout_s=60.0, registry=registry
+    )
+    record = episode_process.read_process_record(attempt_dir)
+    try:
+        assert observed["release_calls"] == 0, (
+            f"GO 前取消仍写 GO：release_calls={observed['release_calls']}"
+        )
+        assert not trace.exists()
+        assert not marker.exists()
+        assert outcome.interrupted is True
+        assert outcome.error is not None
+        assert outcome.error.startswith("interrupted")
+        assert "进程清理未确认" in outcome.error
+        assert record is not None
+        assert record["state"] == "running"
+        assert record["interrupted"] is True
+        assert record["cleanup_error"]
+        assert "启动后设置失败" not in (record["cleanup_error"] or "")
+        assert len(registry._processes) == 1
+        # 未确认时绝不能关闭唯一可重试的 Job 句柄。
+        assert job.close_calls == 0
+    finally:
+        # 闸门已因关闭 stdin 收到 EOF；重试确认后注销并关闭句柄。
+        registry.terminate_all()
+    assert not registry._processes
+    assert job.close_calls == 1
+    assert observed["gate_pid"] is not None
+    _wait_until(lambda: _pid_gone(observed["gate_pid"]), timeout_s=10.0)
