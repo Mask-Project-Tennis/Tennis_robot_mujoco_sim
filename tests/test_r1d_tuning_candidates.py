@@ -29,6 +29,8 @@ from scripts.exp.r1d_tuning_candidates import (
 from scripts.exp.r1d_tuning_schema import (
     CANDIDATE_SCHEMA_VERSION,
     MODES,
+    CampaignConfig,
+    CandidateSpec,
     canonical_json,
     compute_candidate_id,
     load_campaign,
@@ -355,13 +357,13 @@ _EXPECTED_AGGREGATE: dict[str, str] = {
 
 
 @pytest.fixture(scope="module")
-def campaign():
+def campaign() -> CampaignConfig:
     """加载冻结 campaign 配置（只读 YAML）。"""
     return load_campaign(CONFIG_PATH)
 
 
 @pytest.fixture(scope="module")
-def generated(campaign):
+def generated(campaign: CampaignConfig) -> dict[str, list[CandidateSpec]]:
     """生成两模式候选，整个模块只生成一次。"""
     return generate_candidates(campaign)
 
@@ -378,12 +380,14 @@ def _import_refs(tree: ast.Module) -> list[str]:
     return refs
 
 
-def test_candidate_generator_version_is_frozen():
+def test_candidate_generator_version_is_frozen() -> None:
     """候选生成器版本号不得随模块拆分变化。"""
     assert CANDIDATE_GENERATOR_VERSION == _EXPECTED_GENERATOR_VERSION
 
 
-def test_candidate_matrix_matches_frozen_baseline(generated):
+def test_candidate_matrix_matches_frozen_baseline(
+    generated: dict[str, list[CandidateSpec]],
+) -> None:
     """两模式候选的顺序、ID、payload 哈希与基线逐项一致。"""
     assert set(generated) == set(MODES)
     for mode in MODES:
@@ -445,7 +449,7 @@ def test_candidate_matrix_matches_frozen_baseline(generated):
             )
 
 
-def test_candidate_generation_is_deterministic(campaign):
+def test_candidate_generation_is_deterministic(campaign: CampaignConfig) -> None:
     """同一 campaign 连续生成两次，候选内容逐字节一致。"""
     first = generate_candidates(campaign)
     second = generate_candidates(campaign)
@@ -455,7 +459,7 @@ def test_candidate_generation_is_deterministic(campaign):
         )
 
 
-def test_cases_reexports_the_same_objects():
+def test_cases_reexports_the_same_objects() -> None:
     """兼容 facade 必须是同一对象，不得复制第二份实现。"""
     assert r1d_tuning_cases.generate_candidates is r1d_tuning_candidates.generate_candidates
     assert (
@@ -478,7 +482,7 @@ def test_cases_reexports_the_same_objects():
     assert CandidateGenerationError.__module__ == "scripts.exp.r1d_tuning_candidates"
 
 
-def test_candidates_module_does_not_import_cases_or_gates():
+def test_candidates_module_does_not_import_cases_or_gates() -> None:
     """候选模块（含函数内延迟导入）不得引用 cases/gates，也不得用相对导入。"""
     tree = ast.parse(CANDIDATES_MODULE_PATH.read_text(encoding="utf-8"))
     assert all(
@@ -491,7 +495,7 @@ def test_candidates_module_does_not_import_cases_or_gates():
     assert [ref for ref in refs if any(token in ref for token in forbidden)] == []
 
 
-def test_candidates_module_has_no_dynamic_import():
+def test_candidates_module_has_no_dynamic_import() -> None:
     """动态导入无法静态校验依赖方向，模块中不得出现。"""
     tree = ast.parse(CANDIDATES_MODULE_PATH.read_text(encoding="utf-8"))
     forbidden_names = {"__import__", "exec", "eval", "compile"}
@@ -509,7 +513,7 @@ def test_candidates_module_has_no_dynamic_import():
     assert dynamic == []
 
 
-def test_candidates_module_import_has_no_side_effect():
+def test_candidates_module_import_has_no_side_effect() -> None:
     """模块顶层只允许导入/常量/函数/类定义与 docstring，导入期不得执行 I/O。"""
     tree = ast.parse(CANDIDATES_MODULE_PATH.read_text(encoding="utf-8"))
     allowed = (
@@ -528,7 +532,7 @@ def test_candidates_module_import_has_no_side_effect():
             assert isinstance(node.value.value, str)
 
 
-def test_cases_has_no_second_candidate_implementation():
+def test_cases_has_no_second_candidate_implementation() -> None:
     """cases 只重导出候选模块符号，不得保留候选生成/抽取的实现副本。"""
     tree = ast.parse(CASES_MODULE_PATH.read_text(encoding="utf-8"))
     top_names = {

@@ -10,7 +10,8 @@
 1. ``assert_task_executable``：旧 v1 任务只读，拒绝执行；
 2. argv 与任务载荷对照（模式/seed/覆盖/输出目录）；
 3. 真实解析配置并校验有效配置、球初态、协议、物理模型、代码身份与输入文件；
-4. 全部通过后**原子写** ``input_validation.json``（此前任何失败都不写）；
+4. 全部通过后**原子写** ``input_validation.json``（``validated=true``）；任一步失败则
+   不写 completion（见下“执行前校验失败”）；
 5. 执行回合；``V12EpisodeResult.evaluation_evidence`` 返回后**立即同步**写
    ``evidence.json`` / ``evidence.npz``（禁止后台 writer、禁止延迟到引用释放后）；
 6. 写 ``evaluation.json`` / ``physics_snapshot.json`` / ``trajectory.npz``，并用
@@ -18,8 +19,12 @@
    v2 产物（JSON + NPZ + 快照，保存解析后配置、输入闭包与模型依赖闭包）；
 7. 原子写 ``completion.json``（artifacts 显式携带证据条目，含 v2 产物条目）。
 
-执行前校验失败：不写 ``input_validation.json`` 也不写 completion，返回非零；
-调度器据此记为 ``unknown``（无输入验证记录一律不得成功）。已写输入验证后的
+执行前校验失败：旧 v1 任务由 ``assert_task_executable`` 直接拒绝（不写任何验证/证据
+记录，返回码 2）；可执行任务由 ``main`` **尝试**原子写 ``validated=false`` 的
+``input_validation.json`` 隔离记录（写盘失败则可能没有该记录），不写 completion，
+返回码 2；resolver 对 ``validated=false`` 记录判定 ``invalid`` /
+``input_integrity_error``（禁止重试），只有记录缺失且非零退出时才退化为
+``unknown``（无输入验证记录一律不得成功）。已写输入验证后的
 执行异常：写 ``status=error`` completion，由调度器判定为 validated
 ``execution_error``，不得补写证据或输入验证。
 """
@@ -98,7 +103,7 @@ _RESOLVE_EXPLICIT_KEYS = [
 
 
 class InputValidationError(RuntimeError):
-    """执行前输入校验失败（不写 input_validation，也不写 completion）。"""
+    """执行前输入校验失败（``main`` 尝试写 ``validated=false`` 隔离记录，不写 completion）。"""
 
 
 # ---------------------------------------------------------------------------

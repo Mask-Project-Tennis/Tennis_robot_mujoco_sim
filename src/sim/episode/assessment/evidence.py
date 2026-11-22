@@ -152,7 +152,8 @@ def _contact_evidence_from_event(event: object) -> ContactEvidence:
 
     Returns:
         独立的标量接触证据；``step`` 运行期可能为 ``_event_field`` 返回的
-        原始值（含缺失键时的 -1），类型注解仍按正常事件的 ``int`` 书写。
+        原始值（含缺失键时的 -1），注解与浮点字段一样使用 ``RawContactField``
+        如实表达未归一，``int()`` 留在评分层父消费点。
     """
     distance_raw = _provided_distance_raw(event)
     return ContactEvidence(

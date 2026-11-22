@@ -15,7 +15,9 @@
 - 冻结模型依赖闭包按 campaign 配置的 ``paths["reports"]`` 定位（含自定义目录与
   P1+ 阶段），合法冻结不被忽略、摘要漂移被拒绝；
 - 旧 attempt 无 v2 产物（或 producer 因内容不可物化而显式跳过 v2）时给出明确
-  错误，绝不静默回退读取原输入伪装成功。
+  错误，绝不静默回退读取原输入伪装成功；
+- completion 记录的 v2 JSON/NPZ/snapshot 已校验路径必须与固定布局真实消费路径
+  一致，否则在模型构建前拒绝（禁止“校验一份副本、消费另一份文件”）。
 
 全部证据由 ``materialize_campaign`` 的临时 campaign 加合成 episode 结果组成，
 不运行真实仿真回合；MuJoCo 仅用于模型构造与模型常量读取。
@@ -361,6 +363,33 @@ def _rewrite_v2_payload(attempt_dir: Path, mutate: Any) -> None:
     )
 
 
+def _replace_artifact_with_copy(
+    attempt_dir: Path, name: str, archive_name: str
+) -> Path:
+    """把 completion 中某 artifact 改指 attempt 内的副本（副本摘要同步重算）。"""
+    completion_path = attempt_dir / tuning_replay._COMPLETION_NAME
+    completion = _load_json(completion_path)
+    source = attempt_dir / str(completion["artifacts"][name]["path"])
+    copy_path = attempt_dir / archive_name
+    shutil.copy2(source, copy_path)
+    completion["artifacts"][name] = _artifact_entry(copy_path, attempt_dir)
+    _dump_json(completion_path, completion)
+    return copy_path
+
+
+def _spy_model_build(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """把模型构建入口替换成记录型哨兵，用于断言错误在构建之前阻断。"""
+    calls: list[str] = []
+
+    def _blocked(v2_dir: Path) -> Any:
+        """记录调用；若真的走到模型构建则让测试立即失败。"""
+        calls.append(str(v2_dir))
+        raise AssertionError("路径绑定校验失败后不得构建模型")
+
+    monkeypatch.setattr(tuning_replay, "_load_v2_artifacts", _blocked)
+    return calls
+
+
 def _write_custom_reports_campaign(
     replay_case: SimpleNamespace, tmp_path: Path, reports: str
 ) -> Path:
@@ -681,6 +710,96 @@ def test_replay_rejects_tampered_snapshot_self_digest(
     _dump_json(completion_path, completion)
     with pytest.raises(tuning_replay.TuningReplayError, match="段摘要自校验失败"):
         tuning_replay.load_tuning_replay(attempt_dir)
+
+
+def test_replay_rejects_json_artifact_path_substitution(
+    replay_case: SimpleNamespace,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """completion 指向 JSON 副本、固定目录 JSON 被换内容：拒绝且不构建模型。"""
+    calls = _spy_model_build(monkeypatch)
+    root = _copy_campaign(replay_case, tmp_path)
+    attempt_dir = _attempt_dir_in(root, replay_case.task)
+    archived = _replace_artifact_with_copy(
+        attempt_dir, "v12_episode", "archived-v12_episode.json"
+    )
+    fixed_json = attempt_dir / "v12_episode" / _V2_JSON
+    payload = _load_json(fixed_json)
+    payload["note"] = "固定目录 JSON 已被替换（副本才是 completion 校验对象）"
+    _dump_json(fixed_json, payload)
+    entry = _load_json(attempt_dir / tuning_replay._COMPLETION_NAME)["artifacts"][
+        "v12_episode"
+    ]
+    assert schema.sha256_file(archived) == entry["sha256"]
+    assert schema.sha256_file(fixed_json) != entry["sha256"]
+    with pytest.raises(tuning_replay.TuningReplayError, match="消费路径绑定失败"):
+        tuning_replay.load_tuning_replay(attempt_dir)
+    assert calls == []
+
+
+def test_replay_rejects_npz_artifact_path_substitution(
+    replay_case: SimpleNamespace,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """completion 指向原 NPZ 副本、固定目录 NPZ 改成 6 帧：拒绝（主审反例）。"""
+    calls = _spy_model_build(monkeypatch)
+    root = _copy_campaign(replay_case, tmp_path)
+    attempt_dir = _attempt_dir_in(root, replay_case.task)
+    archived = _replace_artifact_with_copy(
+        attempt_dir, "v12_episode_npz", "archived-original.npz"
+    )
+    completion_path = attempt_dir / tuning_replay._COMPLETION_NAME
+    completion = _load_json(completion_path)
+    # 省略可选 trajectory 条目，避免 5 帧轨迹与 6 帧 v2 的额外交叉校验干扰本反例。
+    completion["artifacts"].pop("trajectory")
+    _dump_json(completion_path, completion)
+    fixed_npz = attempt_dir / "v12_episode" / _V2_NPZ
+    with np.load(fixed_npz, allow_pickle=False) as stored:
+        arrays = {key: np.asarray(stored[key]) for key in stored.files}
+    for key in ("X", "U", "ball_pos", "ball_vel", "racket_pos"):
+        arrays[key] = np.concatenate([arrays[key], arrays[key][-1:]], axis=0)
+    arrays["time"] = np.arange(_FRAMES + 1, dtype=np.float64) * float(
+        replay_case.config.dt
+    )
+    np.savez_compressed(fixed_npz, **arrays)
+    entry = _load_json(completion_path)["artifacts"]["v12_episode_npz"]
+    assert schema.sha256_file(archived) == entry["sha256"]
+    assert schema.sha256_file(fixed_npz) != entry["sha256"]
+    assert int(arrays["X"].shape[0]) == _FRAMES + 1
+    with pytest.raises(tuning_replay.TuningReplayError, match="消费路径绑定失败"):
+        tuning_replay.load_tuning_replay(attempt_dir)
+    assert calls == []
+
+
+def test_replay_rejects_snapshot_artifact_path_substitution(
+    replay_case: SimpleNamespace,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """completion 指向 snapshot manifest 副本、固定目录 manifest 被换：拒绝。"""
+    calls = _spy_model_build(monkeypatch)
+    root = _copy_campaign(replay_case, tmp_path)
+    attempt_dir = _attempt_dir_in(root, replay_case.task)
+    archived = _replace_artifact_with_copy(
+        attempt_dir,
+        "v12_episode_snapshot",
+        "archived-snapshot-manifest.json",
+    )
+    fixed_manifest = attempt_dir / "v12_episode" / "snapshot" / "manifest.json"
+    manifest = _load_json(fixed_manifest)
+    # 加一个 snapshot 读取路径不校验的键：只改变固定目录被消费文件的内容。
+    manifest["replay_binding_probe"] = "固定目录 manifest 已被替换"
+    _dump_json(fixed_manifest, manifest)
+    entry = _load_json(attempt_dir / tuning_replay._COMPLETION_NAME)["artifacts"][
+        "v12_episode_snapshot"
+    ]
+    assert schema.sha256_file(archived) == entry["sha256"]
+    assert schema.sha256_file(fixed_manifest) != entry["sha256"]
+    with pytest.raises(tuning_replay.TuningReplayError, match="消费路径绑定失败"):
+        tuning_replay.load_tuning_replay(attempt_dir)
+    assert calls == []
 
 
 def test_replay_rejects_completion_task_id_mismatch(
