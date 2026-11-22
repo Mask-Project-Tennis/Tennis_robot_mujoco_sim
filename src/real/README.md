@@ -116,7 +116,8 @@ SafetyMonitor → SafetyAdapter ────────────────
 | [`r1d_transport.py`](r1d_transport.py) | 实际 SDK 传输适配（懒加载） | `SdkR1DTransport` |
 | [`unitree_r1d_interface.py`](unitree_r1d_interface.py) | 单臂驱动（生命周期/看门狗/发布） | `UnitreeR1DInterface` |
 | [`r1d_factory.py`](r1d_factory.py) | 独立构造工厂 | `build_r1d_arm` |
-| [`r1d_diagnostics.py`](r1d_diagnostics.py) | 只读/低速诊断与可追踪指标 | `run_r1d_diagnostic` / `compute_publish_interval_metrics` / `compute_tracking_error_metrics` |
+| [`r1d_diagnostics.py`](r1d_diagnostics.py) | 只读/低速诊断执行器、旧入口与兼容导出（同对象转发） | `run_r1d_diagnostic` / `R1DDiagnosticConfig` |
+| [`diagnostics/`](diagnostics/README.md) | 诊断纯数据子包（证据快照 / 纯评估 / 摘要与写盘） | `snapshot_records` / `evaluate_diagnostic` / `build_summary` |
 
 ## 各模块职责
 
@@ -322,6 +323,8 @@ TCP 速度三层防御：
 
 ### 诊断指标与只读边界
 
+诊断已拆为两层（行为语义不变）：[`r1d_diagnostics.py`](r1d_diagnostics.py) 保留配置、执行器、采集、cleanup/wait/stop、外部 Git/UTC 来源、旧公共导出（同对象转发）；纯数据层在 [`diagnostics/`](diagnostics/README.md)——`records.py` 冻结证据快照（行/嵌套数组/`stop_info` 独立复制且数组只读）、`evaluation.py` 做纯指标与判定（不接触文件/时钟/驱动）、`writing.py` 装配 JSON 摘要并写 3 CSV + NPZ（`provenance` 显式注入，异常逐阶段上抛）。旧模块 `finalize()` 在 cleanup 之后冻结一次快照，评估/摘要/raw 写盘消费同一对象；写盘异常仅把初始 `pass` 降级为 `fail` 并追加原始失败理由，`fail`/`aborted` 不被反转（`artifacts=null` + `artifact_write_error`）。完整契约与依赖方向见 [`diagnostics/README.md`](diagnostics/README.md)。
+
 [`r1d_diagnostics.py`](r1d_diagnostics.py)：
 
 - `run_r1d_diagnostic(arm, config, output_dir)` 产出 JSON 摘要（schema `r1d_diagnostic_v1`）+ 3 个 CSV（publish / samples / send）+ NPZ；
@@ -442,6 +445,11 @@ conda run -n mujoco_tennis python -m pytest \
   tests/test_r1d_config.py tests/test_r1d_mapping.py tests/test_r1d_command_policy.py \
   tests/test_r1d_state_buffer.py tests/test_r1d_transport.py tests/test_unitree_r1d_interface.py \
   tests/test_r1d_factory.py tests/test_r1d_diagnostics.py tests/test_unitree_r1d_tool.py -q
+
+# R1D 诊断纯数据子包（记录 / 评估 / 写盘，不接触硬件）
+conda run -n mujoco_tennis python -m pytest \
+  tests/test_r1d_diagnostic_records.py tests/test_r1d_diagnostic_evaluation.py \
+  tests/test_r1d_diagnostic_writing.py -q
 ```
 
 离线端到端冒烟（不接触硬件）：

@@ -56,23 +56,53 @@ received_at + sequence）只作一条命令的反馈证据——重复采样到�
 失败路径纪律（裁定 8）：序列中断、数据不足、无法确认停止、Ctrl+C/
 异常一律生成失败结论（verdict=fail/aborted + 原因列表）并清理资源
 （停止尝试 + disconnect）；资源清理异常如实记录，不掩盖原始原因。
+
+分层（2026-11-22 拆分，行为不变）：证据快照 / 纯评估 / 摘要与写盘分别由
+内部子包 ``src.real.diagnostics.records`` / ``evaluation`` / ``writing``
+承担；本模块只保留配置、执行器、采集/cleanup/wait/stop、外部 Git/UTC
+来源与旧公共导出（同对象转发，不复制实现）。
 """
 
 from __future__ import annotations
 
-import csv
-import json
 import logging
 import math
 import subprocess
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, cast
 
 import numpy as np
 
+from src.real.diagnostics.evaluation import (
+    _PUBLISH_INTERVAL_OVERRUN_RATIO,  # noqa: F401 - 旧私有名兼容重导出
+    _PUBLISH_INTERVAL_TOLERANCE_S,  # noqa: F401 - 旧私有名兼容重导出
+    _pair_feedback_frames,  # noqa: F401 - 旧私有名兼容重导出
+    compute_publish_interval_metrics,
+    compute_tracking_error_metrics,
+    evaluate_diagnostic,
+)
+from src.real.diagnostics.records import (
+    DiagnosticProvenance,
+    DiagnosticRecords,
+    PublishRecord,
+    SampleRecord,
+    SendRecord,
+    StatusEvent,
+    StopInfo,
+    snapshot_records,
+)
+from src.real.diagnostics.writing import (
+    _NPZ_FLOAT_NONE,  # noqa: F401 - 旧私有名兼容重导出
+    _NPZ_INT_NONE,  # noqa: F401 - 旧私有名兼容重导出
+    _PUBLISH_KIND_CODES,  # noqa: F401 - 旧私有名兼容重导出
+    build_summary,
+    write_raw_artifacts,
+    write_summary,
+)
 from src.real.r1d_config import R1D_ARM_JOINT_COUNT
 from src.real.unitree_r1d_interface import (
     R1DPublishRecord,
@@ -114,27 +144,12 @@ _SEND_CODE_NAMES: dict[int, str] = {
 # 停止后低速反馈探测的采样次数上限（软件工程参数，非实机数值：只决定
 # "反馈速度达阈值时刻"的探测窗口长度 = 次数 × 发送周期，来自配置周期）
 _STOP_PROBE_SAMPLES = 10
-# 发布间隔超期判定的时间容差（秒，纯浮点保护）：间隔恰等于期限是按时
-# 发布——R1 限频后实测间隔恰为控制周期，严格 > 在 0.002 vs
-# 0.0020000000000000018 的尾差上误报超期（评审 2026-11-18 修复轮）
-_PUBLISH_INTERVAL_TOLERANCE_S = 1e-9
-# 发布间隔超期的判据容差（相对期限的比例，软件工程参数非实机数值）：
-# 驱动按"上一帧 publish 返回后再等一个完整周期"排下一拍（R1 限频保证间
-# 隔 ≥ 周期、不补发），因此相邻发布的实际间隔 = 周期 + 发布/唤醒开销，
-# 恒略大于周期。若把判据设为"间隔 > 周期"则每次正常发布都算超期（评审
-# 2026-11-18 复现：2 ms 周期、20 µs 发送耗时 → 全部区间超期），验收永
-# 远不能通过。判据改为"错过半拍以上才算超期"：开销是数十~数百 µs 级，
-# 远小于半周期；真实漏拍（错过一个控制周期）表现为 ≈ 2× 期限，必然计入。
-# 原始间隔分位（p50/p95/p99/max）仍全量落盘供现场复核，本容差不改变其值。
-_PUBLISH_INTERVAL_OVERRUN_RATIO = 0.5
+# 指标/产物常量与三个纯函数由内部子包实现；下方 import 仅为旧私有名
+# 兼容重导出（同对象，不保留第二份定义），推导注释见 evaluation.py /
+# writing.py。
 # git rev-parse 只读获取代码 SHA 的超时（真实秒，软件工程参数）
 _GIT_SHA_TIMEOUT_S = 10.0
 
-# 发布记录 kind → NPZ 数值编码（CSV 保留原字符串；JSON 说明编码规则）
-_PUBLISH_KIND_CODES = {"active": 0, "stop": 1}
-# NPZ 数值数组对 None 的哨兵（JSON npz_notes 说明；None 语义不编造）
-_NPZ_INT_NONE = -1
-_NPZ_FLOAT_NONE = float("nan")
 
 
 # ---------------------------------------------------------------------------
@@ -444,157 +459,8 @@ class R1DDiagnosticConfig:
 
 
 # ---------------------------------------------------------------------------
-# 指标纯函数（公开导出，供测试手工小样本验证）
+# 指标纯函数（内部子包实现；此处同对象重导出，保持旧路径兼容）
 # ---------------------------------------------------------------------------
-
-
-def compute_publish_interval_metrics(
-    published_ats: Sequence[float], deadline_s: float | None
-) -> dict[str, Any]:
-    """计算实际发布间隔分位指标与超期限次数。
-
-    Args:
-        published_ats: 成功 active 发布的 published_at 序列（注入单调
-            时钟秒，升序；来自 R1DPublishRecord，非上层 send 时刻）。
-        deadline_s: 超期限阈值（= 控制周期绝对期限）；None 表示未冻结，
-            不判定超期。判据见 _PUBLISH_INTERVAL_OVERRUN_RATIO：间隔
-            超过 ``deadline_s × (1 + 0.5)`` 才计一次超期（错过半拍以上，
-            吸收发布/唤醒开销；真实漏拍 ≈ 2× 期限）。
-
-    Returns:
-        指标字典：n_intervals/p50_s/p95_s/p99_s/max_s/deadline_s/
-        deadline_overruns；不足 2 条发布记录时各指标为 None 且
-        unavailable=True（无样本不能得出 0——间隔指标标 unavailable
-        而非 0）。
-    """
-    count = len(published_ats)
-    if count < 2:
-        return {
-            "n_intervals": max(0, count - 1),
-            "p50_s": None,
-            "p95_s": None,
-            "p99_s": None,
-            "max_s": None,
-            "deadline_s": deadline_s,
-            "deadline_overruns": None,
-            "unavailable": True,
-            "unavailable_reason": "成功 active 发布记录不足 2 条，无法计算间隔指标",
-        }
-    intervals = np.diff(np.asarray(published_ats, dtype=np.float64))
-    overruns: int | None = None
-    if deadline_s is not None:
-        # 超期 = 错过半拍以上（见 _PUBLISH_INTERVAL_OVERRUN_RATIO 的推导）：
-        # 间隔 > 期限 × 1.5。+绝对容差仅吸收浮点尾差（非放宽判据）。
-        overrun_threshold = deadline_s * (1.0 + _PUBLISH_INTERVAL_OVERRUN_RATIO)
-        overruns = int(
-            np.count_nonzero(
-                intervals > overrun_threshold + _PUBLISH_INTERVAL_TOLERANCE_S
-            )
-        )
-    return {
-        "n_intervals": int(intervals.size),
-        "p50_s": float(np.percentile(intervals, 50)),
-        "p95_s": float(np.percentile(intervals, 95)),
-        "p99_s": float(np.percentile(intervals, 99)),
-        "max_s": float(np.max(intervals)),
-        "deadline_s": deadline_s,
-        "deadline_overruns": overruns,
-        "unavailable": False,
-        "unavailable_reason": None,
-    }
-
-
-def compute_tracking_error_metrics(
-    pairs: Sequence[tuple[np.ndarray, np.ndarray]],
-) -> dict[str, Any]:
-    """按对齐规则配对样本计算各关节 RMS/max 跟踪误差。
-
-    Args:
-        pairs: 已配对的 (q_target_model, q_fb_model) 序列（各 (7,) 模型序，
-            rad）；配对规则见模块 docstring（发布后最早有效样本）。
-
-    Returns:
-        指标字典：per_joint（每关节 rms_rad/max_rad/n_matched）与
-        n_matched/no_match 由调用方补充；无配对样本时 per_joint 各值
-        None 且 unavailable=True（无样本不能得出零误差"通过"）。
-    """
-    joint_count = R1D_ARM_JOINT_COUNT
-    if not pairs:
-        return {
-            "per_joint": [
-                {"rms_rad": None, "max_rad": None} for _ in range(joint_count)
-            ],
-            "n_matched": 0,
-            "unavailable": True,
-            "unavailable_reason": "无配对样本（无成功发布记录或无发布后有效反馈）",
-        }
-    errors = np.stack(
-        [np.asarray(fb, dtype=np.float64) - np.asarray(target, dtype=np.float64)
-         for target, fb in pairs]
-    )
-    joint_count = int(errors.shape[1])
-    per_joint = [
-        {
-            "rms_rad": float(np.sqrt(np.mean(errors[:, j] ** 2))),
-            "max_rad": float(np.max(np.abs(errors[:, j]))),
-        }
-        for j in range(joint_count)
-    ]
-    return {
-        "per_joint": per_joint,
-        "n_matched": int(errors.shape[0]),
-        "unavailable": False,
-        "unavailable_reason": None,
-    }
-
-
-def _pair_feedback_frames(
-    publish_rows: Sequence[tuple[float, np.ndarray | None]],
-    sample_rows: Sequence[tuple[float | None, int | None, np.ndarray | None]],
-) -> tuple[list[tuple[np.ndarray, np.ndarray]], int]:
-    """按帧接收时刻把发布记录与反馈样本单调配对（R5 纯函数，供测试）。
-
-    Args:
-        publish_rows: 成功 active 发布行 (published_at, 模型序目标)，
-            按发布顺序；目标缺失（q_sdk 提取失败）直接计无匹配。
-        sample_rows: 状态样本行 (received_at, sequence, 模型序反馈 q)；
-            按 received_at 升序（调用方排序）。received_at 为 None 的样本
-            无可靠帧时间，不参与配对（降级证据，不伪装已对齐）。
-
-    Returns:
-        (配对的 (目标, 反馈) 序列, 无匹配发布数)。规则：每条发布与接收
-        时刻**严格晚于**其 published_at 的最早未消费反馈帧配对；帧身份 =
-        (received_at, sequence)——同一物理帧被多次采样（采样周期快于状态
-        流，连续两次读到同一缓存帧）只算一帧，不得为后续命令重复提供
-        "新反馈"证据（评审 2026-11-18：旧实现按样本行配对，同一帧可被
-        计为两条命令都已匹配，夸大反馈覆盖率）。发布前缓存
-        （received_at ≤ published_at）永不匹配。
-    """
-    pairs: list[tuple[np.ndarray, np.ndarray]] = []
-    no_match = 0
-    index = 0
-    last_consumed: tuple[float, int | None] | None = None
-    for published_at, q_target in publish_rows:
-        if q_target is None:
-            no_match += 1
-            continue
-        matched: np.ndarray | None = None
-        while index < len(sample_rows):
-            received_at, sequence, q = sample_rows[index]
-            index += 1
-            if received_at is None or received_at <= published_at:
-                continue  # 无帧时间/发布前缓存：不匹配任何发布
-            identity = (float(received_at), sequence)
-            if identity == last_consumed:
-                continue  # 同一物理帧的重复采样：已为前一条命令作证
-            matched = q
-            last_consumed = identity
-            break
-        if matched is None:
-            no_match += 1
-            continue
-        pairs.append((q_target, matched))
-    return pairs, no_match
 
 
 def _git_commit_sha() -> str | None:
@@ -676,6 +542,10 @@ class _DiagnosticCollector:
             "source": None,
         }
         self._consumed_records = 0
+        # 统一证据快照槽：cleanup 后 finalize 时冻结一次，评估/摘要/写盘
+        # 消费同一对象；finally 清空（直接调用 finalize/_write_artifacts
+        # 时按需临时快照，保持旧测试与调试路径兼容）。
+        self._finalizing_records: DiagnosticRecords | None = None
         # 共享时钟在 _bind_arm（拿到 arm 实例后）解析
         self._clock: Callable[[], float] = time.monotonic
         self._shared_clock = False
@@ -1227,542 +1097,86 @@ class _DiagnosticCollector:
 
     # -- 指标与产物 ------------------------------------------------------
 
-    def _publish_interval_metrics(self) -> dict[str, Any]:
-        """成功 active 发布的间隔指标（R9 时刻）。"""
-        ats = [
-            row["published_at"]
-            for row in self._publishes
-            if row["success"] and row["kind"] == "active"
-        ]
-        return compute_publish_interval_metrics(ats, self._config.publish_deadline_s)
+    def _snapshot_records(self) -> DiagnosticRecords:
+        """把当前采集证据复制为冻结快照（评估/摘要/raw 写盘共享同一份）。
 
-    def _tracking_error_metrics(self) -> dict[str, Any]:
-        """按对齐规则配对计算各关节 RMS/max 误差（规则见模块 docstring）。"""
-        signs = np.asarray(self._config.joint_signs, dtype=np.float64)
-        offsets = np.asarray(self._config.joint_offsets_rad, dtype=np.float64)
-        publish_rows: list[tuple[float, np.ndarray | None]] = []
-        for row in self._publishes:
-            if not (row["success"] and row["kind"] == "active"):
-                continue
-            if row["q_sdk"] is None:
-                publish_rows.append((float(row["published_at"]), None))
-                continue
-            # 目标 SDK 数值 → 模型序（q_model=(q_sdk−offset)·sign）
-            publish_rows.append(
-                (
-                    float(row["published_at"]),
-                    (row["q_sdk"] - offsets) * signs,
-                )
-            )
-        # R5（评审 2026-11-18）：配对键 = 帧接收时刻（与模型序 q 同帧原子
-        # 取得），非采样读取完成时刻——发布前到达、尚未超时的旧缓存不再
-        # 被计为发布后反馈；帧身份 (received_at, sequence) 保证同一物理帧
-        # 的重复采样只作一条命令的配对证据（评审 2026-11-18 复审：样本行
-        # 逐条配对会把一次缓存帧计为多条命令已匹配，夸大覆盖率）。
-        sample_rows = sorted(
-            (
-                (s["received_at"], s["sequence"], s["q"])
-                for s in self._samples
-                if s["error"] is None
-                and s["q"] is not None
-                and s["received_at"] is not None
-            ),
-            key=lambda item: float(item[0]),
-        )
-        pairs, no_match = _pair_feedback_frames(publish_rows, sample_rows)
-        metrics = compute_tracking_error_metrics(pairs)
-        metrics["no_match_samples"] = no_match
-        metrics["alignment_rule"] = (
-            "每条成功发布的 active 记录（published_at、q_sdk=SDK 侧数值按模型序排列）"
-            "与帧接收时刻（received_at，与模型序状态同帧原子取得）严格晚于 "
-            "published_at 的最早未消费状态样本配对；目标换算到模型序 "
-            "q_target=(q_sdk−offset)·sign（换算参数来自现场校准节）；误差 = "
-            "q_fb_model − q_target（模型序 rad）。同一物理反馈帧（身份 = "
-            "received_at + sequence）只作一条命令的反馈证据——重复采样到的"
-            "同一缓存帧不为后续命令重复作证；received_at ≤ 发布时刻的发布前"
-            "缓存与无可靠帧时间的样本均不参与配对。无匹配样本记录计入 "
-            "no_match_samples，不参与误差统计；无配对样本时各关节误差 "
-            "unavailable（不记 0）。"
-        )
-        return metrics
-
-    def _stop_metrics(self) -> dict[str, Any]:
-        """停止指标：软件检测延迟与反馈达阈值延迟分开（口径自描述）。
-
-        双口径（D-M2，评审 2026-11-17；口径文案勘误见评审 2026-11-18 §3.2）：
-
-        - ``latency_software_s``（软件侧/观察上界口径）：停止请求 →
-          ``slow_stop`` 返回。驱动缓停内部会等待"停止序列发布完成 +
-          发布后低速反馈确认"，因此该值**包含反馈确认等待**（机械减速
-          的软件侧观察）与退权/调用开销——它是软件观察上界，不是纯
-          计划执行时长，更不得解读为精确机械减速时间；
-        - ``latency_feedback_s``（反馈侧/实测口径）：停止请求 → 首个
-          采样时刻晚于请求且 |dq|≤阈值的新鲜反馈样本，含机械实际减速
-          响应与采样周期量化，是现场验收应引用的实测停止延迟。
+        采集器私有容器继续沿用旧的行 dict 格式（测试可直接注入），在此
+        边界局部声明为冻结行类型后交给 ``snapshot_records``；不做任何运行
+        期校验或数值转换，保持旧私有注入路径的行为不变。
         """
-        info = self._stop_info
-        latency_software: float | None = None
-        latency_feedback: float | None = None
-        if info["requested_at_s"] is not None and info["software_detected_at_s"] is not None:
-            latency_software = float(info["software_detected_at_s"]) - float(
-                info["requested_at_s"]
-            )
-        if (
-            info["requested_at_s"] is not None
-            and info["feedback_below_threshold_at_s"] is not None
-        ):
-            latency_feedback = float(info["feedback_below_threshold_at_s"]) - float(
-                info["requested_at_s"]
-            )
-        return {
-            "requested": bool(info["requested"]),
-            "requested_at_s": info["requested_at_s"],
-            "software_detected_at_s": info["software_detected_at_s"],
-            "feedback_below_threshold_at_s": info["feedback_below_threshold_at_s"],
-            "stop_confirmed": info["stop_confirmed"],
-            "final_phase": info["final_phase"],
-            "source": info["source"],
-            "latency_software_s": latency_software,
-            "latency_feedback_s": latency_feedback,
-            # 口径注明随遥测落盘，读数方无需回查源码（D-M2；文案勘误
-            # 评审 2026-11-18 §3.2：slow_stop 内部等待反馈确认）
-            "latency_software_scope": (
-                "软件侧/观察上界口径：停止请求→slow_stop 返回"
-                "（含有限停止序列发布、发布后低速反馈确认等待与退权/调用"
-                "开销；是软件观察上界，不是纯计划执行时长，亦非精确机械"
-                "减速时间）"
-            ),
-            "latency_feedback_scope": (
-                "反馈侧/实测口径：停止请求→首个晚于请求且|dq|≤阈值的新鲜"
-                "反馈样本（含机械减速响应与采样量化，现场验收引用此值）"
-            ),
-            "threshold_rad_s": self._config.stop_confirm_dq_threshold,
-        }
-
-    def _apply_threshold_verdicts(
-        self, publish: dict[str, Any], tracking: dict[str, Any], stop: dict[str, Any]
-    ) -> None:
-        """按现场阈值把超限写入失败原因（无样本/未冻结不判 0 通过）。"""
-        if (
-            not publish["unavailable"]
-            and publish["deadline_overruns"] is not None
-            and int(publish["deadline_overruns"]) > 0
-        ):
-            self.fail(
-                f"publish 间隔超期 {int(publish['deadline_overruns'])} 次"
-                f"（判据 > {1.0 + _PUBLISH_INTERVAL_OVERRUN_RATIO:.1f}×期限"
-                f"={publish['deadline_s']}s，max={publish['max_s']:.6f}s）"
-            )
-        if self._config.mode == "tracking":
-            # P1-3（2026-11-18）：tracking 验收同时要求发布间隔证据与实际
-            # 运动证据——没有成功发布、或发布目标不随波形运动时，"跟踪
-            # 误差小"可能只是目标从未离开起点，不能据此判通过。
-            if publish["unavailable"]:
-                self.fail(
-                    "发布间隔证据不足：成功 active 发布记录不足 2 条，"
-                    "无法判定发布节奏——不足以判定跟踪验收通过"
-                )
-            selected_joint = self._config.selected_joint
-            if selected_joint is None:  # pragma: no cover - 构造校验保证
-                self.fail(
-                    "selected_joint 缺失：tracking 判定要求选中关节"
-                    "（构造校验未生效，无法比较实际发布目标跨度）"
-                )
-                return
-            actual_targets: list[float] = []
-            for row in self._publishes:
-                if row["kind"] != "active" or not row["success"]:
-                    continue
-                q_sdk = row["q_sdk"]
-                if q_sdk is None:
-                    continue
-                try:
-                    value = float(q_sdk[selected_joint])
-                except (TypeError, ValueError, IndexError):
-                    continue
-                if math.isfinite(value):
-                    actual_targets.append(value)
-            if len(actual_targets) < 2:
-                self.fail(
-                    "实际发布目标证据不足：有效 active 发布目标仅 "
-                    f"{len(actual_targets)} 条（至少需要 2 条成功且 "
-                    "selected_joint 目标有限的 active 记录才能比较实际跨度）"
-                    "——不足以判定跟踪验收通过"
-                )
-            else:
-                actual_span = max(actual_targets) - min(actual_targets)
-                expected_span = self._config.expected_target_span_rad()
-                if actual_span < 0.5 * expected_span:
-                    self.fail(
-                        "实际发布的 SDK 侧目标（按模型序排列）未覆盖波形："
-                        f"actual={actual_span:.6f} rad < "
-                        f"0.5×expected={0.5 * expected_span:.6f} rad"
-                        f"（expected={expected_span:.6f} rad）"
-                        "——目标未随波形运动，不足以判定跟踪验收通过"
-                    )
-            # R4（评审 2026-11-18）：tracking 是验收模式——验收阈值缺失
-            # 时不得输出 pass。缺任一阈值即 fail 并显式区分"仅完成采集"
-            # 与"验收通过"：无冻结判据的运行结果不能被当作 G5 通过。
-            missing = [
-                name
-                for name, value in (
-                    ("tracking_error_limit_rad", self._config.tracking_error_limit_rad),
-                    ("stop_latency_limit_s", self._config.stop_latency_limit_s),
-                )
-                if value is None
-            ]
-            if missing:
-                self.fail(
-                    f"验收阈值缺失（{', '.join(missing)}）：tracking 验收要求"
-                    "完整有限阈值——本次仅完成数据采集，不构成验收通过"
-                    "（G4 冻结阈值后重跑方可判定）"
-                )
-            if tracking["unavailable"]:
-                self.fail(
-                    "跟踪误差不可得（无配对样本）：无样本不能得出零误差通过——"
-                    f"{tracking['unavailable_reason']}"
-                )
-            elif self._config.tracking_error_limit_rad is not None:
-                worst = max(
-                    item["max_rad"] for item in tracking["per_joint"]
-                )
-                if worst > float(self._config.tracking_error_limit_rad):
-                    self.fail(
-                        f"跟踪误差超阈值：max={worst:.6f} rad > "
-                        f"tracking_error_limit_rad={self._config.tracking_error_limit_rad}"
-                    )
-            if (
-                self._config.stop_latency_limit_s is not None
-                and stop["latency_feedback_s"] is not None
-                and float(stop["latency_feedback_s"])
-                > float(self._config.stop_latency_limit_s)
-            ):
-                self.fail(
-                    f"停止延迟超阈值：反馈侧 {stop['latency_feedback_s']:.6f}s > "
-                    f"stop_latency_limit_s={self._config.stop_latency_limit_s}"
-                )
-
-    def _config_echo(self) -> dict[str, Any]:
-        """配置回显（数值来源可追溯；未知项 null）。"""
-        return {
-            "mode": self._config.mode,
-            "duration_s": float(self._config.duration_s),
-            "sample_period_s": (
-                float(self._config.sample_period_s)
-                if self._config.sample_period_s is not None
-                else None
-            ),
-            "send_period_s": (
-                float(self._config.send_period_s)
-                if self._config.send_period_s is not None
-                else None
-            ),
-            "selected_joint": self._config.selected_joint,
-            "amplitude_rad": (
-                float(self._config.amplitude_rad)
-                if self._config.amplitude_rad is not None
-                else None
-            ),
-            "frequency_hz": (
-                float(self._config.frequency_hz)
-                if self._config.frequency_hz is not None
-                else None
-            ),
-            "stop_confirm_dq_threshold": self._config.stop_confirm_dq_threshold,
-            "publish_deadline_s": self._config.publish_deadline_s,
-            "tracking_error_limit_rad": self._config.tracking_error_limit_rad,
-            "stop_latency_limit_s": self._config.stop_latency_limit_s,
-            "joint_signs": list(self._config.joint_signs)
-            if self._config.joint_signs is not None
-            else None,
-            "joint_offsets_rad": list(self._config.joint_offsets_rad)
-            if self._config.joint_offsets_rad is not None
-            else None,
-        }
+        return snapshot_records(
+            samples=cast(Sequence[SampleRecord], self._samples),
+            sends=cast(Sequence[SendRecord], self._sends),
+            publishes=cast(Sequence[PublishRecord], self._publishes),
+            status_events=cast(Sequence[StatusEvent], self._status_events),
+            stop_info=cast(StopInfo, self._stop_info),
+            reasons=self._reasons,
+            notes=self._notes,
+            aborted=self._aborted,
+            aborted_reason=self._aborted_reason,
+            completed_normally=self._completed_normally,
+            shared_clock=self._shared_clock,
+            full_state_available=self._full_state_available,
+            frame_aligned=self._frame_aligned,
+        )
 
     def _write_artifacts(self) -> dict[str, str]:
-        """写 CSV + NPZ 原始序列产物，返回相对文件名。"""
-        self._output_dir.mkdir(parents=True, exist_ok=True)
-
-        def _fmt(value: Any) -> str:
-            """CSV 浮点全精度、None/数组安全格式化。"""
-            if value is None:
-                return ""
-            if isinstance(value, float):
-                return repr(value)
-            return str(value)
-
-        # 1) 发布记录 CSV（R9：published_at = publish 调用返回点）
-        publish_csv = "diagnostic_publish_records.csv"
-        with (self._output_dir / publish_csv).open(
-            "w", encoding="utf-8", newline=""
-        ) as handle:
-            writer = csv.writer(handle)
-            header = [
-                "seq", "session_id", "kind", "published_at", "mode_machine",
-                "success", "error",
-            ] + [f"q_sdk_{i}" for i in range(R1D_ARM_JOINT_COUNT)]
-            writer.writerow(header)
-            for row in self._publishes:
-                q_cols = (
-                    [repr(float(v)) for v in row["q_sdk"]]
-                    if row["q_sdk"] is not None
-                    else [""] * R1D_ARM_JOINT_COUNT
-                )
-                writer.writerow(
-                    [
-                        row["seq"], row["session_id"], row["kind"],
-                        repr(row["published_at"]), row["mode_machine"],
-                        int(row["success"]), row["error"] or "",
-                    ]
-                    + q_cols
-                )
-
-        # 2) 状态采样 CSV（模型序 + 完整 35 槽 + 接收/源时间）
-        samples_csv = "diagnostic_samples.csv"
-        full_count = 35
-        with (self._output_dir / samples_csv).open(
-            "w", encoding="utf-8", newline=""
-        ) as handle:
-            writer = csv.writer(handle)
-            header = (
-                ["index", "t", "error", "model_error", "full_error",
-                 "received_at", "source_time", "sequence", "mode_machine"]
-                + [f"q_model_{i}" for i in range(R1D_ARM_JOINT_COUNT)]
-                + [f"dq_model_{i}" for i in range(R1D_ARM_JOINT_COUNT)]
-                + [f"full_q_{i}" for i in range(full_count)]
-                + [f"full_dq_{i}" for i in range(full_count)]
-            )
-            writer.writerow(header)
-            for index, s in enumerate(self._samples):
-                def _vec(arr: np.ndarray | None, n: int) -> list[str]:
-                    """数组列格式化（None → 空列）。"""
-                    if arr is None:
-                        return [""] * n
-                    return [repr(float(v)) for v in np.asarray(arr)[:n]]
-
-                writer.writerow(
-                    [
-                        index, repr(float(s["t"])), s["error"] or "",
-                        s["model_error"] or "", s["full_error"] or "",
-                        _fmt(s["received_at"]), _fmt(s["source_time"]),
-                        _fmt(s["sequence"]), _fmt(s["mode_machine"]),
-                    ]
-                    + _vec(s["q"], R1D_ARM_JOINT_COUNT)
-                    + _vec(s["dq"], R1D_ARM_JOINT_COUNT)
-                    + _vec(s["full_q"], full_count)
-                    + _vec(s["full_dq"], full_count)
-                )
-
-        # 3) send 日志 CSV（目标接受时间——与发布时间分开记录）
-        send_csv = "diagnostic_send_log.csv"
-        with (self._output_dir / send_csv).open(
-            "w", encoding="utf-8", newline=""
-        ) as handle:
-            writer = csv.writer(handle)
-            writer.writerow(
-                ["step", "accepted_at", "code", "code_name"]
-                + [f"target_model_{i}" for i in range(R1D_ARM_JOINT_COUNT)]
-            )
-            for row in self._sends:
-                writer.writerow(
-                    [
-                        row["step"], repr(row["accepted_at"]), row["code"],
-                        _SEND_CODE_NAMES.get(row["code"], "UNKNOWN"),
-                    ]
-                    + [repr(float(v)) for v in row["target"]]
-                )
-
-        # 4) NPZ 原始序列（None 用哨兵，规则见 JSON npz_notes）
-        npz_name = "diagnostic_raw.npz"
-        n_sample = len(self._samples)
-        n_pub = len(self._publishes)
-
-        def _stack_or_nan(entries: list[Any], width: int) -> np.ndarray:
-            """按行堆叠数组列；None 行填 NaN（如校准 null 时模型序不可得）。"""
-            rows = np.full((len(entries), width), np.nan)
-            for i, value in enumerate(entries):
-                if value is not None:
-                    rows[i] = np.asarray(value, dtype=np.float64)[:width]
-            return rows
-
-        send_targets = _stack_or_nan([r["target"] for r in self._sends], R1D_ARM_JOINT_COUNT)
-        sample_q = _stack_or_nan([s["q"] for s in self._samples], R1D_ARM_JOINT_COUNT)
-        sample_dq = _stack_or_nan([s["dq"] for s in self._samples], R1D_ARM_JOINT_COUNT)
-        sample_full_q = np.full((n_sample, full_count), np.nan)
-        sample_full_dq = np.full((n_sample, full_count), np.nan)
-        sample_received = np.full(n_sample, np.nan)
-        sample_source = np.full(n_sample, np.nan)
-        sample_sequence = np.full(n_sample, _NPZ_INT_NONE, dtype=np.int64)
-        for i, s in enumerate(self._samples):
-            if s["full_q"] is not None:
-                sample_full_q[i] = s["full_q"]
-            if s["full_dq"] is not None:
-                sample_full_dq[i] = s["full_dq"]
-            if s["received_at"] is not None:
-                sample_received[i] = s["received_at"]
-            if s["source_time"] is not None:
-                sample_source[i] = s["source_time"]
-            if s["sequence"] is not None:
-                sample_sequence[i] = int(s["sequence"])
-        pub_q_sdk = np.full((n_pub, R1D_ARM_JOINT_COUNT), np.nan)
-        for i, row in enumerate(self._publishes):
-            if row["q_sdk"] is not None:
-                pub_q_sdk[i] = row["q_sdk"]
-        np.savez(
-            self._output_dir / npz_name,
-            send_step=np.asarray([r["step"] for r in self._sends], dtype=np.int64),
-            send_accepted_at=np.asarray(
-                [r["accepted_at"] for r in self._sends], dtype=np.float64
-            ),
-            send_code=np.asarray([r["code"] for r in self._sends], dtype=np.int64),
-            send_target_model=send_targets,
-            sample_index=np.arange(n_sample, dtype=np.int64),
-            sample_t=np.asarray([float(s["t"]) for s in self._samples], dtype=np.float64),
-            sample_q_model=sample_q,
-            sample_dq_model=sample_dq,
-            sample_full_q=sample_full_q,
-            sample_full_dq=sample_full_dq,
-            sample_received_at=sample_received,
-            sample_source_time=sample_source,
-            sample_sequence=sample_sequence,
-            pub_seq=np.asarray([r["seq"] for r in self._publishes], dtype=np.int64),
-            pub_session_id=np.asarray(
-                [r["session_id"] for r in self._publishes], dtype=np.int64
-            ),
-            pub_kind_code=np.asarray(
-                [_PUBLISH_KIND_CODES.get(r["kind"], -1) for r in self._publishes],
-                dtype=np.int64,
-            ),
-            pub_published_at=np.asarray(
-                [r["published_at"] for r in self._publishes], dtype=np.float64
-            ),
-            pub_mode_machine=np.asarray(
-                [r["mode_machine"] for r in self._publishes], dtype=np.int64
-            ),
-            pub_success=np.asarray(
-                [r["success"] for r in self._publishes], dtype=np.int64
-            ),
-            pub_q_sdk_model_order=pub_q_sdk,
+        """写 CSV + NPZ 原始序列产物（消费统一证据快照，兼容直接调用）。"""
+        records = self._finalizing_records
+        if records is None:
+            # 旧调试/直接调用路径：临时快照，不改变 finalize 生命周期
+            records = self._snapshot_records()
+        return write_raw_artifacts(
+            self._output_dir, records, send_code_names=_SEND_CODE_NAMES
         )
-        return {
-            "publish_csv": publish_csv,
-            "samples_csv": samples_csv,
-            "send_csv": send_csv,
-            "npz": npz_name,
-        }
 
     def finalize(self) -> dict[str, Any]:
-        """汇总指标、判定 verdict 并写全部产物；返回 JSON 摘要 dict。"""
-        publish_metrics = self._publish_interval_metrics()
-        tracking_metrics: dict[str, Any] | None = None
-        if self._config.mode == "tracking":
-            tracking_metrics = self._tracking_error_metrics()
-        stop_metrics = self._stop_metrics()
-        self._apply_threshold_verdicts(publish_metrics, tracking_metrics, stop_metrics)
+        """汇总判定并写全部产物；返回 JSON 摘要 dict（与写盘文件同构）。
 
-        if self._aborted:
-            verdict = "aborted"
-        elif self._reasons:
-            verdict = "fail"
-        elif self._completed_normally:
-            verdict = "pass"
-        else:
-            verdict = "fail"
-            self._reasons.append("内部错误：流程未正常完成也无失败原因，按失败处理")
-
-        git_sha = _git_commit_sha()
-        if git_sha is None:
-            self._git_sha_error = "git rev-parse HEAD 获取失败（记 null，不编造）"
-
-        reasons = list(self._reasons)
-        if self._aborted_reason is not None:
-            reasons.insert(0, f"中止：{self._aborted_reason}")
-
-        summary: dict[str, Any] = {
-            "schema": f"r1d_diagnostic_v{R1D_DIAGNOSTIC_SCHEMA_VERSION}",
-            "generated_at_utc": datetime.now(timezone.utc).isoformat(),
-            "verdict": verdict,
-            "reasons": reasons,
-            "mode": self._config.mode,
-            "config": self._config_echo(),
-            "provenance": {
-                "sdk_version": R1D_SDK_IDENTITY,
-                "code_sha": git_sha,
-                "code_sha_error": self._git_sha_error,
-                "hardware_config": {
-                    "path": self._config.hardware_config_path,
-                    "sha256": self._config.hardware_config_sha256,
-                },
-                "side": self._config.side,
-                "units": {
-                    "position": "rad",
-                    "velocity": "rad/s",
-                    "time": "s（驱动注入单调时钟；sample/send 调用点与 publish 调用返回点同基）",
-                    "tracking_error": "rad（模型序）",
-                },
-                "shared_clock": self._shared_clock,
-                "full_state_available": self._full_state_available,
-                # R5：模型序状态与帧时间是否同帧原子（false 时误差配对
-                # 仅用有 received_at 的样本，降级不伪装对齐）
-                "frame_aligned": self._frame_aligned,
-                "notes": list(self._notes),
-            },
-            "session": {
-                "status_events": self._status_events,
-                "final_phase": (
-                    self._status_events[-1]["phase"]
-                    if self._status_events
-                    else None
-                ),
-            },
-            "counts": {
-                "samples": len(self._samples),
-                "samples_ok": sum(
-                    1 for s in self._samples if s["error"] is None
-                ),
-                "send_calls": len(self._sends),
-                "send_accepted": sum(
-                    1 for r in self._sends if r["code"] == SEND_ACCEPTED
-                ),
-                "publish_records_total": len(self._publishes),
-                "publish_active_success": sum(
-                    1 for r in self._publishes
-                    if r["kind"] == "active" and r["success"]
-                ),
-                "publish_stop": sum(
-                    1 for r in self._publishes if r["kind"] == "stop"
-                ),
-            },
-            "publish_metrics": publish_metrics,
-            "tracking_metrics": tracking_metrics,
-            "stop": stop_metrics,
-            "npz_notes": {
-                "pub_kind_code": "0=active, 1=stop, -1=未知",
-                "sample_sequence": f"{_NPZ_INT_NONE}=None（协议无序号支持，不编造）",
-                "sample_source_time": "NaN=None（无源时间支持）",
-                "sample_full_q/full_dq": "NaN=该采样无完整帧（缓存不可用）",
-                "pub_q_sdk_model_order": "NaN=该记录 q_sdk 提取失败；列为 SDK 侧数值按模型序排列",
-            },
-        }
+        证据只冻结一次：cleanup 后由 ``_finalizing_records`` 槽持有快照，
+        评估、摘要装配与 raw 写盘消费同一对象；写盘异常沿用旧降级语义——
+        仅初始 pass 降级为 fail 并追加原失败原因，fail/aborted 不被反转。
+        """
+        records = self._finalizing_records
+        if records is None:
+            records = self._snapshot_records()
+            self._finalizing_records = records
         try:
-            artifacts = self._write_artifacts()
-            summary["artifacts"] = artifacts
-            summary_json = "diagnostic_summary.json"
-            with (self._output_dir / summary_json).open(
-                "w", encoding="utf-8", newline=""
-            ) as handle:
-                json.dump(summary, handle, ensure_ascii=False, indent=2, allow_nan=False)
-                handle.write("\n")
-        except Exception as error:  # noqa: BLE001 - 产物写盘失败如实暴露
-            summary["artifacts"] = None
-            summary["artifact_write_error"] = f"{type(error).__name__}: {error}"
-            if summary["verdict"] == "pass":
-                summary["verdict"] = "fail"
-                summary["reasons"].append(
-                    f"产物写盘失败（pass 结论降级为 fail）: {error}"
+            evaluation = evaluate_diagnostic(records, self._config)
+            git_sha = _git_commit_sha()
+            if git_sha is None:
+                self._git_sha_error = "git rev-parse HEAD 获取失败（记 null，不编造）"
+            provenance = DiagnosticProvenance(
+                generated_at_utc=datetime.now(timezone.utc).isoformat(),
+                code_sha=git_sha,
+                code_sha_error=self._git_sha_error,
+                sdk_version=R1D_SDK_IDENTITY,
+                schema_version=R1D_DIAGNOSTIC_SCHEMA_VERSION,
+            )
+            summary = build_summary(
+                records,
+                self._config,
+                evaluation,
+                provenance,
+                send_accepted_code=SEND_ACCEPTED,
+            )
+            try:
+                artifacts = self._write_artifacts()
+                summary["artifacts"] = artifacts
+                write_summary(self._output_dir, summary)
+            except Exception as error:  # noqa: BLE001 - 产物写盘失败如实暴露
+                summary["artifacts"] = None
+                summary["artifact_write_error"] = (
+                    f"{type(error).__name__}: {error}"
                 )
-        return summary
+                if summary["verdict"] == "pass":
+                    summary["verdict"] = "fail"
+                    summary["reasons"].append(
+                        f"产物写盘失败（pass 结论降级为 fail）: {error}"
+                    )
+            return summary
+        finally:
+            self._finalizing_records = None
 
 
 def run_r1d_diagnostic(
