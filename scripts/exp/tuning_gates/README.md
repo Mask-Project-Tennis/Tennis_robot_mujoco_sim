@@ -1,7 +1,7 @@
 # tuning_gates — R1D V12 T7 调参门禁深模块包
 
 `scripts.exp.tuning_gates` 承接原 `scripts/exp/r1d_tuning_gates.py`（3718 行）的实现；旧路径保留为
-**同对象兼容 facade**，不复制实现。职责：阶段闭合状态计算、阶段决策 v2、冻结身份的采集/校验/
+**兼容 facade**（转发同一批导出对象），不复制实现。职责：阶段闭合状态计算、阶段决策 v2、冻结身份的采集/校验/
 持久化，以及阶段启动前置校验（候选清单、P4 锁、冻结输入复核）。本包只做结构搬迁，行为、
 异常类型与消息、持久化键集合、摘要口径与迁移前实现完全一致。
 
@@ -25,7 +25,7 @@ re-export 私有名（避免 lint 噪声，先例同 `scripts.exp.tuning_evidenc
 ## 何时读
 
 - 需要阶段闭合/决策、冻结身份或启动门禁时，优先 import 本包（`from scripts.exp.tuning_gates import ...`）或
-  `scripts.exp.r1d_tuning_gates` 兼容路径（同一对象）。
+  `scripts.exp.r1d_tuning_gates` 兼容路径（模块对象不同，公开导出对象同一）。
 - 需要 monkeypatch 身份/环境/候选清单构造时，patch **旧 facade 模块属性**即可（见下节 patch seam）。
 - 不要在外部复抄候选生成/解析/评分或摘要公式，一律调用本包/schema 的入口。
 
@@ -171,8 +171,9 @@ print(result["ok"])
 - P4：额外要求 `decisions/P4_lock.json`，锁参候选必须来自 P3 决策 `selected` 且出现在
   P4 任务清单中。
 
-旧路径 `scripts.exp.r1d_tuning_gates` 与 `scripts.exp.tuning_gates` 是同一对象（`is` 相同），
-上面的 import 可等价替换。
+旧路径 `scripts.exp.r1d_tuning_gates` 是**兼容 facade 模块**：它与 `scripts.exp.tuning_gates` 是两个不同的
+模块对象（模块级 `is` 为 `False`），但包 `__all__` 的 24 个公开导出对象在 facade 上逐项 `is` 同一
+（仅转发、不复制实现），因此上面的 import 可等价替换。
 
 ## 合同（迁移不得改变）
 

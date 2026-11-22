@@ -1,6 +1,6 @@
 """阶段闭包检查（``phase_completion_status``）：按计划任务核对规范行。
 
-返回字典的键顺序即写决策 payload 的输入（21 键）；``*_ids`` 均为 sorted；
+返回字典的键顺序即写决策 payload 的输入；``*_ids`` 均为 sorted；
 成功 reason 尾部固定追加“全部计划任务均为合法终态，阶段闭合”。
 """
 
