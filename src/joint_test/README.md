@@ -19,9 +19,22 @@ homing/step/发送关节命令之前即被拒绝，而不是等到执行中途�
 | `analyzer.py` | `MetricsAnalyzer`：通用跟踪误差 + SINE 频响（最小二乘）/STEP 阶跃响应指标 + 逐指标状态语义（v2） |
 | `metric_semantics.py` | 指标语义单一来源：`METRIC_NAMES`、状态/原因常量、`describe_metric` / `analysis_metadata` / `sweep_metric_array` / `sweep_timebase` / `sweep_analysis_versions`；只依赖 `types.py` 与 NumPy，plotter 以同对象重导出，不依赖 matplotlib/plotter/analyzer |
 | `plotter.py` | `ResultPlotter`：单次曲线与扫频 Bode 图输出；`plot_single` / `plot_bode` 可通过可选 keyword-only `output_path` 指定保存路径；指标语义函数/常量从 `metric_semantics.py` 同对象重导出（兼容旧导入路径，不复制实现） |
-| `artifacts.py` | `create_run` / `RunContext`：运行目录与 `manifest.json`/`config.json` 的排他创建、原子更新，点/扫频身份分配，产物登记与完成/失败收尾 |
+| `run_artifacts/` | 运行产物深模块：metadata/计划规范化、代码来源、原子持久化、`RunContext` 状态机（点/扫频身份、产物登记、完成/失败收尾） |
+| `artifacts.py` | 运行产物兼容 facade（`create_run`/`RunContext` 等同对象；实现已拆到 `run_artifacts/`） |
 | `batch_config.py` | `load_batch_config`：批量实验 YAML 严格白名单加载与“默认 < 文件 < 显式 CLI”合并；波形解析委托 J1、分析参数校验委托 J2a |
 | `robot_adapter.py` | `RobotAdapter`：统一 SIM/FAKE/REAL 的 reset/step/状态读取，并调用 guard 的 `clip_command` |
+
+## 深子包与兼容 facade
+
+运行产物与 `RunContext` 已拆为深子包，旧模块路径保留兼容 facade（同一对象，不复制实现）：
+
+| 关注点 | 推荐入口 | 兼容路径 |
+|---|---|---|
+| 运行目录/产物/RunContext | `src.joint_test.run_artifacts` | `src.joint_test.artifacts` |
+
+- 新代码优先 import `src.joint_test.run_artifacts`；改 `artifacts.py` 时必须转发到同一对象（10 个公开名 `is` 相同），禁止第二份 metadata/规范化/持久化实现。
+- 依赖方向：`contracts/json_codec ← normalization/metadata/persistence/provenance ← context ← __init__`；`RunContext` 是唯一状态提交者（候选 manifest 先原子写成功、再提交内存状态；部分成功文件账本不丢）。
+- 历史测试 monkeypatch `src.joint_test.artifacts` 的 `_write_json_atomic`（11 处）、`datetime`、`subprocess` 与 `RunContext.allocate_point`；本包在调用期从旧 facade 解析这些属性，patch 与拆分前同样生效。完整规则见 `run_artifacts/README.md`。
 
 ## 五类波形与参数合法性
 
@@ -198,7 +211,8 @@ from src.joint_test import (
     MetricsAnalyzer,
     WaveformConfig,
 )
-from src.joint_test.artifacts import build_point_plan_entry, create_run
+# 新入口（旧路径 src.joint_test.artifacts 仍为同对象兼容 facade）
+from src.joint_test.run_artifacts import build_point_plan_entry, create_run
 
 analyzer = MetricsAnalyzer(AnalysisConfig.from_yaml())
 config = WaveformConfig(...)  # 已由 J1 解析的规范化配置
@@ -308,6 +322,7 @@ $PY scripts/exp/run_exp17_joint_bandwidth.py
 
 ## 测试入口
 
+- `tests/test_joint_tracking_artifacts.py` / `tests/test_joint_tracking_run_context.py` / `tests/test_joint_tracking_cli_artifacts.py`：运行目录/RunContext 合同与 CLI 产物声明（经旧 facade 路径覆盖，与拆分前注入点一致）。
 - `tests/test_joint_tracking.py`：既有基础行为（生成、guard、记录、指标、适配器、编排、CLI 子进程）。
 - `tests/test_joint_tracking_parameters.py`：解析/扫频计划合同与表驱动非法输入。
 - `tests/test_joint_tracking_preflight.py`：库层预检、执行顺序、后端一致性与跨 dt 安全性。
