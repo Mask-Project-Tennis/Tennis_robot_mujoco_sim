@@ -22,6 +22,7 @@ import matplotlib
 import matplotlib.pyplot as plt
 import numpy as np
 from matplotlib.axes import Axes
+from matplotlib.figure import Figure
 
 from src.joint_test.types import (
     Metrics,
@@ -361,8 +362,38 @@ class ResultPlotter:
         result: TrackingResult,
         metrics: Metrics,
         fake_result: TrackingResult | None = None,
+        *,
+        output_path: Path | None = None,
     ) -> Path:
-        """绘制单次测试图：3 子图（指令vs实际、误差、Lissajous 相图）。
+        """绘制单次测试图并保存为 PNG。
+
+        Args:
+            result: 跟踪结果。
+            metrics: 指标。
+            fake_result: 可选，FakeRobot 完美跟踪基准线。
+            output_path: 可选显式输出路径；None 时沿用历史命名写入
+                ``output_dir`` 根目录（兼容既有调用方）。
+
+        Returns:
+            保存的 PNG 文件路径。
+        """
+        if output_path is None:
+            out_path = self._out / self._single_file_name(result)
+        else:
+            out_path = Path(output_path)
+        figure = self._render_single_figure(result, metrics, fake_result)
+        self._save_figure(figure, out_path)
+        return out_path
+
+    def _render_single_figure(
+        self,
+        result: TrackingResult,
+        metrics: Metrics,
+        fake_result: TrackingResult | None = None,
+    ) -> Figure:
+        """构建单次测试图：3 子图（指令vs实际、误差、Lissajous 相图）。
+
+        只负责构建 Figure：不写盘、不弹窗（供 plot_single / show_realtime 复用）。
 
         Args:
             result: 跟踪结果。
@@ -370,7 +401,7 @@ class ResultPlotter:
             fake_result: 可选，FakeRobot 完美跟踪基准线。
 
         Returns:
-            保存的 PNG 文件路径。
+            构建完成的 matplotlib Figure。
         """
         j = result.config.joint_idx
         wf = result.config.waveform
@@ -443,25 +474,40 @@ class ResultPlotter:
             rect=(0.0, 0.03 + 0.03 * len(notes), 1.0, 1.0)
         )
 
-        # 保存
-        fname = (
-            f"tracking_{result.backend.value}_{wf.value}_j{j}_"
-            f"f{result.config.frequency_hz:.2f}_"
-            f"A{result.config.amplitude_rad:.3f}.png"
-        )
-        out_path = self._out / fname
-        fig.savefig(str(out_path), dpi=120, bbox_inches="tight")
-        plt.close(fig)
+        return fig
+
+    def plot_bode(
+        self,
+        sweep: SweepResult,
+        *,
+        output_path: Path | None = None,
+    ) -> Path:
+        """绘制频率响应图并保存为 PNG。
+
+        Args:
+            sweep: 批量扫频结果。
+            output_path: 可选显式输出路径；None 时沿用历史命名
+                ``bode_j<joint>.png`` 写入 ``output_dir`` 根目录。
+
+        Returns:
+            保存的 PNG 文件路径。
+        """
+        if output_path is None:
+            out_path = self._out / f"bode_j{sweep.joint_idx}.png"
+        else:
+            out_path = Path(output_path)
+        figure = self._render_bode_figure(sweep)
+        self._save_figure(figure, out_path)
         return out_path
 
-    def plot_bode(self, sweep: SweepResult) -> Path:
-        """绘制频率响应图：幅频 + 相频（缺失值断点、状态遮罩）。
+    def _render_bode_figure(self, sweep: SweepResult) -> Figure:
+        """构建 Bode 图（幅频 + 相频），不写盘。
 
         Args:
             sweep: 批量扫频结果。
 
         Returns:
-            保存的 PNG 文件路径。
+            构建完成的 matplotlib Figure。
         """
         freqs = np.asarray(sweep.frequencies_hz, dtype=float)
         amplitudes = sweep_metric_array(sweep, "amplitude_ratio")
@@ -516,28 +562,75 @@ class ResultPlotter:
         plt.tight_layout(
             rect=(0.0, 0.03 + 0.03 * len(notes), 1.0, 1.0)
         )
-        out_path = self._out / f"bode_j{sweep.joint_idx}.png"
-        fig.savefig(str(out_path), dpi=120, bbox_inches="tight")
-        plt.close(fig)
-        return out_path
+        return fig
+
+    def _single_file_name(self, result: TrackingResult) -> str:
+        """返回历史单点 PNG 文件名（保持旧命名契约）。"""
+        j = result.config.joint_idx
+        wf = result.config.waveform
+        return (
+            f"tracking_{result.backend.value}_{wf.value}_j{j}_"
+            f"f{result.config.frequency_hz:.2f}_"
+            f"A{result.config.amplitude_rad:.3f}.png"
+        )
+
+    def _save_figure(self, figure: Figure, path: Path) -> None:
+        """保存 Figure 到指定路径并关闭，父目录不存在时自动创建。
+
+        无论保存成功与否都在 ``finally`` 中关闭 Figure，避免保存失败时泄漏
+        未关闭的画布。
+        """
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            figure.savefig(str(path), dpi=120, bbox_inches="tight")
+        finally:
+            plt.close(figure)
 
     def show_realtime(
         self,
         result: TrackingResult,
         metrics: Metrics,
-    ) -> None:
+        fake_result: TrackingResult | None = None,
+        *,
+        output_path: Path | None = None,
+    ) -> Path | None:
         """实验后弹窗显示（阻塞）。
 
-        切换到交互 backend 后调用 plt.show()。
+        默认仅显示、不落盘并返回 None；显式给出 ``output_path`` 时先保存
+        PNG（父目录自动创建）再显示，返回保存路径。实验编排不应传
+        ``output_path``，以保证 realtime 弹窗不产生额外文件。
+
+        Args:
+            result: 跟踪结果。
+            metrics: 指标。
+            fake_result: 可选，FakeRobot 完美跟踪基准线。
+            output_path: 可选保存路径；None 表示仅显示。
+
+        Returns:
+            保存路径；仅显示时返回 None。
         """
-        # 切换 backend（如果当前是 Agg）
+        # 先切换 backend，再创建 Figure：Figure 必须由目标 backend 创建，
+        # 否则 Agg 下的画布在切到交互 backend 后无法正常显示。
         if matplotlib.get_backend().lower() == "agg":
             try:
                 plt.switch_backend(self._backend)
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 - 切换失败仅回退为仅显示
                 logger.warning("无法切换 matplotlib backend: %s", e)
-        self.plot_single(result, metrics)
-        plt.show()  # 阻塞直到用户关闭窗口
+        figure = self._render_single_figure(result, metrics, fake_result)
+        saved_path: Path | None = None
+        try:
+            if output_path is not None:
+                saved_path = Path(output_path)
+                saved_path.parent.mkdir(parents=True, exist_ok=True)
+                figure.savefig(
+                    str(saved_path), dpi=120, bbox_inches="tight",
+                )
+            plt.show()  # 阻塞直到用户关闭窗口
+        finally:
+            # 保存或显示失败也必须关闭 Figure，避免泄漏画布
+            plt.close(figure)
+        return saved_path
 
     @staticmethod
     def _print_optional(

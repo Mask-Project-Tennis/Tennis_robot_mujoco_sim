@@ -14,10 +14,12 @@ homing/step/发送关节命令之前即被拒绝，而不是等到执行中途�
 | `waveform.py` | `WaveformGenerator`：按 `WaveformConfig` 生成 `(N, 6)` 关节轨迹；构造函数内先做配置解析 |
 | `parameters.py` | `resolve_waveform_config` / `build_sweep_plan`：配置规范化与整组扫频计划构建（生成与预检共用） |
 | `safety.py` | `JointSafetyGuard`：构造输入校验、`check_preconditions(config, *, dt=DT)` 静态预检、`check_runtime_state` 运行时检查、`clip_command` 指令裁剪 |
-| `experiment.py` | `TrackingExperiment`：`run_single` / `run_sweep` 编排（后端一致性、解析、guard 预检、记录、分析、绘图、FAKE 对比） |
-| `recorder.py` | `TrackingRecorder`：逐时间步记录期望/实际关节位置与速度 |
+| `experiment.py` | `TrackingExperiment`：`run_single` / `run_sweep` 编排（后端一致性、解析、guard 预检、记录、分析、绘图、FAKE 对比、运行目录/清单记账） |
+| `recorder.py` | `TrackingRecorder`：逐时间步记录期望/实际关节位置与速度；NPZ/CSV 使用排他创建，目标已存在时抛 `FileExistsError` |
 | `analyzer.py` | `MetricsAnalyzer`：通用跟踪误差 + SINE 频响（最小二乘）/STEP 阶跃响应指标 + 逐指标状态语义（v2） |
-| `plotter.py` | `ResultPlotter`：单次曲线与扫频 Bode 图输出 |
+| `plotter.py` | `ResultPlotter`：单次曲线与扫频 Bode 图输出；`plot_single` / `plot_bode` 可通过可选 keyword-only `output_path` 指定保存路径 |
+| `artifacts.py` | `create_run` / `RunContext`：运行目录与 `manifest.json`/`config.json` 的排他创建、原子更新，点/扫频身份分配，产物登记与完成/失败收尾 |
+| `batch_config.py` | `load_batch_config`：批量实验 YAML 严格白名单加载与“默认 < 文件 < 显式 CLI”合并；波形解析委托 J1、分析参数校验委托 J2a |
 | `robot_adapter.py` | `RobotAdapter`：统一 SIM/FAKE/REAL 的 reset/step/状态读取，并调用 guard 的 `clip_command` |
 
 ## 五类波形与参数合法性
@@ -49,8 +51,10 @@ homing/step/发送关节命令之前即被拒绝，而不是等到执行中途�
   - 周期波形频率上限（`CHIRP` 取 `max(f0, f1)`，其中 `f1` 为解析后的终频）。
 - `TrackingExperiment.run_single`：在任何 `adapter.step` 之前完成 experiment/配置/adapter
   后端一致性检查 → 配置解析 → REAL 必须有 guard → guard 预检；记录与输出使用解析后的配置。
-- `TrackingExperiment.run_sweep`：先 `build_sweep_plan` 并对全部点预检，随后才允许
-  `pre_sweep_home` 与逐点 `run_single`；库层空频率列表返回空 `SweepResult` 且不调用回调。
+- `TrackingExperiment.run_sweep`：先 `build_sweep_plan` 并对全部点预检，随后才逐点
+  `run_single`；`pre_sweep_home` 只在 REAL 后端且调用方提供回调时执行，顺序为“该点
+  `allocate_point` 成功之后、开始运动之前”，SIM/FAKE 传入回调也不会被调用；库层空频率列表
+  返回空 `SweepResult` 且不调用回调。
 - CLI（`scripts/tools/joint_tracking_test.py`）：在任何 `home_to_pose` 之前完成整组解析 + guard 预检；
   失败时非零退出且 `finally` 中按既有契约断开连接。real 后端必须显式 `--i-understand-real-risk`。
 
@@ -148,6 +152,112 @@ homing/step/发送关节命令之前即被拒绝，而不是等到执行中途�
   `insufficient_samples`；扫频低频点需要足够时长（至少 `(discard_cycles + min_cycles) / f` 秒）才能估计。
 - 旧数据不重算：v2 语义只对新的 `analyze` 调用生效；已有的 NPZ/CSV 指标保持原样，不回溯改写。
 
+## 运行产物与有效配置追溯（J2b）
+
+每次顶层 `run_single` / `run_sweep`（未注入外部 `RunContext` 时）都会在 `plotter.output_dir`
+（即“输出根”）下新建独立运行目录；注入共享 `RunContext` 时所有调用共用调用者创建的那一份运行，
+由调用者负责 `finish`（批量入口即此模式）。运行目录排他创建，重复运行互不覆盖，也没有 overwrite 开关。
+
+```
+<output_root>/<run_id>/
+├── manifest.json                 # 运行清单（schema joint_tracking_run_v1）
+├── config.json                   # 首次运动前保存的有效配置与完整计划（之后不再改写）
+├── points/000001/
+│   ├── tracking.npz / tracking.csv / tracking.png
+│   └── metrics.json              # J2a 指标（严格 JSON，None→null）
+├── sweeps/000001/bode.png        # 扫频身份目录
+└── figures/…                     # 批量入口的运行级汇总图
+```
+
+- `run_id` 自动为 UTC 时间戳 + `uuid4`（同秒并发也唯一）；也可显式传安全单级名字，冲突时拒绝。
+  点/扫频编号按执行顺序递增（`points/000001`、`sweeps/000001`），与频率显示精度无关：接近频率、
+  重复频点、同一关节重复扫频都各自拥有不同目录。
+- `config.json`：运行模式、有效输出选项、J2a 分析配置与版本、完整执行点计划、`base_q`、批量配置
+  来源与显式覆盖。单次/扫频在首次运动前写入完整计划；运行期间的状态更新只改 manifest，不改初始配置。
+- `manifest.json`：`run_id`、`status`（running/completed/failed/aborted）、时间戳、`code_sha`、
+  `code_dirty`、`code_source_error`、`points`、`artifacts`、`error`。每个点记录 `id`、`status`、
+  `effective_config`、`backend`、`dt`、`speed_ratio`、`analysis_config`、`relative_files`、`error`。
+  `code_sha`/`code_dirty` 来自实际任务工作树（包含未跟踪业务文件、忽略 `.workflow` 等已忽略项），
+  读取失败时置 `null` 并给出原因，不会伪造 clean；不保存环境变量或凭据。
+- `metrics.json`：J2a 全部指标与状态/原因/方法/时间轴；`None` 保存为 `null`，严格 JSON 禁止
+  NaN/Infinity。NPZ 保留原数组键，CSV 保留原基础列。
+- 清单更新使用同目录临时文件 + `os.replace` 原子替换；写盘失败会抛异常、CLI 非零，并尽力把状态
+  写成 failed（若清单本身不可写，则保留最后状态并向 stderr 报告，不掩盖原始异常、不声称完成）。
+
+### RunContext（库层直接使用）
+
+```python
+from dataclasses import asdict
+from pathlib import Path
+
+from src.joint_test import (
+    AnalysisConfig,
+    BackendType,
+    MetricsAnalyzer,
+    WaveformConfig,
+)
+from src.joint_test.artifacts import build_point_plan_entry, create_run
+
+analyzer = MetricsAnalyzer(AnalysisConfig.from_yaml())
+config = WaveformConfig(...)  # 已由 J1 解析的规范化配置
+entry = build_point_plan_entry(config, BackendType.SIM, dt, 1.0)
+ctx = create_run(
+    Path("results/joint_tracking"),
+    {
+        "mode": "single",
+        "plan": [entry],
+        "output_options": {
+            "save_npz": True,
+            "save_csv": False,
+            "save_png": True,
+            "print_metrics": True,
+            "realtime_plot": False,
+        },
+        "base_q": [...],  # 长度 6
+        "analysis_config": asdict(analyzer.config),
+    },
+)
+point = ctx.allocate_point(config, BackendType.SIM, dt, 1.0)
+# …执行并保存文件；files 必须显式列出已成功保存的文件（相对运行目录）
+ctx.complete_point(point, metrics, {"npz": "points/000001/tracking.npz"})
+ctx.finish(status="completed")
+```
+
+- 外部共享 context 创建时必须提供完整计划；`allocate_point` 逐项核对并消费计划，不能追加未声明配置，
+  不匹配会在该点运动前拒绝。一个执行者内顺序分配，无跨线程共享管理器。
+- `finish(completed)` 要求全部计划点终态且所有启用的汇总产物已成功登记，否则拒绝；
+  `finish(failed/aborted)` 把当前 running 点标失败/中止、其余未执行计划点标 `not_run`，保留已完成点
+  与原始错误。失败/中止绝不伪装成 completed。
+- `TrackingExperiment(..., run_context=...)` 注入时只分配/完成点，不创建或结束运行；
+  未注入时每次顶层 `run_single`/`run_sweep` 自动创建一份运行并 `finish`，`run_sweep` 内部各点共用
+  同一 context。
+
+### 保存开关与输出选项
+
+- `run_sweep` keyword-only 默认：`save_npz=False`、`save_csv=False`、`save_png=True`；
+  单次 CLI 总是显式传入自身默认（默认 NPZ 开、CSV 关、PNG 开）或用户关闭值。
+- `save_png=False` 同时禁用单点 PNG 与扫频 Bode 图；`--no-plot` 只禁止弹窗（Agg），不关闭保存；
+  `--no-metrics` 只抑制终端指标输出，不关闭 `metrics.json`。
+- NPZ/CSV/PNG 全部关闭时仍保存 `config.json`、`manifest.json` 与每点 `metrics.json`。
+- 旧 `ResultPlotter.plot_single/plot_bode` 直接调用位置与默认文件名保持不变；实验内部改传
+  `output_path` 存到对应点/扫频目录。`TrackingRecorder.save_npz/save_csv` 直接写已存在文件现在抛
+  `FileExistsError`（排他打开，行为变更已文档化）。
+
+### 批量入口与配置（batch_config）
+
+- `scripts/exp/run_rm65_joint_bandwidth.py` 是正式批量入口；`scripts/exp/run_exp17_joint_bandwidth.py`
+  变为同实现兼容委托（保留既有函数名的同对象重导出，旧 `main()` 读取旧模块全局以保持 monkeypatch
+  接缝），不再写 `experiment_data/`。旧入口与正式入口共用同一参数解析：`--experiment-config`
+  指定的 YAML 同样生效，内置旧参数集与旧模块全局只是“默认层”，优先级仍为
+  “内置默认 < 默认层 < YAML 文件 < 显式 CLI”；`config.json.batch_config_source` 记录真实 YAML
+  路径与仅显式 CLI 的覆盖项。
+- `configs/experiments/rm65_joint_bandwidth.yaml` 提供默认参数（sim、6 关节、8 个频率、0.1 rad、
+  3 s、speed 1.0、输出 `results/rm65_joint_bandwidth`）；优先级为“内置默认 < YAML 文件 < 显式 CLI”，
+  未知键拒绝，未提供的 CLI 选项不覆盖文件值。批量只接受 sim/fake；分析配置只来自 YAML，且先加载
+  J2a `AnalysisConfig.from_yaml()` 再叠加显式字段并重新校验。
+- 一次批量运行共用一份 `mode="batch"` 的 `RunContext`，计划为各关节 `build_sweep_plan` 串接；
+  运行级产物 `results.csv` 总写，两张汇总图在 `save_png=True` 时写入 `figures/` 并登记。
+
 ## 安全边界（重要限制）
 
 - `check_preconditions` 是配置级静态预检，**不能替代**运行时 `clip_command`、速度/位置裁剪与
@@ -162,20 +272,36 @@ homing/step/发送关节命令之前即被拒绝，而不是等到执行中途�
 
 ```bash
 PY=/home/fxy/.local/miniforge3/envs/mujoco_tennis/bin/python
-MPLBACKEND=Agg MUJOCO_GL=egl $PY -m pytest -q \
+MPLBACKEND=Agg MUJOCO_GL=egl MPLCONFIGDIR=/tmp/mpl_joint $PY -m pytest -q \
     tests/test_joint_tracking.py \
     tests/test_joint_tracking_parameters.py \
     tests/test_joint_tracking_preflight.py \
-    tests/test_joint_tracking_cli_preflight.py
+    tests/test_joint_tracking_cli_preflight.py \
+    tests/test_joint_tracking_metrics.py \
+    tests/test_joint_tracking_metric_consumers.py \
+    tests/test_joint_tracking_artifacts.py \
+    tests/test_joint_tracking_cli_artifacts.py \
+    tests/test_joint_tracking_batch_config.py
 ```
 
-仿真/假后端运行（不会接触硬件）：
+仿真/假后端运行（不会接触硬件；运行目录在 `--output-dir` 下按 `run_id` 独立创建）：
 
 ```bash
 $PY scripts/tools/joint_tracking_test.py --backend fake --waveform sine \
-    --joint 2 --freq 1.0 --amplitude 0.1 --duration 1.0 --no-plot --no-metrics
+    --joint 2 --freq 1.0 --amplitude 0.1 --duration 1.0 --no-plot --no-metrics \
+    --output-dir /tmp/jt_single_demo
 $PY scripts/tools/joint_tracking_test.py --backend fake --waveform chirp \
-    --sweep --sweep-freqs "0.5,1.0" --no-plot --no-metrics
+    --sweep --sweep-freqs "0.5,1.0" --no-plot --no-metrics --output-dir /tmp/jt_sweep_demo
+```
+
+批量带宽实验（默认参数来自 `configs/experiments/rm65_joint_bandwidth.yaml`；只接受 sim/fake）：
+
+```bash
+$PY scripts/exp/run_rm65_joint_bandwidth.py --backend fake \
+    --joints 0 --frequencies "0.5,1.0" --duration 0.5 \
+    --output-dir /tmp/jt_batch_demo
+# 旧 exp17 入口：同实现委托，输出 results/exp17_joint_bandwidth/<run_id>/
+$PY scripts/exp/run_exp17_joint_bandwidth.py
 ```
 
 ## 测试入口
@@ -188,3 +314,11 @@ $PY scripts/tools/joint_tracking_test.py --backend fake --waveform chirp \
   （状态矩阵、SINE/STEP 数值 oracle、REAL 限制、旧调用兼容）。
 - `tests/test_joint_tracking_metric_consumers.py`：指标消费者契约（扫频聚合缺失→`np.nan`、
   `metric_status`/`metric_reasons` 传递、绘图与 CSV 不把缺失写成 0）。
+- `tests/test_joint_tracking_artifacts.py`：运行目录/清单合同（A1 同秒并发与递增身份、A3 严格 JSON
+  与 NPZ/CSV 键列、A4 写盘失败/KeyboardInterrupt/来源失败与 failed/aborted 终态、A5 计划重建与
+  初始配置不可改写、A6 共享 context/自定义分析配置/未登记汇总拒绝完成）。
+- `tests/test_joint_tracking_cli_artifacts.py`：真实子进程 CLI 的 A2 八种保存开关组合（检查 NPZ 键、
+  CSV 表头/行数、PNG 特征与 manifest `relative_files`）、A4 非法参数/SIGINT 非零与不伪装完成、
+  A6 注入共享 context 与未登记汇总拒绝。
+- `tests/test_joint_tracking_batch_config.py`：A5 批量配置“默认 < YAML < 显式 CLI”优先级、未知键、
+  SUPPRESS/None 不覆盖、分析配置叠加 J2a 默认、仅 sim/fake、计划重建与有效 YAML 缺失报错。

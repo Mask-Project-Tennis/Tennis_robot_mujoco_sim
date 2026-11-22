@@ -160,7 +160,14 @@ python scripts/exp/run_r1d_paper_smoke.py \
 
 ## exp/ — 活跃实验基础设施
 
-- `run_exp17_joint_bandwidth.py`：RM65 单关节带宽历史批处理入口；与当前 exp17a–i 不同，配置快照和测量语义待修复，历史结果见[实验记录](../docs/experiments/design/exp17_joint_bandwidth.md)。
+- `run_rm65_joint_bandwidth.py`：RM65 单关节带宽批量实验正式入口（J2b）。一份 `mode="batch"` 的
+  `RunContext`、运行目录/清单、`results.csv` 与汇总图；默认参数见
+  `configs/experiments/rm65_joint_bandwidth.yaml`，优先级“内置默认 < YAML < 显式 CLI”，只接受 sim/fake，
+  输出到 `results/rm65_joint_bandwidth`，不写历史 `experiment_data/`。
+- `run_exp17_joint_bandwidth.py`：旧带宽批处理入口的兼容 facade；既有常量/`CutoffEstimate`/帮助函数为
+  同对象重导出，`main()` 委托新实现（保留 monkeypatch 接缝），`--experiment-config` 与正式入口同样
+  生效（旧默认参数集只作默认层），历史结果语义见
+  [实验记录](../docs/experiments/design/exp17_joint_bandwidth.md)。
 
 活跃实验脚本（引用 V11/V12 或独立的批量运行器/提取器）。
 完整清单见 `scripts/exp/` 目录。
@@ -169,7 +176,7 @@ python scripts/exp/run_r1d_paper_smoke.py \
 
 | 文件 | 用途 |
 |------|------|
-| `joint_tracking_test.py` | RM65 六关节波形/扫频工具（sim/fake/real）：生成与预检使用同一规范化 `WaveformConfig`，任何归位/运动前先完成整组参数解析与 `JointSafetyGuard` 预检；real 尚未真机验收，不作为 R1D 七关节诊断入口 |
+| `joint_tracking_test.py` | RM65 六关节波形/扫频工具（sim/fake/real）：生成与预检使用同一规范化 `WaveformConfig`，任何归位/运动前先完成整组参数解析与 `JointSafetyGuard` 预检；每次顶层运行在 `--output-dir` 下按 `run_id` 独立创建运行目录并保存有效配置/清单/指标（J2b），`--save-npz/--save-csv/--save-png` 独立生效，`--no-plot` 只关弹窗、`--no-metrics` 只关终端；real 尚未真机验收，不作为 R1D 七关节诊断入口 |
 | `inspect_robot_model.py` | R1D 模型预览与可追溯参数导出（`--robot-config` r1d_left/right.yaml + `--runtime-config` 必传，输出 JSON 报告 + front/side/oblique 三视图，`--render` 可选；异常配置退出 2） |
 | `build_r1d_model.py` | R1D 官方整机 URDF → 双侧裸臂/环境/资产片段导出（字节确定，勿手改产物） |
 | `build_d2_model.py` | D2 历史资产构建（型号更正后保留，不作 R1-A7-D 验收） |

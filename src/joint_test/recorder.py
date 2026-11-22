@@ -1,6 +1,7 @@
 """时序数据采集与持久化。"""
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 
 import numpy as np
@@ -10,6 +11,8 @@ from src.joint_test.types import (
     TrackingResult,
     WaveformConfig,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class TrackingRecorder:
@@ -92,35 +95,60 @@ class TrackingRecorder:
     def save_npz(result: TrackingResult, path: Path) -> None:
         """保存为 NumPy 压缩格式 (.npz)。
 
+        使用排他创建（``xb``）打开目标文件：目标文件已存在时抛
+        ``FileExistsError``，绝不覆盖既有产物；写入中途失败时清理半成品。
+
         Args:
             result: 跟踪结果。
             path: 输出路径，父目录自动创建。
+
+        Raises:
+            FileExistsError: 目标文件已存在。
         """
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
-        np.savez_compressed(
-            str(path),
-            time=result.time,
-            q_desired=result.q_desired,
-            q_actual=result.q_actual,
-            qdot_actual=result.qdot_actual,
-            tracking_error=result.tracking_error,
-            wall_time=result.wall_time if result.wall_time is not None else np.array([]),
-            dt=result.dt,
-            joint_idx=result.config.joint_idx,
-            waveform=result.config.waveform.value,
-            frequency_hz=result.config.frequency_hz,
-            amplitude_rad=result.config.amplitude_rad,
-            backend=result.backend.value,
+        wall_time = (
+            result.wall_time
+            if result.wall_time is not None
+            else np.array([])
         )
+        try:
+            with path.open("xb") as handle:
+                np.savez_compressed(
+                    handle,
+                    time=result.time,
+                    q_desired=result.q_desired,
+                    q_actual=result.q_actual,
+                    qdot_actual=result.qdot_actual,
+                    tracking_error=result.tracking_error,
+                    wall_time=wall_time,
+                    dt=result.dt,
+                    joint_idx=result.config.joint_idx,
+                    waveform=result.config.waveform.value,
+                    frequency_hz=result.config.frequency_hz,
+                    amplitude_rad=result.config.amplitude_rad,
+                    backend=result.backend.value,
+                )
+        except FileExistsError:
+            raise
+        except BaseException:
+            # 写盘中途失败时不留下半截文件；清理失败只告警，绝不掩盖原异常
+            _discard_partial_file(path)
+            raise
 
     @staticmethod
     def save_csv(result: TrackingResult, path: Path) -> None:
         """保存为 CSV（时间 + 目标关节的 q_des/q_act/qdot/error）。
 
+        使用排他创建（``x``）打开目标文件：目标文件已存在时抛
+        ``FileExistsError``，绝不覆盖既有产物；写入中途失败时清理半成品。
+
         Args:
             result: 跟踪结果。
             path: 输出路径，父目录自动创建。
+
+        Raises:
+            FileExistsError: 目标文件已存在。
         """
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -138,5 +166,37 @@ class TrackingRecorder:
             result.tracking_error,
             wall_time_col,
         ])
-        header = "time_s,q_desired_rad,q_actual_rad,qdot_actual_rad,tracking_error_rad,wall_time_s"
-        np.savetxt(str(path), data, delimiter=",", header=header, comments="")
+        header = (
+            "time_s,q_desired_rad,q_actual_rad,qdot_actual_rad,"
+            "tracking_error_rad,wall_time_s"
+        )
+        try:
+            with path.open("x", encoding="utf-8", newline="") as handle:
+                np.savetxt(
+                    handle, data, delimiter=",", header=header, comments="",
+                )
+        except FileExistsError:
+            raise
+        except BaseException:
+            # 写盘中途失败时不留下半截文件；清理失败只告警，绝不掩盖原异常
+            _discard_partial_file(path)
+            raise
+
+
+def _discard_partial_file(path: Path) -> None:
+    """尽力删除未完成写入的半成品文件。
+
+    清理本身失败时只记录告警（含路径与清理错误），不得抛出——否则会掩盖
+    真正导致保存失败的原始异常（例如磁盘写满/序列化失败）。
+
+    Args:
+        path: 需要清理的目标文件路径。
+    """
+    try:
+        path.unlink(missing_ok=True)
+    except OSError as cleanup_error:
+        logger.warning(
+            "清理未完成写入的产物失败，保留原始保存异常: %s (path=%s)",
+            cleanup_error,
+            path,
+        )

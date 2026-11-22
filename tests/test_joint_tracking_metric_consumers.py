@@ -7,7 +7,9 @@
 """
 from __future__ import annotations
 
+import csv
 import dataclasses
+import json
 import math
 from collections.abc import Callable
 from pathlib import Path
@@ -1330,66 +1332,144 @@ class _FakeEnv:
         self.calls.append("reset")
 
 
+# v2 点指标六状态/原因（自洽，避免被 describe_metric 保守遮罩）
+_V2_POINT_STATUS: dict[str, str] = {
+    "amplitude_ratio": "valid",
+    "phase_lag_deg": "unavailable",
+    "rise_time_s": "not_applicable",
+    "settling_time_s": "not_applicable",
+    "overshoot_pct": "not_applicable",
+    "steady_state_error_rad": "not_applicable",
+}
+_V2_POINT_REASONS: dict[str, str] = {
+    "amplitude_ratio": "",
+    "phase_lag_deg": "insufficient_cycles",
+    "rise_time_s": "waveform_not_supported",
+    "settling_time_s": "waveform_not_supported",
+    "overshoot_pct": "waveform_not_supported",
+    "steady_state_error_rad": "waveform_not_supported",
+}
+
+
+def _fake_amplitude_ratios(joint_idx: int, count: int) -> tuple[float, ...]:
+    """按旧 fake 语义给出各频点幅值（数量与频率列表一致）。
+
+    joint0 保持 legacy 真实 0 幅值；joint5 全程高于 -3 dB 阈值（观测范
+    围内未越阈）；其余关节由 1.0 降到 0.5 以穿越阈值。
+    """
+    if joint_idx == 0:
+        return tuple(0.0 for _ in range(count))
+    pattern = (1.0, 0.9) if joint_idx == 5 else (1.0, 0.5)
+    return tuple(pattern[index % len(pattern)] for index in range(count))
+
+
+def _legacy_point_metrics(joint_idx: int, amplitude_ratio: float) -> Metrics:
+    """构造与点有效配置一致的真实 legacy Metrics（无 v2 状态元数据）。"""
+    return Metrics(
+        waveform=WaveformType.SINE,
+        target_joint=joint_idx,
+        rmse_rad=0.01,
+        max_error_rad=0.02,
+        mean_error_rad=0.0,
+        amplitude_ratio=amplitude_ratio,
+        phase_lag_deg=None,
+    )
+
+
+def _v2_point_metrics(joint_idx: int, amplitude_ratio: float) -> Metrics:
+    """构造与点有效配置一致的真实 v2 Metrics（六指标状态自洽）。"""
+    return Metrics(
+        waveform=WaveformType.SINE,
+        target_joint=joint_idx,
+        rmse_rad=0.01,
+        max_error_rad=0.02,
+        mean_error_rad=0.0,
+        amplitude_ratio=amplitude_ratio,
+        phase_lag_deg=None,
+        analysis_version="joint_tracking_v2",
+        analysis_method="sine_lstsq_offset",
+        analysis_timebase="simulation_time",
+        analysis_window_s=(1.0, 3.0),
+        metric_status=dict(_V2_POINT_STATUS),
+        metric_reasons=dict(_V2_POINT_REASONS),
+    )
+
+
 class _FakeExperiment:
-    """TrackingExperiment 替身：返回预置 sweep，并生成 raw Bode 占位文件。"""
+    """TrackingExperiment 替身：消费共享 RunContext 并登记真实 Metrics。"""
 
     def __init__(self, *args: object, **kwargs: object) -> None:
-        """接受真实构造签名（不执行实验）。"""
+        """接受真实构造签名，保存 run_context 与本次运行的有效参数。"""
         self.args = args
+        # 位置参数第 4 项为 dt；关键字参数携带 base_q/backend/speed_ratio
+        self._dt = float(args[3])
+        self._base_q = np.asarray(kwargs["base_q"], dtype=float).reshape(-1)
+        self._run_context = kwargs["run_context"]
+        self._backend = kwargs["backend"]
+        self._speed_ratio = float(kwargs["speed_ratio"])
 
     def run_sweep(self, **kwargs: object) -> SweepResult:
-        """按 joint_idx 返回预置 sweep。"""
+        """按 joint_idx 登记 sweep/点/每 sweep bode 并返回预置 sweep 结果。
+
+        与批量入口声明的计划逐点一致：先 allocate_sweep，再按频率顺序用
+        与计划相同的 WaveformConfig 调用 allocate_point，最后用波形/关节
+        一致的真实 Metrics 调用 complete_point（files 为空映射，metrics.json
+        由 RunContext 自动写盘登记）。R7 之后批量入口要求 ``save_png`` 时
+        每个 sweep 的 bode 产物都被登记，因此替身也必须写入并登记
+        ``sweeps/<sweep_id>/bode.png``（与真实实验相同的相对路径约定）。
+        """
         joint_idx = int(kwargs["joint_idx"])
         frequencies = np.asarray(kwargs["frequencies_hz"], dtype=float)
-
-        if joint_idx == 0:
-            # 旧数据：真实 0 幅值 + 缺失相位
-            metrics = [
-                _legacy_metric(amplitude_ratio=0.0, phase_lag_deg=None),
-                _legacy_metric(amplitude_ratio=0.0, phase_lag_deg=None),
-            ]
-            amps = (0.0, 0.0)
-            phases = (np.nan, np.nan)
-        elif joint_idx == 5:
-            # v2 数据：幅值有效但全程高于阈值（未穿越）
-            metrics = [
-                _v2_metric(
-                    amplitude=(1.0, "valid", ""),
-                    phase=(None, "unavailable", "insufficient_cycles"),
-                )
-                for _ in frequencies
-            ]
-            amps = (1.0, 0.9)
-            phases = (np.nan, np.nan)
-        else:
-            # v2 数据：幅值有效、相位不可得
-            metrics = [
-                _v2_metric(
-                    amplitude=(0.9, "valid", ""),
-                    phase=(None, "unavailable", "insufficient_cycles"),
-                )
-                for _ in frequencies
-            ]
-            amps = (1.0, 0.5)
-            phases = (np.nan, np.nan)
-
-        exp17.OUTPUT_DIR.joinpath("raw").mkdir(
-            parents=True, exist_ok=True
+        amplitude_rad = float(kwargs["amplitude_rad"])
+        duration_s = float(kwargs["duration_s"])
+        waveform = kwargs["waveform"]
+        if not isinstance(waveform, WaveformType):
+            waveform = WaveformType(str(waveform))
+        amplitudes = _fake_amplitude_ratios(
+            joint_idx, int(frequencies.size)
         )
-        exp17.OUTPUT_DIR.joinpath("raw", f"bode_j{joint_idx}.png").write_bytes(
-            b"\x89PNG\r\n\x1a\n"
-        )
+
+        context = self._run_context
+        sweep_id, sweep_dir = context.allocate_sweep(joint_idx)
+        metrics: list[Metrics] = []
+        for frequency_hz, amplitude_ratio in zip(frequencies, amplitudes):
+            config = WaveformConfig(
+                waveform=waveform,
+                joint_idx=joint_idx,
+                frequency_hz=float(frequency_hz),
+                amplitude_rad=amplitude_rad,
+                offset_rad=float(self._base_q[joint_idx]),
+                duration_s=duration_s,
+            )
+            point = context.allocate_point(
+                config, self._backend, self._dt, self._speed_ratio
+            )
+            metric = (
+                _legacy_point_metrics(joint_idx, amplitude_ratio)
+                if joint_idx == 0
+                else _v2_point_metrics(joint_idx, amplitude_ratio)
+            )
+            context.complete_point(point, metric, {})
+            metrics.append(metric)
+        if bool(kwargs.get("save_png", False)) and frequencies.size > 0:
+            bode_path = sweep_dir / "bode.png"
+            bode_path.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 8)
+            context.register_artifact(
+                "bode",
+                f"sweeps/{sweep_id}/bode.png",
+                sweep_id=sweep_id,
+            )
         return _sweep(
             joint_idx=joint_idx,
-            frequencies_hz=tuple(frequencies.tolist()),
-            amplitude_ratios=amps,
-            phase_lags_deg=phases,
+            frequencies_hz=tuple(float(value) for value in frequencies),
+            amplitude_ratios=amplitudes,
+            phase_lags_deg=tuple(float("nan") for _ in frequencies),
             individual_metrics=metrics,
         )
 
 
 class TestExp17Main:
-    """main 轻量集成：CSV 空单元格/真 0/新列、打印原因且不打印 >12Hz。"""
+    """main 轻量集成：运行目录/清单/CSV/汇总图/报告一次验证。"""
 
     def test_main_fake_integration(
         self,
@@ -1397,23 +1477,126 @@ class TestExp17Main:
         tmp_path: Path,
         capsys: pytest.CaptureFixture[str],
     ) -> None:
-        """不跑 RM65Env 的 main：CSV、图、报告一次验证。"""
+        """不跑 RM65Env 的 main：新运行目录布局与报告一次验证。"""
+        frequency_list = [0.5, 1.0]
         monkeypatch.setattr(exp17, "OUTPUT_DIR", tmp_path)
         monkeypatch.setattr(exp17, "RM65Env", _FakeEnv)
         monkeypatch.setattr(exp17, "TrackingExperiment", _FakeExperiment)
-        monkeypatch.setattr(exp17, "FREQUENCIES_HZ", [0.5, 1.0])
+        monkeypatch.setattr(exp17, "FREQUENCIES_HZ", frequency_list)
 
-        exp17.main()
+        run_dir = exp17.main()
         out = capsys.readouterr().out
+        expected_points = len(exp17.JOINTS) * len(frequency_list)
 
-        # CSV 结构与内容
-        csv_path = tmp_path / "results.csv"
-        assert csv_path.exists()
-        import csv as _csv
+        # 运行目录：output_root 下唯一子目录，main 打印绝对路径
+        assert run_dir.is_dir()
+        assert run_dir.parent == tmp_path
+        child_dirs = sorted(
+            path for path in tmp_path.iterdir() if path.is_dir()
+        )
+        assert child_dirs == [run_dir]
+        assert f"运行目录: {run_dir.resolve()}" in out
 
+        # config.json：batch 模式与逐点可重建的完整执行计划
+        config = json.loads(
+            (run_dir / "config.json").read_text(encoding="utf-8")
+        )
+        assert config["run_mode"] == "batch"
+        assert len(config["plan"]) == expected_points
+        assert config["output_options"]["save_png"] is True
+
+        # manifest.json：完成状态、点/sweep/产物登记（顶层无 mode 键）
+        manifest = json.loads(
+            (run_dir / "manifest.json").read_text(encoding="utf-8")
+        )
+        assert manifest["run_id"] == run_dir.name
+        assert "mode" not in manifest
+        assert manifest["status"] == "completed"
+        assert manifest["error"] is None
+        assert len(manifest["points"]) == expected_points
+        assert [point["status"] for point in manifest["points"]] == [
+            "completed"
+        ] * expected_points
+        assert len(manifest["sweeps"]) == len(exp17.JOINTS)
+        assert [sweep["joint_idx"] for sweep in manifest["sweeps"]] == list(
+            exp17.JOINTS
+        )
+        artifact_paths = {
+            (item["name"], item["sweep_id"]): item["relative_path"]
+            for item in manifest["artifacts"]
+        }
+        assert artifact_paths[("results_csv", None)] == "results.csv"
+        assert (
+            artifact_paths[("all_joints_bode", None)]
+            == "figures/all_joints_bode.png"
+        )
+        assert (
+            artifact_paths[("bandwidth_summary", None)]
+            == "figures/bandwidth_summary.png"
+        )
+        # 计划与已分配点逐项一致（12 点可重建）
+        assert [
+            (
+                point["effective_config"],
+                point["backend"],
+                point["dt"],
+                point["speed_ratio"],
+            )
+            for point in manifest["points"]
+        ] == [
+            (
+                entry["effective_config"],
+                entry["backend"],
+                entry["dt"],
+                entry["speed_ratio"],
+            )
+            for entry in config["plan"]
+        ]
+        # 每点 metrics.json 自动登记且真实落盘
+        for point in manifest["points"]:
+            relative = point["relative_files"]["metrics"]
+            assert relative == f"points/{point['id']}/metrics.json"
+            assert (run_dir / relative).is_file()
+        # 每点/每 sweep 映射：点按关节顺序分配、频点保持输入顺序
+        sweep_joint_by_id = {
+            entry["id"]: entry["joint_idx"]
+            for entry in manifest["sweeps"]
+        }
+        assert [
+            point["effective_config"]["frequency_hz"]
+            for point in manifest["points"]
+        ] == [
+            frequency
+            for _ in exp17.JOINTS
+            for frequency in frequency_list
+        ]
+        for index, point in enumerate(manifest["points"]):
+            expected_joint = exp17.JOINTS[
+                index // len(frequency_list)
+            ]
+            assert point["id"] == f"{index + 1:06d}"
+            assert point["effective_config"]["joint_idx"] == expected_joint
+            assert sweep_joint_by_id[point["sweep_id"]] == expected_joint
+        # 目录映射：每点一个目录、每 sweep 一个目录
+        point_dirs = [
+            path
+            for path in (run_dir / "points").iterdir()
+            if path.is_dir()
+        ]
+        sweep_dirs = [
+            path
+            for path in (run_dir / "sweeps").iterdir()
+            if path.is_dir()
+        ]
+        assert len(point_dirs) == expected_points
+        assert len(sweep_dirs) == len(exp17.JOINTS)
+
+        # results.csv 位于运行目录，结构与内容保持旧语义
+        csv_path = run_dir / "results.csv"
+        assert csv_path.is_file()
         with csv_path.open(encoding="utf-8", newline="") as handle:
-            rows = list(_csv.DictReader(handle))
-        assert len(rows) == len(exp17.JOINTS) * 2
+            rows = list(csv.DictReader(handle))
+        assert len(rows) == expected_points
         assert list(rows[0]) == _OLD_CSV_COLS + _NEW_CSV_COLS
         # 旧列保持
         assert rows[0]["joint"] == "0"
@@ -1427,17 +1610,28 @@ class TestExp17Main:
             assert row["analysis_version"]
             assert row["analysis_method"]
             assert row["analysis_timebase"]
-        # v2 行原因代码保留
+        # v2 行原因代码保留，幅值随频点真实下降
         v2_row = rows[2]
+        assert v2_row["joint"] == "1"
+        assert v2_row["amplitude_ratio"] == "1.0000"
         assert v2_row["amplitude_ratio_status"] == "valid"
+        assert v2_row["amplitude_ratio_reason"] == ""
         assert v2_row["phase_lag_deg_status"] == "unavailable"
         assert v2_row["phase_lag_deg_reason"] == "insufficient_cycles"
+        assert v2_row["analysis_version"] == "joint_tracking_v2"
+        assert v2_row["analysis_method"] == "sine_lstsq_offset"
+        assert v2_row["analysis_timebase"] == "simulation_time"
+        assert rows[3]["amplitude_ratio"] == "0.5000"
 
-        # 汇总图与 raw 图搬移
-        assert (tmp_path / "figures" / "bode_all_joints.png").exists()
-        assert (tmp_path / "figures" / "bandwidth_summary.png").exists()
-        assert (tmp_path / "figures" / "bode_j0.png").exists()
-        assert not (tmp_path / "raw" / "bode_j0.png").exists()
+        # 汇总图在运行目录 figures/ 下；旧 raw/ 与逐 sweep bode 图不再产生
+        assert (run_dir / "figures" / "all_joints_bode.png").is_file()
+        assert (run_dir / "figures" / "bandwidth_summary.png").is_file()
+        assert not (run_dir / "raw").exists()
+        assert not (run_dir / "figures" / "bode_j0.png").exists()
+        # 旧布局（产物直接落 OUTPUT_DIR 根）不再出现
+        assert not (tmp_path / "results.csv").exists()
+        assert not (tmp_path / "figures").exists()
+        assert not (tmp_path / "raw").exists()
 
         # 报告：按状态文本给出观测结论，不含 >12 Hz 外推
         assert "有效观测范围内未越阈" in out

@@ -10,6 +10,11 @@
   必须完整传入 ``TrackingExperiment.run_sweep``；无关波形组合与空扫频列表
   明确失败；重复频率保持顺序；合法单次不得被误拒绝且使用解析后的配置运行。
 
+R6.2 之后单次 CLI 会在首次归位前注入 ``RunContext``，因此本文件中替换
+``run_single``／``run_sweep`` 的假实现必须像真实实验一样消费该上下文
+（按声明计划逐点 ``allocate_point``＋``complete_point``），否则 CLI 的
+``finish(completed)`` 完成门槛会正确拒绝，测试就测不到参数传递本身。
+
 约束：CLI 参数解析、``resolve_waveform_config``／``build_sweep_plan``、
 ``JointSafetyGuard.check_preconditions`` 与 experiment 校验均使用真实实现，
 本文件只 mock 外部副作用（连接/归位/断开/运动/确认输入），不 mock 校验逻辑，
@@ -29,12 +34,14 @@ import pytest
 
 from scripts.tools import joint_tracking_test as jt
 from scripts.tools.test_real_robot import _connect
+from src.joint_test.parameters import build_sweep_plan
 from src.joint_test.types import (
     BackendType,
     Metrics,
     SweepResult,
     TestConfig,
     TrackingResult,
+    WaveformConfig,
     WaveformType,
 )
 from src.robot.constants import DT, INIT_Q_REAL
@@ -322,6 +329,90 @@ def _make_fake_metrics(config: TestConfig) -> Metrics:
     )
 
 
+def _make_fake_waveform_metrics(config: WaveformConfig) -> Metrics:
+    """按单个波形配置构造最小 Metrics，供假 run_sweep 完成计划点。"""
+    return Metrics(
+        waveform=config.waveform,
+        target_joint=config.joint_idx,
+        rmse_rad=0.0,
+        max_error_rad=0.0,
+        mean_error_rad=0.0,
+    )
+
+
+def _consume_single_context(experiment: Any, config: TestConfig) -> None:
+    """让替换后的 ``run_single`` 消费 CLI 注入的 RunContext（若存在）。
+
+    R6.2 起 CLI 在首个归位前创建并注入 ``RunContext``，运行结束会调用
+    ``finish(completed)``；因此测试替身也必须按声明计划分配并完成该点，
+    否则完成门槛会正确拒绝，测到的就不是参数传递行为。
+    """
+    context = getattr(experiment, "_run_context", None)
+    if context is None:
+        return
+    point = context.allocate_point(
+        config.waveform_cfg,
+        config.backend,
+        float(experiment._dt),
+        float(experiment._speed_ratio),
+    )
+    context.complete_point(point, _make_fake_metrics(config), {})
+
+
+def _consume_sweep_context(
+    experiment: Any,
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+) -> None:
+    """让替换后的 ``run_sweep`` 消费 CLI 注入的 RunContext（若存在）。
+
+    用与 CLI ``_prepare_configs`` 相同的 ``build_sweep_plan`` 重建声明计划，
+    再逐点分配/完成；保存开关打开时补写并登记每个 sweep 的 bode 产物。
+    """
+    context = getattr(experiment, "_run_context", None)
+    if context is None:
+        return
+    joint_idx = int(_call_argument(args, kwargs, "joint_idx", 0, 2))
+    frequencies = [
+        float(item)
+        for item in _call_argument(args, kwargs, "frequencies_hz", 1, [])
+    ]
+    amplitude_rad = float(_call_argument(args, kwargs, "amplitude_rad", 2, 0.02))
+    waveform = _call_argument(args, kwargs, "waveform", 3, WaveformType.SINE)
+    duration_s = float(_call_argument(args, kwargs, "duration_s", 4, 3.0))
+    offset_rad = kwargs.get("offset_rad")
+    if offset_rad is None:
+        offset_rad = float(experiment._base_q[joint_idx])
+    configs = build_sweep_plan(
+        joint_idx=joint_idx,
+        frequencies_hz=frequencies,
+        amplitude_rad=amplitude_rad,
+        waveform=waveform,
+        duration_s=duration_s,
+        offset_rad=float(offset_rad),
+        dt=float(experiment._dt),
+        end_frequency_hz=kwargs.get("end_frequency_hz"),
+        step_target_rad=kwargs.get("step_target_rad"),
+    )
+    sweep_id, sweep_dir = context.allocate_sweep(joint_idx)
+    for config in configs:
+        point = context.allocate_point(
+            config,
+            experiment._backend,
+            float(experiment._dt),
+            float(experiment._speed_ratio),
+        )
+        context.complete_point(point, _make_fake_waveform_metrics(config), {})
+    if bool(kwargs.get("save_png", False)) and configs:
+        bode_path = sweep_dir / "bode.png"
+        bode_path.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 8)
+        context.register_artifact(
+            "bode",
+            f"sweeps/{sweep_id}/bode.png",
+            sweep_id=sweep_id,
+        )
+
+
 def _call_argument(
     args: tuple[Any, ...],
     kwargs: dict[str, Any],
@@ -366,8 +457,9 @@ def _install_run_sweep_spy(
     calls: list[dict[str, Any]] = []
 
     def fake_run_sweep(self: Any, *args: Any, **kwargs: Any) -> SweepResult:
-        """记录一次 run_sweep 调用并返回最小聚合结果。"""
+        """记录一次 run_sweep 调用、消费注入上下文并返回最小聚合结果。"""
         calls.append({"args": args, "kwargs": kwargs})
+        _consume_sweep_context(self, args, kwargs)
         return _make_fake_sweep_result(args, kwargs)
 
     monkeypatch.setattr(jt.TrackingExperiment, "run_sweep", fake_run_sweep)
@@ -519,8 +611,9 @@ def test_real_cli_preserves_explicit_single_targets(
     captured: list[TestConfig] = []
 
     def fake_run_single(self: Any, config: TestConfig) -> tuple[TrackingResult, Metrics]:
-        """记录传入配置并返回最小结果（不产生运动）。"""
+        """记录传入配置、消费注入上下文并返回最小结果（不产生运动）。"""
         captured.append(config)
+        _consume_single_context(self, config)
         return _make_fake_tracking_result(config), _make_fake_metrics(config)
 
     monkeypatch.setattr(jt.TrackingExperiment, "run_single", fake_run_single)

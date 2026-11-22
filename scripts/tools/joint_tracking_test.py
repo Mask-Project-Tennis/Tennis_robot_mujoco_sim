@@ -38,7 +38,9 @@ from __future__ import annotations
 import argparse
 import logging
 import sys
+from dataclasses import asdict
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
@@ -46,6 +48,11 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
 
 from src.joint_test.analyzer import MetricsAnalyzer
+from src.joint_test.artifacts import (
+    RunContext,
+    build_point_plan_entry,
+    create_run,
+)
 from src.joint_test.experiment import TrackingExperiment
 from src.joint_test.parameters import (
     build_sweep_plan,
@@ -103,7 +110,7 @@ def build_sim_adapter(dt: float) -> RobotAdapter:
     env = RM65Env(model_path=model_path, dt=dt)
     try:
         env.configure_actuator_mode("position", kp=KP, kd=KD)
-    except Exception as e:  # pragma: no cover - 兜底
+    except Exception as e:  # pragma: no cover - 兜底  # noqa: BLE001
         logger.warning("configure_actuator_mode 失败（可能已默认位置模式）: %s", e)
     return RobotAdapter(env, BackendType.SIM, safety_guard=None)
 
@@ -227,12 +234,87 @@ def _check_guard(
             raise ValueError(prefix + ": " + "；".join(reasons))
 
 
+def _build_real_run_metadata(
+    planned: list[WaveformConfig],
+    args: argparse.Namespace,
+    base_q: np.ndarray,
+    analyzer: MetricsAnalyzer,
+) -> dict[str, Any]:
+    """构造真机运行首次运动前持久化的运行级元数据（R6.2 冻结结构）。
+
+    真机单次 CLI 的扫频模式只产生一个 sweep（该关节全部计划频点），因此
+    save_png 时其 bode 产物必须进入 required_artifacts；单次模式无必需产物。
+
+    Args:
+        planned: 已解析的规范化波形配置列表（即完整执行计划）。
+        args: 解析后的命令行参数。
+        base_q: 基础关节角 (6,)。
+        analyzer: 本次运行实际使用的指标分析器。
+
+    Returns:
+        可直接传给 ``create_run`` 的运行级元数据字典。
+    """
+    backend = BackendType.REAL
+    plan_entries = [
+        build_point_plan_entry(config, backend, DT, args.speed)
+        for config in planned
+    ]
+    required_artifacts: list[dict[str, Any]] = []
+    if args.sweep and args.save_png and planned:
+        required_artifacts.append({"name": "bode", "sweep_index": 1})
+    # 扫频模式没有逐点弹窗语义：experiment.run_sweep 的 sweep_output_options
+    # 固定 realtime_plot=False，声明必须与之一致，否则会在运动前被
+    # validate_execution 以“输出开关不一致”误拒。单次模式保持原实参。
+    realtime_plot = (
+        False
+        if args.sweep
+        else bool(args.realtime and not args.no_plot)
+    )
+    return {
+        "mode": "sweep" if args.sweep else "single",
+        "plan": plan_entries,
+        "output_options": {
+            "save_npz": bool(args.save_npz),
+            "save_csv": bool(args.save_csv),
+            "save_png": bool(args.save_png),
+            "print_metrics": not args.no_metrics,
+            "realtime_plot": realtime_plot,
+        },
+        "base_q": base_q.tolist(),
+        "analysis_config": asdict(analyzer.config),
+        "required_artifacts": required_artifacts,
+    }
+
+
+def _finish_run_best_effort(
+    context: RunContext,
+    status: str,
+    error: str,
+) -> None:
+    """尽力结束外部注入的运行上下文（失败只记录日志，不掩蔽原始异常）。
+
+    Args:
+        context: 已创建的运行上下文。
+        status: 目标状态（``aborted``/``failed``）。
+        error: 记录到 manifest 的错误/取消原因。
+    """
+    try:
+        context.finish(status=status, error=error)
+    except (OSError, ValueError, RuntimeError) as exc:
+        logger.error("运行上下文结束失败 (status=%s): %s", status, exc)
+
+
 def _run_real_backend(args: argparse.Namespace) -> None:
-    """真机后端编排：连接 → 参数校验/guard 预检 → 归位 → 运行实验。
+    """真机后端编排：连接 → 参数校验/guard 预检 → 持久化运行配置 → 归位 → 运行实验。
 
     整个真机操作从连接后到断开前被 try/finally 保护；
     参数/预检失败会抛出 ValueError（由 main 统一转为非零退出），
     finally 仍会执行 safe_disconnect。
+
+    R6.2：在首个 ``home_to_pose``（首次运动）之前必须成功创建并落盘完整
+    运行配置（``create_run``），输出目录不可写时在运动前失败；运行成功由
+    本函数 finish(completed)，用户取消/异常/中断时尽力 finish(aborted/failed)，
+    不遗留伪 completed。
 
     Args:
         args: 解析后的命令行参数。
@@ -252,6 +334,7 @@ def _run_real_backend(args: argparse.Namespace) -> None:
 
     # ① 连接（此后任何异常都必须经过 finally 安全断开）
     ri, cfg = load_and_connect(args.config)
+    run_context: RunContext | None = None
     try:
         # ② 连接后、任何归位/运动前：整组参数解析 + guard 构造 + 全点预检
         base_q = INIT_Q_REAL.copy()
@@ -272,11 +355,29 @@ def _run_real_backend(args: argparse.Namespace) -> None:
         state = ri.get_arm_state()
         print(f"\n当前关节角度 (度): {np.degrees(state[:6]).round(2)}")
 
+        # ③.5 首次运动前持久化完整运行配置（R6.2）：analyzer/plotter/RunContext
+        # 必须在任何 home_to_pose 之前成功创建并写入磁盘；输出目录不可写时
+        # 在此失败，此时 home/reset/step 均为 0，finally 仍会安全断开。
+        analyzer = MetricsAnalyzer()
+        plotter = ResultPlotter(
+            Path(args.output_dir),
+            backend="Agg" if args.no_plot else "TkAgg",
+        )
+        run_context = create_run(
+            Path(args.output_dir),
+            _build_real_run_metadata(planned, args, base_q, analyzer),
+        )
+        # 运行目录经 logging/stderr 输出，不污染指标 stdout
+        logger.info("运行目录: %s", run_context.path.resolve())
+
         # ④ YES 确认（归位）
         confirm = input(
             "\n即将归位到 INIT_Q_REAL 并运行跟踪实验，输入 YES 确认: "
         )
         if confirm.strip().upper() != "YES":
+            _finish_run_best_effort(
+                run_context, "aborted", "用户取消（未归位，无运动）",
+            )
             return
 
         # ⑤ 归位
@@ -297,22 +398,21 @@ def _run_real_backend(args: argparse.Namespace) -> None:
                 f"持续 {resolved.duration_s}s. 输入 YES 确认: "
             )
             if confirm2.strip().upper() != "YES":
+                _finish_run_best_effort(
+                    run_context, "aborted", "用户取消（已归位、未运行实验）",
+                )
                 return
 
-        # ⑧ 构造 adapter 与 experiment
+        # ⑧ 构造 adapter 与 experiment（运行上下文已在上方创建并注入）
         adapter = RobotAdapter(ri, BackendType.REAL, safety_guard=guard)
         dt = DT
-        analyzer = MetricsAnalyzer()
-        plotter = ResultPlotter(
-            Path(args.output_dir),
-            backend="Agg" if args.no_plot else "TkAgg",
-        )
         experiment = TrackingExperiment(
             adapter, analyzer, plotter, dt, base_q,
             speed_ratio=args.speed, backend=BackendType.REAL,
+            run_context=run_context,
         )
 
-        # ⑨ 运行（显式传递 --offset/--end-freq/--step-target）
+        # ⑨ 运行（显式传递 --offset/--end-freq/--step-target 与保存开关）
         if args.sweep:
             sweep = experiment.run_sweep(
                 joint_idx=args.joint,
@@ -321,6 +421,10 @@ def _run_real_backend(args: argparse.Namespace) -> None:
                 waveform=WaveformType(args.waveform),
                 duration_s=args.duration,
                 compare_fake=args.compare_fake,
+                save_npz=args.save_npz,
+                save_csv=args.save_csv,
+                save_png=args.save_png,
+                print_metrics=not args.no_metrics,
                 pre_sweep_home=lambda: home_to_pose(ri, monitor, algo, base_q),
                 offset_rad=planned[0].offset_rad,
                 end_frequency_hz=args.end_freq,
@@ -344,8 +448,23 @@ def _run_real_backend(args: argparse.Namespace) -> None:
                 print_metrics=not args.no_metrics,
                 compare_fake=args.compare_fake,
             )
-            result, metrics = experiment.run_single(cfg_test)
+            _result, metrics = experiment.run_single(cfg_test)
             print(f"\n实验完成: RMSE={metrics.rmse_rad:.6f} rad")
+
+        # ⑩ 运行成功：完成运行记录（注入上下文时由调用方本函数负责 finish）
+        run_context.finish(status="completed")
+    except KeyboardInterrupt:
+        if run_context is not None:
+            _finish_run_best_effort(
+                run_context, "aborted", "用户中断（KeyboardInterrupt）",
+            )
+        raise
+    except BaseException as exc:  # 尽力记录后原样抛出，不掩蔽原始异常
+        if run_context is not None:
+            _finish_run_best_effort(
+                run_context, "failed", f"{type(exc).__name__}: {exc}",
+            )
+        raise
     finally:
         safe_disconnect(ri)
 
@@ -368,6 +487,8 @@ def _run_sim_backend(args: argparse.Namespace) -> None:
         Path(args.output_dir),
         backend="Agg" if args.no_plot else "TkAgg",
     )
+    # 运行目录经 logging/stderr 输出，不污染指标 stdout
+    logger.info("输出目录: %s", plotter.output_dir.resolve())
 
     adapter = (
         build_sim_adapter(dt) if backend == BackendType.SIM
@@ -389,6 +510,10 @@ def _run_sim_backend(args: argparse.Namespace) -> None:
             waveform=WaveformType(args.waveform),
             duration_s=args.duration,
             compare_fake=args.compare_fake,
+            save_npz=args.save_npz,
+            save_csv=args.save_csv,
+            save_png=args.save_png,
+            print_metrics=not args.no_metrics,
             offset_rad=planned[0].offset_rad,
             end_frequency_hz=args.end_freq,
             step_target_rad=args.step_target,
@@ -409,7 +534,7 @@ def _run_sim_backend(args: argparse.Namespace) -> None:
             print_metrics=not args.no_metrics,
             compare_fake=args.compare_fake,
         )
-        result, metrics = experiment.run_single(cfg_test)
+        _result, metrics = experiment.run_single(cfg_test)
         print(f"\n实验完成: RMSE={metrics.rmse_rad:.6f} rad")
 
 
@@ -502,8 +627,10 @@ def main() -> None:
         help="保存 NPZ（默认开启，可用 --no-save-npz 关闭）",
     )
     parser.add_argument(
-        "--save-csv", action="store_true",
-        help="保存 CSV（默认关闭）",
+        "--save-csv",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="保存 CSV（默认关闭，可用 --save-csv 开启）",
     )
     parser.add_argument(
         "--save-png",
@@ -563,9 +690,13 @@ def main() -> None:
             _run_real_backend(args)
         else:
             _run_sim_backend(args)
-    except ValueError as exc:
+    except (ValueError, TypeError) as exc:
         # 输入/安全预检错误：中文提示 + 非零退出，不泄漏 traceback
         print(f"\n❌ 输入或安全预检错误: {exc}")
+        raise SystemExit(1) from None
+    except (OSError, RuntimeError) as exc:
+        # 运行期失败（文件系统/内部状态等）：中文提示 + 非零退出
+        print(f"\n❌ 实验执行失败: {exc}")
         raise SystemExit(1) from None
 
 
