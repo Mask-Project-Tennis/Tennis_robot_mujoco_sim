@@ -1,10 +1,11 @@
-"""episode assessment 分离的父/新版本逐位等价测试（E1/S4）。
+"""episode assessment 父/新版本逐位等价测试（E1/S4 默认，E3 阶段化基点）。
 
 本文件有两种运行模式，同时是 pytest 测试文件与子进程脚本：
 
 1. **真实回合差分**（``test_real_round_parent_vs_new``，标记 ``slow``）：
    用冻结 campaign ``configs/experiments/r1d_v12_tuning.yaml`` 的 P0
-   ``seed=10000`` 单 case，在父提交（``HEAD=7426776``）checkout 与当前
+   ``seed=10000`` 单 case，在父提交 checkout（由 ``EPISODE_ASSESSMENT_PHASE``
+   选择：默认 ``E1`` → ``HEAD=7426776``；``E3`` → ``HEAD=148a921``）与当前
    worktree 两个只读 root 下分别执行 2 模式（torque/position）× 2 路径
    （legacy/evaluation）共 8 个真实回合，另加 1 个父版本重复回合做确定性
    自检；比较 6 个历史数组的逐位 SHA256、标量、metrics、evaluation 与
@@ -18,6 +19,20 @@
 
 环境门禁：父 checkout 绝对路径必须通过 ``EPISODE_ASSESSMENT_BASE`` 提供；
 缺失、空白、不存在或缺少仓库标记时一律 ``pytest.fail``，**绝不 skip**。
+
+阶段选择（``EPISODE_ASSESSMENT_PHASE``，缺省 ``E1``）：
+
+- ``E1``（默认，S4 原合同）：父 ``HEAD=7426776``、父 execution.py 源码 SHA
+  ``d74994f8…``；当前 worktree 的 execution.py 必须已接线（父/新 SHA 不同，
+  否则 fail 并提示等待 S3）。
+- ``E3``：父 ``HEAD=148a921``（E2d 已批准最终提交，tree ``9ad6b5f…``）、
+  父 execution.py 源码 SHA ``ea42c9d8…``；允许父/新 execution.py 相同
+  （合法业务 no_change），但父 HEAD、父 execution.py SHA、物理/协议身份
+  漂移一律 fail。Q0 冻结后重跑使用 ``EPISODE_ASSESSMENT_PHASE=E3`` 并
+  ``EPISODE_ASSESSMENT_BASE`` 指向 E2d 只读 checkout。
+
+未知或空白阶段值一律 ``pytest.fail``，**绝不 skip**。真实回合的 8+1 回合
+比较逻辑、字段期望与身份 pin 不随阶段变化，仅父基点合同按阶段选择。
 
 子进程协议（父/新隔离的根因）：``python 本文件 --run-round/--run-fixture``，
 子进程 ``cwd=root``、``PYTHONPATH=root``（覆盖而非追加），保证 ``src`` 与
@@ -42,6 +57,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -60,19 +76,85 @@ _TEST_FILE = Path(__file__).resolve()
 _BASE_ENV_VAR = "EPISODE_ASSESSMENT_BASE"
 _REPO_MARKER = "src/sim/v12_episode.py"
 
-# 父提交与设计/协议冻结身份（probe 实测，见 s4/probe-report.md）。
-_PINNED_PARENT_HEAD = "74267764e92ac6a8c5b0407507c7b9576e94ad71"
+# 阶段选择：缺省 E1（S4 原合同）；E3 使用已批准的 E2d 父提交。
+_PHASE_ENV_VAR = "EPISODE_ASSESSMENT_PHASE"
+_DEFAULT_PHASE = "E1"
+
+# 设计/协议冻结身份（probe 实测，见 s4/probe-report.md；E1/E3 两阶段共用）。
 _PINNED_DESIGN_HASH = (
     "59dc2dfcb1cf65f5c15b238d9cf77bc8453934e02491be2bbd33f5748f9989bf"
 )
 _PINNED_PROTOCOL_HASH = (
     "1757ba7e7a442a5d677f175d024a06aa98dbfdc84967da0ad376230f94ec6e6a"
 )
-# 父提交 execution 模块 SHA 与 evaluation_protocol 模块 SHA（S3 前父不变）。
-_PARENT_EXECUTION_SHA = (
-    "d74994f853a3e0fa68c6659c7fcd7a073019fcba88256571aebf128ff9ed09fe"
-)
 _PROTOCOL_SHA = "a2160d998528ffbda05f80cabfe6d1eece70eeaf3cdda44283238e0172295a76"
+
+# 阶段化基点合同：父 HEAD 与父 execution.py 源码 SHA 都必须精确匹配。
+# 常量已用已批准 commit 对象核验（git cat-file -p <commit>:src/sim/episode/execution.py
+# | sha256sum）；E1 父 7426776、E3 父 148a921（E2d 最终提交，tree 9ad6b5f…）。
+_PHASE_CONTRACTS: dict[str, dict[str, object]] = {
+    "E1": {
+        "parent_head": "74267764e92ac6a8c5b0407507c7b9576e94ad71",
+        "parent_execution_sha": (
+            "d74994f853a3e0fa68c6659c7fcd7a073019fcba88256571aebf128ff9ed09fe"
+        ),
+        "require_new_execution": True,
+        "description": "E1/S4 合同：父 HEAD=7426776，且新版本 execution.py 必须已接线",
+    },
+    "E3": {
+        "parent_head": "148a921fca64452cd9b551ff3c1313bdff454cef",
+        "parent_execution_sha": (
+            "ea42c9d816c030f7b2fee409e72df901d698b3abc11c855267399f90b49ea3ab"
+        ),
+        "require_new_execution": False,
+        "description": (
+            "E3 合同：父 HEAD=148a921（E2d 已批准最终提交），"
+            "允许业务 no_change 时父/新 execution.py 相同"
+        ),
+    },
+}
+
+
+@dataclass(frozen=True)
+class _BaselineContract:
+    """阶段化真实差分基点合同（父 HEAD + 父 execution.py 源码 SHA）。"""
+
+    phase: str
+    parent_head: str
+    parent_execution_sha: str
+    require_new_execution: bool
+    description: str
+
+
+def _resolve_baseline_contract() -> _BaselineContract:
+    """解析 ``EPISODE_ASSESSMENT_PHASE``；缺省 E1，未知或空白一律 fail（不 skip）。"""
+    raw = os.environ.get(_PHASE_ENV_VAR)
+    if raw is None:
+        phase = _DEFAULT_PHASE
+    else:
+        stripped = raw.strip()
+        if not stripped:
+            pytest.fail(
+                f"{_PHASE_ENV_VAR}={raw!r} 为空白；不设置表示默认 E1，"
+                "允许值只有 E1/E3；本测试不得 skip。",
+                pytrace=False,
+            )
+        phase = stripped
+    entry = _PHASE_CONTRACTS.get(phase)
+    if entry is None:
+        pytest.fail(
+            f"{_PHASE_ENV_VAR}={raw!r} 非法；只允许 E1（默认，父 7426776）"
+            "或 E3（Q0 冻结阶段，父 148a921）；本测试不得 skip。",
+            pytrace=False,
+        )
+    return _BaselineContract(
+        phase=phase,
+        parent_head=str(entry["parent_head"]),
+        parent_execution_sha=str(entry["parent_execution_sha"]),
+        require_new_execution=bool(entry["require_new_execution"]),
+        description=str(entry["description"]),
+    )
+
 
 _CAMPAIGN_ID_PATTERN = re.compile(r"^r1d-t7-[0-9a-f]{12}$")
 _CAMPAIGN_REL_PATH = Path("configs/experiments/r1d_v12_tuning.yaml")
@@ -266,13 +348,18 @@ _NONFINITE_TOKENS: dict[str, float] = {
 def _require_base_root() -> Path:
     """读取并校验父 checkout 绝对路径；任何缺失/无效都 pytest.fail（不 skip）。
 
+    同时校验 ``EPISODE_ASSESSMENT_PHASE`` 合法（缺省 E1，允许 E1/E3），
+    非法阶段值与无效 base 一样 fail，绝不 skip。
+
     Returns:
         已解析的父 checkout 绝对路径。
 
     Raises:
         pytest.fail.Exception: 未设置、空白、不存在、缺少仓库标记或与当前
-            worktree 相同。异常类型即 ``pytest.fail``，测试不会被跳过。
+            worktree 相同；或阶段值非法。异常类型即 ``pytest.fail``，
+            测试不会被跳过。
     """
+    _resolve_baseline_contract()
     raw = os.environ.get(_BASE_ENV_VAR)
     if raw is None or not raw.strip():
         pytest.fail(
@@ -1970,7 +2057,7 @@ def _run_fixture_child(root: Path, fixtures_path: Path, out: Path) -> int:
 
 def _build_parser() -> argparse.ArgumentParser:
     """构造子进程参数解析器。"""
-    parser = argparse.ArgumentParser(description="E1/S4 差分测试子进程")
+    parser = argparse.ArgumentParser(description="父/新版本差分测试子进程（E1/S4 默认，E3 阶段）")
     mode_group = parser.add_mutually_exclusive_group(required=True)
     mode_group.add_argument("--run-round", action="store_true", help="执行一个真实回合")
     mode_group.add_argument("--run-fixture", action="store_true", help="执行 fixture bundle")
@@ -2274,26 +2361,68 @@ def _comparable_round(payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _assert_real_round_preconditions(base_root: Path) -> None:
-    """真实差分前置条件：父 HEAD 冻结、S3 已接线、物理/协议身份同版本。"""
-    base_head = _git(base_root, "rev-parse", "HEAD")
-    if base_head != _PINNED_PARENT_HEAD:
+def _assert_real_round_preconditions(
+    base_root: Path,
+    contract: _BaselineContract,
+) -> None:
+    """真实差分前置条件：父 HEAD/execution 冻结、阶段接线要求、身份同版本。
+
+    Args:
+        base_root: ``EPISODE_ASSESSMENT_BASE`` 指向的父 checkout。
+        contract: 由 ``_resolve_baseline_contract`` 解析出的阶段基点合同。
+
+    Raises:
+        pytest.fail.Exception: 父 checkout 的 ``git status --porcelain`` 读取
+            失败或非空（父不是干净基线）、父 HEAD 或父 execution.py SHA 与
+            阶段合同不符、新 execution.py 缺失、E1 阶段父/新 execution.py
+            相同、物理/协议身份文件不一致或协议 SHA 漂移。全部 fail，
+            绝不 skip。
+    """
+    # 先要求父 checkout 是干净基线：固定提交的只读 checkout 不允许既有改动。
+    # 只检查父目录；当前开发 worktree 允许携带待审修改参与差分。
+    parent_status = _git(base_root, "status", "--porcelain")
+    if parent_status is None:
         pytest.fail(
-            f"父 checkout HEAD 不符：实际={base_head!r} 期望={_PINNED_PARENT_HEAD}",
+            "无法读取父 checkout 的 git status --porcelain（父可能是非 git "
+            f"目录或 git 不可用）：{base_root!r}；本测试不得 skip。",
+            pytrace=False,
+        )
+    if parent_status:
+        pytest.fail(
+            "父 checkout 不是干净基线：git status --porcelain 非空，"
+            "真实差分要求父为已批准固定提交的干净只读 checkout；"
+            f"实际状态={parent_status!r}。仅父目录要求干净，当前开发 "
+            "worktree 的待审修改允许存在；本测试不得 skip。",
+            pytrace=False,
+        )
+    base_head = _git(base_root, "rev-parse", "HEAD")
+    if base_head != contract.parent_head:
+        pytest.fail(
+            f"{contract.phase} 阶段父 checkout HEAD 不符：实际={base_head!r} "
+            f"期望={contract.parent_head}（{contract.description}）",
             pytrace=False,
         )
     parent_execution = _sha256_file(base_root / "src/sim/episode/execution.py")
     new_execution = _sha256_file(_REPO_ROOT / "src/sim/episode/execution.py")
-    if parent_execution != _PARENT_EXECUTION_SHA:
+    if parent_execution != contract.parent_execution_sha:
         pytest.fail(
-            f"父 execution.py SHA 不符（父 checkout 可能被改动）：{parent_execution!r}",
+            f"{contract.phase} 阶段父 execution.py SHA 不符（父 checkout 可能被改动）："
+            f"{parent_execution!r} 期望={contract.parent_execution_sha}",
             pytrace=False,
         )
-    if new_execution is None or new_execution == parent_execution:
+    if new_execution is None:
         pytest.fail(
-            "S3 尚未完成：src/sim/episode/execution.py 的父/新 SHA 相同"
-            f"（{_PARENT_EXECUTION_SHA}），新版本还未接线 capture→evaluate，"
-            "此时跑真实差分是假通过。请等待 S3 完成后再运行本测试（本测试不 skip）。",
+            "当前 worktree 缺少 src/sim/episode/execution.py，无法做真实差分；"
+            "本测试不得 skip。",
+            pytrace=False,
+        )
+    if contract.require_new_execution and new_execution == parent_execution:
+        pytest.fail(
+            "S3 尚未完成（E1 阶段）：src/sim/episode/execution.py 的父/新 SHA 相同"
+            f"（{parent_execution}），新版本还未接线 capture→evaluate，"
+            "此时跑真实差分是假通过。请等待 S3 完成后再运行本测试（本测试不 skip）。"
+            "若当前任务是 E3 no_change，请显式设置 "
+            f"{_PHASE_ENV_VAR}=E3 并指向已批准 E2d 父 checkout。",
             pytrace=False,
         )
     for relative in _IDENTITY_REL_FILES:
@@ -2996,16 +3125,22 @@ def test_fixture_runner_deterministic_on_new_root(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 测试 3：真实 8(+1) 回合父/新差分（S3 完成后才可运行）
+# 测试 3：真实 8(+1) 回合父/新差分（E1 需 S3 接线；E3 允许业务 no_change）
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.slow
 def test_real_round_parent_vs_new(tmp_path: Path) -> None:
-    """父/新 × 2 模式 × 2 路径共 8 回合 + 1 回合父重复，逐位比较。"""
+    """父/新 × 2 模式 × 2 路径共 8 回合 + 1 回合父重复，逐位比较。
+
+    父基点由 ``EPISODE_ASSESSMENT_PHASE`` 决定：默认 E1（父 7426776，要求
+    新 execution.py 已接线）；E3（父 148a921，允许业务 no_change 时父/新
+    execution.py 相同）。比较逻辑与字段期望不随阶段变化。
+    """
     base_root = _require_base_root()
     new_root = _REPO_ROOT.resolve()
-    _assert_real_round_preconditions(base_root)
+    contract = _resolve_baseline_contract()
+    _assert_real_round_preconditions(base_root, contract)
     base_snapshot = _git_snapshot(base_root)
     new_snapshot = _git_snapshot(new_root)
 
