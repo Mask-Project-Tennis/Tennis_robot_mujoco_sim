@@ -12,6 +12,7 @@ from typing import Any
 from scripts.exp.r1d_tuning_schema import (
     MODES,
     TASK_SCHEMA_VERSION_V2,
+    TASK_SCHEMA_VERSION_V3,
     TaskSpec,
 )
 from scripts.exp.tuning_gates.constants import (
@@ -74,13 +75,15 @@ def _classify_row(
         or error_kind in _INVALID_ERROR_KINDS
     ):
         return "invalid", str(row.get("error") or "结果行明确标记 invalid")
-    # 历史数据与未验证行永远不能闭合阶段。
+    # 历史数据与未验证行永远不能闭合阶段。v2/v3 均为可执行 schema；旧 v2
+    # 行为逐字保留，v3 结果行不再被误判为 legacy。
+    supported_schemas = (TASK_SCHEMA_VERSION_V2, TASK_SCHEMA_VERSION_V3)
+    row_schema = str(row.get("schema_version") or "")
     legacy = bool(row.get("legacy")) or (
-        str(row.get("schema_version") or "")
-        not in ("", TASK_SCHEMA_VERSION_V2)
-        and task.schema_version != TASK_SCHEMA_VERSION_V2
+        row_schema not in ("",) + supported_schemas
+        and task.schema_version not in supported_schemas
     )
-    if legacy or task.schema_version != TASK_SCHEMA_VERSION_V2:
+    if legacy or task.schema_version not in supported_schemas:
         return "legacy", "任务或结果来自 v1/legacy 数据，证据不足"
     if bool(row.get("csv_unverified")):
         return "unverified", "该行只存在于 results.csv，没有对应证据"

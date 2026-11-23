@@ -178,12 +178,25 @@ class MPCConfig:
     # ── 异步重规划 ──
     async_mode: bool = False
 
+    # ── 工作空间中心（A-104/B-005）──
+    # MPC 的工作空间校验 / refiner / tube 参考点。None → 回退 shoulder_pos
+    # （RM65 旧语义，逐位不变）；R1D 由调用方显式传入 target_center，不再
+    # 把工作空间中心塞进 shoulder_pos（后者恢复为真实肩点/模型派生值）。
+    workspace_center: np.ndarray | None = None
+
+    @property
+    def effective_workspace_center(self) -> np.ndarray:
+        """返回实际工作空间中心：显式提供时用它，否则回退 shoulder_pos。"""
+        if self.workspace_center is not None:
+            return np.asarray(self.workspace_center, dtype=np.float64)
+        return np.asarray(self.shoulder_pos, dtype=np.float64)
+
 
 @dataclass
 class MPCStepResult:
     """MPC 一步输出结果。"""
 
-    u_cmd: np.ndarray              # (6,) 控制指令（力矩或 q_desired）
+    u_cmd: np.ndarray              # (NU,) 控制指令（力矩或 q_desired）；NU 由环境决定（R1D 7、RM65 6）
     phase: str                     # "far" / "mid" / "near" / "follow_through" / "done"
     k_hit: int                     # 距击球步数（剩余）
     ball_unreachable: bool = False # 球是否不可达
@@ -295,7 +308,7 @@ class MPCController:
         if self._is_bound_env:
             validate_workspace_against_model(
                 env,
-                np.asarray(config.shoulder_pos, dtype=np.float64),
+                np.asarray(config.effective_workspace_center, dtype=np.float64),
                 float(config.workspace_radius),
                 robot_limits=robot_limits,
             )
@@ -371,6 +384,20 @@ class MPCController:
         # ── 异步状态 ──
         self._mpc_horizon: int = config.total_horizon
 
+        # ── 规划生命周期/异步应用状态（B4 S10-S12）──
+        # 可见终止事实：规划线程异常（outcome="error"）或同步规划异常时置位，
+        # 由只读属性 planning_failed/planning_error 暴露给产物层（A3 消费）。
+        self._planning_failed: bool = False
+        self._planning_error: str | None = None
+        # 最近一次规划的 outcome（ok/degraded/unreachable/error；遥测/日志用）
+        self._last_plan_outcome: str = "ok"
+        # 异步结果应用：真实前缀长度、短前缀提前重规划标志、已应用代际
+        self._async_prefix_len: int = 0
+        self._async_short_prefix: bool = False
+        self._last_applied_generation: int = 0
+        # refiner 建议（B-007：只读遥测，不参与控制事实）
+        self._refine_suggestion: Any | None = None
+
         # ── 策略（A4/A1/A2 提取 — 支持外部注入）──
         strat = strategies  # 别名缩短
         self._phase_schedule: PhaseSchedule = (
@@ -401,7 +428,8 @@ class MPCController:
         self._refiner: HitPointRefiner = (
             strat.hit_point_refiner if strat and strat.hit_point_refiner
             else HybridRefiner(
-                shoulder_pos=config.shoulder_pos,
+                # A-104：refiner 的“肩点”参数实为工作空间参考点，用有效中心
+                shoulder_pos=config.effective_workspace_center,
                 workspace_radius=config.workspace_radius,
                 hit_lock_threshold=config.hit_lock_threshold,
                 hard_margin_deg=config.hard_margin_deg,
@@ -452,7 +480,7 @@ class MPCController:
         Args:
             ball_pos: 球当前位置 (3,)。
             ball_vel: 球当前速度 (3,)。
-            arm_state: 臂状态 [q(6), qdot(6)] (12,)。
+            arm_state: 臂状态 [q(NQ), qdot(NV)]，形状 (NQ+NV,)；NQ/NV 由环境决定（R1D 7、RM65 6）。
         """
         self._x_current = arm_state.copy()
 
@@ -517,10 +545,29 @@ class MPCController:
             result.k_hit_new, result.iters_plan, result.horizon_plan, t_replan_ms,
         )
 
-        # 6. 球不可达处理
-        if result.ball_unreachable:
+        # 6. 终止结果处理（同步路径同样消费 outcome：error/unreachable 可见终止）
+        outcome = self._result_outcome(result)
+        self._last_plan_outcome = outcome
+        if outcome == "error":
+            # 规划异常：holding 终止，失败原因经只读属性暴露
+            self._planning_failed = True
+            self._planning_error = (
+                getattr(result, "error", None)
+                or getattr(result, "failure_reason", None)
+                or "planner_error"
+            )
+            self._done = True
+            logger.error(
+                "MPCController.start: 规划异常终止, error=%s", self._planning_error,
+            )
+            return
+        if outcome == "unreachable" or result.ball_unreachable:
+            self._last_plan_outcome = "unreachable"
             self._ball_unreachable = True
             self._done = True
+            self._planning_error = (
+                getattr(result, "failure_reason", None) or "ball_unreachable"
+            )
             logger.warning("MPCController.start: 球不可达, ball_pos=%s", ball_pos)
             return
 
@@ -539,6 +586,8 @@ class MPCController:
         self._U_prev = result.U_prev.copy()
 
         # 8. refine_hit_point 初始过滤 → HitPointRefiner（V11 行 1590 调用点）
+        # B-007：refine 只产出建议（_refine_suggestion + REFINE_SUGGEST 日志），
+        # 控制事实（_p_hit/_k_hit/_replan_state/buffer）只来自本次求解结果。
         self._env.set_ball_state(ball_pos.copy(), ball_vel.copy())
         refine_result = self._refiner.refine(
             p_hit=self._p_hit, k_hit=self._k_hit,
@@ -546,15 +595,14 @@ class MPCController:
             env=self._env, arm_state=self._x_current,
             robot_limits=self._robot_limits,
         )
-        self._p_hit = refine_result.p_hit
-        self._k_hit = refine_result.k_hit
-        self._replan_state.p_hit_new = self._p_hit.copy()
-        self._replan_state.k_hit_new = self._k_hit
-        if refine_result.log == "swapped":
-            logger.info(
-                "MPCController.start refine: p_hit 修正, k_hit=%d, refine=%s",
-                self._k_hit, refine_result.log,
-            )
+        self._refine_suggestion = refine_result
+        logger.info(
+            "REFINE_SUGGEST start step=0 solved=(p_hit=%s, k_hit=%d) "
+            "suggest=(p_hit=%s, k_hit=%d) refine=%s applied=False",
+            np.round(self._p_hit, 4), self._k_hit,
+            np.round(refine_result.p_hit, 4), refine_result.k_hit,
+            refine_result.log,
+        )
 
         # 9. 初始化 buffer（V11 行 1381-1382）
         self._U_buffer = result.U_buffer.copy()
@@ -596,7 +644,7 @@ class MPCController:
         Args:
             ball_pos: 球当前位置 (3,)。
             ball_vel: 球当前速度 (3,)。
-            arm_state: 臂状态 [q(6), qdot(6)] (12,)。
+            arm_state: 臂状态 [q(NQ), qdot(NV)]，形状 (NQ+NV,)；NQ/NV 由环境决定（R1D 7、RM65 6）。
 
         Returns:
             MPCStepResult（含 u_cmd, phase, k_hit 等）。
@@ -658,15 +706,22 @@ class MPCController:
         need_replan = (
             (sc % self._config.replan_interval == 0)
             or (self._buffer_idx >= len(self._U_buffer))
+            # B-001/D3：异步短前缀（<2*replan_interval）提前重规划，避免执行段耗尽
+            or (self._config.async_mode and self._async_short_prefix)
         ) and sc < self._mpc_horizon
 
         replanned = False
 
         # 2a. 轮询异步结果（之前提交的规划完成）
         if self._config.async_mode and self._replan_mode.has_result():
-            replanned = self._apply_async_result(
+            apply_status = self._apply_async_result(
                 self._replan_mode.get_result(), sc,
             )
+            if apply_status in ("error", "unreachable"):
+                # 终止可见（B-002）：立即 hold 返回 done，供 Runner 如实收尾
+                return self._terminal_step_result(arm_state)
+            if apply_status == "applied":
+                replanned = True
 
         # 2b. 提交新请求（同步：立即获取结果；异步：提交到后台）
         can_submit = need_replan and not self._replan_mode.is_busy()
@@ -686,16 +741,13 @@ class MPCController:
                         sc, result.k_hit_new, result.iters_plan,
                         result.horizon_plan, t_replan_ms,
                     )
-                unreachable = self._apply_sync_result(
+                sync_status = self._apply_sync_result(
                     result, sc, ball_pos, ball_vel,
                 )
-                if unreachable:
-                    u_hold = self._hold_control(arm_state)
-                    return MPCStepResult(
-                        u_cmd=u_hold, phase="done", k_hit=0,
-                        ball_unreachable=True,
-                    )
-                replanned = True
+                if sync_status in ("error", "unreachable"):
+                    return self._terminal_step_result(arm_state)
+                if sync_status == "applied":
+                    replanned = True
 
         # ── 3. 提取 U_buffer（V11 行 1889-1912）──
         if self._buffer_idx < len(self._U_buffer):
@@ -739,6 +791,31 @@ class MPCController:
         return self._ball_unreachable
 
     @property
+    def planning_failed(self) -> bool:
+        """规划是否异常终止（可见错误；不可达不算规划失败）。"""
+        return self._planning_failed
+
+    @property
+    def planning_error(self) -> str | None:
+        """规划异常/不可达的可见终止原因（未终止或正常结束为 None）。"""
+        return self._planning_error
+
+    @property
+    def planner_error(self) -> str | None:
+        """``planning_error`` 的产物层兼容别名（``get_metrics`` 键名为 ``planner_error``）。"""
+        return self._planning_error
+
+    @property
+    def refine_suggestion(self) -> Any | None:
+        """最近一次 refine 建议（只读遥测；控制事实不采用该建议，B-007）。"""
+        return self._refine_suggestion
+
+    @property
+    def async_prefix_len(self) -> int:
+        """最近一次成功应用的异步计划前缀真实长度（行数；未应用为 0）。"""
+        return self._async_prefix_len
+
+    @property
     def effective_backend(self) -> str:
         """实际构造的求解器后端（``cpp`` / ``python-analytic`` / ``python-fd``）。
 
@@ -763,7 +840,7 @@ class MPCController:
         Args:
             ball_pos: 球当前位置 (3,)。
             ball_vel: 球当前速度 (3,)。
-            arm_state: 臂状态 [q(6), qdot(6)]。
+            arm_state: 臂状态 [q(NQ), qdot(NV)]，形状 (NQ+NV,)。
             step: 当前步索引。
             is_first_plan: 是否首次规划。
 
@@ -804,11 +881,60 @@ class MPCController:
         self._replan_state.current_n_des = self._n_des.copy()
         self._replan_state.U_prev = self._U_prev.copy()
 
+    def _result_outcome(self, result: Any) -> str:
+        """读取 PlanResult.outcome，并对缺失/未知取值做兼容降级。
+
+        A1 尚未落地 outcome 字段时按 ``"ok"`` 处理；未知字符串只告警不终止。
+
+        Args:
+            result: PlanResult。
+
+        Returns:
+            ``"ok"`` / ``"degraded"`` / ``"unreachable"`` / ``"error"``。
+        """
+        outcome = getattr(result, "outcome", "ok")
+        if not isinstance(outcome, str) or not outcome:
+            return "ok"
+        if outcome not in ("ok", "degraded", "unreachable", "error"):
+            logger.warning(
+                "MPCController: 未知 plan outcome=%r，按 ok 处理", outcome,
+            )
+            return "ok"
+        return outcome
+
+    def _replanner_generation(self) -> int:
+        """当前 AsyncReplanner 的 generation（未构造/未实现 generation 时为 0）。"""
+        value = getattr(self._replanner, "generation", 0)
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return 0
+
+    def _terminal_step_result(self, arm_state: np.ndarray) -> MPCStepResult:
+        """构造可见终止步结果：hold 控制 + phase="done" + 终止原因遥测。
+
+        Args:
+            arm_state: 臂状态 [q, qdot]。
+
+        Returns:
+            MPCStepResult（phase="done"，info 携带 plan_outcome/planning_error）。
+        """
+        return MPCStepResult(
+            u_cmd=self._hold_control(arm_state),
+            phase="done",
+            k_hit=0,
+            ball_unreachable=self._ball_unreachable,
+            info={
+                "plan_outcome": self._last_plan_outcome,
+                "planning_error": self._planning_error,
+            },
+        )
+
     def _apply_sync_result(
         self, result: Any, step: int,
         ball_pos: np.ndarray, ball_vel: np.ndarray,
-    ) -> bool:
-        """应用同步重规划结果（含 refine）。
+    ) -> str:
+        """应用同步重规划结果（refine 仅存建议，不覆写控制事实，B-007）。
 
         Args:
             result: PlanResult（SyncReplanMode.get_result）。
@@ -817,21 +943,44 @@ class MPCController:
             ball_vel: 球当前速度（refine 用）。
 
         Returns:
-            True 表示球不可达。
+            ``"applied"``（已应用）/``"ignored"``（无结果）/
+            ``"unreachable"``（球不可达终止）/``"error"``（规划异常终止）。
         """
         if result is None:
             logger.warning("MPCController.step %d: 同步重规划返回 None", step)
-            return False
-        if result.ball_unreachable:
+            return "ignored"
+
+        # 先消费终止 outcome（同步路径同样可见终止；不可达 k_hit_new 可能为 0）
+        outcome = self._result_outcome(result)
+        self._last_plan_outcome = outcome
+        if outcome == "error":
+            self._planning_failed = True
+            self._planning_error = (
+                getattr(result, "error", None)
+                or getattr(result, "failure_reason", None)
+                or "planner_error"
+            )
+            self._done = True
+            logger.error(
+                "MPCController.step %d: 同步规划异常终止, error=%s",
+                step, self._planning_error,
+            )
+            return "error"
+        if outcome == "unreachable" or result.ball_unreachable:
+            self._last_plan_outcome = "unreachable"
             self._ball_unreachable = True
             self._done = True
+            self._planning_error = (
+                getattr(result, "failure_reason", None) or "ball_unreachable"
+            )
             logger.warning("MPCController.step %d: 球不可达", step)
-            return True
+            return "unreachable"
 
+        # 控制事实只来自本次求解结果（B-007）
         self._k_hit = result.k_hit_new
         self._apply_plan_fields(result)
 
-        # refine_hit_point 后过滤 → HitPointRefiner（V11 行 1590）
+        # refine_hit_point 后过滤 → 只存建议（REFINE_SUGGEST），不覆写控制事实/buffer
         self._env.set_ball_state(ball_pos.copy(), ball_vel.copy())
         remaining = max(self._config.total_horizon - step, 5)
         refine_result = self._refiner.refine(
@@ -839,10 +988,14 @@ class MPCController:
             env=self._env, arm_state=self._x_current,
             robot_limits=self._robot_limits,
         )
-        self._p_hit = refine_result.p_hit
-        self._k_hit = refine_result.k_hit
-        self._replan_state.k_hit_new = self._k_hit
-        self._replan_state.p_hit_new = self._p_hit.copy()
+        self._refine_suggestion = refine_result
+        logger.info(
+            "REFINE_SUGGEST step=%d solved=(p_hit=%s, k_hit=%d) "
+            "suggest=(p_hit=%s, k_hit=%d) refine=%s applied=False",
+            step, np.round(self._p_hit, 4), self._k_hit,
+            np.round(refine_result.p_hit, 4), refine_result.k_hit,
+            refine_result.log,
+        )
 
         self._U_buffer = result.U_buffer.copy()
         self._buffer_idx = 0
@@ -851,47 +1004,115 @@ class MPCController:
             "MPCController.step %d: replan k_hit=%d refine=%s buffer=%d",
             step, self._k_hit, refine_result.log, len(self._U_buffer),
         )
-        return False
+        return "applied"
 
-    def _apply_async_result(self, result: Any, step: int) -> bool:
+    def _apply_async_result(self, result: Any, step: int) -> str:
         """应用异步重规划结果（含 buffer 时间偏移，无 refine）。
 
         异步结果可能来自若干步前的请求，需按 elapsed 偏移 U_mpc_full。
+
+        B-001：接受 1..N 行非空有效前缀（不再要求 >=replan_interval），buffer
+        长度在 6/4/2/1 档位内取最大可满足档，不足一档时取整段（只取真实行，
+        禁止补齐/外推/重复最后一行）。
+        B-002：终止 outcome（error/unreachable）先于长度/时效拒绝返回，避免
+        不可达早退（k_hit_new=0）被当成无效结果静默丢弃。
 
         Args:
             result: PlanResult（AsyncReplanMode.get_result）。
             step: 当前步索引。
 
         Returns:
-            True 表示成功应用了新规划（replanned）。
+            ``"applied"``（已应用）/``"ignored"``（代际不符或无效）/
+            ``"unreachable"``（球不可达终止）/``"error"``（规划异常终止）。
         """
         assert self._replan_state is not None
-        if result is None or result.request_step < 0 or result.k_hit_new <= 0:
-            return False
+        if result is None:
+            return "ignored"
 
-        elapsed = step - result.request_step
-        if elapsed >= len(result.U_mpc_full) or elapsed >= result.k_hit_new:
-            return False
+        # 代际门禁：旧代（replanner 重启/停滞前的请求）结果不得影响当前回合
+        result_generation = getattr(result, "generation", 0)
+        current_generation = self._replanner_generation()
+        if result_generation != current_generation:
+            logger.debug(
+                "ASYNC_IGNORE step=%d reason=generation result_gen=%s current_gen=%d",
+                step, result_generation, current_generation,
+            )
+            return "ignored"
 
-        U_shifted = result.U_mpc_full[elapsed:]
-        ri = self._config.replan_interval
-        if len(U_shifted) < ri:
-            return False
+        # 终止 outcome 先于 elapsed/k_hit 拒绝（B-002）
+        outcome = self._result_outcome(result)
+        self._last_plan_outcome = outcome
+        if outcome == "error":
+            self._planning_failed = True
+            self._planning_error = (
+                getattr(result, "error", None)
+                or getattr(result, "failure_reason", None)
+                or "planner_error"
+            )
+            self._done = True
+            logger.error(
+                "ASYNC_TERMINAL step=%d outcome=error error=%s",
+                step, self._planning_error,
+            )
+            return "error"
+        if outcome == "unreachable" or bool(getattr(result, "ball_unreachable", False)):
+            self._last_plan_outcome = "unreachable"
+            self._ball_unreachable = True
+            self._done = True
+            self._planning_error = (
+                getattr(result, "failure_reason", None) or "ball_unreachable"
+            )
+            logger.warning("ASYNC_TERMINAL step=%d outcome=unreachable", step)
+            return "unreachable"
 
-        # 选择 buffer 长度（V11 行 1487-1494）
-        for mult in [6, 4, 2, 1]:
-            if len(U_shifted) >= ri * mult:
-                self._U_buffer = U_shifted[:ri * mult]
-                break
+        # 有效性拒绝（D4：显式原因码，不再静默）
+        request_step = getattr(result, "request_step", -1)
+        if request_step is None or request_step < 0:
+            logger.debug("ASYNC_IGNORE step=%d reason=request_step", step)
+            return "ignored"
+        elapsed = step - request_step
+        if elapsed < 0:
+            logger.debug("ASYNC_IGNORE step=%d reason=negative_elapsed", step)
+            return "ignored"
+        U_mpc_full = result.U_mpc_full
+        if elapsed >= len(U_mpc_full):
+            logger.debug(
+                "ASYNC_IGNORE step=%d reason=overrun elapsed=%d", step, elapsed,
+            )
+            return "ignored"
+        if elapsed >= result.k_hit_new:
+            logger.debug(
+                "ASYNC_IGNORE step=%d reason=k_hit elapsed=%d", step, elapsed,
+            )
+            return "ignored"
+        U_shifted = U_mpc_full[elapsed:]
+        if len(U_shifted) == 0:
+            logger.debug("ASYNC_IGNORE step=%d reason=empty_prefix", step)
+            return "ignored"
 
+        # B-001：取真实前缀（档位 6/4/2/1；不足一档取整段）
+        ri = int(self._config.replan_interval)
+        applied_len = len(U_shifted)
+        if ri > 0:
+            for mult in (6, 4, 2, 1):
+                if len(U_shifted) >= ri * mult:
+                    applied_len = ri * mult
+                    break
+        self._U_buffer = U_shifted[:applied_len].copy()
         self._buffer_idx = 0
+        self._async_prefix_len = int(applied_len)
+        # 短前缀（<2*ri）→ 下一步触发提前重规划；长前缀应用后清除旧标志
+        self._async_short_prefix = ri > 0 and applied_len < 2 * ri
+
         self._k_hit = max(1, result.k_hit_new - elapsed)
+        self._last_applied_generation = int(result_generation)
         self._apply_plan_fields(result)
         logger.info(
-            "ASYNC_APPLY step=%d k_hit=%d elapsed=%d",
-            step, self._k_hit, elapsed,
+            "ASYNC_APPLY step=%d k_hit=%d elapsed=%d prefix=%d short=%s",
+            step, self._k_hit, elapsed, self._async_prefix_len,
+            self._async_short_prefix,
         )
-        return True
+        return "applied"
 
     # ──────────────────────────────────────────────────────────────────
     # 私有方法：辅助
@@ -904,10 +1125,10 @@ class MPCController:
         力矩模式：``clip(J_p.T @ err * 30 - 2*qdot, ctrlrange)``
 
         Args:
-            arm_state: 臂状态 [q, qdot] (12,)。
+            arm_state: 臂状态 [q(NQ), qdot(NV)]，形状 (NQ+NV,)。
 
         Returns:
-            控制指令 (6,)。
+            控制指令 (NU,)，NU 由环境决定（R1D 7、RM65 6）。
         """
         if self._k_hit > 0:
             self._env.set_arm_state(arm_state)
@@ -930,10 +1151,10 @@ class MPCController:
         """保持当前角度（done/buffer 耗尽时的兜底）。
 
         Args:
-            arm_state: 臂状态。
+            arm_state: 臂状态 [q(NQ), qdot(NV)]，形状 (NQ+NV,)。
 
         Returns:
-            控制指令 (6,)。
+            控制指令 (NU,)，NU 由环境决定（R1D 7、RM65 6）。
         """
         if self._config.is_position_mode:
             return arm_state[:self._NQ].copy()

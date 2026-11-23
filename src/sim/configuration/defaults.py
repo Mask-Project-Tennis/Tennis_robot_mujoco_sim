@@ -18,7 +18,10 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 
 from src.robot.constants import (
+    BALL_MASS,
+    BALL_RADIUS,
     BOUNCE_RESTITUTION,
+    BOUNCE_TANGENTIAL_FRICTION,
     SHOULDER_POS,
     WORKSPACE_RADIUS,
 )
@@ -466,12 +469,15 @@ def _build_base_values(
         "scene": {
             "use_bounce": True,
             "bounce_restitution": float(BOUNCE_RESTITUTION),
+            # A-101：切向摩擦与半径/质量统一来自 constants（单一事实来源），
+            # 字面量兜底与 constants 保持同值，避免两处漂移。
+            "bounce_friction": float(BOUNCE_TANGENTIAL_FRICTION),
             "ball_gravity": np.array(
                 ball_cfg.get("gravity", [0.0, 0.0, -9.81]),
                 dtype=np.float64,
             ),
-            "ball_radius": float(ball_cfg.get("radius", 0.033)),
-            "ball_mass": float(ball_cfg.get("mass", 0.058)),
+            "ball_radius": float(ball_cfg.get("radius", BALL_RADIUS)),
+            "ball_mass": float(ball_cfg.get("mass", BALL_MASS)),
             "shoulder_pos": shoulder_pos,
         },
         "target_center": _TARGET_CENTER.copy(),
@@ -514,6 +520,7 @@ def _build_base_values(
             "scene.ball_radius": cfg_src.get("ball.radius", "default.yaml"),
             "scene.ball_mass": cfg_src.get("ball.mass", "default.yaml"),
             "scene.bounce_restitution": "src/robot/constants.py",
+            "scene.bounce_friction": "src/robot/constants.py",
             "scene.use_bounce": "V12 字面量",
             "solver.backend": "V12 字面量",
             "perception.obs_freq": "缺省(0)",

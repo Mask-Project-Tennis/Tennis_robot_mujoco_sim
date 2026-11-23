@@ -15,11 +15,19 @@ from typing import Any
 import numpy as np
 
 from scripts.exp.batch_runner import CSV_FIELDS
+from src.sim.artifacts import (
+    ArtifactBusyError,
+    ArtifactIntegrityError,
+    IncompleteArtifactError,
+    artifact_read_session,
+)
+from src.sim.artifacts.consumer_io import open_consumer_artifacts
 
 from .artifacts import (
     _artifact_metrics,
     _config_json_with_output,
     _load_npz,
+    _metrics_from_payload,
     _npz_scalar_text,
     _portable_run_row,
     _resolve_run_artifact_dir,
@@ -163,19 +171,23 @@ def _collect_runs(resolved: Mapping[str, Any], batch_root: Path,
                 log_path = _resolve_run_log_path(row, task, run_root)
                 if log_path is not None:
                     row["log_path"] = str(log_path)
-                row.update(_artifact_metrics(row.get("artifact_dir", "")))
+                # T3：新协议目录的 metrics 与 issues 必须来自同一次受控读取
+                # 会话（同一 generation），禁止先开会话取数值、再开另一个会话
+                # 校验；legacy 目录保持原裸读口径与文案。
+                metrics, check_issues, generation = _artifact_metrics_and_issues(
+                    task, artifact_dir, row, run_root)
+                row.update(metrics)
+                # 私有键仅在 records 内传递，不写入 runs.csv（writer 使用
+                # extrasaction="ignore"），供后置校验核对代际是否已变化。
+                row["_artifact_generation"] = generation
                 # R02：提取成功不代表产物可信（NPZ 截断、日志为空、配置
                 # 错配都可能仍能读出 hit）。这里先按任务做完备校验，让错配
                 # 行也走“保留旧指标 + 后置报错”的路径，避免把错误数值写进
                 # 论文统计；后置校验仍会输出完整问题与恢复指引。
-                if (task is not None and artifact_dir is not None
-                        and artifact_dir.is_dir()):
-                    check_issues = _artifact_issues(
-                        task, artifact_dir, row, run_root)
-                    if (check_issues
-                            and not str(row.get("artifact_error") or "").strip()):
-                        row["artifact_error"] = (
-                            f"artifact_validation: {check_issues[0]}")
+                if (check_issues
+                        and not str(row.get("artifact_error") or "").strip()):
+                    row["artifact_error"] = (
+                        f"artifact_validation: {check_issues[0]}")
                 if str(row.get("artifact_error") or "").strip():
                     _preserve_previous_metrics(
                         row, previous.get(key) if key is not None else None)
@@ -528,22 +540,28 @@ def _v12_payload_issues(
     path: Path,
     task: Mapping[str, Any],
     row: Mapping[str, Any],
+    *,
+    payload: Mapping[str, Any] | None = None,
 ) -> tuple[Mapping[str, Any] | None, list[str]]:
     """校验 ``v12_episode.json`` 可解析、schema/身份/科学配置正确。
 
     Args:
-        path: ``v12_episode.json`` 绝对路径。
+        path: ``v12_episode.json`` 绝对路径（仅 legacy 裸读分支使用）。
         task: manifest 任务。
         row: runs.csv 行。
+        payload: 受控会话已物化的 payload；新协议目录必须传入，不得再裸读
+            路径（T1：验证后不得把易变路径交回无锁读取）。None 表示 legacy
+            目录，按原行为直接读取文件。
 
     Returns:
         ``(payload, issues)``：payload 供同目录 NPZ 校验取 ``joint_names``；
         解析失败时 payload 为 None。
     """
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        return None, [f"v12_episode.json 无法解析: {exc}"]
+    if payload is None:
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            return None, [f"v12_episode.json 无法解析: {exc}"]
     if not isinstance(payload, Mapping):
         return None, ["v12_episode.json 顶层不是 JSON 对象"]
     issues: list[str] = []
@@ -558,19 +576,28 @@ def _v12_payload_issues(
 def _v12_npz_issues(
     path: Path,
     payload: Mapping[str, Any] | None,
+    *,
+    arrays: Mapping[str, np.ndarray] | None = None,
 ) -> list[str]:
     """校验共享 v12 NPZ 的 schema/数组形状/finite（R02）。
 
     Args:
-        path: ``v12_episode.npz`` 绝对路径。
+        path: ``v12_episode.npz`` 绝对路径（仅 legacy 裸读分支使用）。
         payload: 同目录 ``v12_episode.json`` 的解析结果（可取 joint_names）。
+        arrays: 受控会话已完整物化的数组；新协议目录必须传入，None 表示
+            legacy 目录、按原行为裸读 NPZ。
 
     Returns:
         问题描述列表（空表示通过）。
     """
-    arrays, issues = _load_npz(path)
     if arrays is None:
-        return issues
+        arrays, issues = _load_npz(path)
+        if arrays is None:
+            return issues
+    else:
+        issues = []
+        if not arrays:
+            return [f"{path.name} 不含任何数组"]
     # 显式 synthetic 产物是测试/集成夹具（非真实 writer 输出），允许省略
     # schema 数组；其余形状/finite/行关系检查照常执行。真实产物仍强制 schema。
     synthetic = isinstance(payload, Mapping) and payload.get("synthetic") is True
@@ -637,18 +664,40 @@ def _v12_npz_issues(
     return issues
 
 
-def _r1d_npz_issues(path: Path) -> list[str]:
+def _r1d_npz_issues(
+    path: Path,
+    *,
+    session: Any = None,
+    arrays: Mapping[str, np.ndarray] | None = None,
+) -> list[str]:
     """校验旧 R1D 兼容 NPZ 可加载、非空、X/U 行关系与 finite（R02）。
 
+    新协议目录的 ``r1d_episode.npz`` 是登记在提交清单中的兼容投影，必须经
+    受控会话 ``read_registered_npz`` 读取：未登记即拒绝消费（T1），不得退回
+    裸读路径。
+
     Args:
-        path: ``r1d_episode.npz`` 绝对路径。
+        path: ``r1d_episode.npz`` 绝对路径（仅 legacy/错误文案使用）。
+        session: 受控 ``ArtifactReadSession``；非空表示新协议目录。
+        arrays: 已物化的数组（可选，session 优先）。
 
     Returns:
         问题描述列表（空表示通过）。
     """
-    arrays, issues = _load_npz(path)
-    if arrays is None:
-        return issues
+    if session is not None:
+        try:
+            arrays = session.read_registered_npz(path.name)
+        except ArtifactIntegrityError as exc:
+            return [f"{path.name} 未登记兼容副本，拒绝消费：{exc}"]
+        issues: list[str] = []
+    elif arrays is None:
+        arrays, issues = _load_npz(path)
+        if arrays is None:
+            return issues
+    else:
+        issues = []
+    if not arrays:
+        return issues + [f"{path.name} 不含任何数组"]
     missing = [name for name in ("X", "U") if name not in arrays]
     if missing:
         return issues + [f"r1d_episode.npz 缺少数组 {', '.join(missing)}"]
@@ -716,44 +765,17 @@ def _log_issues(path: Path, task: Mapping[str, Any]) -> list[str]:
     return []
 
 
-def _artifact_issues(
+def _log_path_issues(
     task: Mapping[str, Any],
-    artifact_dir: Path,
     row: Mapping[str, Any],
     run_root: Path,
 ) -> list[str]:
-    """检查单个已完成任务的产物/日志是否齐全可解析（M09）。
+    """校验 runs.csv/manifest 记录的执行日志存在且含 config_id 头部。
 
-    Args:
-        task: manifest 任务（提供 ``expected_outputs``）。
-        artifact_dir: 该任务的产物目录（绝对）。
-        row: runs.csv 行（提供真实 ``log_path``）。
-        run_root: 本次 output 根目录。
-
-    Returns:
-        问题描述列表（空表示通过）。
+    整树搬移后 runs.csv 中的绝对日志路径仍指向旧根；优先使用本次 manifest
+    计划路径（相对当前 run_root 解析），仅当它不存在时才回退旧记录。
     """
     issues: list[str] = []
-    expected = [str(item) for item in task.get("expected_outputs") or []]
-    if not expected:
-        issues.append("manifest 任务缺少 expected_outputs，无法校验产物")
-    v12_payload: Mapping[str, Any] | None = None
-    for pattern in expected:
-        matches = _expected_output_matches(artifact_dir, pattern)
-        if not matches:
-            issues.append(f"缺少产物 {pattern}（目录 {artifact_dir.as_posix()}）")
-            continue
-        name = Path(pattern).name
-        if name == V12_EPISODE_NAME:
-            v12_payload, payload_issues = _v12_payload_issues(
-                matches[0], task, row)
-            issues.extend(payload_issues)
-        elif name == V12_EPISODE_NPZ_NAME:
-            issues.extend(_v12_npz_issues(matches[0], v12_payload))
-        elif name == R1D_EPISODE_NPZ_NAME:
-            issues.extend(_r1d_npz_issues(matches[0]))
-    # 整树搬移后 runs.csv 中的绝对日志路径仍指向旧根；优先使用本次 manifest
-    # 计划路径（相对当前 run_root 解析），仅当它不存在时才回退旧记录。
     task_log = _row_path(run_root, task.get("log_path"))
     row_log = _row_path(run_root, row.get("log_path"))
     if task_log is not None and task_log.is_file():
@@ -769,6 +791,226 @@ def _artifact_issues(
     else:
         issues.extend(_log_issues(log_path, task))
     return issues
+
+
+def _expected_output_issues(
+    task: Mapping[str, Any],
+    artifact_dir: Path,
+    row: Mapping[str, Any],
+    *,
+    view: Any = None,
+    session: Any = None,
+) -> list[str]:
+    """按 manifest ``expected_outputs`` 校验产物内容。
+
+    Args:
+        task: manifest 任务（提供 ``expected_outputs``）。
+        artifact_dir: 该任务产物目录（绝对）。
+        row: runs.csv 行。
+        view: 新协议目录的受控读取视图（``ArtifactReadView``）。
+        session: 新协议目录的受控读取会话（读兼容投影用）。
+
+    Returns:
+        问题描述列表（空表示通过）。``view`` 为 None 即 legacy 裸读分支。
+    """
+    issues: list[str] = []
+    expected = [str(item) for item in task.get("expected_outputs") or []]
+    if not expected:
+        issues.append("manifest 任务缺少 expected_outputs，无法校验产物")
+    v12_payload: Mapping[str, Any] | None = None
+    for pattern in expected:
+        matches = _expected_output_matches(artifact_dir, pattern)
+        if not matches:
+            issues.append(f"缺少产物 {pattern}（目录 {artifact_dir.as_posix()}）")
+            continue
+        name = Path(pattern).name
+        if name == V12_EPISODE_NAME:
+            v12_payload, payload_issues = _v12_payload_issues(
+                matches[0], task, row,
+                payload=None if view is None else view.payload)
+            issues.extend(payload_issues)
+        elif name == V12_EPISODE_NPZ_NAME:
+            issues.extend(_v12_npz_issues(
+                matches[0], v12_payload,
+                arrays=None if view is None else view.arrays))
+        elif name == R1D_EPISODE_NPZ_NAME:
+            issues.extend(_r1d_npz_issues(
+                matches[0],
+                session=session,
+                arrays=None if view is None else view.arrays))
+    return issues
+
+
+def _legacy_artifact_issues(
+    task: Mapping[str, Any],
+    artifact_dir: Path,
+    row: Mapping[str, Any],
+    run_root: Path,
+) -> list[str]:
+    """legacy 目录（无任何新协议信号）的产物校验：保持原裸读行为。"""
+    issues = _expected_output_issues(task, artifact_dir, row)
+    issues.extend(_log_path_issues(task, row, run_root))
+    return issues
+
+
+def _artifact_metrics_error_text(exc: BaseException) -> str:
+    """把受控读取异常映射为与 ``_artifact_metrics`` 一致的 ``artifact_error`` 文案。
+
+    Args:
+        exc: 受控读取抛出的异常。
+
+    Returns:
+        runs.csv ``artifact_error`` 列文本（新协议口径，绝不降级 legacy）。
+    """
+    if isinstance(exc, IncompleteArtifactError):
+        return f"artifact_incomplete: {exc}"
+    if isinstance(exc, FileNotFoundError):
+        return f"missing_v12_episode: {exc}"
+    if isinstance(exc, ArtifactBusyError):
+        return f"artifact_busy: {exc}"
+    return f"invalid_v12_episode: {exc}"
+
+
+def _artifact_metrics_and_issues(
+    task: Mapping[str, Any] | None,
+    artifact_dir: Path | None,
+    row: Mapping[str, Any],
+    run_root: Path,
+) -> tuple[dict[str, Any], list[str], str]:
+    """一次受控读取同时得到 metrics、校验问题与该代 generation（T3/T7）。
+
+    新协议目录只打开一个 ``artifact_read_session``：metrics 从
+    ``view.payload`` 提取，问题用同一 ``view``/``session`` 计算，禁止先开会话
+    取数值再开另一个会话校验（两次读取之间产物可能被新代覆盖）。legacy 目录
+    保持原 ``_artifact_metrics`` 裸读口径与 M09 文案。只有新协议且成功读取时
+    才返回非空 generation，供后置校验与 records 绑定。
+
+    Args:
+        task: manifest 任务；None 表示不属于本次 manifest 的历史行。
+        artifact_dir: 解析后的产物目录绝对路径；None 表示未解析到目录。
+        row: runs.csv 行（提供真实 log_path）。
+        run_root: 本次 output 根目录。
+
+    Returns:
+        ``(metrics, issues, generation)``：metrics 为 runs.csv 追加列；issues
+        为空表示通过；generation 为新协议代际字符串（legacy/失败为空串）。
+    """
+    metrics: dict[str, Any] = {key: "" for key in ARTIFACT_FIELDS}
+    if artifact_dir is None:
+        metrics = _artifact_metrics(row.get("artifact_dir", ""))
+        return metrics, [], ""
+    try:
+        # R1-ART-01：格式判定与后续读取/校验必须共用同一把 artifact 读锁，
+        # legacy 分支也在锁内完成裸读，避免 writer 发布切换期间读到混合状态。
+        with open_consumer_artifacts(
+                artifact_dir, load_arrays=False, load_payload=False) as access:
+            if access.legacy:
+                # legacy：保持原裸读行为与文案；仅在目录存在时做问题校验。
+                metrics = _artifact_metrics(artifact_dir)
+                issues: list[str] = []
+                if task is not None and artifact_dir.is_dir():
+                    issues = _legacy_artifact_issues(
+                        task, artifact_dir, row, run_root)
+                return metrics, issues, ""
+            with artifact_read_session(artifact_dir) as session:
+                view = session.load_view()
+                metrics.update(_metrics_from_payload(view.payload))
+                issues = []
+                if task is not None:
+                    issues = _expected_output_issues(
+                        task, artifact_dir, row, view=view, session=session)
+                    issues.extend(_log_path_issues(task, row, run_root))
+                return metrics, issues, str(view.generation_id or "")
+    except (IncompleteArtifactError, FileNotFoundError, ArtifactBusyError,
+            ArtifactIntegrityError, OSError) as exc:
+        metrics["artifact_error"] = _artifact_metrics_error_text(exc)
+        return (metrics,
+                [f"产物受控读取失败（{artifact_dir.as_posix()}）：{exc}"],
+                "")
+
+
+def _controlled_artifact_issues(
+    task: Mapping[str, Any],
+    artifact_dir: Path,
+    row: Mapping[str, Any],
+    run_root: Path,
+    *,
+    expected_generation: str | None = None,
+) -> list[str]:
+    """新协议目录的产物校验：一个受控会话内读取清单登记的全部消费文件。
+
+    payload/arrays 均来自 ``load_view`` 的完整物化结果；``r1d_episode.npz``
+    兼容投影经 ``read_registered_npz``，未登记即拒绝。会话/清单/摘要拒绝
+    （中断标记、busy、摘要漂移、未登记副本）统一显式失败，不降级 legacy。
+    传入 ``expected_generation`` 时核对当前产物代际是否仍等于 metrics 来源
+    代际；不同即拒绝拼接（T7 覆盖“读取后目录被新代覆盖”）。
+
+    Args:
+        task: manifest 任务（提供 expected_outputs）。
+        artifact_dir: 新协议产物目录（绝对）。
+        row: runs.csv 行。
+        run_root: 本次 output 根目录。
+        expected_generation: records 记录的 metrics 来源代际；None 表示不核对。
+
+    Returns:
+        问题描述列表（空表示通过）。
+    """
+    try:
+        # 先在同一读锁内完成格式判定（同线程只读用途可重入），随后整个校验
+        # 过程（含受控会话 load_view）都在该锁范围内完成。
+        with (open_consumer_artifacts(
+                artifact_dir, load_arrays=False, load_payload=False),
+              artifact_read_session(artifact_dir) as session):
+            view = session.load_view()
+            issues: list[str] = []
+            if expected_generation is not None:
+                current = ("" if view.generation_id is None
+                           else str(view.generation_id))
+                if current != str(expected_generation):
+                    issues.append(
+                        "产物代际已变化：metrics 来自 "
+                        f"{expected_generation}，当前 {current or '<空>'}，"
+                        "拒绝拼接")
+            issues.extend(_expected_output_issues(
+                task, artifact_dir, row, view=view, session=session))
+            issues.extend(_log_path_issues(task, row, run_root))
+            return issues
+    except (IncompleteArtifactError, ArtifactBusyError, ArtifactIntegrityError,
+            FileNotFoundError, OSError) as exc:
+        return [f"产物受控读取失败（{artifact_dir.as_posix()}）：{exc}"]
+
+
+def _artifact_issues(
+    task: Mapping[str, Any],
+    artifact_dir: Path,
+    row: Mapping[str, Any],
+    run_root: Path,
+) -> list[str]:
+    """检查单个已完成任务的产物/日志是否齐全可解析（M09）。
+
+    先探测目录协议：新协议信号存在时走受控读取会话（T1）；否则按 legacy
+    裸读并保持原日志文案。发布中断标记由会话优先拒绝。
+
+    Args:
+        task: manifest 任务（提供 ``expected_outputs``）。
+        artifact_dir: 该任务的产物目录（绝对）。
+        row: runs.csv 行（提供真实 ``log_path``）。
+        run_root: 本次 output 根目录。
+
+    Returns:
+        问题描述列表（空表示通过）。
+    """
+    try:
+        with open_consumer_artifacts(
+                artifact_dir, load_arrays=False, load_payload=False) as access:
+            if access.legacy:
+                return _legacy_artifact_issues(
+                    task, artifact_dir, row, run_root)
+            return _controlled_artifact_issues(
+                task, artifact_dir, row, run_root)
+    except (IncompleteArtifactError, ArtifactBusyError, ArtifactIntegrityError,
+            FileNotFoundError, OSError) as exc:
+        return [f"产物受控读取失败（{artifact_dir.as_posix()}）：{exc}"]
 
 
 def _validate_completed_artifacts(
@@ -819,7 +1061,32 @@ def _validate_completed_artifacts(
         if artifact_dir is None:
             issues = ["runs.csv 行缺少 artifact_dir"]
         else:
-            issues = _artifact_issues(task, artifact_dir, row, run_root)
+            try:
+                # R1-ART-01：判格式 + 校验必须在同一读锁内完成。
+                with open_consumer_artifacts(
+                        artifact_dir, load_arrays=False,
+                        load_payload=False) as access:
+                    if access.legacy:
+                        issues = _artifact_issues(
+                            task, artifact_dir, row, run_root)
+                    else:
+                        # T3/T7：新协议记录必须核对 metrics 来源代际与当前
+                        # 产物代际；读取与校验共用同一个受控会话。
+                        recorded_generation = str(
+                            row.get("_artifact_generation") or "").strip()
+                        issues = _controlled_artifact_issues(
+                            task, artifact_dir, row, run_root,
+                            expected_generation=recorded_generation or None)
+                        if not recorded_generation:
+                            issues.insert(
+                                0,
+                                "缺少 metrics 代际记录"
+                                "（_artifact_generation 为空），"
+                                "无法证明与当前产物同代，拒绝拼接")
+            except (IncompleteArtifactError, ArtifactBusyError,
+                    ArtifactIntegrityError, FileNotFoundError, OSError) as exc:
+                issues = [
+                    f"产物受控读取失败（{artifact_dir.as_posix()}）：{exc}"]
         if not issues:
             continue
         problems.append(

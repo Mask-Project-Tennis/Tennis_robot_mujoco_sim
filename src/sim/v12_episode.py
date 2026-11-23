@@ -34,6 +34,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 if TYPE_CHECKING:
+    from src.ilqt.run_control import CancellationToken
     from src.sim.episode.evaluation import EvaluationProtocol
     from src.sim.episode.physics import PhysicsOverride
 
@@ -122,6 +123,7 @@ def run_v12_episode(
     ball_initial_state: tuple[np.ndarray, np.ndarray] | None = None,
     evaluation_protocol: EvaluationProtocol | None = None,
     physics_override: PhysicsOverride | None = None,
+    cancellation: CancellationToken | None = None,
 ) -> V12EpisodeResult:
     """运行一次 V12 共享闭环回合。
 
@@ -155,6 +157,11 @@ def run_v12_episode(
         evaluation_protocol: 调参评价协议；提供时启用完整 500 步评价与恢复
             保持，并禁用旧 20 步未滤波 post-hit 保持。
         physics_override: P3 执行侧物理覆盖；规划模型保持标称估计。
+        cancellation: 协作式取消令牌（``src.ilqt.run_control.CancellationToken``）；
+            ``None``（默认）表示不可取消。该令牌原样透传给实现层：runner 在
+            各协作检查点停止新增普通步，且签名支持 ``cancellation`` 的
+            ``advance_ball`` 会在首次规划期间逐物理步检查取消（R3-03），
+            取消后立即停止并保留已完成步证据。
 
     Returns:
         :class:`V12EpisodeResult`：轨迹、击球事实与指标。
@@ -181,6 +188,7 @@ def run_v12_episode(
         ball_initial_state=ball_initial_state,
         evaluation_protocol=evaluation_protocol,
         physics_override=physics_override,
+        cancellation=cancellation,
         robot_builder=build_v12_robot,
         mpc_controller_cls=MPCController,
         sim_component_cls=SimComponent,

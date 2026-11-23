@@ -23,6 +23,7 @@ encoding/config_codec/source_paths ← serialization``；另有一条
 from __future__ import annotations
 
 import hashlib
+from dataclasses import asdict, is_dataclass
 from pathlib import Path
 from typing import Any, Mapping, TYPE_CHECKING
 
@@ -123,6 +124,28 @@ def _arrays_from_result(result: V12EpisodeResult) -> dict[str, np.ndarray]:
         "time": time_arr,
         "racket_pos": racket_pos,
     }
+def _config_section(config: Any) -> dict[str, Any]:
+    """构造 payload 的 ``config`` 段，并把冻结 dataclass 字段转成 JSON 原生值。
+
+    背景（A-002/A-101）：``ResolvedV12Config`` 的 ``ball_physics`` 等字段可能
+    是冻结 dataclass（``BallPhysicsConfig``）；``config_to_dict`` 内部的
+    ``_jsonable`` 不展开 dataclass，直接写盘（快照 ``resolved_config.json`` /
+    产物 JSON 的 ``json.dumps``）会抛 ``TypeError``。因此在 payload 边界统一
+    展开为 dict，不改变 ``config_to_dict`` 自身的往返契约。
+
+    Args:
+        config: 解析后的 ``ResolvedV12Config``。
+
+    Returns:
+        JSON 可序列化的配置字典（字段集合与 ``config_to_dict`` 一致）。
+    """
+    payload = config_to_dict(config)
+    for key, value in list(payload.items()):
+        if is_dataclass(value) and not isinstance(value, type):
+            payload[key] = _jsonable(asdict(value))
+    return payload
+
+
 def _scene_snapshot(result: V12EpisodeResult) -> dict[str, Any]:
     """构造统一场景快照（R1D 取 r1d_artifact.fixed_scene_params）。"""
     config = result.config
@@ -208,19 +231,83 @@ def _hit_section(result: V12EpisodeResult) -> dict[str, Any]:
         "ball_out_vy": _jsonable(result.ball_out_vy),
         "message": message,
     }
-def build_episode_payload(result: V12EpisodeResult) -> dict[str, Any]:
+def _physics_identity_section(
+    result: V12EpisodeResult,
+    metrics: Mapping[str, Any],
+) -> dict[str, Any] | None:
+    """取有效物理身份：metrics 优先，回退物理快照（P3 覆盖后的事实）。"""
+    identity = metrics.get("physics_identity")
+    if not isinstance(identity, Mapping):
+        snapshot = getattr(result, "physics_snapshot", None)
+        candidate = snapshot.get("physics_identity") if isinstance(snapshot, Mapping) else None
+        identity = candidate if isinstance(candidate, Mapping) else None
+    return dict(identity) if isinstance(identity, Mapping) else None
+
+
+def _effective_physics_hash(
+    result: V12EpisodeResult,
+    metrics: Mapping[str, Any],
+) -> str | None:
+    """取参与输入身份的有效物理哈希（仅 available 且哈希非空时）。"""
+    identity = _physics_identity_section(result, metrics)
+    if identity is None or identity.get("available") is not True:
+        return None
+    digest = identity.get("hash")
+    return str(digest) if isinstance(digest, str) and digest else None
+
+
+def _target_metadata_section(
+    result: V12EpisodeResult,
+    metrics: Mapping[str, Any],
+) -> dict[str, Any] | None:
+    """取目标区域来源元数据：metrics 顶层优先，回退 R1D 产物元数据。"""
+    metadata = metrics.get("target_metadata")
+    if metadata is None:
+        r1d_artifact = metrics.get("r1d_artifact")
+        if isinstance(r1d_artifact, Mapping):
+            metadata = r1d_artifact.get("target_metadata")
+    return _jsonable(metadata) if metadata is not None else None
+
+
+def _evaluation_contract_version(
+    result: V12EpisodeResult,
+    metrics: Mapping[str, Any],
+) -> str | None:
+    """取评价协议契约版本（A-105）：evaluation 优先，其次 metrics。"""
+    evaluation = getattr(result, "evaluation", None)
+    if isinstance(evaluation, Mapping):
+        for key in ("evaluation_contract_version", "contract_version"):
+            value = evaluation.get(key)
+            if value is not None:
+                return str(value)
+    value = metrics.get("evaluation_contract_version")
+    return None if value is None else str(value)
+
+
+def build_episode_payload(
+    result: V12EpisodeResult,
+    *,
+    generation_id: str | None = None,
+    artifact_commit_version: int | None = None,
+) -> dict[str, Any]:
     """把回合结果构造成完整、JSON 可序列化的 v2 payload（不落盘）。
 
     Args:
         result: 任意来源的 :class:`V12EpisodeResult`（真实运行或测试构造）。
+        generation_id: 新协议存储代标识（T1）；为 ``None`` 时不写新协议
+            字段，保持纯旧格式 payload（legacy 兼容）。
+        artifact_commit_version: 提交清单版本；仅在传入 ``generation_id``
+            时写入（默认 :data:`ARTIFACT_COMMIT_VERSION`）。
 
     Returns:
         ``v12_episode_v2`` payload 字典（含 ``input_sha256`` 与
-        ``scene_snapshot``）。
+        ``scene_snapshot``）；新协议额外含 ``artifact_commit_version`` 与
+        ``generation_id``（只用于受控读取/跨代绑定，不参与科学身份）。
     """
     # 保持原有函数内引用位置（不承诺首次加载时刻：
     # 包入口经 replay → materialization 已加载 dependencies）
     from src.sim.artifacts.dependencies import _assets_section
+    from src.sim.artifacts.types import ARTIFACT_COMMIT_VERSION
 
     metrics = result.metrics or {}
     config = result.config
@@ -241,6 +328,11 @@ def build_episode_payload(result: V12EpisodeResult) -> dict[str, Any]:
     # 哈希不变导致回放几何悄悄变化（T6 追加，设计 §6）。
     assets = _assets_section(role_paths)
     input_sha256["assets"] = str(assets["digest"])
+    # A-002：有效物理身份哈希参与输入身份（仅可用且哈希非空时写；旧构建
+    # 无身份时保持旧键集，避免破坏旧产物 input_sha256 逐字兼容）。
+    effective_physics_hash = _effective_physics_hash(result, metrics)
+    if effective_physics_hash is not None:
+        input_sha256["effective_physics"] = effective_physics_hash
 
     backend = metrics.get("backend")
     if isinstance(backend, Mapping) and isinstance(backend.get("effective"), str):
@@ -250,7 +342,7 @@ def build_episode_payload(result: V12EpisodeResult) -> dict[str, Any]:
         effective = None
         finite_difference = None
 
-    return {
+    payload: dict[str, Any] = {
         "schema": EPISODE_SCHEMA,
         "simulation_only": True,
         "robot_id": result.robot_id,
@@ -259,7 +351,7 @@ def build_episode_payload(result: V12EpisodeResult) -> dict[str, Any]:
         "joint_names": joint_names,
         "dt": float(getattr(config, "dt", 0.0)),
         "seed": getattr(config, "seed", None),
-        "config": config_to_dict(config),
+        "config": _config_section(config),
         "input_sha256": input_sha256,
         "scene_snapshot": scene_snapshot,
         "assets": assets,
@@ -299,3 +391,44 @@ def build_episode_payload(result: V12EpisodeResult) -> dict[str, Any]:
             "为 T6 新增的口径（首帧拍面真实接触 + 0.3 m/s 拍速阈值）。"
         ),
     }
+    # A-004/F-007：目标区域来源元数据（旧产物无该节时不写键，读取方按
+    # unknown 处理，不回填权威值）。
+    target_metadata = _target_metadata_section(result, metrics)
+    if target_metadata is not None:
+        payload["target_metadata"] = target_metadata
+    # A-002：有效物理身份（版本/哈希/覆盖输入摘要）。旧构建缺失时整键不写，
+    # 不写 available=False 占位，避免把“未采集”表述为“已核对”。
+    physics_identity = _physics_identity_section(result, metrics)
+    if physics_identity is not None:
+        payload["physics_identity"] = _jsonable(physics_identity)
+    # A-105：评价协议契约版本（evaluation 路径），缺失不写、不伪造。
+    contract_version = _evaluation_contract_version(result, metrics)
+    if contract_version is not None:
+        payload["evaluation_contract_version"] = contract_version
+
+    # B3/S8：执行安全/结局字段只**透传** metrics 中确实存在的键（缺失键不写、
+    # 不伪造 None），值统一经 ``_jsonable`` 做 JSON 安全深拷贝（numpy→原生、
+    # tuple→list、非有限 float→None）。这些字段只是新增顶层信息，不参与
+    # ``input_sha256``/数组内容/旧键顺序，保持旧产物读取路径逐字兼容。
+    for extra_key in (
+        "safety_evidence",
+        "execution_outcome",
+        "status",
+        "execution_stop_reason",
+        "emergency_stop_count",
+    ):
+        if extra_key in metrics:
+            payload[extra_key] = _jsonable(metrics[extra_key])
+    if generation_id is not None:
+        version = (
+            ARTIFACT_COMMIT_VERSION
+            if artifact_commit_version is None
+            else int(artifact_commit_version)
+        )
+        if version != ARTIFACT_COMMIT_VERSION:
+            raise ValueError(
+                f"不支持的产物提交清单版本：{version} != {ARTIFACT_COMMIT_VERSION}"
+            )
+        payload["artifact_commit_version"] = version
+        payload["generation_id"] = str(generation_id)
+    return payload

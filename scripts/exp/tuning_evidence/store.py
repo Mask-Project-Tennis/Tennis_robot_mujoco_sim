@@ -134,6 +134,67 @@ def _atomic_write_json_exclusive(path: Path, payload: Any) -> None:
                 pass
 
 
+def _encode_safety_evidence(
+    value: Mapping[str, Any] | None,
+) -> dict[str, Any] | None:
+    """把执行安全证据快照编码为 JSON 原生字典（合同 S3）。
+
+    B3/S8 新增的单源执行安全证据是跨层透传的嵌套映射；写盘前必须做一次
+    规范化深拷贝，保证 ``canonical_json`` 可序列化（拒绝 NaN/Inf）且读回
+    后与写入语义一致。``None`` 保持 ``None``（旧证据没有该字段），不得
+    伪造空字典或补零。
+
+    Args:
+        value: 观察器 finalize 产出的安全证据映射，或 ``None``。
+
+    Returns:
+        JSON 原生独立字典；输入为 ``None`` 时返回 ``None``。
+
+    Raises:
+        TypeError: 输入不是映射。
+        ValueError: 映射含不可规范化值（NaN/Inf、非 JSON 类型等）。
+    """
+    if value is None:
+        return None
+    if not isinstance(value, Mapping):
+        raise TypeError(
+            f"safety_evidence 必须是映射或 None：{type(value).__name__}"
+        )
+    try:
+        text = canonical_json(dict(value))
+    except (TypeError, ValueError) as exc:
+        # 语义上仍归为“证据内容不合法”，对调用方统一暴露 ValueError；
+        # TRY004 建议的 TypeError 会破坏 store 现有错误契约。
+        raise ValueError(
+            f"safety_evidence 不是可 JSON 规范化的映射：{exc}"
+        ) from exc
+    decoded = json.loads(text)
+    if not isinstance(decoded, dict):
+        raise ValueError("safety_evidence 编码后必须是字典")  # noqa: TRY004
+    return decoded
+
+
+def _decode_safety_evidence(value: Any) -> dict[str, Any] | None:
+    """读取执行安全证据快照（缺失/``None`` → ``None``，旧证据兼容）。
+
+    Args:
+        value: ``evidence.json`` 中的原始值。
+
+    Returns:
+        独立字典；缺失时为 ``None``。
+
+    Raises:
+        EvidenceIntegrityError: 存在但不是映射。
+    """
+    if value is None:
+        return None
+    if not isinstance(value, Mapping):
+        raise EvidenceIntegrityError(
+            f"safety_evidence 必须是映射：{type(value).__name__}"
+        )
+    return dict(value)
+
+
 def write_evaluation_evidence(
     evidence: EvaluationEvidence,
     protocol: EvaluationProtocol,
@@ -188,6 +249,7 @@ def write_evaluation_evidence(
         evidence.last_stop_reason, field="last_stop_reason"
     )
     recovery_payload = _encode_recovery(evidence.recovery)
+    safety_evidence_payload = _encode_safety_evidence(evidence.safety_evidence)
     contact_events = [_encode_contact_event(event) for event in evidence.contact_events]
     run_metrics, run_metrics_presence = _encode_run_metrics(evidence.run_metrics)
 
@@ -224,6 +286,9 @@ def write_evaluation_evidence(
         "history_includes_initial_state": history_includes_initial_state,
         "index_convention": _index_convention_contract(),
         "recovery": recovery_payload,
+        # B3/S8：单源执行安全证据快照（合同 S3）。旧证据无此键 → 读回 None，
+        # 评分层保持 legacy_v1；新证据如常保存完整嵌套字段。
+        "safety_evidence": safety_evidence_payload,
         "last_stop_reason": last_stop_reason,
         "protocol": protocol.to_dict(),
         "protocol_hash": protocol.hash,
@@ -450,6 +515,7 @@ def _build_evaluation_evidence(
         payload.get("wall_time_s"), field="wall_time_s"
     )
     recovery = _decode_recovery(payload.get("recovery"))
+    safety_evidence = _decode_safety_evidence(payload.get("safety_evidence"))
     return EvaluationEvidence(
         nq=nq,
         nu=nu,
@@ -469,6 +535,8 @@ def _build_evaluation_evidence(
         last_stop_reason=last_stop_reason,
         recovery=recovery,
         wall_time_s=wall_time_s,
+        # B3/S8：读回安全证据快照；旧证据缺失该键时为 None（legacy_v1）。
+        safety_evidence=safety_evidence,
     )
 
 

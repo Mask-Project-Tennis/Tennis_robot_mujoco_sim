@@ -278,6 +278,9 @@ def _strip_asset_dirs(output_dir: Path) -> int:
                 removed += 1
     closure._write_payload(output_dir, payload)
     closure._write_manifest(output_dir, manifest)
+    # 旧产物没有 B2 提交清单：改写 payload/manifest 后必须移除新协议信号，
+    # 否则受控读取会按提交清单的大小/哈希正确地拒绝这份“伪旧”目录。
+    closure._strip_new_protocol_signals(output_dir)
     return removed
 
 
@@ -597,7 +600,8 @@ def test_tampered_snapshot_copy_is_still_rejected(tmp_path: Path) -> None:
 
     snapshot_file.write_bytes(b"solid tampered\nendsolid tampered\n")
     assert artifacts._verify_model_assets(payload, case.output_dir)
-    with pytest.raises(ValueError, match="依赖资产|哈希|不一致"):
+    # B2 新协议优先按提交清单校验，篡改首先表现为“受控文件大小/哈希不符”
+    with pytest.raises(ValueError, match="依赖资产|哈希|不一致|受控文件"):
         artifacts.build_replay_bundle(case.output_dir)
 
 

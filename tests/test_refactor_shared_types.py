@@ -82,6 +82,9 @@ _CONFIG_FIELDS = (
     "sources",
     "explicit_options",
     "runtime_overrides",
+    # S13/B5：覆盖层目标元数据与任务级球物理参数（缺省 None 保持旧语义）
+    "target_metadata",
+    "ball_physics",
 )
 
 _EPISODE_FIELDS = (
@@ -108,6 +111,10 @@ _EPISODE_FIELDS = (
     "ball_out_vy",
     "metrics",
     "model_dependency_manifest",
+    # B3/B4/S12：评价结果、物理覆盖快照与评价证据（默认 None）
+    "evaluation",
+    "physics_snapshot",
+    "evaluation_evidence",
 )
 
 
@@ -269,11 +276,16 @@ def test_resolved_v12_config_fields_and_defaults() -> None:
     """ResolvedV12Config 字段顺序与唯一默认工厂保持不变。"""
     fields = {field.name: field for field in dataclasses.fields(ResolvedV12Config)}
     assert tuple(fields) == _CONFIG_FIELDS
-    for name in _CONFIG_FIELDS[:-1]:
+    # 尾部三个可选字段：runtime_overrides 用 dict 工厂，其余两个默认 None。
+    for name in _CONFIG_FIELDS[:-3]:
         assert fields[name].default is dataclasses.MISSING
         assert fields[name].default_factory is dataclasses.MISSING
     assert fields["runtime_overrides"].default is dataclasses.MISSING
     assert fields["runtime_overrides"].default_factory is dict
+    assert fields["target_metadata"].default is None
+    assert fields["target_metadata"].default_factory is dataclasses.MISSING
+    assert fields["ball_physics"].default is None
+    assert fields["ball_physics"].default_factory is dataclasses.MISSING
 
     params = ResolvedV12Config.__dataclass_params__
     assert params.frozen is True
@@ -372,12 +384,16 @@ def test_v12_episode_result_fields_and_default_factories() -> None:
     """V12EpisodeResult 字段顺序与两个可变默认工厂保持不变。"""
     fields = {field.name: field for field in dataclasses.fields(V12EpisodeResult)}
     assert tuple(fields) == _EPISODE_FIELDS
-    for name in _EPISODE_FIELDS[:-2]:
+    # 尾部五个可选字段：两个可变默认工厂 + 三个默认 None。
+    for name in _EPISODE_FIELDS[:-5]:
         assert fields[name].default is dataclasses.MISSING
     assert fields["metrics"].default is dataclasses.MISSING
     assert fields["metrics"].default_factory is dict
     assert fields["model_dependency_manifest"].default is dataclasses.MISSING
     assert fields["model_dependency_manifest"].default_factory is list
+    for name in ("evaluation", "physics_snapshot", "evaluation_evidence"):
+        assert fields[name].default is None
+        assert fields[name].default_factory is dataclasses.MISSING
 
     first = _episode_result()
     second = _episode_result()
@@ -387,6 +403,9 @@ def test_v12_episode_result_fields_and_default_factories() -> None:
     assert isinstance(first.model_dependency_manifest, list)
     assert first.metrics is not second.metrics
     assert first.model_dependency_manifest is not second.model_dependency_manifest
+    assert first.evaluation is None
+    assert first.physics_snapshot is None
+    assert first.evaluation_evidence is None
 
     with pytest.raises(dataclasses.FrozenInstanceError):
         first.hit_step = 0  # type: ignore[misc]

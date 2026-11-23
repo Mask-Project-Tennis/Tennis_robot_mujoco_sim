@@ -14,6 +14,7 @@ model_factory 绑定模型后从 jnt_range 解析填回。
 
 from __future__ import annotations
 
+import logging
 import math
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -23,8 +24,14 @@ from typing import Any, Literal, Mapping, NoReturn
 import numpy as np
 import yaml
 
+from src.robot.constants import (
+    R1D_ESTIMATED_DOF_ARMATURE,
+    R1D_ESTIMATED_DOF_DAMPING,
+)
 from src.robot.court_geometry import COURT_PROFILES
 from src.robot.robot_profile import RobotProfile
+
+logger = logging.getLogger(__name__)
 
 # §2.2 契约中的数组类型别名
 Array = np.ndarray
@@ -53,6 +60,17 @@ _RUNTIME_FIELDS = (
     "max_tcp_speed",
     "scene",
     "provisional_fields",
+)
+
+# 可选顶层字段（缺省不报错；缺节语义由各字段自己的回退规则定义）
+_OPTIONAL_RUNTIME_FIELDS = ("joint_dynamics",)
+
+# joint_dynamics 节允许的键（严格：全部给出，未知键拒绝）
+_JOINT_DYNAMICS_FIELDS = (
+    "source",
+    "provisional",
+    "dof_damping",
+    "dof_armature",
 )
 
 # 可空限值字段（整组未知：成对/成组提供或保持 None）
@@ -125,6 +143,8 @@ _PROVISIONAL_ALLOWED_NAMES = frozenset(
         *_NULLABLE_ARRAY_FIELDS,
         "max_tcp_speed",
         *_SCENE_FIELDS,
+        "joint_dynamics.dof_damping",
+        "joint_dynamics.dof_armature",
     }
 )
 
@@ -216,6 +236,60 @@ class SceneParameters:
 
 
 @dataclass(frozen=True)
+class JointDynamicsConfig:
+    """关节动力学参数（阻尼与 armature）— ``joint_dynamics`` 节解析结果。
+
+    数值来自 configs/robots/*_runtime.yaml 的 ``joint_dynamics`` 节；缺节时
+    由 :func:`resolve_joint_dynamics` 回退到 ``src/robot/constants.py`` 的标称
+    估算值并保留 provisional 语义（估算值不得转述为真机权威数值）。
+
+    Attributes:
+        dof_damping: (n,) 关节速度阻尼（N·m·s/rad），逐元素有限正数。
+        dof_armature: (n,) 关节 armature（kg·m²），逐元素有限正数。
+        source: 数值来源说明（配置文件路径或 "constants.py"）。
+        provisional: 是否为临时/估算值；True 表示非真机权威数值。
+    """
+
+    dof_damping: Array
+    dof_armature: Array
+    source: str
+    provisional: bool
+
+    def __post_init__(self) -> None:
+        """冻结为只读 float64 副本，并校验一维、有限、逐元素为正。"""
+        for name in ("dof_damping", "dof_armature"):
+            field_name = f"joint_dynamics.{name}"
+            array = _readonly_float64(getattr(self, name), field_name)
+            if array.ndim != 1:
+                _reject(
+                    field_name,
+                    f"必须是一维数组（收到 {array.ndim} 维）",
+                    "构造输入",
+                )
+            if not bool(np.all(np.isfinite(array))):
+                _reject(field_name, "含 NaN/Inf", "构造输入")
+            if not bool(np.all(array > 0)):
+                _reject(field_name, "必须逐元素为正数", "构造输入")
+            object.__setattr__(self, name, array)
+        if not isinstance(self.source, str) or not self.source.strip():
+            _reject(
+                "joint_dynamics.source", "必须是非空字符串", "构造输入"
+            )
+        if not isinstance(self.provisional, bool):
+            _reject(
+                "joint_dynamics.provisional", "必须是布尔值", "构造输入"
+            )
+
+    @property
+    def values(self) -> dict[str, Array]:
+        """返回 ``{"dof_damping", "dof_armature"}`` 只读数组映射（供注入/门禁复读）。"""
+        return {
+            "dof_damping": self.dof_damping,
+            "dof_armature": self.dof_armature,
+        }
+
+
+@dataclass(frozen=True)
 class RobotRuntimeParameters:
     """机器人运行参数 — 显式数值配置，未知限值保持 None（整组未知）。
 
@@ -236,6 +310,8 @@ class RobotRuntimeParameters:
         scene: 场景几何参数；RM65 为 None，不覆写旧几何。
         provisional_fields: 标记为临时（非官方）取值的字段名元组。
         source: 参数文件路径或旧来源说明；不作为安全授权。
+        joint_dynamics: 可选关节动力学参数（阻尼/armature）；缺节为 None，
+            由 :func:`resolve_joint_dynamics` 回退 constants 标称估算值。
     """
 
     robot_id: str
@@ -254,6 +330,7 @@ class RobotRuntimeParameters:
     scene: SceneParameters | None
     provisional_fields: tuple[str, ...]
     source: str
+    joint_dynamics: JointDynamicsConfig | None = None
 
     def __post_init__(self) -> None:
         """冻结数组为只读 float64 副本、标量转有限 float（防别名写入）。"""
@@ -262,6 +339,14 @@ class RobotRuntimeParameters:
         object.__setattr__(
             self, "provisional_fields", tuple(self.provisional_fields)
         )
+        if self.joint_dynamics is not None and not isinstance(
+            self.joint_dynamics, JointDynamicsConfig
+        ):
+            _reject(
+                "joint_dynamics",
+                "必须是 JointDynamicsConfig 或 None",
+                context,
+            )
         object.__setattr__(self, "dt", _finite_float(self.dt, "dt", context))
         for name in ("init_q", "held_q"):
             object.__setattr__(
@@ -308,7 +393,8 @@ def load_runtime_parameters(
 
     # 未知字段检查（先于字段级校验，尽早暴露拼写错误；source 自报亦在此拒绝）。
     # 键统一转 str 再排序：YAML 顶层出现 int/str 等混合键类型时不抛 TypeError。
-    unknown = sorted(map(str, set(raw) - set(_RUNTIME_FIELDS)))
+    known_fields = set(_RUNTIME_FIELDS) | set(_OPTIONAL_RUNTIME_FIELDS)
+    unknown = sorted(map(str, set(raw) - known_fields))
     if unknown:
         raise ValueError(f"未知字段 {unknown}（文件: {path}）")
     for key in _RUNTIME_FIELDS:
@@ -334,6 +420,7 @@ def load_runtime_parameters(
         scene=_require_scene(raw, path),
         provisional_fields=_require_provisional_fields(raw, path),
         source=str(path),
+        joint_dynamics=_require_joint_dynamics(raw, path),
     )
     # YAML 加载与手构对象共用同一套校验规则
     validate_runtime_parameters(params, profile, purpose="kinematics")
@@ -423,6 +510,7 @@ def validate_runtime_parameters(
         _reject("max_tcp_speed", f"{params.max_tcp_speed} 必须为正数", context)
 
     _validate_scene(params.scene, profile, context)
+    _validate_joint_dynamics(params.joint_dynamics, n, context)
 
     # provisional_fields 只允许标记已知数值字段（防拼写错误静默生效）
     unknown_provisional = sorted(
@@ -445,6 +533,42 @@ def validate_runtime_parameters(
                 f"simulation 预检失败：限值不完整，缺少 {missing}（{context}）；"
                 f"未知限值不得进入仿真用途"
             )
+
+
+def resolve_joint_dynamics(
+    parameters: RobotRuntimeParameters,
+) -> JointDynamicsConfig:
+    """解析生效的关节动力学参数（缺节回退 constants 标称估算值并 warning）。
+
+    供 R1D 环境构建（``r1d.py``）、物理来源门禁（``r1d_tuning_gates``）等
+    消费方读取「唯一生效」的 dof_damping / dof_armature，避免各处再写私有
+    元组字面量。
+
+    Args:
+        parameters: 运行参数；``joint_dynamics`` 非 None 时直接返回其配置。
+
+    Returns:
+        生效的 JointDynamicsConfig；缺节时返回由
+        ```src/robot/constants.py``` 的 R1D_ESTIMATED_DOF_DAMPING/ARMATURE
+        构造的配置（source="constants.py"、provisional=True）。
+
+    Raises:
+        ValueError: 回退值无法构造为合法配置（常量被破坏时）。
+    """
+    if parameters.joint_dynamics is not None:
+        return parameters.joint_dynamics
+    logger.warning(
+        "运行参数未提供 joint_dynamics 节，回退 src/robot/constants.py 的"
+        "标称估算值（dof_damping/dof_armature 为 estimated/provisional，"
+        "不代表真机权威数值；来源: %s）",
+        parameters.source,
+    )
+    return JointDynamicsConfig(
+        dof_damping=np.asarray(R1D_ESTIMATED_DOF_DAMPING, dtype=float),
+        dof_armature=np.asarray(R1D_ESTIMATED_DOF_ARMATURE, dtype=float),
+        source="constants.py",
+        provisional=True,
+    )
 
 
 def _validate_scene(
@@ -534,6 +658,25 @@ def _validate_scene(
                     f"不是对侧被动臂的合法关节名（合法集合: {sorted(legal_names)}）",
                     context,
                 )
+
+
+def _validate_joint_dynamics(
+    config: JointDynamicsConfig | None, n: int, context: str
+) -> None:
+    """校验 joint_dynamics 数组长度与有限性（正数已在构造期校验）。
+
+    Args:
+        config: 关节动力学配置；None 直接通过（缺节回退由 resolve 负责）。
+        n: 期望自由度维数（= profile.ndof）。
+        context: 错误消息附带的身份与来源上下文。
+
+    Raises:
+        ValueError: 数组长度与机器人自由度不一致或含 NaN/Inf。
+    """
+    if config is None:
+        return
+    _check_array(config.dof_damping, (n,), "joint_dynamics.dof_damping", context)
+    _check_array(config.dof_armature, (n,), "joint_dynamics.dof_armature", context)
 
 
 def _passive_side_prefix(profile: RobotProfile) -> str:
@@ -886,6 +1029,87 @@ def _require_scene_array(
     assert isinstance(element, list)  # 供类型收窄
     _check_yaml_float_elements(element, f"scene.{field}", path)
     return _readonly_float64(element, f"scene.{field}", f"文件: {path}")
+
+
+def _require_joint_dynamics(
+    raw: dict[str, Any], path: Path
+) -> JointDynamicsConfig | None:
+    """解析可选 joint_dynamics 节：null/缺省 → None；映射 → 严格解析。
+
+    节内 4 个键（source/provisional/dof_damping/dof_armature）必须全部给出；
+    数组长度须与 joint_names 一致且两数组等长（逐元素正/有限由
+    :class:`JointDynamicsConfig` 构造期统一校验）。
+
+    Raises:
+        ValueError: 结构错误、未知/缺失键、类型不符、数组长度不一致或
+            元素非有限数值。
+    """
+    value = raw.get("joint_dynamics")
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        _reject(
+            "joint_dynamics", "必须是映射结构或 null", f"文件: {path}"
+        )
+    unknown = sorted(map(str, set(value) - set(_JOINT_DYNAMICS_FIELDS)))
+    if unknown:
+        _reject(
+            "joint_dynamics", f"含未知键 {unknown}", f"文件: {path}"
+        )
+    for key in _JOINT_DYNAMICS_FIELDS:
+        if key not in value:
+            _reject(
+                "joint_dynamics", f"缺少键 {key}", f"文件: {path}"
+            )
+
+    source = value["source"]
+    if not isinstance(source, str) or not source.strip():
+        _reject(
+            "joint_dynamics.source", "必须是非空字符串", f"文件: {path}"
+        )
+    provisional = value["provisional"]
+    if not isinstance(provisional, bool):
+        _reject(
+            "joint_dynamics.provisional", "必须是布尔值", f"文件: {path}"
+        )
+
+    arrays: dict[str, Array] = {}
+    for element_name in ("dof_damping", "dof_armature"):
+        element = value[element_name]
+        if not isinstance(element, list):
+            _reject(
+                f"joint_dynamics.{element_name}",
+                "必须是数值列表",
+                f"文件: {path}",
+            )
+        _check_yaml_float_elements(
+            element, f"joint_dynamics.{element_name}", path
+        )
+        arrays[element_name] = np.asarray(element, dtype=float)
+
+    if len(arrays["dof_damping"]) != len(arrays["dof_armature"]):
+        _reject(
+            "joint_dynamics",
+            "dof_damping 与 dof_armature 长度必须一致",
+            f"文件: {path}",
+        )
+    joint_names = raw.get("joint_names")
+    if isinstance(joint_names, list) and len(arrays["dof_damping"]) != len(
+        joint_names
+    ):
+        _reject(
+            "joint_dynamics",
+            f"数组长度 {len(arrays['dof_damping'])} 与 joint_names 长度 "
+            f"{len(joint_names)} 不一致",
+            f"文件: {path}",
+        )
+
+    return JointDynamicsConfig(
+        dof_damping=arrays["dof_damping"],
+        dof_armature=arrays["dof_armature"],
+        source=source.strip(),
+        provisional=provisional,
+    )
 
 
 def _require_provisional_fields(

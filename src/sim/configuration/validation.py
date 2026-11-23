@@ -253,6 +253,11 @@ _register("target.offset", _v_nonneg_num)
 _register("target.workspace_radius", _v_pos_num)
 _register("target.shoulder_pos", _v_optional_vec3)
 
+# B-005：MPC 工作空间中心独立字段（None 表示回退 shoulder_pos 旧语义）。
+# 旧键 ``mpc.shoulder_pos`` 未登记：MPC 层从 config.shoulder_pos 继承，
+# 不再作为覆盖路径，避免“校验中心/真实肩点”双语义混淆。
+_register("mpc.workspace_center", _v_optional_vec3)
+
 # 击球参数（目前只开放方向）
 _register("hitting.hit_direction", _v_vec3)
 
@@ -299,3 +304,187 @@ def _validate_overrides(
                 f"任务覆盖值类型非法: {key}={value!r}（来源 {origin}）：{exc}"
             ) from exc
     return validated
+
+
+# ---------------------------------------------------------------------------
+# 任务配置顶层可选节：physics（球物理）与 metadata（目标区域来源元数据）
+# ---------------------------------------------------------------------------
+
+#: physics 节允许键（ball_mass 可省略，缺省用 constants.BALL_MASS）。
+_BALL_PHYSICS_FIELDS: tuple[str, ...] = (
+    "source",
+    "provisional",
+    "ball_radius",
+    "bounce_restitution",
+    "bounce_friction",
+    "ball_mass",
+)
+_BALL_PHYSICS_REQUIRED: tuple[str, ...] = (
+    "source",
+    "provisional",
+    "ball_radius",
+    "bounce_restitution",
+    "bounce_friction",
+)
+
+#: metadata 只描述目标区域；kind 语义见 analysis-s13 §5.1。
+_TARGET_METADATA_PATHS: frozenset[str] = frozenset(
+    {"target.center", "target.offset", "target.workspace_radius"}
+)
+_TARGET_METADATA_KINDS: tuple[str, ...] = (
+    "provisional",
+    "authoritative",
+    "unknown",
+)
+_TARGET_METADATA_FIELDS: frozenset[str] = frozenset(
+    {"source", "kind", "provisional", "note"}
+)
+
+
+def _validate_ball_physics(raw: Any, origin: str) -> dict[str, Any]:
+    """校验任务配置 ``physics`` 节并返回规范化字典。
+
+    与 override 白名单不同，``physics`` 不是点路径覆盖，而是任务配置的
+    显式数值来源；因此单独校验（未知键拒绝、数值范围检查），解析结果由
+    调用方构造成 ``src.robot.sim_config.BallPhysicsConfig``。
+
+    Args:
+        raw: YAML ``physics`` 节原始值。
+        origin: 来源标签（任务配置文件名），用于错误信息。
+
+    Returns:
+        含 ``source/provisional/ball_radius/bounce_restitution/
+        bounce_friction/ball_mass`` 的规范化字典（ball_mass 缺省用
+        ``constants.BALL_MASS``）。
+
+    Raises:
+        ValueError: 结构非法、含未知/缺失键、类型不符或数值越界。
+    """
+    from src.robot.constants import BALL_MASS
+
+    if not isinstance(raw, Mapping):
+        # 与既有 V12 配置校验一致：结构非法统一抛 ValueError（非 TypeError）
+        raise ValueError(  # noqa: TRY004
+            f"任务配置 physics 节必须是映射结构（来源 {origin}）"
+        )
+    unknown = sorted(str(key) for key in set(raw) - set(_BALL_PHYSICS_FIELDS))
+    if unknown:
+        raise ValueError(
+            f"任务配置 physics 节含未知键 {unknown}（来源 {origin}，"
+            f"允许 {list(_BALL_PHYSICS_FIELDS)}）"
+        )
+    missing = [key for key in _BALL_PHYSICS_REQUIRED if key not in raw]
+    if missing:
+        raise ValueError(
+            f"任务配置 physics 节缺少键 {missing}（来源 {origin}）"
+        )
+    source = _v_str(raw["source"])
+    provisional = _v_bool(raw["provisional"])
+    radius = _v_pos_num(raw["ball_radius"])
+    restitution = _as_float(raw["bounce_restitution"])
+    friction = _as_float(raw["bounce_friction"])
+    if not 0.0 <= restitution <= 1.0:
+        raise ValueError(
+            f"任务配置 physics.bounce_restitution={restitution} 超出 [0, 1]"
+            f"（来源 {origin}）"
+        )
+    if not 0.0 <= friction <= 1.0:
+        raise ValueError(
+            f"任务配置 physics.bounce_friction={friction} 超出 [0, 1]"
+            f"（来源 {origin}）"
+        )
+    if "ball_mass" in raw:
+        mass = _v_pos_num(raw["ball_mass"])
+    else:
+        mass = float(BALL_MASS)
+    return {
+        "source": source,
+        "provisional": bool(provisional),
+        "ball_radius": float(radius),
+        "bounce_restitution": float(restitution),
+        "bounce_friction": float(friction),
+        "ball_mass": float(mass),
+    }
+
+
+def _expand_target_metadata(raw: Mapping[str, Any]) -> dict[str, Mapping[str, Any]]:
+    """把 ``metadata`` 节展开为点路径 → 元数据映射（支持一层嵌套写法）。"""
+    expanded: dict[str, Mapping[str, Any]] = {}
+    for raw_key, raw_value in raw.items():
+        if not isinstance(raw_key, str) or not raw_key.strip():
+            raise ValueError("metadata 键必须是非空字符串")
+        key = raw_key.strip()
+        if key == "target" and isinstance(raw_value, Mapping):
+            for sub_key, sub_value in raw_value.items():
+                if not isinstance(sub_key, str) or not sub_key.strip():
+                    raise ValueError("metadata.target 下的键必须是非空字符串")
+                expanded[f"target.{sub_key.strip()}"] = sub_value
+        else:
+            expanded[key] = raw_value
+    return expanded
+
+
+def _validate_target_metadata(
+    raw: Any,
+    origin: str,
+) -> dict[str, dict[str, Any]]:
+    """校验任务配置 ``metadata`` 节并返回规范化元数据映射。
+
+    只允许 ``target.*``（center/offset/workspace_radius）路径；每个条目的
+    允许键为 ``source/kind/provisional/note``，未知键拒绝。``kind`` 取
+    ``provisional/authoritative/unknown``；``provisional`` 缺省由 kind 派生
+    （authoritative → False，其余 → True）。
+
+    Args:
+        raw: YAML ``metadata`` 节原始值。
+        origin: 来源标签（任务配置文件名），用于错误信息。
+
+    Returns:
+        点路径 → ``{source, kind, provisional[, note]}`` 的规范化字典。
+
+    Raises:
+        ValueError: 结构非法、路径未知、缺 source/kind 或类型不符。
+    """
+    if not isinstance(raw, Mapping):
+        # 与既有 V12 配置校验一致：结构非法统一抛 ValueError（非 TypeError）
+        raise ValueError(  # noqa: TRY004
+            f"任务配置 metadata 节必须是映射结构（来源 {origin}）"
+        )
+    expanded = _expand_target_metadata(raw)
+    result: dict[str, dict[str, Any]] = {}
+    for path, entry in expanded.items():
+        if path not in _TARGET_METADATA_PATHS:
+            raise ValueError(
+                f"任务配置 metadata 含未知路径 {path!r}（来源 {origin}，"
+                f"允许 {sorted(_TARGET_METADATA_PATHS)}）"
+            )
+        if not isinstance(entry, Mapping):
+            # 统一 ValueError（配置解析错误，不区分 TypeError）
+            raise ValueError(  # noqa: TRY004
+                f"任务配置 metadata[{path}] 必须是映射结构（来源 {origin}）"
+            )
+        unknown = sorted(str(key) for key in set(entry) - _TARGET_METADATA_FIELDS)
+        if unknown:
+            raise ValueError(
+                f"任务配置 metadata[{path}] 含未知键 {unknown}（来源 {origin}，"
+                f"允许 {sorted(_TARGET_METADATA_FIELDS)}）"
+            )
+        if "source" not in entry or "kind" not in entry:
+            raise ValueError(
+                f"任务配置 metadata[{path}] 缺少 source/kind（来源 {origin}）"
+            )
+        source = _v_str(entry["source"])
+        kind = _choice_validator(*_TARGET_METADATA_KINDS)(entry["kind"])
+        if "provisional" in entry:
+            provisional = _v_bool(entry["provisional"])
+        else:
+            provisional = kind != "authoritative"
+        normalized: dict[str, Any] = {
+            "source": source,
+            "kind": kind,
+            "provisional": bool(provisional),
+        }
+        if "note" in entry:
+            normalized["note"] = _v_str(entry["note"])
+        result[path] = normalized
+    return result

@@ -3,7 +3,7 @@
 > 状态：**T0/T2/T3/T1/T2 真实接线/T4 已完成；P0 gate 已完成（100/100 终态），P1 未启动**。本文冻结实验协议、执行契约与阶段门禁；P0 结果见 §8.3，仅作 gate 诊断，不改变科学协议。
 >
 > 依据：[`r1d_v12_parallel_tuning.md`](r1d_v12_parallel_tuning.md)（2026-11-20，设计存档）。
-> 关联：[`r1d_v12_parity_matrix.md`](r1d_v12_parity_matrix.md)、[`../reports/2026-11-18-r1d-v12-parity.md`](../reports/2026-11-18-r1d-v12-parity.md)、[`../../architecture/2026-11-20-sim-experiment-construction-plan.md`](../../architecture/2026-11-20-sim-experiment-construction-plan.md)。
+> 关联：[`r1d_v12_parity_matrix.md`](r1d_v12_parity_matrix.md)、[`../reports/2026-11-18-r1d-v12-parity.md`](../reports/2026-11-18-r1d-v12-parity.md)、`docs/architecture/2026-11-20-sim-experiment-construction-plan.md`（本地过程资料，未随仓库分发，本地不可得）。
 >
 > 本方案不修改 `experiment_data/exp*`、T7 冻结配置和 paper；所有新实验数据只能写入 `experiment_data/r1d_v12_tuning/<campaign_id>/`。
 

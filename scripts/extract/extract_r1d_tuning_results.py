@@ -54,6 +54,7 @@ from scripts.exp.r1d_tuning_schema import (
     MODES,
     PHASES,
     TASK_SCHEMA_VERSION_V2,
+    TASK_SCHEMA_VERSION_V3,
     TaskSpec,
     atomic_write_json,
     canonical_json,
@@ -68,6 +69,10 @@ from scripts.exp.run_catalog import (
 
 RESULTS_SCHEMA = "r1d_tuning_results_v1"
 SUMMARY_SCHEMA = "r1d_tuning_summary_v1"
+
+#: 可执行且有证据行的任务 schema（v2 历史任务与 v3 新任务都按证据链读取；
+#: v1 旧任务仍走 legacy 行路径）。
+_EXECUTABLE_TASK_SCHEMAS = (TASK_SCHEMA_VERSION_V2, TASK_SCHEMA_VERSION_V3)
 # 兼容旧导入名：新路径统一写 v2 决策（schema 由 gates 定义）。
 DECISION_SCHEMA = PHASE_DECISION_SCHEMA
 TERMINAL_STATUSES = frozenset({"ok", "failed", "timeout", "error"})
@@ -771,7 +776,7 @@ def load_campaign_data(
     matched_keys: set[tuple[str, str]] = set()
     legacy_tasks = 0
     for task in tasks:
-        if task.schema_version == TASK_SCHEMA_VERSION_V2:
+        if task.schema_version in _EXECUTABLE_TASK_SCHEMAS:
             evidence = _evidence_rows(catalog, task)
             _check_csv_consistency(task, evidence, csv_index)
             matched_keys.update(
@@ -1598,7 +1603,7 @@ def summarize_campaign(
         "legacy_tasks": sum(
             1
             for task in data.tasks
-            if task.schema_version != TASK_SCHEMA_VERSION_V2
+            if task.schema_version not in _EXECUTABLE_TASK_SCHEMAS
         ),
         "completion_status": completion,
         "decisions": decision_info,

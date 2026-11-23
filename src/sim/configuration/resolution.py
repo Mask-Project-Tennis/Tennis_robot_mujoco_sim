@@ -24,7 +24,10 @@ from src.sim.configuration.overrides import (
 )
 from src.sim.configuration.selection import _RobotSelection, _select_robot
 from src.sim.configuration.types import ResolvedV12Config, _ConfigDict
-from src.sim.configuration.validation import _validate_overrides
+from src.sim.configuration.validation import (
+    _TARGET_METADATA_PATHS,
+    _validate_overrides,
+)
 
 # 仓库根目录与配置目录：本文件位于 ``src/sim/configuration/``，向上三级才是
 # 仓库根（``configuration -> sim -> src -> repo``）。旧 ``v12_config.py`` 位于
@@ -235,6 +238,18 @@ def _finalize(
         if obs_freq > 0.0
         else (1.0 / dt if (noise_pos > 0.0 or noise_vel > 0.0) else 0.0)
     )
+    # C-006：KF 开启必须有正的有效观测频率，否则 KF 没有观测输入可估计，
+    # 会在运行期退化为无意义的“开了 KF 但从不更新”。该拒绝只覆盖
+    # “obs_use_kf=true 且 effective<=0”这一非法组合，不改变其它配置解析结果。
+    if perception["obs_use_kf"] is True and effective <= 0.0:
+        raise ValueError(
+            "perception.obs_use_kf=true 需要正观测频率：请设置 "
+            "perception.obs_freq>0，或启用噪声观测"
+            "（perception.obs_noise_pos/perception.obs_noise_vel 使其按 "
+            "1/dt 生效）；可用字段：perception.obs_freq、"
+            "perception.obs_noise_pos、perception.obs_noise_vel、"
+            "perception.obs_use_kf"
+        )
     perception["obs_freq_effective"] = effective
     perception["noise_enabled"] = bool(noise_pos > 0.0 or noise_vel > 0.0)
     perception["use_kf"] = bool(perception["obs_use_kf"])
@@ -255,6 +270,100 @@ def _finalize(
     if v["workspace_radius"] <= 0.0:
         raise ValueError("target.workspace_radius 必须大于 0")
     v["scene"]["shoulder_pos"] = v["shoulder_pos"]
+
+
+# ---------------------------------------------------------------------------
+# A-101/A-102/A-004/F-007：任务 physics 节与目标区域元数据接线
+# ---------------------------------------------------------------------------
+
+
+def _task_overlay_label(selection: _RobotSelection, suffix: str) -> str:
+    """返回任务覆盖层来源标签（``<文件名>:<节名>``）。"""
+    origin = selection.overlay_origin or "r1d_v12.yaml"
+    return f"{origin}:{suffix}"
+
+
+def _apply_task_physics(
+    values: dict[str, Any],
+    sources: dict[str, str],
+    selection: _RobotSelection,
+) -> None:
+    """把任务配置 ``physics`` 节写入 scene 草稿并登记来源。
+
+    该节是 R1D 球物理参数的**唯一来源**（A-101）；写在这里而不是
+    ``default.yaml``，是为了让球半径/质量/恢复/摩擦的解析值可追溯到任务
+    配置，并与后续 ``BallPhysicsConfig`` 构造使用同一份数值。
+    """
+    physics = selection.task_physics
+    if physics is None:
+        return
+    label = _task_overlay_label(selection, "physics")
+    scene = values["scene"]
+    for key in (
+        "ball_radius",
+        "bounce_restitution",
+        "bounce_friction",
+        "ball_mass",
+    ):
+        scene[key] = float(physics[key])
+        sources[f"scene.{key}"] = label
+    sources["physics.source"] = label
+    sources["physics.provisional"] = label
+
+
+def _build_ball_physics(
+    values: dict[str, Any],
+    selection: _RobotSelection,
+) -> Any | None:
+    """用**最终生效**的 scene 数值构造 ``BallPhysicsConfig``。
+
+    必须放在全部覆盖与 CLI 应用之后：若用户显式覆盖了恢复系数等，任务
+    物理配置需与 scene 保持一致，避免环境侧与产物记录两套数值。
+    ``src.sim.sim_config`` 会拉入 MuJoCo 相关依赖，因此只在确有 physics
+    节时局部 import（RM65/旧 R1D 路径不受影响）。
+    """
+    physics = selection.task_physics
+    if physics is None:
+        return None
+    from src.sim.sim_config import BallPhysicsConfig
+
+    scene = values["scene"]
+    return BallPhysicsConfig(
+        ball_radius=float(scene["ball_radius"]),
+        bounce_restitution=float(scene["bounce_restitution"]),
+        bounce_friction=float(scene["bounce_friction"]),
+        ball_mass=float(scene["ball_mass"]),
+        source=str(physics["source"]),
+        provisional=bool(physics["provisional"]),
+    )
+
+
+def _build_target_metadata(
+    sources: dict[str, str],
+    selection: _RobotSelection,
+) -> dict[str, dict[str, Any]] | None:
+    """合并目标区域元数据：已声明条目保留，未声明条目记为 unknown。
+
+    只处理 ``target.*`` 三个已解析字段；旧构建（无 metadata 节）返回
+    None，产物侧据此保持旧字段语义、不回填猜测值。
+    """
+    metadata = selection.overlay_metadata
+    if metadata is None:
+        return None
+    label = _task_overlay_label(selection, "metadata")
+    result: dict[str, dict[str, Any]] = {}
+    for path in sorted(_TARGET_METADATA_PATHS):
+        declared = metadata.get(path)
+        if declared is not None:
+            result[path] = dict(declared)
+            sources[f"{path}.metadata"] = label
+        else:
+            result[path] = {
+                "source": sources.get(path, "unknown"),
+                "kind": "unknown",
+                "provisional": False,
+            }
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -288,7 +397,8 @@ def resolve_v12_config(
 
     Raises:
         ValueError: 未知 robot、错配 runtime、非法覆盖、6/7 维向量冲突、
-            固定球兼容模式与来球参数冲突等。
+            固定球兼容模式与来球参数冲突、``perception.obs_use_kf=true``
+            但有效观测频率非正（C-006）等。
         FileNotFoundError: 显式给出的配置/profile 文件不存在。
     """
     namespace = argparse.Namespace() if args is None else args
@@ -299,6 +409,9 @@ def resolve_v12_config(
         selection, namespace, explicit, _CONFIGS_DIR
     )
     sources.update(selection.path_sources)
+    # A-101/A-102：任务 physics 节是球物理参数唯一来源，先写入 scene 草稿；
+    # 后续文件覆盖/CLI 显式值仍可覆盖，最终 BallPhysicsConfig 取最终值。
+    _apply_task_physics(values, sources, selection)
 
     if selection.overlay:
         _apply_overrides(
@@ -326,6 +439,10 @@ def resolve_v12_config(
 
     _apply_cli(values, sources, namespace, explicit, selection, _REPO_ROOT)
     _finalize(values, sources, selection)
+    # A-004/F-007：目标区域来源元数据（覆盖层声明 + 未声明 unknown）
+    target_metadata = _build_target_metadata(sources, selection)
+    # A-101/A-102：球物理配置（用最终生效 scene 数值，保证任务与环境一致）
+    ball_physics = _build_ball_physics(values, selection)
 
     return ResolvedV12Config(
         robot_id=str(values["robot_id"]),
@@ -357,4 +474,6 @@ def resolve_v12_config(
         no_plot=bool(values["no_plot"]),
         sources=dict(sources),
         explicit_options=explicit,
+        target_metadata=target_metadata,
+        ball_physics=ball_physics,
     )

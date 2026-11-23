@@ -25,3 +25,24 @@ overrides:
   # 同值重复会伪装成“R1D 差异”，若 R1D 标定确定需要不同偏移，再显式加回。
   # 工作区半径（provisional，源 configs/r1d_sim_right.yaml workspace_radius）
   target.workspace_radius: 0.80
+
+# 覆盖值来源/临时性元数据（A-004/F-007）：与数值分离，随解析结果进入产物，
+# 使仿真临时值（provisional）与真机权威值在 artifact 中可区分。当前只描述
+# target.center；kind 取 provisional/authoritative/unknown，未知路径拒绝。
+metadata:
+  target.center:
+    source: configs/r1d_sim_right.yaml
+    kind: provisional
+    provisional: true
+    note: 阶段 3 R1D 固定球任务离线估计；T4 真机确认前不得转述为权威值
+
+# 球物理参数（A-101/A-102）：唯一生效来源，数值与 src/robot/constants.py 标称一致。
+# source=estimated_model 表示由模型/既有仿真标称推导，provisional=true 表示
+# 未经真机实测；不得转述为真机权威数值。
+physics:
+  source: estimated_model
+  provisional: true
+  ball_radius: 0.033
+  bounce_restitution: 0.75
+  bounce_friction: 0.95
+  ball_mass: 0.058

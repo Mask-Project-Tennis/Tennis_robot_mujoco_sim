@@ -48,10 +48,18 @@ python scripts/rm65_mpc_v12.py --serve-box --ball-speed 7
 位置模式加 `--position-mode`；真机限位加 `--limits-config configs/real_robot.yaml`（TCP 1.0 m/s）。
 产物为 `v12_episode_v2` JSON/NPZ + 快照（见 [docs/r1d_v12_usage.md §7](../docs/r1d_v12_usage.md#7-产物与回放)），
 回放分两条路由：
-- **仿真产物回放**：`src.sim.artifacts` 的 `load_episode_artifacts` → `build_replay_bundle` →
+- **仿真产物回放（离线）**：`src.sim.artifacts` 的 `load_episode_artifacts` → `build_replay_bundle` →
   `replay_episode_artifacts`（校验快照/模型哈希，见 [src/sim/artifacts/README.md](../src/sim/artifacts/README.md)）；
-- **真机轨迹重演**：`scripts/replay_trajectory.py` 默认连接真机，`--mock` 才使用 FakeRobot
-  （字段语义见 [src/real/README.md](../src/real/README.md#轨迹重演字段语义与真机重演)）。
+- **真机轨迹重演（需现场授权；默认连接真机）**：`scripts/replay_trajectory.py` **默认连接真机**
+  （未加 `--mock` 时构造 `RobotInterface` 并 connect，向真机下发关节命令），`--mock` 才使用 FakeRobot；
+  **离线验证/流程演练必须加 `--mock`**（无真机）。真机执行需**现场授权**并满足对应机体既有前置：
+  R1D 阶段 4 须 G3 实机只读通过、G4 全部确认项冻结（G3/G4 仅约束 Unitree R1D，不适用于 RM65）；
+  本 CLI 当前真机后端为 RM65 `RobotInterface`，按 RM65 既有安全流程执行（三层速度防御、`--speed`
+  默认 0.1 且 >1.0 拒绝、`--max-tcp-speed` 可额外收紧；见
+  [src/real/README.md §安全红线](../src/real/README.md#安全红线先读) 与
+  [src/real/README.md §重演管线与三层速度防御](../src/real/README.md#重演管线与三层速度防御)）。
+  参数语义以脚本 argparse 为准；本段仅为前置提示，不新增授权。字段语义见
+  [src/real/README.md §轨迹重演字段语义与真机重演](../src/real/README.md#轨迹重演字段语义与真机重演)。
   输入是 V12 `--dump-trajectory`（`scripts/rm65_mpc_v12.py:204`；经 `run_v12_episode(dump_trajectory=...)`
   → `TrajectoryRecorder.save`，见 `src/sim/episode/results.py:920-931`）写出的 ReplayTrajectory NPZ
   （含 `q_desired`/`q_actual`/`u`/`timestamps` 等，`src/real/trajectory_recorder.py:222` 起），

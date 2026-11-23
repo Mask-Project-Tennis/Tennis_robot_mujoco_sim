@@ -2,7 +2,7 @@
 
 > **日期**: 2026-06-22
 > **编号**: exp15
-> **数据目录**: [experiment_data/exp15_v12_speed_sweep/](../../experiment_data/exp15_v12_speed_sweep/)
+> **数据目录**: [experiment_data/exp15_speed_v2/](../../../experiment_data/exp15_speed_v2/)
 > **状态**: ✅ 完成
 
 ## 目的

@@ -32,6 +32,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import logging
 import os
@@ -39,6 +40,7 @@ import platform
 import socket
 import sys
 import time
+from collections.abc import Iterator
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -53,6 +55,10 @@ from scripts.exp.r1d_tuning_evidence import (
 )
 from scripts.exp.r1d_tuning_schema import (
     ATTEMPT_SCHEMA_VERSION,
+    EVALUATION_CONTRACT_VERSION_LEGACY,
+    EVALUATION_CONTRACT_VERSIONS,
+    SCORING_CONTRACT_VERSION,
+    TASK_SCHEMA_VERSION_V3,
     AttemptResult,
     CampaignConfig,
     EvaluationProtocol,
@@ -63,6 +69,7 @@ from scripts.exp.r1d_tuning_schema import (
     compute_physics_model_hash,
     load_campaign,
     load_task,
+    parse_protocol_strict,
     sha256_file,
     sha256_payload,
 )
@@ -87,6 +94,10 @@ _INPUT_MANIFEST_SCHEMA = "r1d_tuning_input_manifest_v1"
 
 #: 需要严格 JSON 解析的输入文件角色（config.yaml 只做摘要）。
 _JSON_INPUT_ROLES = ("candidate", "case", "physics", "evaluation")
+
+#: 本轮评分合同版本环境变量：worker 按任务 schema 显式注入，execution 层读取
+#: 后选择评分/不可达评价语义（不得依赖进程级默认推断）。
+_EVALUATION_CONTRACT_VERSION_ENV = "R1D_EVALUATION_CONTRACT_VERSION"
 
 #: ``resolve_v12_config`` 的显式键集合（与 cases.resolve_mode_config 保持一致）。
 _RESOLVE_EXPLICIT_KEYS = [
@@ -285,7 +296,130 @@ def _evaluation_metrics(evaluation: dict[str, Any] | None) -> dict[str, Any]:
         metrics["settle"] = settle
     if isinstance(payload.get("metrics"), dict):
         metrics["run_metrics"] = payload["metrics"]
+    # v3 评分结果自带生效合同版本：复制到 completion 顶层指标，供 verify
+    # 在“重评分版本解析”时从已完成记录读回（旧 v2/legacy 结果没有该键）。
+    if isinstance(payload.get("evaluation_contract_version"), str):
+        metrics["evaluation_contract_version"] = payload[
+            "evaluation_contract_version"
+        ]
     return metrics
+
+
+def _task_contract_version(task: TaskSpec) -> str:
+    """返回任务应使用的评分合同版本。
+
+    v3 任务的科学载荷绑定 ``r1d_protocol_scoring_v3``；v2 历史任务按旧
+    ``legacy_v1`` 语义执行（与 design 一致，v2 任务只读且不改变历史结果）。
+    """
+    if task.schema_version == TASK_SCHEMA_VERSION_V3:
+        return SCORING_CONTRACT_VERSION
+    return EVALUATION_CONTRACT_VERSION_LEGACY
+
+
+@contextlib.contextmanager
+def _evaluation_contract_version_env(version: str) -> Iterator[None]:
+    """临时设置 ``R1D_EVALUATION_CONTRACT_VERSION``，退出时恢复原值。
+
+    execution 层只在 ``run_v12_episode`` 内读取该环境变量；try/finally 保证
+    worker 进程后续逻辑（产物写入/completion）不受该临时状态影响。
+    """
+    if version not in EVALUATION_CONTRACT_VERSIONS:
+        raise ValueError(
+            f"不支持的评分合同版本：{version!r}；"
+            f"可用版本：{list(EVALUATION_CONTRACT_VERSIONS)}"
+        )
+    previous = os.environ.get(_EVALUATION_CONTRACT_VERSION_ENV)
+    os.environ[_EVALUATION_CONTRACT_VERSION_ENV] = version
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop(_EVALUATION_CONTRACT_VERSION_ENV, None)
+        else:
+            os.environ[_EVALUATION_CONTRACT_VERSION_ENV] = previous
+
+
+def _result_physics_identity(result: Any) -> dict[str, Any] | None:
+    """从回合结果的 ``metrics["physics_identity"]`` 取出执行侧物理身份。
+
+    结构（与 D 约定）：``{"hash": <64 位小写十六进制>, "version": ...}``；
+    缺失或不是映射时返回 None。
+    """
+    metrics = getattr(result, "metrics", None)
+    if not isinstance(metrics, dict):
+        return None
+    identity = metrics.get("physics_identity")
+    if not isinstance(identity, dict):
+        return None
+    return identity
+
+
+def _check_effective_physics_identity(
+    task: TaskSpec, result: Any
+) -> tuple[str | None, dict[str, Any] | None]:
+    """核对 v3 任务声明的 effective_physics_hash 与执行侧物理身份。
+
+    只有 v3 且任务声明了 ``effective_physics_hash`` 时才校验；执行结果缺少
+    ``metrics["physics_identity"]["hash"]`` 记 ``effective_physics_missing``，
+    与声明不一致记 ``effective_physics_mismatch``。
+
+    Returns:
+        ``(failure_reason, identity)``：通过或不适用时 failure_reason 为 None。
+    """
+    if task.schema_version != TASK_SCHEMA_VERSION_V3:
+        return None, None
+    expected = task.effective_physics_hash
+    if expected is None:
+        return None, None
+    identity = _result_physics_identity(result)
+    if identity is None or not isinstance(identity.get("hash"), str):
+        return "effective_physics_missing", identity
+    if identity["hash"].lower() != expected.lower():
+        return "effective_physics_mismatch", identity
+    return None, identity
+
+
+def _write_effective_physics_failure(
+    *,
+    task: TaskSpec,
+    attempt_dir: Path,
+    failure_reason: str,
+    contract_version: str,
+    expected_hash: str | None,
+    identity: dict[str, Any] | None,
+    started_utc: str,
+    started_perf: float,
+    extra_metadata: dict[str, Any] | None,
+) -> None:
+    """写 ``effective_physics_*`` 科学失败 completion（不写任何科学产物）。"""
+    metadata = dict(extra_metadata or {})
+    metadata["effective_physics_identity"] = (
+        dict(identity) if identity is not None else None
+    )
+    metadata["v2_artifacts"] = {
+        "written": False,
+        "reason": failure_reason,
+    }
+    _write_stopped_completion(
+        task=task,
+        attempt_dir=attempt_dir,
+        status="failed",
+        failure_reason=failure_reason,
+        metrics={
+            "safe_complete_success": False,
+            "status": "failed",
+            "failure_reason": failure_reason,
+            "evaluation_contract_version": contract_version,
+            "expected_effective_physics_hash": expected_hash,
+            "actual_physics_identity": (
+                dict(identity) if identity is not None else None
+            ),
+        },
+        started_utc=started_utc,
+        started_perf=started_perf,
+        extra_metadata=metadata,
+        log_message="v3 生效物理身份校验失败，写 failed completion",
+    )
 
 
 def _write_error_completion(
@@ -338,6 +472,132 @@ def _write_error_completion(
         error_kind,
         stage,
         failure,
+    )
+
+
+def _write_stopped_completion(
+    *,
+    task: TaskSpec,
+    attempt_dir: Path,
+    status: str,
+    failure_reason: str,
+    metrics: dict[str, Any],
+    started_utc: str,
+    started_perf: float,
+    extra_metadata: dict[str, Any] | None = None,
+    log_message: str,
+) -> None:
+    """写"未完整跑完"的终态/半终态 completion（timeout / interrupted 共用）。
+
+    与 ``_write_error_completion`` 的区别：``status`` 由调用方指定，用于表达
+    软预算到期（timeout，合法终态）或收到中断（interrupted，非终态）；
+    两种情况都不得声明任何 v2/trajectory/evaluation/physics 产物。
+    既有 completion.json 一律不覆盖。
+    """
+    completion_path = attempt_dir / _COMPLETION_NAME
+    if completion_path.exists():
+        logger.error(
+            "attempt 已有 completion.json，拒绝用 %s completion 覆盖：%s",
+            status,
+            completion_path,
+        )
+        return
+    metadata = dict(extra_metadata or {})
+    completion = _completion_payload(
+        task=task,
+        attempt_dir=attempt_dir,
+        status=status,
+        failure_reason=failure_reason,
+        metrics=dict(metrics),
+        artifacts={},
+        wall_time_s=time.perf_counter() - started_perf,
+        started_utc=started_utc,
+        finished_utc=_utc_now(),
+        extra_metadata=metadata,
+    )
+    completion.save(completion_path)
+    logger.warning(
+        "%s task=%s attempt=%s status=%s reason=%s",
+        log_message,
+        task.task_id,
+        attempt_dir.name,
+        status,
+        failure_reason,
+    )
+
+
+def _write_timeout_completion(
+    *,
+    task: TaskSpec,
+    attempt_dir: Path,
+    result: Any,
+    started_utc: str,
+    started_perf: float,
+    extra_metadata: dict[str, Any] | None = None,
+) -> None:
+    """软预算（R1D_SOFT_DEADLINE_S）到期时写 status="timeout" completion。
+
+    软超时回合只有部分运行指标，没有评价/物理快照，因此不写任何
+    trajectory/v12_episode/evaluation/physics_snapshot 产物；resolution
+    侧把 completion.status="timeout" 直通映射为 timeout 状态。
+    """
+    run_metrics = dict(getattr(result, "metrics", None) or {})
+    timeout_metadata = dict(extra_metadata or {})
+    timeout_metadata["v2_artifacts"] = {
+        "written": False,
+        "reason": "run_incomplete_soft_deadline",
+    }
+    _write_stopped_completion(
+        task=task,
+        attempt_dir=attempt_dir,
+        status="timeout",
+        failure_reason="wall_timeout",
+        metrics={
+            "safe_complete_success": False,
+            "status": "timeout",
+            "timed_out": True,
+            "total_steps": int(run_metrics.get("total_steps", 0) or 0),
+            "safe_steps": int(run_metrics.get("safe_steps", 0) or 0),
+        },
+        started_utc=started_utc,
+        started_perf=started_perf,
+        extra_metadata=timeout_metadata,
+        log_message="软预算到期，写 timeout completion",
+    )
+
+
+def _write_interrupted_completion(
+    *,
+    task: TaskSpec,
+    attempt_dir: Path,
+    started_utc: str,
+    started_perf: float,
+    extra_metadata: dict[str, Any] | None = None,
+) -> None:
+    """收到 KeyboardInterrupt 时写 status="interrupted" 半终态 completion。
+
+    interrupted 不是合法终态，resume 时允许补跑；该 completion 不声明任何
+    科学或 v2 产物，仅记录中断事实与已有校验元数据。
+    """
+    interrupted_metadata = dict(extra_metadata or {})
+    interrupted_metadata["v2_artifacts"] = {
+        "written": False,
+        "reason": "cancelled",
+    }
+    _write_stopped_completion(
+        task=task,
+        attempt_dir=attempt_dir,
+        status="interrupted",
+        failure_reason="interrupted",
+        metrics={
+            "safe_complete_success": False,
+            "status": "interrupted",
+            "interrupted": True,
+        },
+        started_utc=started_utc,
+        started_perf=started_perf,
+        extra_metadata=interrupted_metadata,
+        log_message="收到中断，写 interrupted completion",
     )
 
 
@@ -877,7 +1137,9 @@ def _validate_and_prepare(task: TaskSpec, attempt_dir: Path) -> dict[str, Any]:
             f"{getattr(config, 'actuator_mode', None)!r} != {task.mode!r}"
         )
 
-    protocol = EvaluationProtocol.from_dict(task.evaluation_protocol)
+    # 任务载荷是“新物化配置”：协议必须走严格解析（未知键即拒绝），不得
+    # 用历史宽松 from_dict 掩盖载荷污染。任务读取/执行前校验同口径。
+    protocol = parse_protocol_strict(task.evaluation_protocol)
     if protocol.hash != task.evaluation_protocol_hash:
         raise InputValidationError(
             f"evaluation_protocol_hash 与协议内容不一致："
@@ -986,6 +1248,7 @@ def _serialize_evidence(
     protocol: EvaluationProtocol,
     evaluation: dict[str, Any],
     evidence: Any,
+    evaluation_contract_version: str,
 ) -> tuple[dict[str, dict[str, Any]], str]:
     """同步写证据文件，返回 (artifacts 条目, evidence_kind)。
 
@@ -996,6 +1259,10 @@ def _serialize_evidence(
     ``failure_reason="ball_unreachable"``）且 ``evaluation_evidence is None``。
     这类结果必须写 ``kind="unreachable"`` 的专门记录（只有 ``evidence.json``，
     不伪造任何数组证据）；只有“既没有证据、也不是合法不可达结果”才抛错。
+
+    ``evaluation_contract_version``：写入不可达证据时必须用与本次执行一致的
+    评分合同版本重算固定失败字典（legacy 19 键 / v2、v3 23 键），否则写入端
+    会因版本字段不一致拒绝。
     """
     identity = _evidence_identity(task, attempt_dir)
     if evidence is not None:
@@ -1010,7 +1277,11 @@ def _serialize_evidence(
         and evaluation.get("failure_reason") == "ball_unreachable"
     ):
         artifacts = write_unreachable_evidence(
-            evaluation, protocol, attempt_dir, identity=identity
+            evaluation,
+            protocol,
+            attempt_dir,
+            identity=identity,
+            evaluation_contract_version=evaluation_contract_version,
         )
         return artifacts, "unreachable"
     raise RuntimeError("评价模式未返回 evaluation_evidence，拒绝伪造证据")
@@ -1059,9 +1330,14 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     protocol: EvaluationProtocol = prepared["protocol"]
+    # 任务绑定的评分合同版本（v3→r1d_protocol_scoring_v3；v2→legacy_v1），
+    # 通过环境变量在 run_v12_episode 调用期间显式注入，且记录进 completion
+    # metadata 供 verify 复核版本一致性。
+    contract_version = _task_contract_version(task)
     extra_metadata: dict[str, Any] = {
         "validation_source": prepared["validation_source"],
         "input_validation_sha256": prepared["input_validation_sha256"],
+        "evaluation_contract_version": contract_version,
     }
 
     # 阶段二之一：真实回合执行。只有这里的异常才是合法 execution_error。
@@ -1077,12 +1353,28 @@ def main(argv: list[str] | None = None) -> int:
         task.physics_condition_id,
     )
     try:
-        result = run_v12_episode(
-            config,
-            ball_initial_state=(p0, v0),
-            evaluation_protocol=protocol,
-            physics_override=prepared["physics_override"],
-        )
+        with _evaluation_contract_version_env(contract_version):
+            result = run_v12_episode(
+                config,
+                ball_initial_state=(p0, v0),
+                evaluation_protocol=protocol,
+                physics_override=prepared["physics_override"],
+            )
+    except KeyboardInterrupt:
+        # 调度器取消/操作员 Ctrl-C：写 interrupted 半终态（可 resume 补跑），
+        # 不写任何 v2/轨迹/评价产物，随后原样重抛保持中断语义。
+        logger.warning("回合执行收到 KeyboardInterrupt（interrupted）")
+        try:
+            _write_interrupted_completion(
+                task=task,
+                attempt_dir=attempt_dir,
+                started_utc=started_utc,
+                started_perf=started_perf,
+                extra_metadata=extra_metadata,
+            )
+        except Exception:
+            logger.exception("写 interrupted completion 失败，继续重抛中断")
+        raise
     except Exception as exc:
         logger.exception("回合执行失败（execution_error）")
         try:
@@ -1099,6 +1391,61 @@ def main(argv: list[str] | None = None) -> int:
         except Exception:
             logger.exception("写 error completion 失败")
         return 1
+
+    # 阶段二之一半：v3 任务核对“执行侧生效物理身份”。
+    # 执行层必须在 result.metrics["physics_identity"] 回报本次真正注入的
+    # 物理身份；它与任务物化时冻结的 effective_physics_hash 必须一致。缺失或
+    # 不一致都属于科学失败：只写 failed completion，不写任何 v2/证据/评价
+    # 产物（避免把错误物理下的回合伪装成可核验结果），并返回 1。
+    physics_failure_reason, effective_physics_identity = (
+        _check_effective_physics_identity(task, result)
+    )
+    if effective_physics_identity is not None:
+        extra_metadata["effective_physics_identity"] = dict(
+            effective_physics_identity
+        )
+    if physics_failure_reason is not None:
+        logger.error(
+            "v3 生效物理身份校验失败 task=%s reason=%s expected=%s actual=%s",
+            task.task_id,
+            physics_failure_reason,
+            task.effective_physics_hash,
+            effective_physics_identity,
+        )
+        try:
+            _write_effective_physics_failure(
+                task=task,
+                attempt_dir=attempt_dir,
+                failure_reason=physics_failure_reason,
+                contract_version=contract_version,
+                expected_hash=task.effective_physics_hash,
+                identity=effective_physics_identity,
+                started_utc=started_utc,
+                started_perf=started_perf,
+                extra_metadata=extra_metadata,
+            )
+        except Exception:
+            logger.exception("写 effective_physics 失败 completion 失败")
+            return 1
+        return 1
+
+    # 软预算到期（R1D_SOFT_DEADLINE_S 由调度器注入、execution 层读取）时，
+    # 回合只完成了部分运行段：仅写 timeout completion，不写 v2/轨迹/评价/
+    # 物理快照，避免把不完整回合伪装成成功或可回放产物。
+    if bool(getattr(result, "metrics", {}).get("timed_out", False)):
+        try:
+            _write_timeout_completion(
+                task=task,
+                attempt_dir=attempt_dir,
+                result=result,
+                started_utc=started_utc,
+                started_perf=started_perf,
+                extra_metadata=extra_metadata,
+            )
+        except Exception:
+            logger.exception("写 timeout completion 失败")
+            return 1
+        return 0
 
     # 阶段二之二：证据序列化 + evaluation/physics/trajectory/completion 落盘。
     # 这里的任何失败都是“回合已运行但产物不可核验”→ artifact_integrity_error，
@@ -1117,6 +1464,7 @@ def main(argv: list[str] | None = None) -> int:
             protocol=protocol,
             evaluation=evaluation,
             evidence=evidence,
+            evaluation_contract_version=contract_version,
         )
         evidence = None  # 写完立即释放借用引用
 
@@ -1196,6 +1544,20 @@ def main(argv: list[str] | None = None) -> int:
             time.perf_counter() - started_perf,
         )
         return 0
+    except KeyboardInterrupt:
+        # 产物写盘阶段被中断：保留已写半成品，补写 interrupted 半终态后重抛。
+        logger.warning("回合产物写盘收到 KeyboardInterrupt（interrupted, stage=%s）", stage)
+        try:
+            _write_interrupted_completion(
+                task=task,
+                attempt_dir=attempt_dir,
+                started_utc=started_utc,
+                started_perf=started_perf,
+                extra_metadata=extra_metadata,
+            )
+        except Exception:
+            logger.exception("写 interrupted completion 失败，继续重抛中断")
+        raise
     except Exception as exc:
         logger.exception(
             "回合产物序列化/落盘/校验失败（artifact_integrity_error, stage=%s）",

@@ -132,10 +132,11 @@ MPC 外循环（每 `replan_interval` 步重规划，far/mid/near 三阶段）+ 
 
 - **安全滤波（按执行路径分两层）**：规划侧 `PredictiveSafetyFilter` 为前缀 beta 递降
   （`[0.8, 0.6, 0.4, 0.2, 0.0]`，全部失败后紧急制动）；RM65 仿真执行组件 `SimComponent` 在 POST-step
-  对越过 X 平面墙（`x_wall=-0.1`，仅 `hard_x_body_ids` 非空时）施加 PD 推回（位置模式用 init_q）；
-  R1D 的 `hard_x_body_ids` 为空、不触发 X 墙，由禁止接触检查承担。TCP 速度硬限制：仿真默认 1.8 m/s，
-  真机部署用 1.0 m/s（`--limits-config configs/real_robot.yaml`），终段豁免步数与 beta 细节见
-  [docs/rm65_mpc_ilqr_core.md](docs/rm65_mpc_ilqr_core.md) 第六节。
+  只做执行层锁存——越界（RM65 世界系 `x_wall_limit=-0.1`，仅 `x_wall_enabled` 且
+  `hard_x_body_ids` 非空时）写 `execution_stop_reason="x_wall_violation"`，由 runner 下一步停止；
+  **不做 PD 推回、不补步**（C-003/C-008）。R1D 两参数缺省、不触发 X 墙，由禁止接触检查承担。
+  TCP 速度硬限制：仿真默认 1.8 m/s，真机部署用 1.0 m/s（`--limits-config configs/real_robot.yaml`），
+  终段豁免步数与 beta 细节见 [docs/rm65_mpc_ilqr_core.md](docs/rm65_mpc_ilqr_core.md) 第六节。
 - **感知与噪声**：观测噪声注入、KF 估计与 `RM65Env.estimator_config` 的键名以源码为准
   （[src/ilqt/README.md §感知与噪声](src/ilqt/README.md#感知与噪声规划层上游输入)、[src/perception/](src/perception/)），
   不得照抄旧文档的失效示例。
@@ -249,4 +250,10 @@ R1D×V12 使用/复现/限制见 [docs/r1d_v12_usage.md](docs/r1d_v12_usage.md)�
   X 墙未启用（由命名保护接触对承担）、左臂仅渲染、未装 unitree_sdk2、未连真机；12F+3E 为 T0 既有旧测试，
   逐 ID 见 [docs/experiments/reports/2026-11-18-r1d-v12-parity.md](docs/experiments/reports/2026-11-18-r1d-v12-parity.md)
   与 [docs/r1d_v12_usage.md §9](docs/r1d_v12_usage.md#9-留出集与限制必须如实报告)。
+- **2026-11-23 K-001 复测勘误（Linux x86_64）**：`7426776`（`refresh MuJoCo derived constants
+  after overrides`）物理修复后，上条 R1D torque 固定案例 face_speed 由 `1.7893074867918355`
+  变为 `1.7893126535479662`（接触步 259、`contact_distance` 不变，物理语义未变）；冻结场景值
+  已按本机实测更新，`1e-12` 判据与常量刷新均不回退，`tests/test_r1d_v12_acceptance.py`
+  复测 3 passed；此前“3 passed”历史值为修复前口径。Windows/default 值未在本机复验，
+  不得外推。详见 parity 报告附录 D 与 [docs/r1d_v12_usage.md §4](docs/r1d_v12_usage.md#4-r1d-固定案例硬验收)。
 - 更早脚本（V6–V10 + tube + 旧实验）已归档：见 [scripts/archive/README.md](scripts/archive/README.md)。

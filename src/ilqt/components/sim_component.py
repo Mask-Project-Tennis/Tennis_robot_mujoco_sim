@@ -12,6 +12,8 @@ Task 3.9 起按 ``SimExecutionEnv`` 协议（见 protocols.py）而非 RM65Env
 
 from __future__ import annotations
 
+import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -19,11 +21,13 @@ import numpy as np
 
 from src.ilqt.mpc_controller import MPCController
 from src.ilqt.robot_limits import RobotLimits
+from src.ilqt.run_control import cancellation_requested, deadline_reached
 from src.ilqt.tube_types import HittingTube, TubeConfig
 from src.sim.replay import compute_rebound_velocity
 
 if TYPE_CHECKING:
     from src.ilqt.components.protocols import SimExecutionEnv
+    from src.ilqt.run_control import CancellationToken
 
 # 主动命中判定的拍面速度阈值 [m/s]（接触时拍速 > 该值为主动击球，
 # ≤ 为被动接触；V11 约定，R1D 复用同一阈值）
@@ -357,11 +361,13 @@ class SimComponent:
       - PRE-step 诊断（distances / normal_align / ball_near / tube_ready）
       - 碰撞窗口管理（set_arm_collision）
       - 前向物理步进（step_full）
-      - X 平面墙 PD 推回（仅 RM65：``hard_x_body_ids`` 非空时；
-        R1D 传空列表即完全跳过，一个逻辑步只推进一次 dt）
+      - X 平面墙执行层锁存停止（仅 RM65：``x_wall_enabled`` 且
+        ``hard_x_body_ids`` 非空时；越界只锁存
+        ``execution_stop_reason="x_wall_violation"``，不做 PD 推回，
+        一个逻辑步只推进一次 dt；R1D 两参数缺省即完全跳过）
       - 接触检测 + 弹性反弹
       - 执行层指标累积（max_qdot / max_tcp / max_face）
-      - history 记录（X / U / ball_pos）
+      - history 记录（X / U / ball_pos / ball_vel / tcp_speed / tau）
 
     对齐 V11 ``rm65_mpc_v11.py`` 1428-2123 行的逐步仿真逻辑。
     """
@@ -384,6 +390,9 @@ class SimComponent:
         racket_radius: float = DEFAULT_RACKET_RADIUS,
         proximity_margin: float = DEFAULT_PROXIMITY_MARGIN,
         active_dof_indices: tuple[int, ...] | None = None,
+        *,
+        x_wall_limit: float | None = None,
+        x_wall_enabled: bool = False,
     ) -> None:
         """初始化仿真组件。
 
@@ -394,8 +403,8 @@ class SimComponent:
             robot_limits: 关节约束参数。
             init_q: 初始关节角度（PD 推回用）。
             is_position_mode: 位置模式标志。
-            hard_x_body_ids: X 平面墙刚体 IDs（R1D 传空列表 → 跳过
-                X 墙推回，避免一个逻辑步额外 step_full 推进两次）。
+            hard_x_body_ids: X 平面墙刚体 IDs（R1D 传空列表/墙关闭时完全
+                跳过 X 墙检查，避免一个逻辑步额外 step_full 推进两次）。
             initial_hitting_tube: 初始候选窗口（tube_ready 诊断用）。
             tube_cfg: Tube 配置。
             dt: 仿真时间步长。
@@ -416,12 +425,19 @@ class SimComponent:
                 不得假设主动关节位于 ``[:nu]`` 连续前缀（R1D 球自由关节
                 dof 0..5 在前）。三者均缺失时拒绝构造，不回退前缀猜测；
                 非法地址（长度/类型/负值/越界/重复/指向球自由关节）拒绝。
+            x_wall_limit: 世界坐标系 X 平面墙阈值 [m]（C-003/C-008）。
+                启用时越界判定为 ``env.data.xpos[bid, 0] > x_wall_limit``；
+                缺省 ``None`` 且未启用时完全不检查。
+            x_wall_enabled: 是否启用执行层 X 墙锁存停止。缺省 ``False``
+                保持旧行为（不检查、不停止）；R1D 装配不传即无墙。
 
         Raises:
             ValueError: ball_geom_id 与 racket_geom_ids 只提供其一
                 （接触 ID 配置不完整，不得静默退回子串猜测）；或
                 无法确定主动关节 dof 地址（缺显式/绑定/模型事实、模型
-                事实不完整），或 active_dof_indices 非法。
+                事实不完整），或 active_dof_indices 非法；或
+                ``x_wall_enabled=True`` 时 ``x_wall_limit`` 非有限值
+                （不得静默退回硬编码阈值或无检查）。
         """
         if (ball_geom_id is None) != (racket_geom_ids is None):
             raise ValueError(
@@ -429,12 +445,25 @@ class SimComponent:
                 "同时提供（R1D 按解析 geom ID 判定）或同时缺省"
                 "（旧 RM65 geom 名子串路径）"
             )
+        if x_wall_enabled and (
+            x_wall_limit is None or not np.isfinite(float(x_wall_limit))
+        ):
+            raise ValueError(
+                "x_wall_enabled=True 时必须提供有限 x_wall_limit，收到 "
+                f"{x_wall_limit!r}"
+            )
         self._env = env
         self._mpc = mpc
         self._limits = robot_limits
         self._init_q = init_q
         self._is_position_mode = is_position_mode
         self._hard_x_body_ids = hard_x_body_ids
+        # C-003/C-008：执行层 X 墙（锁存停止，不做 PD 推回）
+        self._x_wall_enabled = bool(x_wall_enabled)
+        self._x_wall_limit = (
+            None if x_wall_limit is None else float(x_wall_limit)
+        )
+        self._execution_stop_reason: str | None = None
         self._initial_tube = initial_hitting_tube
         self._tube_cfg = tube_cfg
         self._dt = dt
@@ -522,6 +551,24 @@ class SimComponent:
         """返回当前臂状态 [q(n), qdot(n)]，形状 (2n,)（n=env.NQ）。"""
         return self._env.get_arm_state()
 
+    @property
+    def execution_stop_reason(self) -> str | None:
+        """执行侧结构化停止原因（只读可选字段，contracts S4）。
+
+        优先返回环境挂接的 ``contact_observer.stop_reason``：
+        ``observed_forbidden_contact``（真实禁止接触）或
+        ``observation_error``（观测故障）；观测器未停止/未挂接时回退到
+        本组件锁存的执行层原因（C-003/C-008：``x_wall_violation``）。
+        两者均无时返回 ``None``。旧执行环境没有 ``contact_observer``
+        属性时同样返回锁存值（不新增必须方法、不改变既有执行环境接口）。
+        """
+        observer = getattr(self._env, "contact_observer", None)
+        if observer is not None:
+            observed = getattr(observer, "stop_reason", None)
+            if observed is not None:
+                return observed
+        return self._execution_stop_reason
+
     def execute(self, u_cmd: np.ndarray) -> None:
         """执行控制指令 — 封装 V11 逐步仿真逻辑。
 
@@ -532,6 +579,22 @@ class SimComponent:
         step = self._step_count
         k_hit = self._mpc._k_hit
         p_hit = self._mpc._p_hit.copy()
+
+        # ---- B3/S4：声明 execution 相位（recovery 相位由 recovery 侧先行设置，
+        # 此处只在初始/首次飞行相位时推进，绝不覆盖 recovery）----
+        # ``initial`` 相位由装配阶段的 ``check_initial`` 隐含设置；即使本回合
+        # 未执行 first_plan_flight 直接步进，首个 execute 也必须从 initial
+        # 前进到 execution（否则真实回合相位停在 initial 被判不完整）。
+        observer = getattr(env, "contact_observer", None)
+        if observer is not None:
+            begin_phase = getattr(observer, "begin_phase", None)
+            observer_phase = getattr(observer, "phase", None)
+            if callable(begin_phase) and observer_phase in (
+                None,
+                "initial",
+                "first_plan_flight",
+            ):
+                begin_phase("execution")
 
         # ---- PRE-step 诊断（V11 1428-1471）----
         env.update_kinematics()
@@ -591,24 +654,23 @@ class SimComponent:
         # ---- 前向物理步进 ----
         x_new, ball_pos_new, ball_vel_new = env.step_full(u_cmd)
 
-        # ---- POST-step X 平面墙 PD 推回（V11 2011-2034；仅 RM65 配置）----
-        # R1D 传空 hard_x_body_ids → 无越界 body，不触发额外 step_full
-        #（一个逻辑步只推进一次 dt；机身保护由 3.7 禁止对检查器承担）
+        # ---- POST-step X 平面墙执行层锁存（C-003/C-008）----
+        # 越界只锁存结构化停止原因，**不做** PD 推回：一次 execute 只推进
+        # 一个 dt，因此本步真实 X/U/history/接触证据不被隐藏的补步覆盖。
+        # runner 的 S4 通道读到该原因后一步即停（不计 safe_steps）。
+        # R1D（无 x_wall 参数）或墙关闭时完全跳过，行为与旧实现一致。
         env.update_kinematics()
-        violated = [
-            bid for bid in self._hard_x_body_ids
-            if env.data.xpos[bid, 0] > -0.1
-        ]
-        if violated:
-            q_now = x_new[: self._nq]
-            qdot_now = x_new[self._nq:]
-            if self._is_position_mode:
-                u_push = self._init_q.copy()
-            else:
-                u_push = 300.0 * (self._init_q - q_now) - 20.0 * qdot_now
-                ctrl_range = env.control_range
-                u_push = np.clip(u_push, ctrl_range[:, 0], ctrl_range[:, 1])
-            x_new, ball_pos_new, ball_vel_new = env.step_full(u_push)
+        if (
+            self._x_wall_enabled
+            and self._hard_x_body_ids
+            and self._execution_stop_reason is None
+        ):
+            x_wall_limit = self._x_wall_limit
+            if x_wall_limit is not None and any(
+                env.data.xpos[bid, 0] > x_wall_limit
+                for bid in self._hard_x_body_ids
+            ):
+                self._execution_stop_reason = "x_wall_violation"
 
         # ---- 接触检测（V11 2036-2062；R1D 按解析 geom ID + 真实接触过滤）----
         ball_racket_hit = False
@@ -640,10 +702,9 @@ class SimComponent:
         # ---- 碰撞恢复 ----
         env.set_arm_collision(True)
 
-        # ---- history 记录（V11 2067-2069）----
-        self.X_history.append(x_new.copy())
-        self.U_history.append(u_cmd.copy())
-        self.ball_pos_history.append(ball_pos_new.copy())
+        # ---- history 记录（V11 2067-2069；六类统一在步末追加）----
+        # X/U/ball_pos 与 ball_vel/tcp/tau 由 _record_step_histories 按固定
+        # 顺序一次追加（C-004：与 advance_ball 同口径同顺序）。
 
         # ---- pos_error 记录（V11 2071-2073）----
         env.update_kinematics()
@@ -680,14 +741,43 @@ class SimComponent:
             self.ball_out_vy = float(v_ball_rebound[1])
 
         # ---- 球速度 history（R07：与 ball_pos 同帧，取本逻辑步最终速度）----
+        # 与 X/U/ball_pos/tcp/tau 一起由统一 helper 按固定顺序追加。
+        self._record_step_histories(
+            x_new, u_cmd, ball_pos_new, ball_vel_new,
+        )
+
+        self._step_count += 1
+
+    def _record_step_histories(
+        self,
+        x_new: np.ndarray,
+        u_cmd: np.ndarray,
+        ball_pos_new: np.ndarray,
+        ball_vel_new: np.ndarray,
+    ) -> None:
+        """追加一个物理步的六类 history（execute/advance_ball 共用）。
+
+        顺序固定为 X / U / ball_pos / ball_vel / tcp_speed / tau，保证
+        ``execute`` 与 ``advance_ball``（含 post-hit 保持段）产出的 history
+        严格同帧对齐。仅记录，不参与任何控制或数值计算。
+
+        Args:
+            x_new: 本物理步末臂状态 [q, qdot]，形状 (2n,)。
+            u_cmd: 本物理步实际控制指令，形状 (n,)。
+            ball_pos_new: 本物理步末球位置，形状 (3,)。
+            ball_vel_new: 本物理步末球速度（含击球反弹后速度），形状 (3,)。
+        """
+        self.X_history.append(np.asarray(x_new, dtype=np.float64).copy())
+        self.U_history.append(np.asarray(u_cmd, dtype=np.float64).copy())
+        self.ball_pos_history.append(
+            np.asarray(ball_pos_new, dtype=np.float64).copy()
+        )
         self.ball_vel_history.append(
             np.asarray(ball_vel_new, dtype=np.float64).copy()
         )
-
-        # ---- 调参评价 history（只记录，不改变上面任何控制/数值）----
-        self.tcp_speed_history.append(
-            float(np.linalg.norm(env.get_ee_vel()))
-        )
+        # 调参评价 history（只记录，不改变上面任何控制/数值）
+        env = self._env
+        self.tcp_speed_history.append(float(np.linalg.norm(env.get_ee_vel())))
         active_dofs = list(self._active_dof_indices)
         self.tau_history.append(
             (
@@ -695,8 +785,6 @@ class SimComponent:
                 + np.asarray(env.data.qfrc_applied, dtype=np.float64)[active_dofs]
             ).copy()
         )
-
-        self._step_count += 1
 
     def _current_contact_speed(self) -> float:
         """取当前物理步的拍面速度标量 [m/s]。
@@ -873,46 +961,107 @@ class SimComponent:
         g2 = self._env.model.geom(contact.geom2).name  # type: ignore[union-attr]
         return ("ball" in g1 or "ball" in g2) and ("racket" in g1 or "racket" in g2)
 
-    def advance_ball(self, elapsed_s: float) -> int:
+    def advance_ball(
+        self,
+        elapsed_s: float,
+        *,
+        deadline_monotonic: float | None = None,
+        clock: Callable[[], float] = time.monotonic,
+        cancellation: CancellationToken | None = None,
+    ) -> int:
         """不冻结时间实验（chat12 审稿 C1）：首次规划期间推进球物理。
 
-        用与击打后保持段相同的 PD 力矩保持当前臂位形，推进
-        round(elapsed_s/dt) 步 env.step_full —— 球在首次规划墙钟时间内
-        继续飞行，计算延迟被计入任务时间。history 同步记录，
-        主评估段的球/臂轨迹保持完整。
+        用与击打后保持段相同的 PD 力矩保持**进入时**的臂位形（C-004：
+        ``q_hold`` 只在进入时取一次，不随每个子步的当前 q 漂移），推进
+        ``round(elapsed_s / dt)`` 步 ``env.step_full`` —— 球在首次规划
+        墙钟时间内继续飞行，计算延迟被计入任务时间。每个物理步按
+        ``execute`` 同口径同顺序追加六类 history（X / U / ball_pos /
+        ball_vel / tcp_speed / tau），主评估段的球/臂轨迹保持完整。
+
+        R2-04：本方法是执行链内部的多步循环，调用方可能传入**绝对**
+        ``time.monotonic()`` 截止时刻（由上层只折算一次、不重算预算）。
+        每个物理步**顶部**检查该截止时刻：到期即停止推进，保留此前已完成
+        步的六类 history 与返回计数，绝不在到期后额外推进一个物理步。默认
+        ``deadline_monotonic=None`` 时完全不读取 ``clock``，行为与旧实现
+        逐字一致。
+
+        R3-03：R2-05 的协作取消令牌此前只到 ``EpisodeRunner`` 边界，未进入
+        本方法的内部物理步循环，导致首次规划期间外部取消后仍会推进完全部
+        计划步。现在每个物理步**顶部先查取消、再查 deadline**（取消是外部
+        既成事实，优先于超时）：命中取消立即停止推进，保留此前已完成步的
+        六类 history 与返回计数，不再推进后续物理步。默认
+        ``cancellation=None`` 时逐字保持旧行为（不读取令牌）。
 
         Args:
-            elapsed_s: 首次规划实际墙钟耗时（秒）。
+            elapsed_s: 首次规划实际墙钟耗时（秒）。``<= 0`` 时不步进、
+                不记录并返回 ``0``（负值按零处理，不反向推进仿真时间）；
+                正值按 Python ``round``（half-to-even）折算步数，例如
+                ``round(2.5) == 2``、``round(3.5) == 4``。
+            deadline_monotonic: 绝对 ``time.monotonic()`` 截止时刻；``None``
+                表示不设期限，不读取 ``clock``。
+            clock: 单调时钟可调用对象（默认 ``time.monotonic``，测试可注入）。
+            cancellation: 协作取消令牌（``src.ilqt.run_control`` 协议）；
+                ``None`` 表示不接收取消信号。每个物理步顶部优先检查。
 
         Returns:
-            实际推进的物理步数。
+            实际推进的物理步数（``elapsed_s <= 0`` 时或首步前已到期时为 0；
+            到期/观测停止时少于计划步数，已完成步的记录保留）。
         """
         env = self._env
+        if elapsed_s <= 0.0:
+            return 0
         n_steps = round(elapsed_s / self._dt)
         if n_steps <= 0:
             return 0
         x_current = env.get_arm_state()
+        # C-004：保持目标在进入时冻结一次；后续子步不再重新取当前 q。
+        q_hold = np.asarray(x_current[: self._nq], dtype=np.float64).copy()
         ctrl_range = env.control_range
+        observer = getattr(env, "contact_observer", None)
+        completed_steps = 0
         for _ in range(n_steps):
-            q_hold = x_current[: self._nq].copy()
+            # R3-03：取消优先于 deadline——外部取消是既成事实，不得因为同一步
+            # 恰好到期而继续推进；命中立即停止并保留已完成步的 history/计数。
+            if cancellation_requested(cancellation):
+                break
+            # R2-04：每个物理步顶部检查绝对 monotonic deadline；到期不再
+            # 推进（只保留已完成步），不重置调用方折算的预算。
+            if deadline_reached(deadline_monotonic, clock=clock):
+                break
+            # B3/S4：首次飞行期间的每步也是真实执行物理步，先声明相位
+            if observer is not None:
+                begin_phase = getattr(observer, "begin_phase", None)
+                if callable(begin_phase):
+                    begin_phase("first_plan_flight")
             if self._is_position_mode:
                 u_hold = q_hold.copy()
             else:
-                u_hold = 100.0 * (q_hold - x_current[: self._nq]) - 10.0 * x_current[self._nq:]
+                u_hold = (
+                    100.0 * (q_hold - x_current[: self._nq])
+                    - 10.0 * x_current[self._nq:]
+                )
                 u_hold = np.clip(u_hold, ctrl_range[:, 0], ctrl_range[:, 1])
             x_current, ball_pos_adv, _ = env.step_full(u_hold)
-            self.X_history.append(x_current.copy())
-            self.U_history.append(u_hold.copy())
-            self.ball_pos_history.append(ball_pos_adv.copy())
-            # R07：每个物理子步都记录球速度（取 env 真实 qvel，与位置同帧）
-            self.ball_vel_history.append(env.get_ball_vel().copy())
-        return n_steps
+            # C-004：六类 history 与 execute 同口径同顺序（含 tcp/tau）。
+            self._record_step_histories(
+                x_current, u_hold, ball_pos_adv, env.get_ball_vel(),
+            )
+            completed_steps += 1
+            # B3/S4：已完成步记录保留；观测器一旦锁存停止原因立即截断后续步进
+            if observer is not None and getattr(observer, "stop_reason", None) is not None:
+                break
+        return completed_steps
 
     # ── 指标汇总 ─────────────────────────────────────────────────────────
 
     def get_metrics(self) -> dict:
-        """返回汇总指标字典。"""
-        return {
+        """返回汇总指标字典。
+
+        S11/C-002：仅当控制器已标记规划失败（``planning_failed``）时追加
+        ``planning_failed``/``planner_error`` 两个诊断键；正常路径键集合逐字
+        不变（产物哈希不漂移）。
+        """
+        metrics = {
             "X_history": self.X_history,
             "U_history": self.U_history,
             "ball_pos_history": self.ball_pos_history,
@@ -946,3 +1095,14 @@ class SimComponent:
             # T6：新旧命中口径独立汇总（含全部接触事件）
             **self.contact_summary(),
         }
+        # S11/C-002：规划失败遥测只在真实失败时追加，正常路径键集不变。
+        # 控制器只读属性为 planning_failed/planning_error（A2 设计名），
+        # run_metrics 对外键仍沿用设计合同的 "planner_error"。
+        planning_failed = bool(getattr(self._mpc, "planning_failed", False))
+        if planning_failed:
+            planning_error = getattr(self._mpc, "planning_error", None)
+            metrics["planning_failed"] = True
+            metrics["planner_error"] = (
+                "" if planning_error is None else str(planning_error)
+            )
+        return metrics

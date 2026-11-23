@@ -12,7 +12,7 @@
 |------|------|
 | `paper_smoke/` | R1D 论文 smoke：manifest、task spec、身份指纹、续跑、产物、catalog、CLI |
 | `run_r1d_paper_smoke.py` | paper smoke 兼容入口（委托 `paper_smoke.cli`） |
-| `r1d_tuning_schema.py` | T7 调参 T0：v2 任务身份/载荷摘要、候选/case/task/attempt schema、预检 |
+| `r1d_tuning_schema.py` | T7 调参 T0：任务身份/载荷摘要（`r1d_tuning_task_v2` 六字段 / `r1d_tuning_task_v3` 八字段）、候选/case/task/attempt schema、预检 |
 | `r1d_tuning_candidates.py` | T7 调参 T0：候选生成纯入口（`generate_candidates`），供物化/门禁复用，不写文件 |
 | `r1d_tuning_cases.py` | T7 调参 T0：case/task 与阶段物化（同 content_sha256 幂等、不同拒绝覆盖）、上游 decision 消费与预检；候选由 `r1d_tuning_candidates.py` 生成 |
 | `tuning_evidence/` | T7 调参 T1 深模块：证据 codec/store、attempt 验证、规范结果行、阶段 canonical 行 |
@@ -160,8 +160,9 @@ python scripts/extract/extract_r1d_tuning_results.py \
 
 - `r1d_tuning_schema.py` / `r1d_tuning_cases.py` 是纯配置层，不导入 MuJoCo；
   `tuning_gates/`、`tuning_evidence/`（含其旧 facade）不反向 import runner/worker/extractor/cases。
-- 新任务（`r1d_tuning_task_v2`）执行前必须通过 `assert_task_executable`；v1 任务只读，
-  执行入口直接拒绝并提示“重新物化”（不写任何验证/证据记录，返回码 2）。
+- 新任务（`r1d_tuning_task_v3`；历史 v2 任务仍可执行）执行前必须通过
+  `assert_task_executable`；v1 任务只读，执行入口直接拒绝并提示“重新物化”
+  （不写任何验证/证据记录，返回码 2）。
 - `_run_r1d_tuning_episode.py` 只写自己的 `raw/<task_id>/attempt-XXXX/`，顺序固定：
   1) 全部执行前校验（argv/mode/effective_config/球初态/协议/physics/代码身份/输入文件摘要）
      通过后才**原子写** `input_validation.json`（`validated=true`）；可执行任务校验失败时
@@ -195,7 +196,84 @@ python scripts/extract/extract_r1d_tuning_results.py \
 - 阶段启动门禁 `gates.validate_phase_start`：P1 需要 `<campaign.paths["reports"]>/freeze.json`
   （P0 冻结，默认 `reports/freeze.json`），`tuning_replay.py` 按同一配置路径定位冻结记录校验模型
   依赖闭包；P2–P4 需要上一阶段 `decisions/{prev}.json` 通过校验且任务展开集合与 decision 一致。
-- `--workers` 初始 900s 超时；P0 实测前不要假设多 worker 可用（R1D 历史要求 workers=1）。
+- `--workers` 初始 900s 超时；P0 实测前不要假设多 worker 可用（R1D 历史要求 workers=1）；
+  软 deadline 由调度器按 0.9× 注入，见下 §B4。
+
+### B5/S12 任务 schema v3 与评分版本（`r1d_tuning_task_v3`）
+
+B5/S12 起新物化的 T7 任务默认使用 `r1d_tuning_task_v3`；
+`r1d_tuning_task_v2` 保持历史任务可读/可执行，旧 campaign 不自动升级。
+
+- **载荷（8 字段）**：`TASK_PAYLOAD_FIELDS_V3` = 旧六字段 +
+  `evaluation_contract_version` + `effective_physics_hash`，顺序固定；
+  `task_payload_hash` 覆盖这 8 字段。v3 任务要求
+  `evaluation_contract_version` 属于 `legacy_v1` /
+  `r1d_execution_safety_v2` / `r1d_protocol_scoring_v3`，
+  `effective_physics_hash` 为 64 位小写十六进制；v2 任务仍是六字段与旧
+  task id（逐位不变）。
+- **严格协议解析**：`CampaignConfig.from_dict` 对 v3 campaign 使用
+  `parse_protocol_strict`（非映射/未知协议键 `ValueError`，缺失键用默认），
+  v2 campaign 保留历史宽松 `from_dict`；新 campaign 的
+  `task_schema_version` 默认 v3。
+- **campaign 身份 v3**：`compute_campaign_id` 在 v3 时把
+  `evaluation_contract_version`（`r1d_protocol_scoring_v3`）与
+  `effective_physics_hash` 纳入摘要，因此新 campaign_id 与旧 v2 不同；旧
+  campaign 的 id/任务不会被重算或自动升级，需显式重新物化。
+- **worker 版本注入**：`_run_r1d_tuning_episode.py` 在评价执行期间用
+  `try/finally` 设置/恢复 `R1D_EVALUATION_CONTRACT_VERSION`——v3 任务注入
+  `r1d_protocol_scoring_v3`，v2 任务注入 `legacy_v1`。执行后核对
+  `task.effective_physics_hash` 与回合 `metrics.physics_identity.hash`：
+  不等/缺失写失败 completion（`failure_reason=effective_physics_mismatch`，
+  退出码 1），且不写 v2 产物。
+- **verify 重评分版本**：解析顺序为 显式参数 > completion/evaluation 中已存的
+  `evaluation_contract_version` > task 的 `evaluation_contract_version`
+  （v3）> `legacy_v1`；旧 completion 无版本字段按 `legacy_v1` 处理，禁止与
+  v3 结果混用。
+- **物理单源门禁**：`tuning_gates` 新增 `validate_physics_source_copies`，
+  校验 runtime `joint_dynamics`/task `physics` 解析结果与
+  `physics_estimates` 逐项一致；阶段启动门禁 manifest 记录
+  `effective_physics_hash` 与 `evaluation_contract_version`。
+
+### B4 失败生命周期与 worker/调度器退出码（S11）
+
+- **软 deadline（协作式）**：调度器为每个 worker 子进程注入
+  `R1D_SOFT_DEADLINE_S = max(1.0, 0.9 × timeout_s)`（秒；`--workers` 默认
+  `timeout_s=900`）；`src/sim/episode/execution.py` 把它折算为绝对
+  `time.monotonic()` 时刻交给 `EpisodeRunner`，主段在协作检查点退出并写
+  `stop_reason="timeout"`。该机制**不能**中断正在执行的 native solver；子进程硬超时
+  仍由 `episode_process.py` 的进程监督负责。环境变量缺失表示不设软期限，非法文本
+  或非正值显式报错（不静默忽略）。
+- **timeout / interrupted 终态**：软 deadline 到期时 worker 只写
+  `status="timeout"` completion（`failure_reason="wall_timeout"`、
+  `metrics.timed_out=True`、`safe_complete_success=False`、`artifacts={}`、
+  `execution_metadata.v2_artifacts.written=false` 原因
+  `run_incomplete_soft_deadline`），**不写** `trajectory.npz` / `v12_episode/` /
+  `evaluation.json` / `physics_snapshot.json`；`KeyboardInterrupt` 写
+  `status="interrupted"` completion（`v2_artifacts` 原因 `cancelled`）后原样重抛，
+  以便 resume 补跑。两者均不覆盖既有 completion、不声明成功产物。
+- **attempt 记录与失败证据**：`src/sim/episode/results.py` 的
+  `build_attempt_record` / `write_attempt_record` 产出 schema
+  `r1d_episode_attempt_v1` 的旁路记录（原子写、不吞 `OSError`）；`status="ok"` 当且
+  仅当 `execution_outcome="completed"`。失败路径不写伪成功 NPZ/completion；产物
+  完整性错误（普通 `ValueError`/`OSError`）记 `artifact_integrity_error` 并非零
+  退出，不降级为科学失败。
+- **`--fail-on-zero-success`（opt-in，默认关闭）**：启用时本 run
+  `attempted>0` 且 `succeeded==0`（含零尝试任务清单）→ 退出码 1；默认退出码语义
+  不变（既有 invalid/error/unknown 仍返回 1，准备/参数错误仍返回 2）。
+- **结束摘要**：运行结束向 stdout 打一行 JSON（schema
+  `r1d_tuning_summary_v1`、event `r1d_tuning_summary`，字段 attempted/
+  succeeded/failed/timed_out/cancelled/error/invalid/unknown/skipped_resumed/
+  zero_attempted/strict/interrupted_run，`--dry-run` 追加 `dry_run=true`），并把
+  同一摘要写入 `manifest.json` 的附加 `summary` 键（旧 manifest 无该键按 legacy
+  处理，不写 null）。S14/E-103 起摘要另含 `workers`（本次实际 worker 数）与
+  `concurrency_verified`（`workers<=1` 为 true），旧键不变。
+- **多 worker 并发状态（S14/E-103）**：保留 `--workers` 默认兼容；`workers>1` 时
+  启动阶段打印中文 warning，明确“多进程并发未经本项目并发正确性验证、默认行为
+  保留、本次运行不宣称并发性能/正确性实测”，并只在摘要/manifest 记录
+  `concurrency_verified=false`。该 warning 不改变退出码，也不代表并发已验收。
+- **测试**：`tests/test_r1d_tuning_worker_artifact_errors.py`、
+  `tests/test_r1d_tuning_scheduler.py`、`tests/test_cli_failure_lifecycle.py`
+  覆盖 timeout/interrupted 写盘、严格退出与摘要字段。
 
 ## 允许依赖
 
@@ -222,6 +300,11 @@ python -m pytest \
   tests/test_paper_smoke_import_contracts.py \
   tests/test_paper_smoke_data_root.py \
   tests/test_r1d_manifest_consistency.py -q
+# B4 失败生命周期（worker timeout/interrupted、严格退出、摘要）
+python -m pytest tests/test_r1d_tuning_worker_artifact_errors.py tests/test_r1d_tuning_scheduler.py -q
+# B5/S12 任务 schema v3 / campaign 身份 / worker 版本注入 / verify 版本解析
+python -m pytest tests/test_r1d_tuning_schema.py tests/test_r1d_tuning_verify.py \
+  tests/test_r1d_tuning_scheduler.py -q
 ```
 
 ## 最小用例

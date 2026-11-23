@@ -83,6 +83,18 @@ assert resolve_v12_config is src.sim.configuration.resolve_v12_config
 - `sources` 逐字段来源标签、`explicit_options` 仅记录显式项；
 - 异常类型与消息口径不变（含 `_validate_overrides` 的历史路径提示文本）。
 
+## 感知配置校验（S14/C-006）
+
+- `resolution.py::_finalize` 在计算派生观测频率后统一校验：若
+  `perception.obs_use_kf is True` 而有效观测频率 `obs_freq_effective <= 0`，
+  直接抛 `ValueError`，消息说明可设置字段（`perception.obs_freq > 0` 或
+  启用噪声观测 `perception.obs_noise_pos` / `obs_noise_vel` 使频率按 `1/dt`
+  生效），不自动假设 `1/dt`、不静默让 KF 空转。
+- 合法组合保持不变：`obs_freq>0` + KF；`obs_freq=0` 且噪声>0（有效频率
+  `1/dt`）+ KF；KF 关闭时任意既有配置。
+- 该校验只作用于新运行配置解析入口；直接构造 `perception` 字典绕过
+  `resolve_v12_config` 的调用方不在保证范围内（不得据此宣称 KF 已生效）。
+
 ## 测试
 
 ```bash

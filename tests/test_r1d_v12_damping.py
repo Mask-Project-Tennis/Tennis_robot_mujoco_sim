@@ -35,9 +35,16 @@ pytest.importorskip("mujoco")
 
 import rm65_mpc_v12 as v12
 
+from src.robot.constants import (
+    R1D_ESTIMATED_DOF_ARMATURE,
+    R1D_ESTIMATED_DOF_DAMPING,
+)
 from src.robot.model_factory import load_robot_model
 from src.robot.robot_profile import load_robot_profile
-from src.robot.runtime_parameters import load_runtime_parameters
+from src.robot.runtime_parameters import (
+    load_runtime_parameters,
+    resolve_joint_dynamics,
+)
 from src.sim.v12_robot_adapter import (
     _R1D_ESTIMATED_DOF_ARMATURE,
     _R1D_ESTIMATED_DOF_DAMPING,
@@ -176,9 +183,31 @@ def _assert_constants_match_raw_setconst(
 
 
 def test_estimated_constants_match_lead_approved_values() -> None:
-    """estimated 常量必须与 lead 批准的初值逐项一致。"""
-    assert _R1D_ESTIMATED_DOF_DAMPING == _EXPECTED_DAMPING
-    assert _R1D_ESTIMATED_DOF_ARMATURE == _EXPECTED_ARMATURE
+    """estimated 常量（constants 单源）必须与 lead 批准的初值逐项一致。"""
+    assert R1D_ESTIMATED_DOF_DAMPING == _EXPECTED_DAMPING
+    assert R1D_ESTIMATED_DOF_ARMATURE == _EXPECTED_ARMATURE
+    # 旧 facade 私有别名必须是同一对象（禁止第二份实现）。
+    assert _R1D_ESTIMATED_DOF_DAMPING is R1D_ESTIMATED_DOF_DAMPING
+    assert _R1D_ESTIMATED_DOF_ARMATURE is R1D_ESTIMATED_DOF_ARMATURE
+
+
+def test_runtime_joint_dynamics_matches_constants_single_source() -> None:
+    """runtime YAML 的 joint_dynamics 解析值 === constants 单源（逐项相等）。"""
+    profile = load_robot_profile(_R1D_RIGHT_PROFILE)
+    parameters = load_runtime_parameters(_R1D_RIGHT_RUNTIME, profile)
+    assert parameters.joint_dynamics is not None, (
+        "R1D runtime 必须显式提供 joint_dynamics 节（C 任务契约）"
+    )
+    dynamics = resolve_joint_dynamics(parameters)
+    assert dynamics.source == "estimated"
+    assert tuple(float(v) for v in dynamics.dof_damping) == (
+        R1D_ESTIMATED_DOF_DAMPING
+    )
+    assert tuple(float(v) for v in dynamics.dof_armature) == (
+        R1D_ESTIMATED_DOF_ARMATURE
+    )
+    # 显式节非回退路径：provisional 语义与 constants 标称口径一致。
+    assert dynamics.provisional is True
 
 
 def test_r1d_v12_bundle_injects_estimated_dynamics() -> None:
@@ -191,6 +220,19 @@ def test_r1d_v12_bundle_injects_estimated_dynamics() -> None:
         assert armature == pytest.approx(list(_EXPECTED_ARMATURE))
         # S2：参数注入完成后派生常量必须与当前参数自洽（base 上为 stale）。
         _assert_constants_match_raw_setconst(env.model, bundle.joint_names)
+
+    # 注入值来自 runtime joint_dynamics 解析副本（与 constants 单源逐项相等）。
+    profile = load_robot_profile(_R1D_RIGHT_PROFILE)
+    parameters = load_runtime_parameters(_R1D_RIGHT_RUNTIME, profile)
+    resolved = resolve_joint_dynamics(parameters)
+    for env in (bundle.execution, bundle.planning):
+        damping, armature = _joint_dynamics(env.model, bundle.joint_names)
+        assert damping == pytest.approx(
+            [float(value) for value in resolved.dof_damping]
+        )
+        assert armature == pytest.approx(
+            [float(value) for value in resolved.dof_armature]
+        )
 
     factory_env = bundle.planning_env_factory()
     damping, armature = _joint_dynamics(factory_env.model, bundle.joint_names)

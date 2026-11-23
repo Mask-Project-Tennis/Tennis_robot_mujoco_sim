@@ -13,6 +13,10 @@
 - 球段命名与几何/质量：L304-L308（body "ball"、freejoint
   "ball_freejoint"、geom "ball"，type=sphere size=0.033 mass=0.058，
   rgba 黄绿色）；关节/geom 实名来自 task 配置（沿项目命名先例）。
+- S13 起半径/质量/恢复系数/切向摩擦来自 task 的 ``physics`` 节
+  （``BallPhysicsConfig``，缺节回退 ``src/robot/constants.py`` 标称值并
+  warning），本模块不再保留字面量副本；返回值携带生效配置供执行/规划
+  环境复用。
 - 球接触掩码：L38 ``<default class="ball">``（contype=16，
   conaffinity=10 = 机身|球拍）。
 - 球—拍弹性接触：L75 ``<pair r_racket_face ball condim="1"
@@ -60,18 +64,18 @@ from src.robot.model_factory import (
 from src.robot.racket_profile import RacketProfile
 from src.robot.robot_profile import RobotProfile
 from src.robot.runtime_parameters import RobotRuntimeParameters
-from src.sim.sim_config import SimTaskConfig
+from src.sim.sim_config import (
+    BallPhysicsConfig,
+    SimTaskConfig,
+    resolve_ball_physics,
+)
 
 logger = logging.getLogger(__name__)
 
-# ---------------- 球物理参数（rm65_model.xml 逐字来源，勿随意改） ----------------
+# ---------------- 球相关固定命名与接触参数（物理量来自 task.physics 节） ----------------
 
 # 球 body 名（rm65_model.xml L304，沿命名先例；球关节/geom 实名来自 task）
 _BALL_BODY_NAME = "ball"
-# 球半径 m（L308 size="0.033"）
-_BALL_RADIUS = 0.033
-# 球质量 kg（L308 mass="0.058"）
-_BALL_MASS = 0.058
 # 球颜色（L308 rgba，黄绿色网球）
 _BALL_RGBA = "0.95 0.95 0.1 1"
 # 球接触掩码（L38 class="ball"：contype=16，conaffinity=10=机身|球拍）
@@ -112,6 +116,8 @@ class TennisSceneBundle:
         racket_geom_ids: 拍碰撞 geom id 元组（按 task.racket_geom_names 顺序）。
         protected_geom_pairs: 禁止接触 geom id 对元组（按
             task.protected_geom_pairs 顺序；球拍击球接触不在此列）。
+        ball_physics: 生效的球物理参数（task.physics 节；缺节时回退
+            constants 标称值），供执行/规划环境与弹跳契约复用。
     """
 
     robot: RobotModelBundle
@@ -121,6 +127,7 @@ class TennisSceneBundle:
     ball_geom_id: int
     racket_geom_ids: tuple[int, ...]
     protected_geom_pairs: tuple[tuple[int, int], ...]
+    ball_physics: BallPhysicsConfig
 
 
 def build_tennis_scene(
@@ -165,10 +172,12 @@ def build_tennis_scene(
             f"build_tennis_scene 当前仅支持 {SUPPORTED_ROBOT_ID!r} 的带球场景"
             f"组装，收到 robot_id={profile.robot_id!r}（{context}）"
         )
+    # 球物理参数单一来源：task.physics 节（缺节回退 constants 并 warning）
+    ball_physics = resolve_ball_physics(task)
 
     def _mutate(root: ET.Element) -> None:
         """在模板副本上组装球、翻转碰撞掩码、追加球—拍弹性 pair。"""
-        _assemble_ball_and_masks(root, profile, task)
+        _assemble_ball_and_masks(root, profile, task, ball_physics)
 
     robot = _assemble_bound_model(
         profile,
@@ -220,10 +229,12 @@ def build_tennis_scene(
         ball_geom_id=ball_geom_id,
         racket_geom_ids=racket_geom_ids,
         protected_geom_pairs=tuple(protected),
+        ball_physics=ball_physics,
     )
     logger.info(
         "R1D 带球场景组装完成: nq=%d nv=%d nu=%d 球关节=%s(qpos@%d) "
-        "拍 geom=%d 个 保护对=%d 对（参数来源: %s）",
+        "拍 geom=%d 个 保护对=%d 对 球物理来源=%s 半径=%.6g 恢复=%.6g "
+        "切向摩擦=%.6g 质量=%.6g（参数来源: %s）",
         model.nq,
         model.nv,
         model.nu,
@@ -231,6 +242,11 @@ def build_tennis_scene(
         scene.ball_qpos_start,
         len(racket_geom_ids),
         len(protected),
+        ball_physics.source,
+        ball_physics.ball_radius,
+        ball_physics.bounce_restitution,
+        ball_physics.bounce_friction,
+        ball_physics.ball_mass,
         robot.parameters.source,
     )
     return scene
@@ -260,7 +276,10 @@ def _check_task_identity(profile: RobotProfile, task: SimTaskConfig) -> None:
 
 
 def _assemble_ball_and_masks(
-    root: ET.Element, profile: RobotProfile, task: SimTaskConfig
+    root: ET.Element,
+    profile: RobotProfile,
+    task: SimTaskConfig,
+    ball_physics: BallPhysicsConfig,
 ) -> None:
     """在模板副本上组装球 body、翻转碰撞掩码、追加球—拍弹性 pair。
 
@@ -269,11 +288,17 @@ def _assemble_ball_and_masks(
        （同名非 free 关节即"球 free joint 类型错误"负例，提前给出清晰
        错误而不是让编译器报重复名称）；
     2. 球 body 插入 worldbody 首位（free joint 位于主动关节之前），
-       pos = task.initial_ball_position（进入 qpos0），物理参数取
-       rm65_model.xml 逐字常量；
+       pos = task.initial_ball_position（进入 qpos0），半径/质量取
+       ``ball_physics``（task.physics 节或 constants 回退）；
     3. 按 §碰撞掩码设计翻转 ground/torso_box/臂链 geom/拍 geom 掩码
        （环境链 mesh 等其余 geom 保持视觉掩码）；
     4. 为每个拍 geom 追加球—拍弹性 <pair>（rm65 L75 参数逐字）。
+
+    Args:
+        root: 模板 XML 副本根元素。
+        profile: 机器人描述（提供 active_joint_names/model_path）。
+        task: 任务配置（名称与球初位姿）。
+        ball_physics: 生效球物理参数（半径/质量用于球 geom）。
 
     Raises:
         ValueError: 模板漂移（缺 worldbody/地面/机身 geom）、球名称与模板
@@ -297,9 +322,9 @@ def _assemble_ball_and_masks(
         "geom",
         name=task.ball_geom_name,
         type="sphere",
-        size=_fmt_scalar(_BALL_RADIUS),
+        size=_fmt_scalar(ball_physics.ball_radius),
         rgba=_BALL_RGBA,
-        mass=_fmt_scalar(_BALL_MASS),
+        mass=_fmt_scalar(ball_physics.ball_mass),
         contype=str(_BALL_CONTYPE),
         conaffinity=str(_BALL_CONAFFINITY),
     )
@@ -312,7 +337,9 @@ def _assemble_ball_and_masks(
     racket_names = set(task.racket_geom_names)
     for name in task.racket_geom_names:
         _apply_masks(_find_geom(root, name, context), _MASK_RACKET)
-    for geom in _arm_subtree_geoms(root, profile, context):
+    for geom in _arm_subtree_geoms(
+        root, profile, context, racket_body_name=task.racket_body_name
+    ):
         if geom.attrib.get("name") in racket_names:
             continue
         _apply_masks(geom, _MASK_ARM)
@@ -365,7 +392,11 @@ def _ensure_ball_names_free(
 
 
 def _arm_subtree_geoms(
-    root: ET.Element, profile: RobotProfile, context: str
+    root: ET.Element,
+    profile: RobotProfile,
+    context: str,
+    *,
+    racket_body_name: str,
 ) -> list[ET.Element]:
     """收集主动关节承载 body 及其全部后代 body 的 geom（臂链）。
 
@@ -374,8 +405,16 @@ def _arm_subtree_geoms(
     视觉拍面/拍柄会被误设为碰撞臂，产生非预期接触。承载 body 数必须
     等于主动关节数（一个 body 承载多个主动关节视为模板漂移）。
 
+    Args:
+        root: 模板 XML 副本根元素。
+        profile: 机器人描述（active_joint_names）。
+        context: 错误上下文（robot_id/model_path）。
+        racket_body_name: 拍安装链根 body 名（来自 task/constants，
+            不允许硬编码字面量）。
+
     Raises:
-        ValueError: 承载主动关节的 body 数与 active_joint_names 数不符。
+        ValueError: 承载主动关节的 body 数与 active_joint_names 数不符，
+            或模板中不存在名为 ``racket_body_name`` 的拍 body。
     """
     active = set(profile.active_joint_names)
     hosting = [
@@ -391,14 +430,18 @@ def _arm_subtree_geoms(
     # 拍 body 的 geom 已按 racket_geom_names 配掩码，整棵子树在此跳过；
     # 否则新增的视觉拍面/拍柄会被当作碰撞臂，产生非预期接触。
     racket_body = next(
-        (body for body in root.iter("body") if body.get("name") == "r1d_racket"),
+        (
+            body
+            for body in root.iter("body")
+            if body.get("name") == racket_body_name
+        ),
         None,
     )
-    racket_geom_ids = (
-        {id(geom) for geom in racket_body.iter("geom")}
-        if racket_body is not None
-        else set()
-    )
+    if racket_body is None:
+        raise ValueError(
+            f"拍 body {racket_body_name!r} 不存在于模型（模板漂移，{context}）"
+        )
+    racket_geom_ids = {id(geom) for geom in racket_body.iter("geom")}
     geoms: list[ET.Element] = []
     seen: set[int] = set()
     for body in hosting:

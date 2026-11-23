@@ -1,31 +1,49 @@
-"""R1D（Unitree R1-A7-D）V12 装配模块（C1 纯结构搬迁）。
+"""R1D（Unitree R1-A7-D）V12 装配模块（C1 纯结构搬迁 + S13 单源化）。
 
 职责：
-- R1D 场景几何名、临时来球初态、估计关节阻尼/armature 与躯干保护对常量；
-- ``_apply_r1d_estimated_joint_dynamics``：七主动关节估计物理注入；
+- R1D 场景几何名、临时来球初态与躯干保护对（数值单一来源：
+  ``src/robot/constants.py``）；
 - ``_resolve_r1d_sim_task`` / ``_resolve_r1d_backend`` / ``_build_r1d_v12_robot``：
-  任务解析、后端事实与 bundle 装配（执行/规划模型独立）。
+  任务解析（含 task 球物理）、后端事实与 bundle 装配（执行/规划模型独立）；
+- 有效物理身份（``effective_physics_identity``，每回合计算一次，A-002）与
+  dt 四方一致性断言（``assert_r1d_timestep_consistency``，A-101）。
 
 兼容说明：
 - 常量按原样搬迁，旧 facade ``src/sim/v12_robot_adapter.py`` 重导出同一对象；
-- logger 名称沿用拆分前的 ``src.sim.v12_robot_adapter``，保证日志行为不变。
+- logger 名称沿用拆分前的 ``src.sim.v12_robot_adapter``，保证日志行为不变；
+- ``_R1D_*`` 私有别名保留（与 ``src/robot/constants.py`` 同对象），供旧测试/
+  日志/门禁导入，禁止在本模块产生第二份数值。
 """
 
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from src.ilqt.profile_planning_env import ProfilePlanningEnv
 from src.ilqt.robot_limits import RobotLimits
-from src.robot.model_factory import load_robot_model
+from src.robot.constants import (
+    R1D_ESTIMATED_DOF_ARMATURE,
+    R1D_ESTIMATED_DOF_DAMPING,
+    R1D_RACKET_BODY,
+)
 from src.robot.racket_profile import load_racket_profile
 from src.robot.robot_profile import RobotProfile, load_robot_profile
-from src.robot.runtime_parameters import load_runtime_parameters
+from src.robot.runtime_parameters import (
+    RobotRuntimeParameters,
+    load_runtime_parameters,
+    resolve_joint_dynamics,
+)
 from src.sim.env_factory import build_r1d_environments
+from src.sim.episode.physics import effective_physics_identity
+from src.sim.robot_adapters.r1d_envs import (
+    apply_r1d_joint_dynamics,
+    assert_r1d_timestep_consistency,
+    build_r1d_planning_env,
+)
 from src.sim.robot_adapters.types import (
     SimulationEnv,
     V12RobotBundle,
@@ -33,15 +51,18 @@ from src.sim.robot_adapters.types import (
     _apply_actuator_configuration,
     _resolve_geometry,
 )
-from src.sim.sim_config import SimTaskConfig, load_sim_task_config
+from src.sim.sim_config import (
+    BallPhysicsConfig,
+    SimTaskConfig,
+    load_sim_task_config,
+    resolve_ball_physics,
+)
 from src.sim.tennis_scene import TennisSceneBundle
-from src.utils.mujoco_model_state import refresh_model_constants
 
 if TYPE_CHECKING:
     from src.ilqt.robot_env_protocol import RobotEnv
     from src.robot.model_binding import ModelBinding
     from src.robot.racket_profile import RacketProfile
-    from src.robot.runtime_parameters import RobotRuntimeParameters
     from src.sim.v12_config import ResolvedV12Config
 
 logger = logging.getLogger("src.sim.v12_robot_adapter")
@@ -49,9 +70,11 @@ logger = logging.getLogger("src.sim.v12_robot_adapter")
 
 # R1D 场景几何名（与 ``r1d_model_right.xml`` / T2 ``build_tennis_scene`` 一致）
 _R1D_BALL_JOINT = "ball_freejoint"
-#: R1D 力矩模式数值 parity 的估计关节阻尼（N·m·s/rad，7 主动关节同序）。
+#: R1D 七主动关节估计阻尼（N·m·s/rad，7 主动关节同序）。
 #:
-#: 来源与性质（**estimated / provisional，非 URDF 声明值**）：
+#: 单一来源：:data:`src.robot.constants.R1D_ESTIMATED_DOF_DAMPING`；本模块的
+#: ``_R1D_*`` 私有别名与 constants **同对象**（旧 facade/测试/门禁导入兼容），
+#: 禁止在此产生第二份数值。性质（**estimated / provisional，非 URDF 声明值**）：
 #: R1D 官方 URDF 导出模型未声明关节 damping / armature（T2 决定不虚构），
 #: 而 RM65 模型 ``src/robot/rm65_model.xml`` 六关节声明了
 #: damping=[2.0, 2.0, 1.0, 0.5, 0.3, 0.2]、armature=[0.2, 0.2, 0.1, 0.05,
@@ -60,31 +83,16 @@ _R1D_BALL_JOINT = "ball_freejoint"
 #: （见 T7 诊断 plan_debug_j7cap2 / probe_tcp）。为恢复与 RM65 同口径的
 #: 数值 parity，这里按 RM65 同序延展末项，作为**仅 R1D V12 路径生效**的
 #: 显式仿真参数注入；不改 URDF/XML 资产，不影响 RM65 与旧 R1D stage3 路径。
-_R1D_ESTIMATED_DOF_DAMPING: tuple[float, ...] = (
-    2.0,
-    2.0,
-    1.0,
-    0.5,
-    0.3,
-    0.2,
-    0.1,
-)
+_R1D_ESTIMATED_DOF_DAMPING: tuple[float, ...] = R1D_ESTIMATED_DOF_DAMPING
 
-#: R1D 力矩模式数值 parity 的估计关节 armature（kg·m²，7 主动关节同序）。
-#: 性质与来源同 :data:`_R1D_ESTIMATED_DOF_DAMPING`（estimated / provisional）。
-_R1D_ESTIMATED_DOF_ARMATURE: tuple[float, ...] = (
-    0.2,
-    0.2,
-    0.1,
-    0.05,
-    0.03,
-    0.02,
-    0.01,
-)
+#: R1D 七主动关节估计 armature（kg·m²，7 主动关节同序）。
+#: 性质与单一来源同 :data:`_R1D_ESTIMATED_DOF_DAMPING`（estimated / provisional）。
+_R1D_ESTIMATED_DOF_ARMATURE: tuple[float, ...] = R1D_ESTIMATED_DOF_ARMATURE
 
 _R1D_BALL_GEOM = "ball"
 _R1D_RACKET_FACE_GEOM = "racket_face"
-_R1D_RACKET_BODY = "r1d_racket"
+#: R1D 拍 body 名（单一来源：:data:`src.robot.constants.R1D_RACKET_BODY`）。
+_R1D_RACKET_BODY: str = R1D_RACKET_BODY
 _R1D_RACKET_CENTER_SITE = "racket_center"
 _R1D_TORSO_BODY = "r1d_torso"
 _R1D_TORSO_GEOM = "torso_box"
@@ -107,18 +115,34 @@ _R1D_RIGHT_PROTECTED_GEOM_PAIRS: tuple[tuple[str, str], ...] = (
 )
 
 
+def _apply_r1d_joint_dynamics(
+    env: SimulationEnv,
+    dof_damping: tuple[float, ...] | np.ndarray,
+    dof_armature: tuple[float, ...] | np.ndarray,
+) -> None:
+    """给 R1D 绑定关节注入显式关节阻尼/armature（薄包装，A-001/A-102）。
+
+    实际实现已迁移到共享模块 :func:`src.sim.robot_adapters.r1d_envs.
+    apply_r1d_joint_dynamics`（执行/规划/规划工厂三条路径唯一入口）；本函数
+    仅保留 r1d 私有命名以兼容旧 caller/测试，参数与行为完全一致。
+
+    Args:
+        env: R1D 执行环境或规划环境（须带 ``binding`` 与 ``model``）。
+        dof_damping: 与绑定关节同序的阻尼数组。
+        dof_armature: 与绑定关节同序的 armature 数组。
+
+    Raises:
+        ValueError: 环境缺少 ``binding``，或数组长度/数值非法。
+    """
+    apply_r1d_joint_dynamics(env, dof_damping, dof_armature)
+
+
 def _apply_r1d_estimated_joint_dynamics(env: SimulationEnv) -> None:
-    """给 R1D 七主动关节注入估计关节阻尼/armature（仅 R1D V12 路径）。
+    """旧命名兼容：按 constants 标称估计值注入关节阻尼/armature。
 
-    只改内存中的 ``model.dof_damping`` / ``model.dof_armature``，不写回
-    XML/URDF 资产。数值为 estimated / provisional（URDF 未声明，参考 RM65
-    模型同口径延展，见 :data:`_R1D_ESTIMATED_DOF_DAMPING`）。
-
-    注入完成后调用 :func:`src.utils.mujoco_model_state.refresh_model_constants`
-    刷新 ``mj_setConst`` 派生常量（``dof_M0`` / ``dof_invweight0`` /
-    ``body_subtreemass`` / ``body_invweight0``）恰好一次：该函数只建 scratch
-    ``MjData`` 计算，不改注入数值、不重建环境、不推进物理步、不触碰 live
-    ``MjData``。三个调用入口（执行环境/规划环境/规划环境工厂）共享此逻辑。
+    数值单一来源为 ``src/robot/constants.py``（estimated / provisional）。
+    正式装配路径由 ``build_r1d_env_pair``/``build_r1d_planning_env`` 注入
+    runtime 解析值，不再经过本函数；本函数保留仅为旧 facade/测试导入兼容。
 
     Args:
         env: R1D 执行环境或规划环境（须带 ``binding`` 与 ``model``）。
@@ -126,36 +150,50 @@ def _apply_r1d_estimated_joint_dynamics(env: SimulationEnv) -> None:
     Raises:
         ValueError: 环境缺少 ``binding``，或绑定关节数与估计值长度不一致。
     """
-    binding = getattr(env, "binding", None)
-    if binding is None:
-        raise ValueError(
-            "R1D 环境缺少 binding，无法注入关节阻尼/armature（数值 parity）"
-        )
-    joint_ids = [int(joint_id) for joint_id in binding.joint_ids]
-    if len(joint_ids) != len(_R1D_ESTIMATED_DOF_DAMPING):
-        raise ValueError(
-            "R1D 关节数不匹配：估计 damping/armature 针对 "
-            f"{len(_R1D_ESTIMATED_DOF_DAMPING)} 个主动关节，"
-            f"实际绑定 {len(joint_ids)} 个"
-        )
-    for index, joint_id in enumerate(joint_ids):
-        dof = int(env.model.jnt_dofadr[joint_id])
-        env.model.dof_damping[dof] = _R1D_ESTIMATED_DOF_DAMPING[index]
-        env.model.dof_armature[dof] = _R1D_ESTIMATED_DOF_ARMATURE[index]
-    # 成组赋值完成后刷新派生常量（mj_setConst）一次，保证
-    # dof_M0/dof_invweight0/body_subtreemass/body_invweight0 与注入值自洽。
-    refresh_model_constants(env.model)
+    _apply_r1d_joint_dynamics(
+        env, _R1D_ESTIMATED_DOF_DAMPING, _R1D_ESTIMATED_DOF_ARMATURE
+    )
+
+
+def _coerce_ball_physics(value: Any) -> BallPhysicsConfig | None:
+    """把可能来自产物回放的 dict 球物理参数还原为 ``BallPhysicsConfig``。
+
+    实时解析路径（``resolve_v12_config``）已在配置层构造 ``BallPhysicsConfig``；
+    但产物回放经 ``config_from_dict`` 还原配置时，JSON 里只有 dict。此处做一次
+    显式类型还原，保证 ``SimTaskConfig`` 的单源校验（C 的
+    ``ball_physics`` 字段要求 ``BallPhysicsConfig | None``）对回放路径同样成立。
+
+    Args:
+        value: ``BallPhysicsConfig``、原样 dict 或 None。
+
+    Returns:
+        ``BallPhysicsConfig`` 或 None。
+
+    Raises:
+        ValueError: dict 字段不符合 ``BallPhysicsConfig`` 契约。
+    """
+    if value is None or isinstance(value, BallPhysicsConfig):
+        return value
+    if isinstance(value, Mapping):
+        return BallPhysicsConfig(**dict(value))
+    raise ValueError(
+        f"配置字段 ball_physics 类型不受支持：{type(value).__name__}；"
+        "期望 BallPhysicsConfig、Mapping 或 None"
+    )
 
 
 def _resolve_r1d_sim_task(
     config: ResolvedV12Config,
     profile: RobotProfile,
 ) -> SimTaskConfig:
-    """解析 R1D 仿真任务配置。
+    """解析 R1D 仿真任务配置（含 task 球物理与拍 body 名单一来源）。
 
     ``r1d_fixed_ball_compat`` 模式直接读取 T3 指定的 legacy 任务文件（阶段 3
     ``SimTaskConfig`` 语义）；``r1d_overlay`` 模式由 resolved 配置合成任务，
-    来球初态使用阶段 3 的 provisional 数值（T5 运行期以 serve 覆盖）。
+    来球初态使用阶段 3 的 provisional 数值（T5 运行期以 serve 覆盖）。overlay
+    路径把 resolved 配置中的 ``ball_physics``（``configs/r1d_v12.yaml`` 的
+    ``physics`` 节解析结果）传给 :class:`SimTaskConfig`，保证场景组装、执行
+    环境与规划层使用同一份球物理参数。
 
     Args:
         config: resolved V12 配置。
@@ -193,6 +231,10 @@ def _resolve_r1d_sim_task(
         solver_config=dict(config.solver_config),
         mpc_config=dict(config.mpc_config),
         cost_config=dict(config.cost_config),
+        # A-101/A-103：球物理与拍 body 名单一来源（task 字段）；回放路径的
+        # JSON dict 在此还原为 BallPhysicsConfig。
+        ball_physics=_coerce_ball_physics(config.ball_physics),
+        racket_body_name=_R1D_RACKET_BODY,
     )
 
 
@@ -217,6 +259,21 @@ def _resolve_r1d_backend(config: ResolvedV12Config) -> str:
     return "python"
 
 
+def _resolve_r1d_feedforward(config: ResolvedV12Config) -> bool:
+    """解析 R1D 前馈开关，保持旧 ``_apply_actuator_configuration`` 语义。
+
+    ``config.feedforward`` 为 None 时旧行为按 True 处理（位置模式默认启用
+    重力/科氏力前馈），这里显式还原该默认值，避免两条构造路径分叉。
+
+    Args:
+        config: resolved V12 配置。
+
+    Returns:
+        前馈开关布尔值。
+    """
+    return True if config.feedforward is None else bool(config.feedforward)
+
+
 def _build_r1d_v12_robot(config: ResolvedV12Config) -> V12RobotBundle:
     """构造 R1D 的 V12 机器人事实（七关节按名绑定 + 独立规划环境）。
 
@@ -224,10 +281,11 @@ def _build_r1d_v12_robot(config: ResolvedV12Config) -> V12RobotBundle:
         config: resolved V12 配置（``robot_id == "unitree_r1d"``）。
 
     Returns:
-        :class:`V12RobotBundle`。
+        :class:`V12RobotBundle`（含 ``physics_identity`` 与 ``ball_physics``）。
 
     Raises:
-        ValueError: 强制 cpp 后端、缺少 profile/runtime 路径，或非右臂注册表。
+        ValueError: 强制 cpp 后端、缺少 profile/runtime 路径、非右臂注册表，
+            或 dt 四方一致性/几何契约校验失败。
     """
     if str(config.solver_backend) == "cpp":
         raise ValueError(
@@ -249,6 +307,10 @@ def _build_r1d_v12_robot(config: ResolvedV12Config) -> V12RobotBundle:
         else None
     )
     task = _resolve_r1d_sim_task(config, profile)
+    # A-001/A-101：关节动力学与球物理单一来源解析（runtime / task；缺节回退
+    # constants 标称值并 warning）。环境对构建内部使用同一解析结果注入。
+    joint_dynamics = resolve_joint_dynamics(parameters)
+    ball_physics = resolve_ball_physics(task)
     envs = build_r1d_environments(
         profile,
         parameters,
@@ -265,58 +327,82 @@ def _build_r1d_v12_robot(config: ResolvedV12Config) -> V12RobotBundle:
     _apply_actuator_configuration(
         planning, config, runtime_kp=filled.kp, runtime_kd=filled.kd
     )
-    # R1D 力矩模式数值 parity：URDF 未声明 damping/armature，按 RM65 同口径
-    # 注入估计值（estimated / provisional，仅本 V12 R1D 路径生效）。
-    _apply_r1d_estimated_joint_dynamics(execution)
-    _apply_r1d_estimated_joint_dynamics(planning)
+    # A-001：关节阻尼/armature 已由共享入口按 runtime ``joint_dynamics`` 注入
+    # （缺失时回退 constants 并 warning）；这里不再二次注入标称常量。
     logger.info(
-        "R1D V12 数值 parity：注入估计关节阻尼/armature（URDF 未声明，"
-        "estimated/provisional）damping=%s armature=%s",
-        list(_R1D_ESTIMATED_DOF_DAMPING),
-        list(_R1D_ESTIMATED_DOF_ARMATURE),
+        "R1D 关节动力学来源=%s（damping=%s armature=%s，estimated/provisional）",
+        joint_dynamics.source,
+        list(np.asarray(joint_dynamics.dof_damping, dtype=np.float64)),
+        list(np.asarray(joint_dynamics.dof_armature, dtype=np.float64)),
+    )
+    # A-101：dt 四方一致性（config.dt / runtime.dt / 两模型 opt.timestep，
+    # 1e-12 判据），防止配置时间步与模型编译时间步漂移。
+    assert_r1d_timestep_consistency(
+        float(config.dt),
+        float(parameters.dt),
+        execution.model,
+        planning.model,
     )
     robot_limits = RobotLimits.from_runtime_parameters(
         filled,
         execution.control_range,
     )
     binding: ModelBinding = execution.binding
+    feedforward = _resolve_r1d_feedforward(config)
 
     def _planning_env_factory() -> RobotEnv:
-        """构造独立 R1D 规划环境（全新模型与 MjData）。"""
-        bare_bundle = load_robot_model(
+        """构造独立 R1D 规划环境（同一 runtime/task/球初态来源）。"""
+        plan_env = build_r1d_planning_env(
             profile,
             parameters,
+            task,
+            joint_dynamics=joint_dynamics,
+            actuator_mode=str(config.actuator_mode),
+            kp=config.kp,
+            kd=config.kd,
+            feedforward=feedforward,
             racket_profile=racket_profile,
         )
-        plan_env = ProfilePlanningEnv(bare_bundle)
-        _apply_actuator_configuration(
-            plan_env, config, runtime_kp=filled.kp, runtime_kd=filled.kd
-        )
-        _apply_r1d_estimated_joint_dynamics(plan_env)
         logger.info(
-            "R1D planning_env_factory 创建独立规划环境：nq=%d nv=%d nu=%d",
+            "R1D planning_env_factory 创建独立规划环境：nq=%d nv=%d nu=%d"
+            "（关节动力学来源=%s）",
             plan_env.NQ,
             plan_env.NV,
             plan_env.NU,
+            joint_dynamics.source,
         )
         return plan_env
 
+    # A-104：拍 body 名来自 task（缺省 constants.R1D_RACKET_BODY），几何契约
+    # 校验（TCP site 属拍体、拍面 geom 属拍体子树、初始位形距离容差）。
+    racket_body = task.racket_body_name or _R1D_RACKET_BODY
     geometry = _resolve_geometry(
         execution.model,
         racket_center_site=_R1D_RACKET_CENTER_SITE,
         racket_face_geom=_R1D_RACKET_FACE_GEOM,
-        racket_body=_R1D_RACKET_BODY,
+        racket_body=racket_body,
         ball_geom=_R1D_BALL_GEOM,
         ball_joint=_R1D_BALL_JOINT,
         flange_body=None,
+        face_tolerance_m=0.05,
+    )
+    # A-002：有效物理身份每回合计算一次；规划/执行 parity 不满足时抛
+    # ValueError（在哈希之前），保证产物中的身份与真实物理一致。
+    physics_identity = effective_physics_identity(
+        execution_model=execution.model,
+        planning_model=planning.model,
+        ball_physics=ball_physics,
     )
     logger.info(
-        "构造 R1D V12 bundle：joints=%d nq_exec=%d nq_plan=%d nu=%d backend=%s",
+        "构造 R1D V12 bundle：joints=%d nq_exec=%d nq_plan=%d nu=%d backend=%s "
+        "physics_identity=%s ball_physics=%s",
         len(profile.active_joint_names),
         execution.NQ,
         planning.NQ,
         execution.NU,
         _resolve_r1d_backend(config),
+        physics_identity.get("hash"),
+        ball_physics.source,
     )
     return V12RobotBundle(
         robot_id=profile.robot_id,
@@ -345,4 +431,6 @@ def _build_r1d_v12_robot(config: ResolvedV12Config) -> V12RobotBundle:
         _ball_qvel_start=int(scene.ball_qvel_start),
         hold_kp=np.asarray(filled.kp, dtype=np.float64).copy(),
         hold_kd=np.asarray(filled.kd, dtype=np.float64).copy(),
+        physics_identity=physics_identity,
+        ball_physics=ball_physics,
     )

@@ -52,6 +52,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import render_ball_trail as rbt  # noqa: E402
 import render_fig1_scene as rfs  # noqa: E402
 
+from src.sim.artifacts.consumer_io import load_legacy_episode_npz
+
 DEFAULT_EPISODE = (REPO_ROOT / "experiment_data" / "exp18_tcp_exempt" / "raw"
                    / "full_seed040.npz")
 DEFAULT_PPTX = REPO_ROOT / "paper" / "figures" / "ICRA.pptx"
@@ -189,7 +191,8 @@ def main() -> None:
     ap.add_argument("--apply", action="store_true", help="改动 ICRA.pptx（就地）")
     args = ap.parse_args()
 
-    rec = np.load(args.episode, allow_pickle=True)
+    # 独立旧格式 episode NPZ（含 metadata）；位于受控新协议目录或使用协议文件名时显式拒绝。
+    rec = load_legacy_episode_npz(args.episode)
     ball = np.asarray(rec["ball_pos"], dtype=float)
     q = np.asarray(rec["q_actual"], dtype=float)
     q_left = np.asarray(rec["init_q_left"], dtype=float)

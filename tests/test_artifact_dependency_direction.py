@@ -3,19 +3,21 @@
 对应 ``artifacts-dependency-v1`` plan.md 的 S2 切片，覆盖：
 
 * ``test_artifact_dependency_graph_is_acyclic``：静态收集 ``src/sim/artifacts``
-  实现模块（types/encoding/config_codec/source_paths/serialization/dependencies/
-  snapshot/validation/materialization/replay）的显式运行期导入边并断言无环；
-  S1 改动前 ``serialization ↔ dependencies`` 必须构成红证据。
+  实现模块（types/transaction/encoding/config_codec/source_paths/serialization/
+  dependencies/snapshot/validation/materialization/replay/consumer_io）的显式
+  运行期导入边并断言无环；S1 改动前 ``serialization ↔ dependencies`` 必须构成
+  红证据。
 * ``test_foundations_do_not_import_high_layers``：encoding/config_codec/
-  source_paths 不得向 dependencies/serialization/snapshot/validation/
-  materialization/replay、旧 facade、``episode.execution`` 回边；dependencies
-  不得导入 serialization；不得从包聚合入口取重导出名；非字面量动态导入一律违规。
+  source_paths 不得向 transaction/dependencies/serialization/snapshot/validation/
+  materialization/replay/consumer_io、旧 facade、``episode.execution`` 回边；
+  dependencies 不得导入 serialization；不得从包聚合入口取重导出名；非字面量
+  动态导入一律违规。
 * ``test_dependency_scanner_examples``：在 ``tmp_path`` 造合成模块，验证扫描器
   对模块级/函数内/相对/聚合入口/动态字面量/TYPE_CHECKING 与 else 分支/
   非字面量动态导入/环检测的识别能力。
 * ``test_artifact_import_orders``：独立子进程分别“第一个 import”三个基础模块、
-  serialization、dependencies、旧 facade，断言导入成功、不提前加载旧 facade
-  与 ``episode.execution``，并执行配置往返与基础摘要。
+  transaction、serialization、dependencies、consumer_io、旧 facade，断言导入
+  成功、不提前加载旧 facade 与 ``episode.execution``，并执行配置往返与基础摘要。
 * ``test_no_aggregate_reexport_edges``：真实实现模块不得从包聚合入口取重导出名。
 
 静态 AST 分析只证明显式 import 结构，不能证明全部运行时行为；因此保留独立
@@ -50,6 +52,7 @@ EXECUTION_MODULE = "src.sim.episode.execution"
 # artifacts 实现模块（排除 __init__.py 聚合入口与 src/sim/episode_artifacts.py 旧 facade）。
 IMPLEMENTATION_MODULES: tuple[str, ...] = (
     "types",
+    "transaction",
     "encoding",
     "config_codec",
     "source_paths",
@@ -59,8 +62,12 @@ IMPLEMENTATION_MODULES: tuple[str, ...] = (
     "validation",
     "materialization",
     "replay",
+    "consumer_io",
 )
 FOUNDATION_MODULES: tuple[str, ...] = ("encoding", "config_codec", "source_paths")
+# 基础模块运行时不得依赖的上层模块。README 合同明确包含 B2 ``transaction``
+# （基础层不得 import 事务层）；``consumer_io`` 是依赖 transaction 的消费者侧
+# 入口，属最上层，基础层同样不得反向依赖。
 HIGH_LAYER_MODULES: tuple[str, ...] = (
     "dependencies",
     "serialization",
@@ -68,6 +75,8 @@ HIGH_LAYER_MODULES: tuple[str, ...] = (
     "validation",
     "materialization",
     "replay",
+    "transaction",
+    "consumer_io",
 )
 # 所有实现模块（含基础模块）运行时都禁止依赖的包外入口。
 # 旧实现对基础模块之外的高层模块漏检，E01/A01 改为全实现模块统一检查。
@@ -82,8 +91,10 @@ _FIRST_IMPORT_MODULES: tuple[str, ...] = (
     f"{ARTIFACTS_PACKAGE}.encoding",
     f"{ARTIFACTS_PACKAGE}.config_codec",
     f"{ARTIFACTS_PACKAGE}.source_paths",
+    f"{ARTIFACTS_PACKAGE}.transaction",
     f"{ARTIFACTS_PACKAGE}.serialization",
     f"{ARTIFACTS_PACKAGE}.dependencies",
+    f"{ARTIFACTS_PACKAGE}.consumer_io",
     LEGACY_FACADE,
 )
 

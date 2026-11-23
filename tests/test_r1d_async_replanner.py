@@ -172,7 +172,7 @@ class _BlockingReplan:
         self.release = threading.Event()
         self.seen: PlanRequest | None = None
 
-    def __call__(  # noqa: D102 - 测试替身
+    def __call__(
         self,
         request: PlanRequest,
         env_plan: object,
@@ -233,7 +233,7 @@ def test_background_plan_reports_progress_and_leaves_execution_untouched(
         assert all(duration > 0.0 for duration in replanner.replan_durations_ms)
 
         # U_buffer 必须是七列（NU=7），而不是 RM65 的六列
-        buffer = controller._U_buffer  # noqa: SLF001 - T4 契约字段
+        buffer = controller._U_buffer
         assert buffer.ndim == 2
         assert buffer.shape[1] == 7
         assert replanner.is_planning() is False
@@ -244,7 +244,7 @@ def test_background_plan_reports_progress_and_leaves_execution_untouched(
         controller.stop()
         controller.stop()
 
-    assert replanner._thread is None  # noqa: SLF001 - 生命周期断言
+    assert replanner._thread is None
     assert replanner.is_planning() is False
     assert replanner.env_plan is not bundle.planning
 
@@ -316,7 +316,7 @@ def test_submit_deep_copies_request(r1d: tuple[V12RobotBundle, ResolvedV12Config
         blocking.release.set()
         replanner.stop()
         replanner.stop()
-    assert replanner._thread is None  # noqa: SLF001 - 生命周期断言
+    assert replanner._thread is None
 
 
 def test_background_exception_becomes_solver_not_ok(
@@ -359,28 +359,34 @@ def test_background_exception_becomes_solver_not_ok(
     finally:
         replanner.stop()
         replanner.stop()
-    assert replanner._thread is None  # noqa: SLF001 - 生命周期断言
+    assert replanner._thread is None
 
 
 def test_invalid_result_is_not_applied(r1d: tuple[V12RobotBundle, ResolvedV12Config]) -> None:
-    """过期/超界/长度不足的异步结果被拒绝，_U_buffer 保持不变。"""
+    """短前缀按真实行数应用；过期/越界/负 elapsed 结果被拒绝（B4/S10 新合同）。"""
     bundle, resolved = r1d
     controller = _make_controller(bundle, resolved, async_mode=True)
     buffer_before = np.full((10, 7), 0.5, dtype=np.float64)
-    controller._U_buffer = buffer_before.copy()  # noqa: SLF001 - 构造失效场景
-    controller._k_hit = 42  # noqa: SLF001
+    controller._U_buffer = buffer_before.copy()
+    controller._k_hit = 42
     # _apply_async_result 会断言规划态存在；直接调用私有方法需手工赋值
-    controller._replan_state = ReplanState()  # noqa: SLF001
+    controller._replan_state = ReplanState()
     try:
-        # elapsed=0 < k_hit_new=3，但剩余 U_mpc_full 只有 3 行 < replan_interval=5
+        # B-001：elapsed=0 < k_hit_new=3，剩余 U_mpc_full 只有 3 行（< replan_interval=5）
+        # 新合同按真实前缀应用 3 行，而不是整段丢弃
         too_short = PlanResult(
             nu=7,
             request_step=5,
             k_hit_new=3,
             U_mpc_full=np.ones((3, 7), dtype=np.float64),
         )
-        assert controller._apply_async_result(too_short, step=5) is False  # noqa: SLF001
+        assert controller._apply_async_result(too_short, step=5) == "applied"
+        assert controller._async_prefix_len == 3
+        assert controller._async_short_prefix is True
+        assert controller._k_hit == 3
+        assert controller._U_buffer.shape == (3, 7)
 
+        applied_buffer = controller._U_buffer.copy()
         # elapsed=20 >= k_hit_new=10 ⇒ 已过期
         expired = PlanResult(
             nu=7,
@@ -388,7 +394,7 @@ def test_invalid_result_is_not_applied(r1d: tuple[V12RobotBundle, ResolvedV12Con
             k_hit_new=10,
             U_mpc_full=np.ones((10, 7), dtype=np.float64),
         )
-        assert controller._apply_async_result(expired, step=20) is False  # noqa: SLF001
+        assert controller._apply_async_result(expired, step=20) == "ignored"
 
         # elapsed=30 >= len(U_mpc_full)=30 ⇒ 越界
         overrun = PlanResult(
@@ -397,10 +403,19 @@ def test_invalid_result_is_not_applied(r1d: tuple[V12RobotBundle, ResolvedV12Con
             k_hit_new=40,
             U_mpc_full=np.ones((30, 7), dtype=np.float64),
         )
-        assert controller._apply_async_result(overrun, step=30) is False  # noqa: SLF001
+        assert controller._apply_async_result(overrun, step=30) == "ignored"
 
-        assert np.array_equal(controller._U_buffer, buffer_before)  # noqa: SLF001
-        assert controller._k_hit == 42  # noqa: SLF001
+        # 负 elapsed（结果声称来自未来步）⇒ 拒绝，不得前移 buffer
+        future = PlanResult(
+            nu=7,
+            request_step=10,
+            k_hit_new=40,
+            U_mpc_full=np.ones((20, 7), dtype=np.float64),
+        )
+        assert controller._apply_async_result(future, step=5) == "ignored"
+
+        assert np.array_equal(controller._U_buffer, applied_buffer)
+        assert controller._k_hit == 3
     finally:
         controller.stop()
 
@@ -421,27 +436,27 @@ def test_sync_and_async_single_plan_are_equivalent(
         async_controller.start(_BALL_POS, _BALL_VEL, arm_state)
 
         # 同步路径不启动后台线程；异步路径第一版规划后启动后台线程
-        assert sync_controller.replanner._thread is None  # noqa: SLF001
-        assert async_controller.replanner._thread is not None  # noqa: SLF001
+        assert sync_controller.replanner._thread is None
+        assert async_controller.replanner._thread is not None
 
-        assert sync_controller._k_hit == async_controller._k_hit  # noqa: SLF001
+        assert sync_controller._k_hit == async_controller._k_hit
         # 同 do_replan、同 env_plan 参数 ⇒ 命中几何逐位一致（1e-8 给浮点求和）
         assert np.allclose(
-            sync_controller._p_hit, async_controller._p_hit, atol=1e-8, rtol=0.0  # noqa: SLF001
+            sync_controller._p_hit, async_controller._p_hit, atol=1e-8, rtol=0.0
         )
         assert np.allclose(
-            sync_controller._v_ball_hit,  # noqa: SLF001
-            async_controller._v_ball_hit,  # noqa: SLF001
+            sync_controller._v_ball_hit,
+            async_controller._v_ball_hit,
             atol=1e-8,
             rtol=0.0,
         )
         assert np.allclose(
-            sync_controller._n_des, async_controller._n_des, atol=1e-8, rtol=0.0  # noqa: SLF001
+            sync_controller._n_des, async_controller._n_des, atol=1e-8, rtol=0.0
         )
 
         # 控制序列：FD 线性化 + BLAS 归约顺序可能与线程/调度相关，容差 1e-6
-        sync_u = sync_controller._U_buffer  # noqa: SLF001
-        async_u = async_controller._U_buffer  # noqa: SLF001
+        sync_u = sync_controller._U_buffer
+        async_u = async_controller._U_buffer
         assert sync_u.ndim == 2 and async_u.ndim == 2
         assert sync_u.shape[1] == 7 and async_u.shape[1] == 7
         assert sync_u.shape == async_u.shape
@@ -466,7 +481,7 @@ def test_stop_is_idempotent_and_leaves_no_background_thread(
     try:
         for _round in range(2):
             controller.start(_BALL_POS, _BALL_VEL, arm_state)
-            worker = replanner._thread  # noqa: SLF001
+            worker = replanner._thread
             assert worker is not None
             worker_threads.append(worker)
             for _ in range(5):
@@ -474,7 +489,7 @@ def test_stop_is_idempotent_and_leaves_no_background_thread(
                 time.sleep(0.002)
             controller.stop()
             controller.stop()  # 幂等：重复调用不抛错
-            assert replanner._thread is None  # noqa: SLF001
+            assert replanner._thread is None
             assert replanner.is_planning() is False
     finally:
         controller.stop()
@@ -518,7 +533,7 @@ def test_plan_result_empty_sequences_follow_nu(
         build_solver(env=bundle.planning, backend="python", config=None),
         planning_env_factory=bundle.planning_env_factory,
     )
-    assert int(replanner._NU) == 7  # noqa: SLF001
+    assert int(replanner._NU) == 7
 
 
 def test_r1d_async_requires_planning_env_factory(

@@ -41,6 +41,12 @@ import pytest
 
 import tests.r1d_reference as r1d_reference
 from src.ilqt.profile_planning_env import ProfilePlanningEnv
+from src.robot.constants import (
+    BALL_MASS,
+    BALL_RADIUS,
+    BOUNCE_RESTITUTION,
+    BOUNCE_TANGENTIAL_FRICTION,
+)
 from src.robot.model_factory import load_robot_model
 from src.robot.racket_profile import (
     LEGACY_RACKET_PROFILE_PATH,
@@ -142,9 +148,10 @@ _COURT_LINES = (
 _LIGHT_POS = (0.0, 0.0, 8.0)
 _LIGHT_DIR = (0.0, 0.0, -1.0)
 _LIGHT_DIFFUSE = (1.2, 1.25, 1.3)
-# 球物理（rm65_model.xml 逐字）
-_BALL_RADIUS = 0.033
-_BALL_MASS = 0.058
+# 球物理：单源 = src/robot/constants.py（场景组装与执行环境共用同一解析值；
+# 数值与 rm65_model.xml 逐字一致，后者仅作独立对照真值）。
+_BALL_RADIUS = BALL_RADIUS
+_BALL_MASS = BALL_MASS
 _BALL_RGBA = (0.95, 0.95, 0.1, 1.0)
 _BALL_CONTYPE = 16
 _BALL_CONAFFINITY = 10
@@ -863,7 +870,9 @@ class TestRestoredOldScene:
         rm65 = _rm65_model()
         ball = _geom_id(model, "ball")
         rm65_ball = _geom_id(rm65, "ball")
-        assert np.allclose(model.geom_size[ball], [ _BALL_RADIUS, 0, 0], atol=1e-12)
+        assert np.allclose(
+            model.geom_size[ball], [_BALL_RADIUS, 0, 0], atol=1e-12
+        )
         assert np.allclose(
             rm65.geom_size[rm65_ball], [_BALL_RADIUS, 0, 0], atol=1e-12
         )
@@ -881,6 +890,28 @@ class TestRestoredOldScene:
         free = int(mujoco.mjtJoint.mjJNT_FREE)
         assert int(model.jnt_type[scene.ball_joint_id]) == free
 
+    def test_scene_ball_physics_single_source(self) -> None:
+        """球物理解析值来自 constants 单源，并落实到模型与场景 bundle。"""
+        scene = _scene()
+        ball_physics = scene.ball_physics
+        assert ball_physics is not None
+        assert float(ball_physics.ball_radius) == pytest.approx(BALL_RADIUS)
+        assert float(ball_physics.ball_mass) == pytest.approx(BALL_MASS)
+        assert float(ball_physics.bounce_restitution) == pytest.approx(
+            BOUNCE_RESTITUTION
+        )
+        assert float(ball_physics.bounce_friction) == pytest.approx(
+            BOUNCE_TANGENTIAL_FRICTION
+        )
+        model = scene.robot.model
+        ball = scene.ball_geom_id
+        assert float(model.geom_size[ball][0]) == pytest.approx(
+            BALL_RADIUS, abs=1e-12
+        )
+        assert float(model.body_mass[_body_id(model, "ball")]) == pytest.approx(
+            BALL_MASS, abs=1e-12
+        )
+
     def test_ball_racket_contact_pair_matches_rm65(self) -> None:
         """球—拍接触 pair 参数（condim/solref/solimp）与旧模型一致。"""
         scene = _scene()
@@ -888,7 +919,11 @@ class TestRestoredOldScene:
         rm65 = _rm65_model()
         ball = _geom_id(model, "ball")
         rm65_ball = _geom_id(rm65, "ball")
-        assert np.allclose(model.geom_size[scene.ball_geom_id], [ _BALL_RADIUS, 0, 0], atol=1e-12)
+        assert np.allclose(
+            model.geom_size[scene.ball_geom_id],
+            [_BALL_RADIUS, 0, 0],
+            atol=1e-12,
+        )
         assert np.allclose(
             model.geom_rgba[scene.ball_geom_id], _BALL_RGBA, atol=1e-12
         )
@@ -1285,6 +1320,22 @@ class TestGeometrySync:
 
 
 # ================================================================ legacy 模式
+class TestBallPhysicsWiring:
+    """球物理单源在环境层的接线（C 任务 A-101 验收）。"""
+
+    def test_execution_env_bounce_params_from_ball_physics(self) -> None:
+        """执行环境弹跳参数来自 scene.ball_physics（无独立字面量副本）。"""
+        scene = _scene()
+        execution = ProfileSimEnv(scene)
+        assert execution.bounce_restitution == pytest.approx(
+            BOUNCE_RESTITUTION
+        )
+        assert float(execution._bounce_tangential_friction) == pytest.approx(
+            BOUNCE_TANGENTIAL_FRICTION
+        )
+        assert float(execution._ball_radius) == pytest.approx(BALL_RADIUS)
+
+
 class TestLegacyRacketMode:
     """A1：省略 racket_profile（None）保持旧 API 语义。"""
 

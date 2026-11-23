@@ -18,6 +18,8 @@ from typing import Any
 
 from scripts.exp.r1d_tuning_schema import (
     MODES,
+    SCORING_CONTRACT_VERSION,
+    TASK_SCHEMA_VERSION_V3,
     TaskSpec,
     atomic_write_json,
     code_identity_digest,
@@ -122,6 +124,163 @@ def _campaign_physics_files(
         relative = _repo_relative_path(raw, field=f"campaign.{field}")
         paths[role] = Path(repo_root) / Path(*relative.parts)
     return paths
+
+#: ``physics_estimates`` 键 → 生效物理来源（来源名, 字段名）。
+#: 关节动力学来自 runtime ``joint_dynamics`` 节，球物理来自 task
+#: ``physics`` 节；两者分别由 C 侧唯一解析入口回退 constants 标称值。
+_PHYSICS_ESTIMATE_FIELDS: dict[str, tuple[str, str]] = {
+    "dof_damping": ("joint_dynamics", "dof_damping"),
+    "dof_armature": ("joint_dynamics", "dof_armature"),
+    "ball_radius": ("ball_physics", "ball_radius"),
+    "bounce_restitution": ("ball_physics", "bounce_restitution"),
+    "bounce_friction": ("ball_physics", "bounce_friction"),
+    "ball_mass": ("ball_physics", "ball_mass"),
+}
+
+
+def validate_physics_source_copies(config: Any) -> dict[str, Any]:
+    """校验 campaign 冻结的 ``physics_estimates`` 与生效物理来源逐项一致。
+
+    用生产解析链读取“实际会进入仿真”的物理副本：
+
+    - :func:`src.sim.configuration.resolution.resolve_v12_config`：
+      按 worker 同一 ``resolve_v12_config`` 入口解析 R1D overlay 任务配置，
+      得到最终生效的 ``ball_physics``（``BallPhysicsConfig``）；
+    - :func:`src.robot.runtime_parameters.resolve_joint_dynamics`：
+      runtime 参数 → 生效 ``dof_damping``/``dof_armature``。
+
+    注意：campaign 的 ``task_config_path`` 是 R1D overlay 文件
+    （``overrides``/``metadata`` 结构），不能交给 legacy
+    ``load_sim_task_config``；后者只接受旧版 SimTaskConfig 文件。因此这里
+    复用 :func:`resolve_v12_config`——与 R1D 执行链路同一解析路径，避免第二
+    份物理解析实现。
+
+    任一 estimate 与生效值不等即拒绝启动，并一次性列出全部差异；这样训练
+    任务不会在“物化时声称的物理参数”与“执行时真正注入的物理参数”不一致
+    的情况下运行。
+
+    Args:
+        config: 真实 ``CampaignConfig``；需要 ``robot_profile_path``、
+            ``runtime_path``、``task_config_path`` 与 ``physics_estimates``。
+
+    Returns:
+        记录生效来源与版本信息的字典：``evaluation_contract_version``、
+        ``resolved_physics``、``joint_dynamics_source``、``ball_physics_source``；
+        campaign 提供 ``effective_physics_hash`` 时一并返回。
+
+    Raises:
+        GateError: 路径非法/文件缺失/解析失败、``physics_estimates`` 键不受
+            支持，或任一 estimate 与生效值不一致（消息列出差异）。
+    """
+    import argparse
+
+    from src.robot.robot_profile import load_robot_profile
+    from src.robot.runtime_parameters import (
+        load_runtime_parameters,
+        resolve_joint_dynamics,
+    )
+    from src.sim.configuration.resolution import resolve_v12_config
+
+    estimates = getattr(config, "physics_estimates", None)
+    if not isinstance(estimates, Mapping):
+        raise GateError("campaign.physics_estimates 必须是映射")
+    unsupported = sorted(set(estimates) - set(_PHYSICS_ESTIMATE_FIELDS))
+    if unsupported:
+        raise GateError(f"physics_estimates 含不支持的键：{unsupported}")
+
+    repo_root = Path(_DEFAULT_REPO_ROOT)
+    profile_relative = _repo_relative_path(
+        getattr(config, "robot_profile_path", None),
+        field="campaign.robot_profile_path",
+    )
+    runtime_relative = _repo_relative_path(
+        getattr(config, "runtime_path", None), field="campaign.runtime_path"
+    )
+    racket_relative = _repo_relative_path(
+        getattr(config, "racket_path", None), field="campaign.racket_path"
+    )
+    profile_path = repo_root / Path(*profile_relative.parts)
+    runtime_path = repo_root / Path(*runtime_relative.parts)
+    racket_path = repo_root / Path(*racket_relative.parts)
+    # 与 worker ``_build_namespace`` 同口径：只传 campaign 固定的文件路径与
+    # 不影响物理副本的默认运行参数，走同一 ``resolve_v12_config`` 解析链。
+    namespace = argparse.Namespace(
+        robot_config=str(profile_path),
+        runtime_config=str(runtime_path),
+        racket_config=str(racket_path),
+        task_overrides={},
+        position_mode=False,
+        seed=42,
+        output=str(repo_root / "results" / "_gates_physics_check"),
+        serve_box=True,
+        no_plot=True,
+        ball_speed=7.0,
+    )
+    try:
+        resolved_config = resolve_v12_config(
+            namespace,
+            [
+                "robot_config",
+                "runtime_config",
+                "racket_config",
+                "task_overrides",
+                "position_mode",
+                "seed",
+                "output",
+                "serve_box",
+                "ball_speed",
+            ],
+        )
+        profile = load_robot_profile(
+            Path(resolved_config.robot_profile_path)
+        )
+        parameters = load_runtime_parameters(
+            Path(resolved_config.runtime_path), profile
+        )
+        joint_dynamics = resolve_joint_dynamics(parameters)
+        ball_physics = resolved_config.ball_physics
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        raise GateError(f"物理来源解析失败：{exc}") from exc
+    if ball_physics is None:
+        raise GateError(
+            "生效球物理为空：task 配置缺少 physics 节，无法校验物理副本"
+        )
+
+    resolved: dict[str, Any] = {
+        "dof_damping": [float(value) for value in joint_dynamics.dof_damping],
+        "dof_armature": [
+            float(value) for value in joint_dynamics.dof_armature
+        ],
+        "ball_radius": float(ball_physics.ball_radius),
+        "bounce_restitution": float(ball_physics.bounce_restitution),
+        "bounce_friction": float(ball_physics.bounce_friction),
+        "ball_mass": float(ball_physics.ball_mass),
+    }
+    differences: list[str] = []
+    for name, expected in estimates.items():
+        actual = resolved[name]
+        if _json_ready(expected) != actual:
+            differences.append(
+                f"{name}: physics_estimates={expected!r} != 生效值={actual!r}"
+            )
+    if differences:
+        raise GateError(
+            "物理副本与 campaign.physics_estimates 不一致（物化声称的物理"
+            "参数与执行时注入的生效参数必须逐项相等）：" + "；".join(differences)
+        )
+    result: dict[str, Any] = {
+        "evaluation_contract_version": SCORING_CONTRACT_VERSION,
+        "resolved_physics": {
+            name: resolved[name] for name in estimates
+        },
+        "joint_dynamics_source": str(joint_dynamics.source),
+        "ball_physics_source": str(ball_physics.source),
+    }
+    effective_physics_hash = getattr(config, "effective_physics_hash", None)
+    if effective_physics_hash is not None:
+        result["effective_physics_hash"] = str(effective_physics_hash)
+    return result
+
 
 def _collect_model_dependency(
     campaign: Any, *, repo_root: Path
@@ -387,6 +546,17 @@ def build_fixed_input_manifest(
         "campaign_files": _campaign_files(campaign_root),
         "excluded": list(_FIXED_INPUT_EXCLUDED),
     }
+    # v3 campaign 的固定输入清单额外记录评分合同版本与执行侧有效物理身份；
+    # 只追加新键，v2 清单键集合与摘要保持逐字节不变。
+    if getattr(campaign, "task_schema_version", None) == TASK_SCHEMA_VERSION_V3:
+        effective_physics_hash = (
+            getattr(campaign, "effective_physics_hash", None)
+            or physics_model_hash
+        )
+        manifest["evaluation_contract_version"] = SCORING_CONTRACT_VERSION
+        manifest["effective_physics_hash"] = str(
+            effective_physics_hash
+        ).lower()
     _validate_fixed_manifest(manifest)
     _jsonable(manifest, field="fixed_input_manifest")
     return manifest
@@ -704,6 +874,19 @@ def _compare_fixed_manifests(
         "physics_model_hash",
     ):
         if loaded.get(name) != rebuilt.get(name):
+            problems.append(
+                f"fixed_input_manifest.{name} 漂移："
+                f"{loaded.get(name)!r} != {rebuilt.get(name)!r}"
+            )
+    # v3 清单额外记录的两个字段只在任一方存在时比较；v2 清单缺键时不比较，
+    # 保持旧冻结记录可读且不因新增字段误报漂移。
+    for name in (
+        "evaluation_contract_version",
+        "effective_physics_hash",
+    ):
+        if (name in loaded or name in rebuilt) and loaded.get(
+            name
+        ) != rebuilt.get(name):
             problems.append(
                 f"fixed_input_manifest.{name} 漂移："
                 f"{loaded.get(name)!r} != {rebuilt.get(name)!r}"

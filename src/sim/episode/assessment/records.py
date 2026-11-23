@@ -159,6 +159,13 @@ class EvaluationEvidence:
         last_stop_reason: 安全器最终停止原因，独立标量。
         recovery: 最终不可变恢复结果。
         wall_time_s: 回合墙钟耗时（秒，可选），与旧评价入口一致。
+        safety_evidence: 执行安全证据快照（合同 S3，可选）。默认 ``None``
+            表示“无新安全证据”，评分层据此保持 legacy_v1 行为；未知字段值必须
+            为 ``None``（不伪造 0/False）。末尾新增保证既有 kwarg 构造兼容。
+        face_geom_name: 权威拍面 geom 名（B5/S12，可选）。R1D 由
+            ``bundle.geometry.racket_face_geom`` 单源解析并随证据透传；默认
+            ``None`` 表示旧证据没有该事实，v3 评分据此 fail-closed（不得用
+            ``surface_kind`` 名字猜测替代）。末尾新增保证旧构造/解码兼容。
     """
 
     nq: int
@@ -179,3 +186,9 @@ class EvaluationEvidence:
     last_stop_reason: str | None
     recovery: RecoveryOutcome
     wall_time_s: float | None = None
+    # B3/S8：末尾新增（带默认值），旧调用方按既有关键字构造不受影响；
+    # 只有采集层显式传入新安全证据时才非 None，评分层据此推断评分版本。
+    safety_evidence: Mapping[str, Any] | None = None
+    # B5/S12：末尾新增（带默认值），权威拍面 geom 名（D-006 单源）。
+    # None 表示证据缺少该事实，v3 评分必须 fail-closed，不得回退名字猜测。
+    face_geom_name: str | None = None

@@ -12,6 +12,9 @@ JSON/SHA256 工具。``src.sim.episode.evaluation`` 与
 * 默认字典与 SHA256 冻结（``protocol_version='v1'``），字段值不做任何类型
   规范化（不允许把 ``900.0`` 改写为 ``900``，避免哈希漂移）；
 * 校验全部位于 ``__post_init__``，直接构造、``from_dict`` 与 worker 一致；
+* 新配置加载必须使用 :func:`parse_protocol_strict`（未知键直接拒绝）；
+  :meth:`EvaluationProtocol.from_dict` 仅用于历史/legacy 证据的宽松读回，
+  不得用于新配置入口；
 * 错误消息使用中文 ``ValueError``，便于在配置期定位非法字段。
 """
 
@@ -28,10 +31,33 @@ from typing import Any
 #: 唯一受支持的评价协议版本。
 PROTOCOL_VERSION = "v1"
 
+#: 评价协议的全部合法字段名（与 :class:`EvaluationProtocol` 声明字段一一对应）。
+#: 供 :func:`parse_protocol_strict` 拒绝新配置中的未知键；历史宽松读回仍由
+#: :meth:`EvaluationProtocol.from_dict` 忽略未知键。
+PROTOCOL_KEYS: frozenset[str] = frozenset(
+    {
+        "protocol_version",
+        "total_steps",
+        "min_post_contact_steps",
+        "contact_deadline_step",
+        "settle_window_steps",
+        "qdot_limit_rad_s",
+        "qdot_ratio_limit",
+        "tcp_limit_m_s",
+        "k_hit_remaining",
+        "timeout_s",
+        "contact_min_face_speed_m_s",
+        "recovery_hold",
+        "legacy_post_hit_hold_steps",
+    }
+)
+
 __all__ = [
+    "PROTOCOL_KEYS",
     "PROTOCOL_VERSION",
     "EvaluationProtocol",
     "canonical_json",
+    "parse_protocol_strict",
     "sha256_text",
 ]
 
@@ -216,10 +242,16 @@ class EvaluationProtocol:
 
     @classmethod
     def from_dict(cls, payload: Mapping[str, Any]) -> EvaluationProtocol:
-        """从协议字典恢复；忽略未知扩展键，缺失键使用默认值。
+        """历史宽松解析：忽略未知键、缺失键用默认值。
+
+        .. warning::
+            本方法仅供**历史/legacy 证据读回**使用（旧记录可能带有已废弃的
+            扩展键）。新配置、新任务物化与新任务读回必须使用
+            :func:`parse_protocol_strict`，未知键会被直接拒绝，避免拼写错误
+            被静默忽略后使用默认值。
 
         Args:
-            payload: 协议字典（允许包含未来扩展键）。
+            payload: 协议字典（允许包含未知扩展键）。
 
         Returns:
             校验后的协议实例。
@@ -238,3 +270,34 @@ class EvaluationProtocol:
             规范 JSON 文本的 64 位小写十六进制摘要。
         """
         return sha256_text(canonical_json(self.to_dict()))
+
+
+def parse_protocol_strict(payload: Mapping[str, Any]) -> EvaluationProtocol:
+    """严格解析新配置协议字典：拒绝非映射与任何未知键。
+
+    与 :meth:`EvaluationProtocol.from_dict` 的区别只在入口宽松度：缺失键仍用
+    默认值，已知字段仍走 ``__post_init__`` 的冻结校验；未知键一律拒绝，防止
+    配置拼写错误被静默忽略后使用默认值。
+
+    Args:
+        payload: 新配置/新任务物化提供的协议字典。
+
+    Returns:
+        校验后的协议实例。
+
+    Raises:
+        ValueError: ``payload`` 不是映射、包含未知键，或已知字段违反冻结契约。
+    """
+    if not isinstance(payload, Mapping):
+        # design §2 明确要求非映射输入抛 ValueError（而非 TypeError）：
+        # 配置文件加载/任务物化都把该错误当作配置内容错误聚合处理。
+        raise ValueError(  # noqa: TRY004
+            f"评价协议必须为映射（Mapping）：{type(payload).__name__}"
+        )
+    unknown = sorted(set(payload) - PROTOCOL_KEYS)
+    if unknown:
+        raise ValueError(
+            f"评价协议包含未知键：{unknown}；"
+            f"可用键：{sorted(PROTOCOL_KEYS)}"
+        )
+    return EvaluationProtocol.from_dict(payload)

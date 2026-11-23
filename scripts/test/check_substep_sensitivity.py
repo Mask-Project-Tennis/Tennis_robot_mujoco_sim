@@ -26,11 +26,11 @@ import sys
 from pathlib import Path
 
 import mujoco
-import numpy as np
 
 REPO = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(REPO))
 
+from src.sim.artifacts.consumer_io import load_legacy_episode_npz
 from src.sim.rm65_env import RM65Env
 from src.utils.mujoco_loader import load_mujoco_model
 
@@ -51,7 +51,8 @@ def _ball_racket_contact(env: RM65Env) -> bool:
 
 def check_one(npz_path: Path) -> dict:
     """几何细采样接触核对（不依赖动力学回放）。"""
-    rec = np.load(npz_path, allow_pickle=True)
+    # 独立旧格式 episode NPZ（含 metadata）；位于受控新协议目录或使用协议文件名时显式拒绝。
+    rec = load_legacy_episode_npz(npz_path)
     md = json.loads(str(rec["metadata"]))
     q_actual, ball_pos = rec["q_actual"], rec["ball_pos"]
     n = len(q_actual)

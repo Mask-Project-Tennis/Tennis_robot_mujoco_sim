@@ -33,11 +33,13 @@ from src.ilqt.components.predictive_safety import X_WALL_BODY_NAMES
 from src.ilqt.profile_planning_env import ProfilePlanningEnv
 from src.robot.constants import INIT_Q, INIT_Q_LEFT
 from src.sim.episode.physics import (
+    EFFECTIVE_PHYSICS_IDENTITY_VERSION,
     PHYSICS_SCHEMA,
     PhysicsOverride,
     apply_physics_override,
     arrays_equal_snapshot,
     capture_physics_snapshot,
+    effective_physics_identity,
 )
 from src.sim.rm65_env import RM65Env
 from src.sim.v12_config import resolve_v12_config
@@ -782,28 +784,87 @@ def test_r1d_apply_physics_override_refreshes_derived_constants() -> None:
 
 
 def test_r1d_nominal_override_refreshes_stale_constants() -> None:
-    """全 1.0 标称覆盖也必须刷新：手动改 armature 制造 stale，覆盖后与 raw 一致。"""
+    """全 1.0 标称覆盖：双侧 stale 派生常量刷新且有效物理身份重算。
+
+    A-102 新语义：执行/规划两侧同时手动改 armature/damping 制造 stale
+    （两侧仍互为同构），标称乘数不改数值参数，但 override 后两侧派生
+    常量都必须按新参数重算；返回快照携带重算后的 effective physics
+    identity（hash 与独立重算一致、且与覆盖前不同）。
+    """
     bundle = build_v12_robot(_r1d_seeded_config())  # type: ignore[arg-type]
-    model = bundle.execution.model
-    dofs = _joint_dof_indices(model, bundle.joint_names)
-    for dof in dofs:
-        model.dof_armature[dof] = float(model.dof_armature[dof]) * 1.5
-    stale = _derived_constants(model, bundle.joint_names)
-    stale_armature = model.dof_armature.copy()
+    exec_model = bundle.execution.model
+    plan_model = bundle.planning.model
+    exec_dofs = _joint_dof_indices(exec_model, bundle.joint_names)
+    plan_dofs = _joint_dof_indices(plan_model, bundle.joint_names)
+    for dof in exec_dofs:
+        exec_model.dof_armature[dof] = float(exec_model.dof_armature[dof]) * 1.5
+        exec_model.dof_damping[dof] = float(exec_model.dof_damping[dof]) * 1.25
+    for dof in plan_dofs:
+        plan_model.dof_armature[dof] = float(plan_model.dof_armature[dof]) * 1.5
+        plan_model.dof_damping[dof] = float(plan_model.dof_damping[dof]) * 1.25
+    stale_exec = _derived_constants(exec_model, bundle.joint_names)
+    stale_plan = _derived_constants(plan_model, bundle.joint_names)
+    stale_exec_armature = exec_model.dof_armature.copy()
+    stale_plan_armature = plan_model.dof_armature.copy()
+    identity_before = effective_physics_identity(
+        execution_model=exec_model, planning_model=plan_model
+    )
 
     snapshot = apply_physics_override(
         bundle, PhysicsOverride(condition_id="nominal_1.0")
     )
-    # 标称乘数不改数值参数。
-    assert np.array_equal(model.dof_armature, stale_armature)
-    # 刷新后 dof_M0 已按新 armature 重算（不再等于 stale 值）。
-    refreshed = _derived_constants(model, bundle.joint_names)
-    assert not np.array_equal(stale["dof_M0"], refreshed["dof_M0"])
-    _assert_derived_constants_fresh(model, bundle.joint_names)
+    # 标称乘数不改数值参数（两侧数组逐位不变）。
+    assert np.array_equal(exec_model.dof_armature, stale_exec_armature)
+    assert np.array_equal(plan_model.dof_armature, stale_plan_armature)
+    # 执行侧刷新后 dof_M0 已按新 armature 重算（不再等于 stale 值）。
+    refreshed_exec = _derived_constants(exec_model, bundle.joint_names)
+    assert not np.array_equal(stale_exec["dof_M0"], refreshed_exec["dof_M0"])
+    _assert_derived_constants_fresh(exec_model, bundle.joint_names)
     assert np.array_equal(
         np.asarray(snapshot["execution"]["dof_M0"], dtype=np.float64),
-        refreshed["dof_M0"],
+        refreshed_exec["dof_M0"],
     )
+    # 覆盖语义 execution_only：规划模型参数与派生常量都不被写入/刷新
+    # （identity 的同构校验比较原始数组，不要求规划派生常量同步重算）。
+    assert np.array_equal(
+        plan_model.dof_armature, stale_plan_armature
+    )
+    stale_plan_after = _derived_constants(plan_model, bundle.joint_names)
+    assert np.array_equal(stale_plan["dof_M0"], stale_plan_after["dof_M0"])
+    assert np.array_equal(
+        np.asarray(snapshot["planning"]["dof_M0"], dtype=np.float64),
+        stale_plan_after["dof_M0"],
+    )
+    # 有效物理身份随覆盖重算：版本/可用性正确，hash 与独立重算一致。
+    identity = snapshot["physics_identity"]
+    assert identity["version"] == EFFECTIVE_PHYSICS_IDENTITY_VERSION
+    assert identity["available"] is True
+    expected = effective_physics_identity(
+        execution_model=exec_model,
+        planning_model=plan_model,
+        override=PhysicsOverride(condition_id="nominal_1.0"),
+    )
+    assert identity["hash"] == expected["hash"]
+    # 覆盖条件进入 identity payload → 与覆盖前（无 override）不同。
+    assert identity["hash"] != identity_before["hash"]
+
+
+def test_r1d_execution_only_staleness_rejected_by_parity() -> None:
+    """只改执行侧 armature → 规划/执行不同构：apply 与 identity 都拒绝。"""
+    bundle = build_v12_robot(_r1d_seeded_config())  # type: ignore[arg-type]
+    exec_model = bundle.execution.model
+    exec_dofs = _joint_dof_indices(exec_model, bundle.joint_names)
+    for dof in exec_dofs:
+        exec_model.dof_armature[dof] = float(exec_model.dof_armature[dof]) * 1.5
+    with pytest.raises(ValueError, match="有效物理身份前置校验失败"):
+        apply_physics_override(
+            bundle, PhysicsOverride(condition_id="nominal_1.0")
+        )
+    with pytest.raises(ValueError, match="有效物理身份前置校验失败"):
+        effective_physics_identity(
+            execution_model=exec_model,
+            planning_model=bundle.planning.model,
+        )
 
 
 def test_r1d_invalid_restitution_rejected_before_mutation() -> None:

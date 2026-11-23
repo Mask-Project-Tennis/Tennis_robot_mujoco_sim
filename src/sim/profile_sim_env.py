@@ -35,15 +35,18 @@ from __future__ import annotations
 
 import logging
 import math
+from typing import TYPE_CHECKING
 
 import mujoco
 import numpy as np
 from numpy.typing import NDArray
 
 from src.ilqt.ball_predictor import BallPredictor
-from src.robot.constants import BOUNCE_RESTITUTION
 from src.sim.bound_robot_env import BoundRobotEnv
 from src.sim.tennis_scene import TennisSceneBundle
+
+if TYPE_CHECKING:  # 仅类型注解使用，避免运行期循环导入与额外开销
+    from src.sim.contact_observation import ContactObserver
 
 logger = logging.getLogger(__name__)
 
@@ -53,13 +56,9 @@ Array = NDArray[np.float64]
 # 物理上等效关闭该显式 pair（3.2 交付的单独控制通道约定值）
 _BALL_RACKET_PAIR_MARGIN_DISABLED = -1.0
 
-# 网球半径契约（m）：与 RM65Env.BALL_RADIUS / TennisScene 的 0.033 一致，
-# 构造时从模型 ball geom size 读取并断言，解析弹跳 handler 使用该值
-_BALL_RADIUS = 0.033
-
-# 解析弹跳的切向速度保留系数：与 RM65Env._handle_ball_bounce 逐式一致，
-# 亦与 BallPredictor 的弹跳预测模型一致（消除执行/规划球物理偏差）
-_BOUNCE_TANGENTIAL_FRICTION = 0.95
+# S13 起球半径/恢复系数/切向摩擦不再在本模块保留字面量副本：构造时从
+# scene.ball_physics（task.physics 节，缺节回退 constants 并 warning）读取，
+# 与场景组装/规划侧共用同一来源。
 
 # set_ball_state 写入的单位四元数（wxyz，MuJoCo free joint 布局）
 _BALL_QUAT_UNIT = (1.0, 0.0, 0.0, 0.0)
@@ -101,15 +100,20 @@ class ProfileSimEnv(BoundRobotEnv):
         self._ball_geom_id = int(scene.ball_geom_id)
         self._racket_geom_ids = tuple(int(g) for g in scene.racket_geom_ids)
 
-        # 球半径：从模型 ball geom size 读取并与 0.033 契约断言一致
-        # （解析弹跳 handler 必须使用与 RM65Env._handle_ball_bounce 相同的半径）
+        # 球半径：从模型 ball geom size 读取，并与 scene.ball_physics 的
+        # 生效契约断言一致（解析弹跳 handler 必须使用与场景组装/规划侧
+        # 相同的半径，避免执行/规划球物理偏差）
+        ball_physics = scene.ball_physics
         ball_radius = float(scene.robot.model.geom_size[scene.ball_geom_id][0])
-        if abs(ball_radius - _BALL_RADIUS) > 1e-12:
+        if abs(ball_radius - ball_physics.ball_radius) > 1e-12:
             raise ValueError(
                 "球 geom 半径与解析弹跳契约不一致："
-                f"model={ball_radius}, expected={_BALL_RADIUS}"
+                f"model={ball_radius}, expected={ball_physics.ball_radius}"
+                f"（来源: {ball_physics.source}）"
             )
         self._ball_radius = ball_radius
+        # 切向摩擦系数同样来自生效球物理配置（默认 = constants 0.95）
+        self._bounce_tangential_friction = float(ball_physics.bounce_friction)
 
         # 球—拍显式 pair 定位（按 pair_geom1/2，双向匹配）+ margin 快照
         self._ball_racket_pair_ids = self._locate_ball_racket_pairs(
@@ -130,14 +134,24 @@ class ProfileSimEnv(BoundRobotEnv):
         )
         self._initial_ball_vel = np.zeros(3, dtype=np.float64)
 
-        # P3 物理失配：执行侧解析弹跳恢复系数。默认仍取模块常量；规划侧
+        # P3 物理失配：执行侧解析弹跳恢复系数。默认取 scene.ball_physics
+        # 的恢复系数（task.physics 节，缺节回退 constants 0.75）；规划侧
         # BallPredictor 使用标称值，不受本实例属性影响。
-        self.bounce_restitution = float(BOUNCE_RESTITUTION)
+        self.bounce_restitution = float(ball_physics.bounce_restitution)
 
-        # 球轨迹预测器（解析抛物线，纯数学；与物理球存储分离）
+        # 球轨迹预测器（解析抛物线，纯数学；与物理球存储分离）。
+        # R1-09：预测器必须使用与执行侧解析弹跳、规划侧预测器相同的
+        # 任务解析球物理参数（半径/恢复系数/切向摩擦），缺省时回落
+        # 共享常量（行为与改动前逐位一致）。
         self._ball_predictor = BallPredictor(
-            dt=float(scene.robot.model.opt.timestep)
+            dt=float(scene.robot.model.opt.timestep),
+            ball_radius=float(ball_physics.ball_radius),
+            bounce_restitution=float(ball_physics.bounce_restitution),
+            bounce_friction=float(ball_physics.bounce_friction),
         )
+
+        # 禁止接触观测器槽位（默认关闭；开启后只读采样，不改物理状态）
+        self._contact_observer: ContactObserver | None = None
 
         super().__init__(scene.robot)
         logger.debug(
@@ -160,6 +174,43 @@ class ProfileSimEnv(BoundRobotEnv):
     def ball_predictor(self) -> BallPredictor:
         """解析球轨迹预测器（只读复用；预测不触碰物理球）。"""
         return self._ball_predictor
+
+    @property
+    def contact_observer(self) -> ContactObserver | None:
+        """当前挂接的禁止接触观测器（未启用观测时为 ``None``）。
+
+        执行层（SimComponent）通过该属性实时读取 ``stop_reason``；属性只读，
+        观测器自身的状态由其生命周期方法维护。
+        """
+        return self._contact_observer
+
+    def set_contact_observer(self, observer: ContactObserver | None) -> None:
+        """挂接/卸载禁止接触观测器（只读绑定 live data，不改物理状态）。
+
+        挂接时自动调用 ``observer.bind_live_data(self.data)``，观测器只保存
+        该引用并在采样时立即复制 contact/qpos，绝不写回 live 数据；因此开启
+        观测对正常动力学轨迹逐位无影响。
+
+        Args:
+            observer: ``ContactObservation`` 实例；传 ``None`` 关闭观测。
+
+        Raises:
+            ValueError: 传入对象缺少 ``bind_live_data``/``stop_reason`` 接口。
+        """
+        if observer is not None:
+            bind_live_data = getattr(observer, "bind_live_data", None)
+            if not callable(bind_live_data):
+                raise ValueError(
+                    "contact_observer 必须是 ContactObservation（缺少 "
+                    "bind_live_data 接口）"
+                )
+            if not hasattr(observer, "stop_reason"):
+                raise ValueError(
+                    "contact_observer 必须是 ContactObservation（缺少 "
+                    "stop_reason 属性）"
+                )
+            bind_live_data(self.data)
+        self._contact_observer = observer
 
     # ------------------------------------------------------------ reset 基准
 
@@ -260,8 +311,11 @@ class ProfileSimEnv(BoundRobotEnv):
         """施加控制并前进一步（MuJoCo 物理 + 地面解析弹跳）。
 
         先按父类 ``BoundRobotEnv.step`` 推进一个 MuJoCo 物理步，再应用与
-        ``RM65Env._handle_ball_bounce`` 逐式一致的解析地面弹跳（恢复系数
-        来自 ``src.robot.constants.BOUNCE_RESTITUTION``，切向速度乘 0.95）。
+        ``RM65Env._handle_ball_bounce`` 逐式一致的解析地面弹跳（恢复系数与
+        切向摩擦来自 ``scene.ball_physics`` 的生效配置）。
+        若已挂接禁止接触观测器，则在父 step 之后、解析弹跳之前调用
+        ``observer.on_step(t_before, t_after)``（顺序不可交换：观测需看到
+        MuJoCo 本步积分器接触与本步结束位形，而非解析弹跳改写后的状态）。
         该口径与规划侧 ``BallPredictor``、发球侧
         ``generate_ball_from_serve_box`` 的弹跳模型一致，保证执行/规划球
         轨迹一致（修复 R1D 执行侧缺解析弹跳导致的 parity gap）。
@@ -272,7 +326,15 @@ class ProfileSimEnv(BoundRobotEnv):
         Returns:
             下一步主动臂状态 (2n,)（球状态经 ``get_ball_state`` 读取）。
         """
+        t_before = float(self.data.time)
         arm_state = super().step(u)
+        observer = self._contact_observer
+        if observer is not None:
+            # 观测必须在父 step 之后、解析弹跳改写 qpos/qvel 之前（B3 设计 §2）：
+            # 此时 live data.contact 是本物理步积分器接触，qpos 是本步结束位形。
+            observer.on_step(
+                t_before=t_before, t_after=float(self.data.time)
+            )
         self._handle_ball_bounce()
         return arm_state
 
@@ -280,7 +342,8 @@ class ProfileSimEnv(BoundRobotEnv):
         """检测球是否触地并应用解析弹跳（与 RM65Env 逐式一致）。
 
         地面判定：球心 z < 球半径且 vz < 0 时，把球心钳到球半径高度，
-        vz 反向乘恢复系数，vx/vy 乘切向摩擦系数 0.95；否则不变。
+        vz 反向乘恢复系数，vx/vy 乘切向摩擦系数（默认 0.95，来自
+        ``scene.ball_physics.bounce_friction``）；否则不变。
         """
         bq = self._ball_qpos_start
         bv = self._ball_qvel_start
@@ -291,7 +354,7 @@ class ProfileSimEnv(BoundRobotEnv):
         if ball_z < self._ball_radius and ball_vz < 0.0:
             self.data.qpos[bq + 2] = self._ball_radius
             self.data.qvel[bv + 2] = -ball_vz * self.bounce_restitution
-            friction_factor = _BOUNCE_TANGENTIAL_FRICTION
+            friction_factor = self._bounce_tangential_friction
             self.data.qvel[bv] *= friction_factor
             self.data.qvel[bv + 1] *= friction_factor
 

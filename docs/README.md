@@ -6,6 +6,7 @@
 - 实验、统计、绘图和工具入口见[脚本索引](../scripts/README.md)。
 - 按领域深入：[模型与资产](../src/robot/README.md)、[仿真栈](../src/sim/README.md)、[算法与管线](../src/ilqt/README.md)、[真机边界层](../src/real/README.md)。
 - 常用命令与核心算法脚本：[脚本索引 §常用命令](../scripts/README.md#常用命令)、[§核心算法脚本](../scripts/README.md#核心算法脚本)。
+- Agent 文档分工、耦合判断与持续收敛标准：[Agent 可维护性治理](agent_maintainability_governance.md)。
 
 ## 目录结构
 
@@ -17,6 +18,7 @@ docs/
 │   ├── design/                        ← 实验设计文档（"做什么"）
 │   └── reports/                       ← 实验报告（"结果如何"）
 ├── architecture_and_algorithm.md      ← 系统架构与算法详解
+├── agent_maintainability_governance.md ← Agent 可维护性治理（文档分工/耦合/检查/验收）
 ├── cpp_acceleration.md                ← C++ 加速模块构建指南
 ├── rm65_evaluate_usage.md             ← 评估脚本使用说明
 ├── rm65_mpc_ilqr_core.md              ← MPC+iLQR 核心机制
@@ -40,6 +42,8 @@ docs/
 | `rm65_mpc_fast_group_report.md` | 快速版方法框架，面向组会汇报 | 组会准备 |
 | `r1d_v12_usage.md` | R1D×V12：两模式固定案例、配置分层、v2 产物/回放、论文 smoke、留出集限制 | 复现 / 验收 / 维护 |
 | [r1d_v12_parallel_repair_plan.md](r1d_v12_parallel_repair_plan.md) | 2026-11-20 复审问题、A–E 文件独占分工、接口与依赖、球场白线验收；已实施并提交（第 15 节） | 协调者 / subagent 实施与复审 |
+| [agent_maintainability_governance.md](agent_maintainability_governance.md) | Agent 可维护性治理：文档分工（单一事实来源）、按变更场景判断耦合、导入/依赖检查与合理例外、来源证据与访问核对、持续收敛与验收标准 | 维护者 / 规划重构 / 迁移历史资料 |
+| [experiments/reports/2026-11-24-r1d-sim-integrity.md](experiments/reports/2026-11-24-r1d-sim-integrity.md) | R1D 仿真可信度整改总报告：47 条发现、切片 S0–S16、最终行为、验证与限制 | 验收 / 维护 |
 | [r1d_v12_parallel_tuning.md](experiments/design/r1d_v12_parallel_tuning.md) | 多 worker 隔离、续跑与单写入者、9,940 回合预算、完整安全恢复指标；设计存档，未运行 | 调参实验 / 数据与算力规划 |
 | `experiments/reports/2026-11-16-unitree-stage3.md` | Unitree R1-A7-D 单臂适配（阶段 3）工程验收：右臂固定案例、双侧渲染、与论文 RM-65B 的边界 | 工程验收 / 后续维护 |
 | `experiments/reports/2026-11-18-r1d-v12-parity.md` | R1D×V12 parity（T7）：两模式真实 active、20 回合留出集、估计阻尼/非实时等限制 | 验收 / 论文边界 |

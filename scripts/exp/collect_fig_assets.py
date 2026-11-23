@@ -50,7 +50,14 @@ PROJECT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(PROJECT))
 
 from scripts.exp.batch_runner import parse_result_line  # noqa: E402
-from src.sim.hit_detection import determine_hit_from_type  # noqa: E402
+from src.sim.artifacts import (  # noqa: E402
+    ARTIFACT_JSON_NAME,
+    ArtifactBusyError,
+    ArtifactIntegrityError,
+    IncompleteArtifactError,
+)
+from src.sim.artifacts.consumer_io import open_consumer_artifacts
+from src.sim.hit_detection import determine_hit_from_type
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
 logger = logging.getLogger("collect_fig_assets")
@@ -460,28 +467,85 @@ def collect_series(
     }
 
 
-def _r1d_artifact_hit(output_dir: Path) -> tuple[str, dict[str, Any]]:
-    """读取 R1D 产物 v12_episode.json，返回 (hit|miss, 命中段)。"""
-    artifact = output_dir / "v12_episode.json"
-    if not artifact.is_file():
-        return "", {}
-    try:
-        payload = json.loads(artifact.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return "", {}
-    hit = payload.get("hit") or {}
-    if payload.get("hit", {}).get("physical_hit"):
+#: 新协议目录 episode NPZ 的候选受控文件：优先兼容投影，再回退主产物。
+# R1D episode NPZ 选择顺序：优先规范主产物 ``v12_episode.npz``（含 racket_pos/
+# X/U 等完整数组，R1D 渲染与绘图消费者需要），兼容投影 ``r1d_episode.npz`` 只在
+# 旧目录缺少主产物时回退；旧 v1 文件本身与其 ``t`` 语义保持不变。
+_R1D_NPZ_CANDIDATES = ("v12_episode.npz", "r1d_episode.npz")
+
+
+def _r1d_hit_from_payload(payload: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    """从 v12 payload 判定 hit/miss 并返回命中段（判定口径不变）。"""
+    hit_payload = payload.get("hit")
+    hit = hit_payload if isinstance(hit_payload, dict) else {}
+    if hit.get("physical_hit"):
         return "hit", hit
     return "miss", hit
 
 
-def _r1d_artifact_npz(output_dir: Path) -> Path | None:
-    """在 R1D 产物目录中查找 episode NPZ（优先 r1d_episode.npz）。"""
-    preferred = output_dir / "r1d_episode.npz"
-    if preferred.is_file():
-        return preferred
-    candidates = sorted(output_dir.glob("*.npz"))
-    return candidates[0] if candidates else None
+def _read_r1d_artifact(
+    output_dir: Path,
+) -> tuple[str, dict[str, Any], bytes | None, str]:
+    """读取 R1D 产物目录的判定结果与 episode NPZ 字节。
+
+    R1-ART-01：格式判定与读取必须在同一个 artifact 读锁范围内完成。新协议
+    目录在读锁内完整物化 payload，再读清单登记的 NPZ 字节，未登记副本直接
+    拒绝（T1/T3）；legacy 目录同样在锁内保持原裸读行为（``v12_episode.json``
+    判定 + 优先 ``v12_episode.npz``、其次 ``r1d_episode.npz``、最后任意
+    ``*.npz``）。
+
+    Args:
+        output_dir: 单次 R1D 运行的产物目录。
+
+    Returns:
+        ``(outcome, hit, npz_bytes, note)``：outcome 为 "hit"/"miss"/""（无产物
+        或读取失败）；npz_bytes 为 None 表示未找到可用 NPZ；note 为失败原因
+        （空字符串表示正常）。
+    """
+    try:
+        with open_consumer_artifacts(
+                output_dir, load_arrays=False, load_payload=False) as access:
+            if access.legacy:
+                artifact = output_dir / ARTIFACT_JSON_NAME
+                if not artifact.is_file():
+                    return "", {}, None, ""
+                try:
+                    payload = json.loads(artifact.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    return "", {}, None, ""
+                outcome, hit = _r1d_hit_from_payload(payload)
+                for preferred in (output_dir / "v12_episode.npz",
+                                  output_dir / "r1d_episode.npz"):
+                    if preferred.is_file():
+                        candidates = [preferred]
+                        break
+                else:
+                    candidates = sorted(output_dir.glob("*.npz"))
+                if not candidates:
+                    return outcome, hit, None, ""
+                try:
+                    return outcome, hit, candidates[0].read_bytes(), ""
+                except OSError as exc:
+                    return outcome, hit, None, f"NPZ 读取失败：{exc}"
+            outcome, hit = _r1d_hit_from_payload(access.read_json())
+            npz_bytes: bytes | None = None
+            for name in _R1D_NPZ_CANDIDATES:
+                try:
+                    npz_bytes = access.read_bytes(name)
+                    break
+                except ArtifactIntegrityError:
+                    continue
+            return outcome, hit, npz_bytes, ""
+    except IncompleteArtifactError as exc:
+        return "", {}, None, f"产物目录存在发布中断标记，拒绝消费：{exc}"
+    except ArtifactIntegrityError as exc:
+        return "", {}, None, f"产物受控读取失败：{exc}"
+    except ArtifactBusyError as exc:
+        return "", {}, None, f"产物目录正被并发写入，拒绝消费：{exc}"
+    except FileNotFoundError as exc:
+        return "", {}, None, f"缺少受控产物：{exc}"
+    except OSError as exc:
+        return "", {}, None, f"产物读取失败：{exc}"
 
 
 def scan_npz(
@@ -525,15 +589,17 @@ def scan_npz(
                                    target["name"], seed, fields["error"])
                     shutil.rmtree(tmp_dir, ignore_errors=True)
                     continue
-                got, hit = _r1d_artifact_hit(tmp_dir)
-                npz_src = _r1d_artifact_npz(tmp_dir)
+                got, hit, npz_bytes, note = _read_r1d_artifact(tmp_dir)
+                if note:
+                    logger.warning("[npz] %s seed=%d 产物读取失败: %s",
+                                   target["name"], seed, note)
                 ok_time = wall >= target["min_wall_s"]
                 logger.info("[npz] %s seed=%d -> %s wall=%.1fs%s",
                             target["name"], seed, got or "?", wall,
                             "" if ok_time else " (时长不足, 跳过)")
-                if got == target["want"] and ok_time and npz_src is not None:
+                if got == target["want"] and ok_time and npz_bytes is not None:
                     dst = cfg.raw_dir / f"{target['name']}.npz"
-                    shutil.copyfile(npz_src, dst)
+                    dst.write_bytes(npz_bytes)
                     found = {"name": target["name"], "desc": target["desc"],
                              "seed": seed, "outcome": got, "npz": dst.name,
                              "wall_s": round(wall, 2),

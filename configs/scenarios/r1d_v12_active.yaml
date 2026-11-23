@@ -95,7 +95,10 @@ modes:
         contact_surface_kind: face
         contact_other_geom_name: racket_face
         contact_distance_m: -0.007511915739458842
-        face_speed_m_s: 1.7893074867918355
+        # 2026-11-23 Linux x86_64 复测（K-001）：7426776 刷新 MuJoCo 派生常量后
+        # torque 固定案例 face_speed 由 1.7893074867918355 变为 1.7893126535479662，
+        # 接触步 259 与 contact_distance 均未变；1e-12 判据不变。
+        face_speed_m_s: 1.7893126535479662
         failure_reason: null
         total_steps: 270
   position:
@@ -143,9 +146,12 @@ modes:
 
 # 冻结运行产物中的输入配置哈希（T6 产物 input_sha256；同一组文件两模式一致）
 input_sha256:
+  # 2026-11-23 B5/S13 单源物理配置（runtime joint_dynamics、task physics、
+  # target metadata）导致 runtime/task 输入文件字节变化；以下哈希按新配置重冻，
+  # 固定案例物理命中数值经复跑确认不变（见 reports/B5.md）。
   robot_profile: b72796f0cac0f0e3339538486f1eafb84b35bbbf23bda22c21e38e29b1626c42
-  runtime: 8eafd10a505a5188eec4cfb52b13058971bd6ca5c581b51c936cda2a2b7169dc
-  task: 522c487c0b432abf7a462989969f15a374f1a910c24bccfa9b5b3ed2e619f426
+  runtime: e15fc79cdc84b32493e0559a0f2f69acb279953db3d1431071d5ebaf02718f89
+  task: b33a5d868680bc389f484ff58509febb57c0b2ca903d08cf47c1471f36fa1e26
   racket: ca90186dbf7579bd640e4d8407e114ba563f9d135887593c8ab05665ce7a4554
   model: 7a9116cfb1fbaf7863771d7ecd5e9f4219dfc67d7207321c829d95cd2171cec5
   assets: 636a6560b5133a08b3a8dc195ac3b6cfabd5485d161bc861a3ef258e56f47f82

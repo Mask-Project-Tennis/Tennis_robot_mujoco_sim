@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -27,13 +28,27 @@ from scripts.exp.r1d_tuning_schema import (
     ATTEMPT_SCHEMA_VERSION,
     CANDIDATE_SCHEMA_VERSION,
     CASE_SCHEMA_VERSION,
+    EVALUATION_CONTRACT_VERSION_LEGACY,
+    EVALUATION_CONTRACT_VERSION_SAFETY_V2,
+    EVALUATION_CONTRACT_VERSION_V3,
+    EVALUATION_CONTRACT_VERSIONS,
+    SCORING_CONTRACT_VERSION,
+    TASK_IDENTITY_V2_FIELDS,
+    TASK_IDENTITY_V3_FIELDS,
+    TASK_PAYLOAD_FIELDS,
+    TASK_PAYLOAD_FIELDS_V3,
     TASK_SCHEMA_VERSION_V2,
+    TASK_SCHEMA_VERSION_V3,
     AttemptResult,
+    CampaignConfig,
     EvaluationProtocol,
     PhysicalCondition,
+    TaskSpec,
     build_task_identity,
+    build_task_payload,
     canonical_json,
     code_identity_digest,
+    compute_campaign_id,
     compute_candidate_id,
     compute_physics_model_hash,
     compute_task_id,
@@ -41,6 +56,7 @@ from scripts.exp.r1d_tuning_schema import (
     load_task,
     read_tasks,
     sha256_payload,
+    task_payload_digest,
     validate_payload,
     write_tasks,
 )
@@ -601,3 +617,319 @@ def test_protocol_from_dict_ignores_unknown_keys() -> None:
     assert protocol_cls.from_dict(protocol_cls().to_dict()).hash == default.hash
     with pytest.raises(ValueError):
         protocol_cls.from_dict({**_FROZEN_DEFAULT_DICT, "protocol_version": "v2"})
+
+
+# ---------------------------------------------------------------------------
+# B5/S12：任务科学载荷 v3（评分合同版本 + 有效物理身份摘要）
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture(scope="module")
+def campaign_v3(campaign):
+    """由冻结 v2 YAML 派生 v3 campaign（任务物化默认走 v3 语义）。"""
+    return dataclasses.replace(campaign, task_schema_version=TASK_SCHEMA_VERSION_V3)
+
+
+@pytest.fixture(scope="module")
+def v3_tasks(campaign_v3):
+    """生成一次 v3 P0 任务（两模式共 100 个）。"""
+    return build_tasks(campaign_v3, "P0")
+
+
+def _payload_common(campaign) -> dict:
+    """构造 ``build_task_payload`` 的六个科学字段。"""
+    condition = campaign.physical_conditions[0]
+    return {
+        "mode": "torque",
+        "effective_config": {"mpc": {"total_horizon": 270}},
+        "task_overrides": {"mpc.total_horizon": 270},
+        "ball_initial_state": {"p0": (0.0, 1.0, 2.0), "v0": (3.0, 0.0, -1.0)},
+        "physics_condition": condition.to_dict(),
+        "evaluation_protocol": campaign.evaluation_protocol.to_dict(),
+    }
+
+
+def test_scoring_contract_version_and_v3_fields_frozen() -> None:
+    """评分合同版本常量、白名单与 v3 载荷/身份字段集合必须冻结。"""
+    assert SCORING_CONTRACT_VERSION == "r1d_protocol_scoring_v3"
+    assert EVALUATION_CONTRACT_VERSION_V3 == "r1d_protocol_scoring_v3"
+    assert EVALUATION_CONTRACT_VERSION_LEGACY == "legacy_v1"
+    assert EVALUATION_CONTRACT_VERSION_SAFETY_V2 == "r1d_execution_safety_v2"
+    assert EVALUATION_CONTRACT_VERSIONS == (
+        EVALUATION_CONTRACT_VERSION_LEGACY,
+        EVALUATION_CONTRACT_VERSION_SAFETY_V2,
+        EVALUATION_CONTRACT_VERSION_V3,
+    )
+
+    assert TASK_PAYLOAD_FIELDS == (
+        "mode",
+        "effective_config",
+        "task_overrides",
+        "ball_initial_state",
+        "physics_condition",
+        "evaluation_protocol",
+    )
+    assert TASK_PAYLOAD_FIELDS_V3 == TASK_PAYLOAD_FIELDS + (
+        "evaluation_contract_version",
+        "effective_physics_hash",
+    )
+    assert TASK_IDENTITY_V2_FIELDS | {
+        "evaluation_contract_version",
+        "effective_physics_hash",
+    } == TASK_IDENTITY_V3_FIELDS
+    assert len(TASK_IDENTITY_V2_FIELDS) == 11
+    assert len(TASK_IDENTITY_V3_FIELDS) == 13
+
+
+def test_v2_task_payload_digest_stays_six_fields(campaign) -> None:
+    """v2 任务保持六字段科学载荷与旧摘要语义（逐字节漂移即回归）。
+
+    旧 v2 task_id 不因 B5 引入 v3 而改变：载荷键集、摘要算法、to_dict 键集
+    都必须与历史一致（这里用“重算摘要 == 存储摘要 + 六字段逐一敏感”冻结）。
+    """
+    task = build_tasks(campaign, "P0")[0]
+    assert task.schema_version == TASK_SCHEMA_VERSION_V2
+    assert task.evaluation_contract_version is None
+    assert task.effective_physics_hash is None
+
+    payload = task.science_payload()
+    assert tuple(payload) == TASK_PAYLOAD_FIELDS
+    assert task.task_payload_sha256 == task_payload_digest(payload)
+    assert task.task_payload_sha256 == task_payload_digest(
+        payload, payload_fields=TASK_PAYLOAD_FIELDS
+    )
+    # 六个科学字段逐一进入摘要：任一字段变化都必须改变摘要。
+    digests = {
+        task_payload_digest({**payload, name: "changed"})
+        for name in TASK_PAYLOAD_FIELDS
+    }
+    assert len(digests) == len(TASK_PAYLOAD_FIELDS)
+    assert task.task_payload_sha256 not in digests
+
+    # 旧 v2 JSON 键集不新增 v3 字段，且写回→读回→再写回字节稳定。
+    payload_dict = task.to_dict()
+    assert "evaluation_contract_version" not in payload_dict
+    assert "effective_physics_hash" not in payload_dict
+    restored = TaskSpec.from_dict(json.loads(canonical_json(payload_dict)))
+    assert restored.to_dict() == payload_dict
+    assert restored.task_id == task.task_id
+
+
+def test_v3_campaign_materializes_eight_field_tasks(campaign, v3_tasks) -> None:
+    """v3 campaign 物化 8 字段任务：版本/物理摘要绑定、identity 13 键、可执行。"""
+    v3_task = v3_tasks[0]
+    v2_task = build_tasks(campaign, "P0")[0]
+    assert v3_task.schema_version == TASK_SCHEMA_VERSION_V3
+    payload = v3_task.science_payload()
+    assert tuple(payload) == TASK_PAYLOAD_FIELDS_V3
+    assert payload["evaluation_contract_version"] == EVALUATION_CONTRACT_VERSION_V3
+    assert re.fullmatch(r"[0-9a-f]{64}", payload["effective_physics_hash"])
+    assert v3_task.evaluation_contract_version == EVALUATION_CONTRACT_VERSION_V3
+    assert v3_task.effective_physics_hash == payload["effective_physics_hash"]
+    assert v3_task.task_payload_sha256 == task_payload_digest(
+        payload, payload_fields=TASK_PAYLOAD_FIELDS_V3
+    )
+    assert set(v3_task.identity) == TASK_IDENTITY_V3_FIELDS
+    assert v3_task.identity["schema"] == TASK_SCHEMA_VERSION_V3
+    assert v3_task.is_executable
+    # 同一 mode/case/condition 下 v3 语义必须得到不同于 v2 的 task_id。
+    assert (
+        v3_task.mode,
+        v3_task.candidate_id,
+        v3_task.case_id,
+        v3_task.physics_condition_id,
+    ) == (
+        v2_task.mode,
+        v2_task.candidate_id,
+        v2_task.case_id,
+        v2_task.physics_condition_id,
+    )
+    assert v3_task.task_id != v2_task.task_id
+    assert v2_task.schema_version == TASK_SCHEMA_VERSION_V2
+    # v3 JSON 含两个新身份字段，且写回→读回→再写回字节稳定。
+    dto = v3_task.to_dict()
+    assert dto["evaluation_contract_version"] == EVALUATION_CONTRACT_VERSION_V3
+    assert dto["effective_physics_hash"] == v3_task.effective_physics_hash
+    restored = TaskSpec.from_dict(json.loads(canonical_json(dto)))
+    assert restored.to_dict() == dto
+    assert restored.task_id == v3_task.task_id
+
+
+def test_v3_payload_digest_binds_contract_and_physics_hash(
+    campaign, v3_tasks
+) -> None:
+    """v3 摘要必须绑定评分合同版本与有效物理身份摘要。"""
+    task = v3_tasks[0]
+    payload = task.science_payload()
+    base = task_payload_digest(payload)
+    assert base == task.task_payload_sha256
+
+    changed_contract = {**payload, "evaluation_contract_version": "r1d_execution_safety_v2"}
+    assert task_payload_digest(changed_contract) != base
+    changed_physics = {**payload, "effective_physics_hash": "e" * 64}
+    assert task_payload_digest(changed_physics) != base
+    # 新旧版本必须得到不同摘要（v3 不是 v2 摘要的超集复用）。
+    v2_task = build_tasks(campaign, "P0")[0]
+    assert task_payload_digest(v2_task.science_payload()) != base
+
+    # 只出现一个 v3 字段 → 拒绝推断，不得静默按 6 字段摘要。
+    partial = {
+        name: value for name, value in payload.items() if name != "effective_physics_hash"
+    }
+    with pytest.raises(ValueError, match="必须同时包含"):
+        task_payload_digest(partial)
+    # 多出非科学字段 → 拒绝。
+    with pytest.raises(ValueError, match="非科学字段"):
+        task_payload_digest({**payload, "run_dir": "/tmp/x"})
+
+
+def test_build_task_payload_v3_contract_rules(campaign) -> None:
+    """v3 载荷构造：两新字段必须同时提供且通过白名单/摘要格式校验。"""
+    common = _payload_common(campaign)
+    with pytest.raises(ValueError, match="不支持的评分合同版本"):
+        build_task_payload(**common)
+    with pytest.raises(ValueError, match="不支持的评分合同版本"):
+        build_task_payload(**common, effective_physics_hash="a" * 64)
+    # 缺少有效物理摘要 → 先撞摘要格式校验（两新字段在 v3 载荷中均为必填）。
+    with pytest.raises(ValueError, match="64 位小写十六进制"):
+        build_task_payload(
+            **common, evaluation_contract_version=EVALUATION_CONTRACT_VERSION_V3
+        )
+
+    # v2 载荷不得携带 v3 字段（历史六字段逐字节稳定）。
+    with pytest.raises(ValueError, match="v2 任务科学载荷不得包含 v3 专用字段"):
+        build_task_payload(
+            **common,
+            schema_version=TASK_SCHEMA_VERSION_V2,
+            evaluation_contract_version=EVALUATION_CONTRACT_VERSION_V3,
+            effective_physics_hash="a" * 64,
+        )
+    # 未知 schema 版本。
+    with pytest.raises(ValueError, match="task schema 版本不支持"):
+        build_task_payload(**common, schema_version="r1d_tuning_task_v9")
+    # 非法评分合同版本。
+    with pytest.raises(ValueError, match="不支持的评分合同版本"):
+        build_task_payload(
+            **common,
+            evaluation_contract_version="r1d_bogus_v9",
+            effective_physics_hash="a" * 64,
+        )
+    # effective_physics_hash 必须 64 位小写十六进制。
+    with pytest.raises(ValueError, match="64 位小写十六进制"):
+        build_task_payload(
+            **common,
+            evaluation_contract_version=EVALUATION_CONTRACT_VERSION_V3,
+            effective_physics_hash="A" * 64,
+        )
+    with pytest.raises(ValueError, match="64 位小写十六进制"):
+        build_task_payload(
+            **common,
+            evaluation_contract_version=EVALUATION_CONTRACT_VERSION_V3,
+            effective_physics_hash="a" * 63,
+        )
+
+
+def test_v3_task_identity_binding_rejects_drift(campaign, v3_tasks) -> None:
+    """v3 TaskSpec 拒绝身份漂移、缺字段、v2 携带 v3 字段与未知协议键。"""
+    task = v3_tasks[0]
+
+    # 顶层新字段与嵌套 identity 不一致。
+    with pytest.raises(ValueError, match="与 identity 不一致"):
+        dataclasses.replace(task, effective_physics_hash="f" * 64)
+
+    # identity 缺 v3 字段（同时重算 task_id，确保进入键集校验分支）。
+    missing_key_identity = {
+        name: value
+        for name, value in task.identity.items()
+        if name != "evaluation_contract_version"
+    }
+    with pytest.raises(ValueError, match="identity 字段与规范不一致"):
+        dataclasses.replace(
+            task,
+            identity=missing_key_identity,
+            task_id=compute_task_id(missing_key_identity),
+        )
+
+    # v3 任务缺少评分合同版本（顶层与 identity 同为 None）→ 白名单校验拒绝。
+    none_version_identity = {**task.identity, "evaluation_contract_version": None}
+    with pytest.raises(ValueError, match="不支持的评分合同版本"):
+        dataclasses.replace(
+            task,
+            evaluation_contract_version=None,
+            identity=none_version_identity,
+            task_id=compute_task_id(none_version_identity),
+        )
+
+    # v3 任务的评价协议读回必须走严格解析：未知键直接拒绝。
+    with pytest.raises(ValueError, match="无法解析"):
+        TaskSpec.from_dict(
+            {
+                **task.to_dict(),
+                "evaluation_protocol": {**task.evaluation_protocol, "bogus_key": 1},
+            }
+        )
+
+    # v2 任务不得携带 v3 专用身份字段。
+    v2_task = build_tasks(campaign, "P0")[0]
+    with pytest.raises(ValueError, match="v2 task 不得携带 v3 专用身份字段"):
+        TaskSpec.from_dict(
+            {
+                **v2_task.to_dict(),
+                "evaluation_contract_version": EVALUATION_CONTRACT_VERSION_V3,
+            }
+        )
+
+
+def test_campaign_v3_uses_strict_protocol_and_versioned_id(campaign) -> None:
+    """campaign 读入：缺 task_schema_version 按 v2 历史；v3 用严格协议与新区分 id。"""
+    base = campaign.to_dict()
+    # 旧 YAML 缺 task_schema_version → 保持 v2 行为与历史自动 id。
+    v2_payload = {
+        name: value for name, value in base.items() if name != "task_schema_version"
+    }
+    restored_v2 = CampaignConfig.from_dict(v2_payload)
+    assert restored_v2.task_schema_version == TASK_SCHEMA_VERSION_V2
+    assert restored_v2.effective_physics_hash is None
+    assert compute_campaign_id(restored_v2) == compute_campaign_id(campaign)
+
+    # v3 显式声明 → 严格协议解析；campaign id 计入版本与有效物理摘要。
+    v3_payload = {
+        **base,
+        "task_schema_version": TASK_SCHEMA_VERSION_V3,
+        "effective_physics_hash": "b" * 64,
+    }
+    restored_v3 = CampaignConfig.from_dict(v3_payload)
+    assert restored_v3.task_schema_version == TASK_SCHEMA_VERSION_V3
+    assert compute_campaign_id(restored_v3) != compute_campaign_id(campaign)
+    other_hash = CampaignConfig.from_dict(
+        {**v3_payload, "effective_physics_hash": "c" * 64}
+    )
+    assert compute_campaign_id(other_hash) != compute_campaign_id(restored_v3)
+
+    # v3：未知协议键在 read 时就拒绝；v2 历史宽松路径仍忽略未知键。
+    with pytest.raises(ValueError, match="未知键"):
+        CampaignConfig.from_dict(
+            {
+                **v3_payload,
+                "evaluation_protocol": {
+                    **v3_payload["evaluation_protocol"],
+                    "bogus_key": 1,
+                },
+            }
+        )
+    lax_v2 = CampaignConfig.from_dict(
+        {
+            **v2_payload,
+            "evaluation_protocol": {
+                **v2_payload["evaluation_protocol"],
+                "bogus_key": 1,
+            },
+        }
+    )
+    assert lax_v2.task_schema_version == TASK_SCHEMA_VERSION_V2
+
+    # v2 campaign 不得携带 v3 专用有效物理摘要。
+    with pytest.raises(ValueError, match="v2 campaign 不得携带 effective_physics_hash"):
+        CampaignConfig.from_dict(
+            {**v2_payload, "effective_physics_hash": "b" * 64}
+        )

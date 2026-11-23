@@ -1,8 +1,10 @@
-# RM-65 实时 MPC 击球系统：架构与算法详解
+# RM-65 MPC 击球系统：架构与算法详解（含旧版 realtime 脚本参考）
 
 > 本文分两部分：**第 1 部分（§0）是现行 V12 架构**（`EpisodeRunner` 管线 +
 > `MPCController` 策略化 + 可组合组件）；**第 2 部分（§1–§12）是旧版
 > `rm65_mpc_tube_constraint_realtime.py` 的历史参考**，仅用于理解演进而非现状。
+> 文中的“realtime”均指历史脚本名/旧实现术语，**不代表当前实时能力**；现行离线
+> 管线耗时量级见 [R1D×V12 使用说明](r1d_v12_usage.md) 与核心机制文档。
 > 现行核心机制（代价/求解器/Tube/安全滤波/执行器模式）以
 > [MPC+iLQR 核心机制](rm65_mpc_ilqr_core.md) 与
 > [src/ilqt/README.md](../src/ilqt/README.md) 为准。
@@ -118,7 +120,7 @@ post_exec_hooks                            # 记录/诊断/产物
 | 参数 | 旧版值 |
 |---|---|
 | `dt` | 5 ms（200 Hz） |
-| `replan_interval` | 实时 10 / 离线 20 |
+| `replan_interval` | 旧 realtime 模式 10 / 离线 20 |
 | `far_threshold` | 50 |
 | `near_threshold` | `max(50, k_hit_total/3)`（旧版派生） |
 | `horizon` | 120 |
@@ -161,17 +163,17 @@ post_exec_hooks                            # 记录/诊断/产物
 - 旧版用解析窗口：`(k≤30 且 dist<0.35) 或 k≤10`，弹性系数 `e≈0.8`，
   `v_new = v_pre - (1+e)·v_rel,n·n`；
 - 现行 V12 的命中判定由 MuJoCo 真实接触 + `ContactEvent`/`hit_detection` 完成；
-  但**解析反弹响应仍在使用**：首次命中后 `sim_component.py:414-425` 调用
-  `compute_rebound_velocity(..., e=0.8)` 并 `set_ball_vel`（`src/sim/replay.py` 共享），
-  所以不能写成“不再用解析反弹”。
+  但**解析反弹响应仍在使用**：首次命中后 `SimComponent` 的接触恢复分支调用
+  `compute_rebound_velocity(..., e=0.8)`（定义在 `src/sim/replay.py`）并
+  `set_ball_vel`，所以不能写成“不再用解析反弹”。
 
 ## §8 异步重规划（历史）
 
 - 旧版实验性后台线程重规划，未作为默认路径；
 - 现行 `AsyncReplanner` 已模块化（`src/ilqt/async_replanner.py`），V12 默认
   `async_mode=False`；R1D 启用异步需 `async_mode=True` 且注入 `planning_env_factory`
-  （`src/sim/episode/assembly.py:271-279` 已注入 bundle 工厂，未注入时 `MPCController`
-  显式 `ValueError`，见 `tests/test_r1d_async_replanner.py`）。
+  （`assemble_episode`（`src/sim/episode/assembly.py`）已注入 bundle 工厂，未注入时
+  `MPCController.__init__` 显式 `ValueError`，见 `tests/test_r1d_async_replanner.py`）。
 
 ## §9 数据流（历史）
 
@@ -225,10 +227,12 @@ post_exec_hooks                            # 记录/诊断/产物
    - `paper/` 目录被 `.gitignore` 忽略，`paper/discussion/` 未纳入版本库；
      该链接在 worktree 中不存在，文档中改用本文件与核心机制文档的源码证据。
 4. **其他历史不准确陈述（已在本文件相应位置修正）：**
-   - 安全滤波「越界 PD 推回」并非仅历史：规划侧现行是 beta 递降 + 紧急制动
+   - 安全滤波「越界 PD 推回」的说法已过时：规划侧现行是 beta 递降 + 紧急制动
      （`src/ilqt/components/predictive_safety.py`）；RM65 仿真执行组件 `SimComponent`
-     仍在 POST-step 对越过 X 墙的 body 施加 PD 推回（`sim_component.py:345-363`，
-     仅 `hard_x_body_ids` 非空时；`assembly.py:291-299`），R1D 不触发 X 墙。
+     在 POST-step 只做执行层锁存——越界写 `execution_stop_reason="x_wall_violation"`、
+     由 runner 下一步停止，**不做 PD 推回、也不补步**（一次 execute 只推进一个 `dt`，
+     C-003/C-008）；仅 `x_wall_enabled` 且 `hard_x_body_ids` 非空时检查（`assemble_episode`
+     按 `V12RobotBundle.x_wall` 注入），R1D 两参数缺省、不触发 X 墙。
    - 运行代价「控制力矩 + 关节加速度 + 控制变化率」方向正确但不完整：现行生产代价为
      `ControlEffort + Smoothness(Q_qdot/Q_qddot/Q_du) + QdotLimit + TcpSoft + TerminalHit`
      （`src/ilqt/cost.py::build_production_cost`），其中 qddot 用 `qdot/dt` 近似，

@@ -6,6 +6,7 @@ import csv
 import dataclasses
 import hashlib
 import json
+import logging
 import os
 import sys
 from pathlib import Path
@@ -522,6 +523,123 @@ def test_workers_one_and_four_give_same_statuses(tmp_path, monkeypatch):
     second = {row["task_id"]: row["status"] for row in _read_rows(roots[1])}
     assert first == second
     assert len(first) == 20
+
+
+def test_build_summary_records_workers_concurrency_status(tmp_path):
+    """E-103：summary 记录 workers 与并发正确性状态，旧键保持不变。"""
+    config = load_campaign(CONFIG_PATH)
+    base = {
+        "run_id": "run-e103",
+        "phase": "P0",
+        "counts": {"failed": 1, "timeout": 2, "unknown": 3, "skipped": 4},
+        "attempted": 5,
+        "succeeded": 4,
+        "strict": True,
+    }
+    summary_one = runner_module._build_summary(config, workers=1, **base)
+    assert summary_one["schema"] == "r1d_tuning_summary_v1"
+    assert summary_one["workers"] == 1
+    assert summary_one["concurrency_verified"] is True
+    # 旧键集合不变，只新增 workers/concurrency_verified 两键。
+    assert set(summary_one) == {
+        "schema",
+        "event",
+        "run_id",
+        "campaign_id",
+        "phase",
+        "workers",
+        "concurrency_verified",
+        "attempted",
+        "succeeded",
+        "failed",
+        "timed_out",
+        "cancelled",
+        "error",
+        "invalid",
+        "unknown",
+        "skipped_resumed",
+        "zero_attempted",
+        "strict",
+        "interrupted_run",
+    }
+    summary_four = runner_module._build_summary(config, workers=4, **base)
+    assert summary_four["workers"] == 4
+    assert summary_four["concurrency_verified"] is False
+    # 旧调用不传 workers：默认按单 worker 处理（兼容既有直接调用）。
+    legacy = runner_module._build_summary(config, **base)
+    assert legacy["workers"] == 1
+    assert legacy["concurrency_verified"] is True
+
+
+def test_workers_gt_one_warns_and_manifest_records_unverified(
+    tmp_path, caplog, capsys
+):
+    """E-103：workers>1 告警，summary/manifest 标记并发未验证，退出码不变。"""
+    config, root = _make_campaign(tmp_path)
+    fake = _write_fake_episode(tmp_path)
+    with caplog.at_level(logging.WARNING):
+        code = run_campaign(
+            config,
+            workers=2,
+            resume=False,
+            phase="P0",
+            campaign_root=root,
+            episode_command=[sys.executable, str(fake)],
+            timeout_s=60.0,
+            limit=1,
+        )
+    assert code == 0
+    concurrency_warnings = [
+        record.getMessage()
+        for record in caplog.records
+        if "多进程并发未经本项目并发正确性验证" in record.getMessage()
+    ]
+    assert len(concurrency_warnings) == 1
+    assert "workers=2" in concurrency_warnings[0]
+    manifest = json.loads(
+        (root / "manifest.json").read_text(encoding="utf-8")
+    )
+    summary = manifest["summary"]
+    assert summary["schema"] == "r1d_tuning_summary_v1"
+    assert summary["workers"] == 2
+    assert summary["concurrency_verified"] is False
+    assert manifest["workers"] == 2
+    # stdout 单行摘要与 manifest.summary 同源（同一 dict 序列化）。
+    stdout_events = [
+        json.loads(line)
+        for line in capsys.readouterr().out.splitlines()
+        if line.startswith('{"schema": "r1d_tuning_summary_v1"')
+    ]
+    assert len(stdout_events) == 1
+    assert stdout_events[0] == summary
+
+
+def test_workers_one_emits_no_concurrency_warning(tmp_path, caplog):
+    """E-103：workers=1 不告警，summary 记录并发已验证。"""
+    config, root = _make_campaign(tmp_path)
+    fake = _write_fake_episode(tmp_path)
+    with caplog.at_level(logging.WARNING):
+        code = run_campaign(
+            config,
+            workers=1,
+            resume=False,
+            phase="P0",
+            campaign_root=root,
+            episode_command=[sys.executable, str(fake)],
+            timeout_s=60.0,
+            limit=1,
+        )
+    assert code == 0
+    assert not [
+        record
+        for record in caplog.records
+        if "多进程并发未经本项目并发正确性验证" in record.getMessage()
+    ]
+    manifest = json.loads(
+        (root / "manifest.json").read_text(encoding="utf-8")
+    )
+    assert manifest["summary"]["workers"] == 1
+    assert manifest["summary"]["concurrency_verified"] is True
 
 
 def test_coordinator_lock_rejects_second_runner(tmp_path, monkeypatch):
@@ -2054,12 +2172,31 @@ def test_keyboard_interrupt_marks_interrupted_and_resume_recovers(
     """R1-03/R1-06：Ctrl-C→interrupted 行（非 execution_error），resume 补跑。"""
     import _thread
     import threading
+    import time
 
     config, root = _make_campaign(tmp_path)
     fake = _write_fake_episode(tmp_path)
     monkeypatch.setenv("R1D_FAKE_SLEEP", "5.0")
-    timer = threading.Timer(1.0, _thread.interrupt_main)
-    timer.start()
+    # 不能再用固定 1.0s 计时器：阶段门禁/物化耗时是机器负载相关的，慢机上
+    # 中断可能早于 _run_locked 进入 writer 上下文，导致没有任何 attempt 启动、
+    # 也就不存在 results.csv；该竞争会让本测试伪失败。改为等第一个 attempt
+    # 目录真正出现后再中断，语义不变（中断在途 attempt），结果确定。
+    stop_polling = threading.Event()
+
+    def _interrupt_after_first_attempt_starts() -> None:
+        deadline = time.monotonic() + 30.0
+        while time.monotonic() < deadline:
+            if next((root / "raw").glob("*/attempt-*"), None) is not None:
+                _thread.interrupt_main()
+                return
+            if stop_polling.wait(0.01):
+                return
+        _thread.interrupt_main()  # 兜底：超时仍中断，让断言暴露真实问题
+
+    interrupter = threading.Thread(
+        target=_interrupt_after_first_attempt_starts, daemon=True
+    )
+    interrupter.start()
     try:
         with pytest.raises(KeyboardInterrupt):
             run_campaign(
@@ -2073,7 +2210,8 @@ def test_keyboard_interrupt_marks_interrupted_and_resume_recovers(
                 limit=2,
             )
     finally:
-        timer.cancel()
+        stop_polling.set()
+        interrupter.join(timeout=5.0)
     rows = _read_rows(root)
     assert len(rows) == 1  # 第二个任务尚未启动，不得出行
     assert rows[0]["status"] == "interrupted"

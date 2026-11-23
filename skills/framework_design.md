@@ -39,8 +39,8 @@
 - 保持函数粒度适中，单一职责
 
 ### 5. 添加测试
-- 在 `tests/` 下创建对应的测试文件（源文件→测试文件映射见 [file_management.md §目录结构映射](file_management.md#目录结构映射)）
-- 至少覆盖：构造函数、核心方法的输入输出形状
+- 先复用已有行为/依赖测试（模块可能已被现有测试间接覆盖，见 [file_management.md §目录结构映射](file_management.md#目录结构映射)）
+- 只有真实行为缺口才新增测试文件；至少覆盖：构造函数、核心方法的输入输出形状
 
 ## 核心设计原则
 
@@ -110,18 +110,40 @@ class CostFunc:
 组合化实现（CompositeCost + 独立代价项 + Tube/softmin）见 [src/ilqt/README.md](../src/ilqt/README.md)
 与 [docs/rm65_mpc_ilqr_core.md §二](../docs/rm65_mpc_ilqr_core.md#二代价函数)。
 
+### 可维护性治理
+
+治理原则全文、来源证据与验收标准见
+[docs/agent_maintainability_governance.md](../docs/agent_maintainability_governance.md)。
+
+设计/重构时先判断“这次变更需要理解的模块/文档是否更少”，而不是“目录是否更细”：
+
+- **深接口优先**：模块接口小、隐藏实现知识；新增接口/子包必须有明确的“何时读”与
+  职责边界。行数阈值（如 >500 行）只触发复查，**不自动拆分**。
+- **按变更场景判断耦合**：频繁共同变更、共享同一块知识 → 放同一模块；只共享契约 →
+  用窄接口；装配工厂、共享 schema、`types`/聚合入口属合理高耦合，不机械判“god module”。
+- **导入/依赖检查**：依赖方向 `types ← 实现模块 ← facade`，`src/` 不得 import `scripts/`；
+  复用 `tests/test_artifact_dependency_direction.py` 等现有导入契约检查；函数内延迟导入
+  仅用于避免循环/导入期副作用，并注释理由；facade 必须同一对象转发并由测试锁定。
+- **任务导航**：README/文档按“触发条件 → 先读文档 → 入口 → 测试”组织；局部细节放
+  模块 README/docstring，根 AGENTS 只保留全局约束与路由。
+- **单一事实来源**：模型 XML、配置分层、模块职责各只有一个维护位置；改代码同步改
+  对应 README/docstring，引用源码用符号/模块而非易漂移行号。
+- **持续收敛**：重构完成后复查文档入口与既有检查是否仍生效；过期说明删除或标注
+  “历史记录/未核实”。
+
 ## 新增模块检查清单
 - [ ] 文件位于正确的 `src/` 子目录
 - [ ] `__init__.py` 已创建并导出公有接口
 - [ ] 类型提示标注在所有函数签名上
 - [ ] 中文 docstring 写在所有公有函数上
 - [ ] 核心逻辑有中文注释
-- [ ] `tests/` 下有对应测试文件
-- [ ] 无循环依赖；import 期无模型加载/仿真/写文件副作用
+- [ ] 复用已有行为/依赖测试；只有实际行为缺口才新增测试（不强制每个源文件配镜像测试）
+- [ ] 无循环依赖；import 期无模型加载/仿真/写文件副作用（复用现有导入契约检查）
 - [ ] 模块职责/入口变化已同步对应模块 README 与本文件/AGENTS 导航
 
 ## 相关文档
 - 源码总索引：[src/README.md](../src/README.md)
+- 可维护性治理（文档分工/耦合判断/收敛标准）：[docs/agent_maintainability_governance.md](../docs/agent_maintainability_governance.md)
 - 算法机制：[docs/rm65_mpc_ilqr_core.md](../docs/rm65_mpc_ilqr_core.md)
 - 当前管线架构与历史勘误：[docs/architecture_and_algorithm.md](../docs/architecture_and_algorithm.md)
 - 数据流：[docs/rm65_mpc_ilqr_pipeline.md](../docs/rm65_mpc_ilqr_pipeline.md)

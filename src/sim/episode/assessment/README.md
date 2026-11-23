@@ -8,7 +8,7 @@
 | 契约记录 | `records.py` | 唯一的冻结记录类型：`RecoveryOutcome`、`ContactEvidence`、`EvaluationEvidence` 及类型别名 |
 | 恢复执行 | `recovery.py` | `run_recovery_hold` / `_hold_control`：主控制段结束后的保持控制、安全滤波、物理执行与 E2a 门禁语义 |
 | 证据采集 | `evidence.py` | `capture_evaluation_evidence`：写者停止后一次性读取回合状态；`evaluate_episode` 兼容入口（一次采集 + 一次评分） |
-| 纯评分 | `scoring.py` | `contact_success` / `evaluate_evidence` / `evaluate_unreachable` 及纯 helper：只读证据与协议，返回既有 JSON 结构 |
+| 纯评分 | `scoring.py` | `contact_success` / `evaluate_evidence` / `evaluate_unreachable` 及纯 helper：只读证据与协议，按 `legacy_v1` / `r1d_execution_safety_v2` / `r1d_protocol_scoring_v3` 三份合同返回既有 JSON 结构 |
 
 `src/sim/episode/evaluation.py` 只保留**同对象 facade**（旧路径兼容）：
 逐名重导出父模块原有的 25 个模块级名字以及 `EvaluationProtocol`，不复制实现、
@@ -226,6 +226,7 @@ E2d 负责“产物 schema + 序列化 writer/reader”，**不得**在本文件
 | `last_stop_reason` | `str \| None` | 快照 | 原值 |
 | `recovery` | `RecoveryOutcome` | 快照 | `to_dict()` 全部 7 字段 |
 | `wall_time_s` | `float \| None` | 快照 | 原值（可非有限） |
+| `safety_evidence` | `Mapping[str, object] \| None` | 快照 | B3/S8：执行安全证据 version=1 的规范 JSON 值；`None` 表示未适用（RM65/fake/旧证据），**不得**与“零违例”混同；序列化/反序列化按原映射保留，未知字段拒绝 |
 
 E2d 读取约束：
 
@@ -236,23 +237,124 @@ E2d 读取约束：
 - 数组必须保存为独立副本（磁盘/跨进程已脱离借用窗口）；NaN/Inf 必须可逆编码，
   不得在写盘时洗零。
 
+## B3/S8 执行安全证据与版本化评分（C-001/C-010/E-003）
+
+本节的实现落在 `src/sim/contact_observation.py`（采集）、`records.py`
+（`EvaluationEvidence.safety_evidence` 快照字段）、`scoring.py`（版本化判据）
+与 `src/sim/episode/results.py` / `execution.py`（结果与编排接线）。
+
+- **单一来源**：安全证据只来自真实执行环境的 `ContactObserver`（`ProfileSimEnv`
+  的物理步钩子），经 `run_metrics["safety_evidence"]` 一次注入结果/产物/评分；
+  评分层不自行从 `X_history`/`stop_reason`/`hit_type` 反推。无法证明生命周期
+  完整时写 `sampling_complete=false`，不能把“没有证据”当成“零违例”。
+- **三类停止语义必须区分**：
+  1) **预测拒绝**（`last_stop_reason` 为过滤器的 `stop_reason`，如
+     `x_wall_forbidden`/`unreachable`）：规划侧未通过，未发生真实禁触；
+  2) **实际禁止接触**（`safety_evidence.observed_forbidden_contact_steps > 0`）：
+     真实物理步内观测到保护对 `distance <= 0`，即使此前已击中也判失败；
+  3) **证据不完整**（`sampling_complete=false`）：观察器异常、漏采样或未知
+     直接步进，评分 fail-closed 并给出 `safety_evidence_incomplete`。
+- **离散观测限制**（如实记录）：采样是每积分步后按“本步积分接触副本 + 当前
+  位形独立查询”两阶段检查；`mj_step` 内部子步扫掠与穿过后复原的瞬时接触可能
+  检测不到，`observed_forbidden_contact_steps == 0` 只表示“已采样位形与积分
+  接触中未观测到”，不是连续时间无碰撞证明。正 margin 仅诊断，不升级为违例。
+- **停止计数与运行状态分开**：`safety_stop_count` 是本回合锁存的 0/1
+  安全终止事件数（预测拒绝、实际禁触、X 墙、观察器故障）；`emergency_stop_count`
+  是规划安全器既有制动触发计数（仅规划器生命周期内，不等于真机物理急停）；
+  `execution_outcome`/`status` 是运行状态（completed→ok、failed→error），
+  不代表科学命中与否；三者都不代替评分结果。
+- **版本化合同**：`EVALUATION_CONTRACT_VERSION_LEGACY = "legacy_v1"` 保持旧
+  19 键输出逐字段不变（历史重评分/旧缓存）；B5/S12 起 R1D 新回合默认
+  `r1d_protocol_scoring_v3`（见下一节），`r1d_execution_safety_v2` 降为显式
+  历史版本。v2/v3 输出在旧 19 键上追加
+  `evaluation_contract_version` / `safety_evidence` / `safety_pass` /
+  `safety_problems` 共 23 键；通过条件为 applicability=applicable、
+  sampling_complete=true、无 initial 违例、observed_forbidden_contact_steps=0，
+  且原成功条件不变；unknown/incomplete 一律 false 并给明确 `safety_problems`，
+  不误报“已碰撞”。RM65/fake 保持 legacy_v1（不适用安全采样）。
+- **身份隔离**：合同版本进入评分证据与调参 campaign 身份；旧缓存/旧
+  campaign 不会因“新增字段”被假命中，也不会自动升级。
+
+## B5/S12 评分合同 v3（`r1d_protocol_scoring_v3`，R1D 默认）
+
+B5/S12 起 R1D 评价回合默认评分合同是 `r1d_protocol_scoring_v3`
+（`EVALUATION_CONTRACT_VERSION_V3`）；`r1d_execution_safety_v2` 降为显式历史
+版本，`legacy_v1` 保持旧 19 键逐字段不变。三个版本都只在 `scoring.py` 一处
+解析与判分，`evaluation.py` facade 不复制实现。
+
+- **版本解析（显式优先）**：`_resolve_evaluation_contract_version(evidence,
+  explicit)` 显式参数优先；`None` 时按证据推断——
+  `safety_evidence.applicability == "applicable"` → v3，否则 legacy_v1
+  （**不再推断 v2**）。显式版本不在白名单（`legacy_v1` /
+  `r1d_execution_safety_v2` / `r1d_protocol_scoring_v3`）抛 `ValueError`。
+  历史 v2 结果/旧缓存重评分必须显式传 `r1d_execution_safety_v2`，不能依赖
+  推断。
+- **合格接触（D-006 权威拍面单源）**：`_contact_success_v3` 只按真实拍面原始
+  证据判：`physical_contact is True`（严格布尔，`bool()` 强制值拒绝）、
+  `surface_kind == "face"`、`other_geom_name == face_geom_name`（权威拍面 geom
+  名由 `EpisodeAssembly.contact_face_geom_name` 透传到
+  `EvaluationEvidence.face_geom_name`；R1D 取 `bundle.geometry.racket_face_geom`，
+  RM65 为 `None`）、`face_speed_m_s` 有限且**严格大于**
+  `protocol.contact_min_face_speed_m_s`、
+  `completed_step <= contact_deadline_step`。v3 **不看 `hit_type`**、不再用
+  硬编码 `racket_face` 名匹配；失败时给明确 `reason`：
+  `no_physical_contact` / `face_geometry_unresolved` / `non_face_geom` /
+  `non_finite_face_speed` / `face_speed_too_low` / `contact_too_late` /
+  `no_qualified_contact` / `invalid_physical_contact`。显式 v3 但证据缺
+  `face_geom_name` 时 fail-closed（`face_geometry_unresolved`）。
+- **完整继承 v2 安全否决（D-005）**：v3 复用 `_evaluate_safety_evidence`，
+  applicability=applicable、`sampling_complete is True`、无 initial 违例、
+  `observed_forbidden_contact_steps == 0` 等条件与 v2 相同；
+  `failure_reason` 优先级仍为 v2 规则（`safety_evidence_incomplete` >
+  `observed_forbidden_contact`）再回退 legacy 优先级；`status` 语义同 v2
+  （legacy 合格但安全否决 → `error`）。unknown/incomplete/违例一律拒绝，
+  不因缺少证据而误报成功。
+- **D-004 清理**：删除不可达的 `safety_filter_stop_before_contact` 失败分支
+  （B3 时期死分支）；输出键 `safety.stop_before_contact` 保留、语义不变，
+  legacy/v2 输出不受影响。
+- **k_hit_remaining 接线（D-002）**：`src/sim/episode/execution.py` 不再把安全器
+  `k_hit_remaining` 设为 `max(99, terminal_exempt_steps + 1)`，改为
+  `int(protocol.k_hit_remaining)` 后接线到 `assembly.safety`；若
+  `k_hit_remaining <= terminal_exempt_steps` 在评价路径抛 `ValueError`
+  （评价全程禁止终段速度豁免）。默认 99 保持，显式 120 生效。
+- **身份影响**：评分合同版本写入 `evaluation` 输出、`run_metrics` 与产物顶层
+  `evaluation_contract_version`，并进入 T7 task/campaign 身份与 verify 重评分
+  版本解析（见 `src/sim/episode/README.md` 与 `scripts/exp/README.md`）；旧
+  campaign/旧产物不会因新增版本字段被假命中，也不会自动升级；重评分旧证据
+  必须显式指定与写入时一致的版本。
+
 ## 测试入口
 
 ```bash
-# 单元 + 兼容 + 既有评价测试（含 4 项父基线 physics_snapshot 失败，见任务记录）
-pytest tests/test_episode_assessment_records.py \
-       tests/test_episode_assessment_evidence.py \
+# B3：执行安全观察与版本化评分（含真实 R1D 短回合 e2e）
+pytest tests/test_execution_contact_observation.py \
+       tests/test_episode_safety_evidence.py \
+       tests/test_episode_runner.py \
+       tests/test_v12_episode_termination.py \
        tests/test_episode_assessment_scoring.py \
+       tests/test_episode_assessment_evidence.py \
+       tests/test_episode_assessment_records.py -q
+
+# B5/S12：v3 默认合同、严格拍面判定、严格协议解析与版本解析
+pytest tests/test_episode_scoring_v3.py \
+       tests/test_episode_protocol_strict.py \
+       tests/test_episode_assessment_current_behavior.py \
        tests/test_episode_assessment_compat.py \
+       tests/test_episode_assessment_records.py \
+       tests/test_episode_assessment_evidence.py \
+       tests/test_episode_assessment_scoring.py -q
+
+# 既有评价 + 兼容 facade + 编排
+pytest tests/test_episode_assessment_compat.py \
        tests/test_episode_decomposition.py \
        tests/test_r1d_tuning_evaluation.py \
-       tests/test_r1d_tuning_evaluation_boundaries.py \
-       tests/test_r1d_tuning_schema.py \
-       tests/test_r1d_tuning_worker_numerical.py -q
+       tests/test_r1d_tuning_evaluation_boundaries.py -q
 
-# 父/新差分（真实 P0 seed10000 回合，必须显式给父 checkout）
-EPISODE_ASSESSMENT_BASE=/abs/path/to/parent_worktree \
-  pytest tests/test_episode_assessment_equivalence.py -q
+# H2/H3（当前分支；H1 历史整回合 oracle 只在固定 history checkout 内执行）
+EPISODE_ASSESSMENT_LEGACY_BASE=/data/fxy/research/Tennis_robot_mujoco_sim/.worktrees/r1d-sim-integrity-history \
+  pytest tests/test_episode_assessment_equivalence.py \
+         tests/test_episode_assessment_baseline_contract.py \
+         tests/test_episode_assessment_current_behavior.py -q
 ```
 
 ## 维护提示
@@ -262,3 +364,7 @@ EPISODE_ASSESSMENT_BASE=/abs/path/to/parent_worktree \
   index 约定、原因优先级、步数预算、控制公式、RNG 与物理值。
 - 新增字段/入口需要同时更新：`records.py` 契约、本 README、E2d 交接表与
   facade 导出面审计（旧路径不扩大）。
+- B5/S12 已把默认评分合同切到 `r1d_protocol_scoring_v3`。再改版本必须同时
+  更新 `scoring.py` 常量/白名单、`evaluation` 输出键契约、产物顶层字段、
+  调参 task/campaign 身份与 verify 版本解析、H3 当前行为基线；legacy_v1
+  输出必须保持逐字段不变，不能用“忽略 safety 字典”的方式放行新旧差分。

@@ -7,6 +7,8 @@
 * ``build_result``：把 ``SimComponent`` 的 history/接触事实、MPC 运行指标
   汇总成 :class:`V12EpisodeResult`，并按需写 ``dump_trajectory``；
 * ``build_unreachable_result``：早退编排入口（显式接收准备阶段快照）；
+* ``build_early_stop_result``：prepare 返回边界已到期/取消的共享早退入口
+  （R3-05，写入终态事实但不伪造轨迹/计数）；
 * ``_explicit_runtime_options`` / ``_runtime_option_overrides`` /
   ``_apply_limits_overrides`` / ``_real_config_snapshot``：旧调用形态兼容
   适配器（被测直接调用，必须保持签名与语义）；
@@ -23,9 +25,13 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import json
+import os
+import tempfile
 import time
 from collections.abc import Mapping
 from dataclasses import fields
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -54,6 +60,50 @@ from src.sim.v12_robot_adapter import V12RobotBundle
 if TYPE_CHECKING:  # pragma: no cover - 仅类型检查使用，避免运行期循环导入
     from src.sim.episode.assembly import EpisodeAssembly
     from src.sim.episode.assessment.records import EvaluationEvidence
+
+
+# ---------------------------------------------------------------------------
+# 执行状态常量（S11/C-002：规范化停止原因单源，产物与状态字典共用）
+# ---------------------------------------------------------------------------
+
+TIMED_OUT_STOP_REASON = "wall_timeout"
+CANCELLED_STOP_REASON = "cancelled"
+PLANNER_ERROR_STOP_REASON = "planner_error"
+EPISODE_ERROR_STOP_REASON = "episode_error"
+
+# 这些 failure_reason 只是“未达成目标/未进入执行”的解释，不构成执行失败：
+# ball_unreachable=规划判定不可达（未进入主段），ball_state_unavailable=球状态
+# 在安全步内不可获得。其余非空 failure_reason（x_wall_violation、safety_filter_stop、
+# planner_error 等）都是终止事实，归一 status 时必须保留为失败（R1-04）。
+_NONFAILURE_REASON_VALUES = frozenset({"ball_unreachable", "ball_state_unavailable"})
+
+# 超时/取消/运行期异常有独立语义，不能落入 legacy 的 ball_state_unavailable 误判。
+_NON_BALL_STATE_STOP_REASONS = frozenset(
+    {
+        "timeout",
+        TIMED_OUT_STOP_REASON,
+        "cancelled",
+        CANCELLED_STOP_REASON,
+        "planner_error",
+        PLANNER_ERROR_STOP_REASON,
+        "episode_error",
+        EPISODE_ERROR_STOP_REASON,
+    }
+)
+
+# R3-05：prepare 返回边界已到期/取消时的终态事实映射。键是内部终态原因
+# （"timed_out"/"cancelled"），failure_reason 沿用结果层既有口径
+# （wall_timeout/cancelled，与 runner 超时/取消同源）；legacy stop_reason 与
+# post_hit_skipped_reason 沿用 timeout/cancelled（与正常超时/取消路径一致）。
+_EARLY_STOP_CAUSES = frozenset({"timed_out", "cancelled"})
+_EARLY_STOP_FAILURE_REASONS = {
+    "timed_out": TIMED_OUT_STOP_REASON,
+    "cancelled": CANCELLED_STOP_REASON,
+}
+_EARLY_STOP_LEGACY_STOP_REASONS = {
+    "timed_out": "timeout",
+    "cancelled": "cancelled",
+}
 
 
 # ---------------------------------------------------------------------------
@@ -110,6 +160,74 @@ def _serialize_hit_window(window: HitWindow | None) -> dict[str, Any] | None:
     }
 
 
+def _target_metadata_section(
+    config: ResolvedV12Config,
+) -> dict[str, Any] | None:
+    """构造产物 ``target_metadata`` 节（A-004/F-007）。
+
+    值取最终解析结果；``source/kind/provisional/note`` 取自覆盖层声明，
+    未声明路径记为 ``unknown``（不回填、不猜测权威值）。旧构建（任务
+    配置无 ``metadata`` 节）返回 None，产物侧保持旧字段集、不写该键。
+    """
+    metadata = getattr(config, "target_metadata", None)
+    if not metadata:
+        return None
+    values: dict[str, Any] = {
+        "target.center": np.asarray(config.target_center).tolist(),
+        "target.offset": float(config.target_offset),
+        "target.workspace_radius": float(config.workspace_radius),
+    }
+    result: dict[str, Any] = {}
+    for path in sorted(metadata):
+        entry = dict(metadata[path])
+        key = path.split(".", 1)[1] if "." in path else path
+        kind = str(entry.get("kind", "unknown"))
+        payload: dict[str, Any] = {
+            "value": values.get(path),
+            "source": str(entry.get("source", "unknown")),
+            "kind": kind,
+            "provisional": bool(
+                entry.get("provisional", kind != "authoritative")
+            ),
+        }
+        if "note" in entry:
+            payload["note"] = str(entry["note"])
+        result[key] = payload
+    return result
+
+
+def _physics_identity_from_snapshot(
+    snapshot: Mapping[str, Any] | None,
+) -> dict[str, Any] | None:
+    """取 P3 物理覆盖生效后的有效物理身份（快照优先于 bundle）。"""
+    if not snapshot:
+        return None
+    identity = snapshot.get("physics_identity")
+    return dict(identity) if isinstance(identity, Mapping) else None
+
+
+def _evaluation_contract_version(
+    evaluation: Mapping[str, Any] | None,
+    run_metrics: Mapping[str, Any] | None = None,
+) -> str | None:
+    """取评价协议契约版本（A-105）。
+
+    优先 ``evaluation`` 字典内的 ``evaluation_contract_version`` /
+    ``contract_version``；缺失时回退 ``run_metrics`` 同名键。两者都缺失
+    返回 None（调用方不写键，不伪造版本）。
+    """
+    if isinstance(evaluation, Mapping):
+        for key in ("evaluation_contract_version", "contract_version"):
+            value = evaluation.get(key)
+            if value is not None:
+                return str(value)
+    if isinstance(run_metrics, Mapping):
+        value = run_metrics.get("evaluation_contract_version")
+        if value is not None:
+            return str(value)
+    return None
+
+
 def _r1d_artifact_metadata(
     config: ResolvedV12Config,
     bundle: V12RobotBundle,
@@ -118,6 +236,7 @@ def _r1d_artifact_metadata(
     joint_names: tuple[str, ...],
     ball_initial: tuple[np.ndarray, np.ndarray],
     backend: dict[str, str],
+    workspace_center: np.ndarray | None = None,
 ) -> dict[str, Any]:
     """生成 R1D 旧 ``r1d_sim_episode_v1`` schema 所需静态元数据。
 
@@ -155,7 +274,7 @@ def _r1d_artifact_metadata(
         else "",
         "model_template": _sha256_file(template_path) if template_path else "",
     }
-    return {
+    metadata: dict[str, Any] = {
         "schema": "r1d_sim_episode_v1",
         "simulation_only": True,
         "robot_id": config.robot_id,
@@ -168,7 +287,13 @@ def _r1d_artifact_metadata(
         "provisional_fields": provisional_fields,
         "fixed_scene_params": scene_snapshot,
         "workspace": {
-            "center": np.asarray(config.target_center).tolist(),
+            # B-005：工作空间中心优先取准备阶段的显式值（R1D=target_center），
+            # 旧构建/None 回退 config.target_center（逐位等价）。
+            "center": np.asarray(
+                config.target_center
+                if workspace_center is None
+                else workspace_center
+            ).tolist(),
             "radius": float(config.workspace_radius),
         },
         "ball_initial": {
@@ -178,6 +303,11 @@ def _r1d_artifact_metadata(
         "seed": None if config.seed is None else int(config.seed),
         "environment": classify_hit_result(False, False, 0.0, robot_name="R1-A7-D"),
     }
+    # A-004/F-007：目标区域来源元数据（旧 target 数组/键保持不动）
+    target_metadata = _target_metadata_section(config)
+    if target_metadata is not None:
+        metadata["target_metadata"] = target_metadata
+    return metadata
 
 
 def _model_dependency_manifest(bundle: V12RobotBundle) -> list[dict[str, Any]]:
@@ -339,11 +469,230 @@ def _apply_limits_overrides(
     return apply_runtime_overrides(bundle, resolved, dt=float(dt))
 
 
+def _recovery_safety_stop_reason(run_metrics: Mapping[str, Any]) -> str | None:
+    """从 run_metrics 的可选 recovery 事实提取安全类停止原因。
+
+    ``EpisodeRunner`` 本身不返回 recovery 段（recovery 在评价分支单独执行），
+    这里只是调用方主动注入 ``run_metrics["recovery"]`` 时的宽容通道；缺失或
+    非安全类失败一律返回 ``None``，不改变 legacy 失败判定。
+    """
+    recovery = run_metrics.get("recovery")
+    if recovery is None:
+        return None
+    if isinstance(recovery, Mapping):
+        failed = bool(recovery.get("failed"))
+        reason = recovery.get("safety_stop_reason") or recovery.get(
+            "failure_reason"
+        )
+    else:
+        failed = bool(getattr(recovery, "failed", False))
+        reason = getattr(recovery, "safety_stop_reason", None) or getattr(
+            recovery, "failure_reason", None
+        )
+    if not failed or reason is None:
+        return None
+    reason = str(reason)
+    # 只承认安全类原因；数值/控制类失败保持 legacy 判定口径。
+    if reason in {
+        "observed_forbidden_contact",
+        "observation_error",
+        "safety_filter_stop",
+    }:
+        return reason
+    return None
+
+
+def finalize_execution_status(
+    run_metrics: Mapping[str, Any],
+    *,
+    safety_evidence: Mapping[str, Any] | None = None,
+    timed_out: bool = False,
+    cancelled: bool = False,
+    execution_error: str | None = None,
+) -> dict[str, Any]:
+    """把运行指标与安全证据归一为运行状态（三键 + 可选 ``execution_error``）。
+
+    失败优先级（S11/C-002）：hard safety（安全滤波拒绝/禁止接触/采样不完整/
+    观察器故障/显式观测停止/recovery 安全停止）→ ``failed``；其次 ``cancelled``
+    → ``cancelled``；其次软 deadline 超时（``timed_out`` 参数或
+    ``run_metrics["timed_out"]``）→ ``timed_out``；其次 ``execution_error`` 或
+    ``run_metrics["planner_error"]`` → ``failed``；其余 ``completed``。未命中、
+    球不可达、``max_steps`` 等仍为 ``completed``——是否科学命中/安全成功由
+    评分层回答，这里不混用。``safety_evidence`` 缺失（``None``）或
+    ``not_applicable``/``unknown`` 不构成失败，也**不能**据此宣称安全通过。
+
+    Args:
+        run_metrics: ``EpisodeRunner.run`` 返回的指标（可为测试替身 Mapping）。
+        safety_evidence: 单源安全证据快照（S3 字段）或 ``None``。
+        timed_out: 软 deadline 超时事实（协作式中止，非安全事件）。
+        cancelled: 外部取消事实（进程监督/用户取消的协作退出）。
+        execution_error: 运行期异常字符串（如 ``repr(exc)``）；``None`` 表示
+            无运行期异常，此时返回字典不追加该键（保持普通产物逐字不变）。
+
+    Returns:
+        含 ``execution_outcome``/``status``/``execution_stop_reason`` 的字典；
+        ``execution_error`` 非 ``None`` 时额外含同名键。
+    """
+    unsafe = bool(run_metrics.get("unsafe", False))
+    raw_reason = run_metrics.get("execution_stop_reason")
+    raw_reason = None if raw_reason is None else str(raw_reason)
+
+    safety_failed = False
+    evidence_reason: str | None = None
+    if isinstance(safety_evidence, Mapping):
+        applicability = safety_evidence.get("applicability")
+        observed_steps = safety_evidence.get(
+            "observed_forbidden_contact_steps"
+        )
+        sampling_complete = safety_evidence.get("sampling_complete")
+        observation_error = bool(safety_evidence.get("observation_error"))
+        initial_forbidden = bool(
+            safety_evidence.get("initial_forbidden_contact")
+        )
+        try:
+            observed_positive = int(observed_steps) > 0  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            observed_positive = False
+        if applicability == "applicable":
+            safety_failed = bool(
+                initial_forbidden
+                or observed_positive
+                or sampling_complete is False
+                or observation_error
+            )
+            # 证据自身能给出停止原因时（例如观察器故障/初始违例没有经过
+            # runner 的 execution_stop_reason 通道），也要规范化出来。
+            if initial_forbidden or observed_positive:
+                evidence_reason = "observed_forbidden_contact"
+            elif observation_error or sampling_complete is False:
+                evidence_reason = "observation_error"
+
+    recovery_reason = _recovery_safety_stop_reason(run_metrics)
+    hard_safety_failed = bool(
+        unsafe or safety_failed or raw_reason is not None or recovery_reason
+    )
+    # 解析超时/取消/运行期异常事实（显式参数优先，兼容 run_metrics 键直传）。
+    timed_out_fact = bool(
+        timed_out or bool(run_metrics.get("timed_out", False))
+    )
+    cancelled_fact = bool(
+        cancelled or bool(run_metrics.get("cancelled", False))
+    )
+    planner_error = run_metrics.get("planner_error")
+    if execution_error is None and planner_error is not None:
+        execution_error = str(planner_error)
+
+    # R1-04：failure_reason 也是终止事实。旧 metrics 投影可能保留 failure_reason
+    # 却丢掉 execution_stop_reason（例如 RM65 x_wall_violation），此时必须仍归
+    # failed 并保留原因，不能因“原始原因键缺失”而二次归一成 completed。
+    # 仅排除 ball_unreachable/ball_state_unavailable 这两类“未达成目标”的解释。
+    failure_reason_fact: str | None = None
+    raw_failure_reason = run_metrics.get("failure_reason")
+    if raw_reason is None and raw_failure_reason is not None:
+        failure_text = str(raw_failure_reason).strip()
+        if failure_text and failure_text not in _NONFAILURE_REASON_VALUES:
+            failure_reason_fact = failure_text
+            if failure_text in {"timeout", TIMED_OUT_STOP_REASON}:
+                timed_out_fact = True
+            elif failure_text == CANCELLED_STOP_REASON:
+                cancelled_fact = True
+            elif failure_text in {
+                PLANNER_ERROR_STOP_REASON,
+                EPISODE_ERROR_STOP_REASON,
+            }:
+                execution_error = execution_error or failure_text
+            else:
+                # 安全执行停止或其它显式执行终止（如 x_wall_violation）均属失败。
+                hard_safety_failed = True
+
+    # 规范化停止原因：hard safety 保持原有优先级（观测类最高，其次滤波拒绝，
+    # 再次证据/恢复事实，最后透传原值）；非安全失败按取消→超时→运行期异常
+    # 归一为规范常量。无法归类的证据不完整只影响 failed，不伪造停止原因。
+    stop_reason: str | None = None
+    if raw_reason == "observed_forbidden_contact":
+        stop_reason = "observed_forbidden_contact"
+    elif raw_reason == "observation_error":
+        stop_reason = "observation_error"
+    elif unsafe:
+        stop_reason = "safety_filter_stop"
+    elif evidence_reason is not None:
+        stop_reason = evidence_reason
+    elif raw_reason is not None:
+        stop_reason = raw_reason
+    elif failure_reason_fact is not None:
+        stop_reason = failure_reason_fact
+    elif recovery_reason is not None:
+        stop_reason = recovery_reason
+
+    if hard_safety_failed:
+        outcome = "failed"
+    elif cancelled_fact:
+        outcome = "cancelled"
+        stop_reason = CANCELLED_STOP_REASON
+    elif timed_out_fact:
+        outcome = "timed_out"
+        stop_reason = TIMED_OUT_STOP_REASON
+    elif execution_error is not None:
+        outcome = "failed"
+        if stop_reason is None:
+            stop_reason = PLANNER_ERROR_STOP_REASON
+    else:
+        outcome = "completed"
+
+    status: dict[str, Any] = {
+        "execution_outcome": outcome,
+        "status": "ok" if outcome == "completed" else "error",
+        "execution_stop_reason": stop_reason,
+    }
+    if execution_error is not None:
+        status["execution_error"] = execution_error
+    return status
+
+
+def _resolve_emergency_stop_count(
+    run_metrics: Mapping[str, Any],
+    safety_evidence: Mapping[str, Any] | None,
+) -> Any:
+    """解析本回合预测器紧急制动计数（单源：优先安全证据，其次 run_metrics）。"""
+    value: Any = None
+    if isinstance(safety_evidence, Mapping):
+        value = safety_evidence.get("emergency_stop_count")
+    if value is None:
+        value = run_metrics.get("emergency_stop_count")
+    return value
+
+
+def _inject_execution_status(
+    metrics: dict[str, Any],
+    *,
+    safety_evidence: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    """把安全证据与运行状态写入 metrics 顶层（原地修改并返回状态字典）。
+
+    ``safety_evidence`` 保留原始引用（不复制、不改写），未知字段写 ``None``，
+    不伪造 0/false。返回的状态字典供 failure_reason 判定复用。
+    """
+    execution_status = finalize_execution_status(
+        metrics, safety_evidence=safety_evidence,
+    )
+    metrics["safety_evidence"] = safety_evidence
+    metrics["execution_outcome"] = execution_status["execution_outcome"]
+    metrics["status"] = execution_status["status"]
+    metrics["execution_stop_reason"] = execution_status[
+        "execution_stop_reason"
+    ]
+    metrics["emergency_stop_count"] = _resolve_emergency_stop_count(
+        metrics, safety_evidence,
+    )
+    return execution_status
+
+
 def _resolve_failure_reason(
     *,
     run_metrics: Mapping[str, Any],
     ball_unreachable: bool,
     stop_reason: str | None,
+    execution_stop_reason: str | None = None,
 ) -> str | None:
     """按旧 ``r1d_runner`` 顺序判定失败原因（R08 纯函数）。
 
@@ -361,25 +710,162 @@ def _resolve_failure_reason(
         ball_unreachable: MPC 层是否标记来球不可达。
         stop_reason: 终止原因（``"mpc_done"``/``"max_steps"``/``"no_ball"``/
             ``"unsafe"``/``None``）。
+        execution_stop_reason: 规范化安全停止原因（``finalize_execution_status``
+            的结果）；``observed_forbidden_contact``/``observation_error`` 优先
+            映射为同名/``safety_evidence_incomplete`` 失败原因。
 
     Returns:
         失败原因字符串；正常完成返回 ``None``。
     """
+    # S3/S5：观测到的真实禁止接触与证据不完整优先级最高（安全事实优先于
+    # legacy 的 ball_state_unavailable 等口径），其余沿用旧顺序。
+    if execution_stop_reason == "observed_forbidden_contact":
+        return "observed_forbidden_contact"
+    if execution_stop_reason == "observation_error":
+        return "safety_evidence_incomplete"
+    # S11/C-002：超时/取消/运行期异常有独立语义，不得被 legacy
+    # ``ball_state_unavailable``（提前退出且 safe_steps<total_steps）误判。
+    if execution_stop_reason in {
+        TIMED_OUT_STOP_REASON,
+        CANCELLED_STOP_REASON,
+        PLANNER_ERROR_STOP_REASON,
+        EPISODE_ERROR_STOP_REASON,
+    }:
+        return str(execution_stop_reason)
     error = run_metrics.get("error")
     if error:
         return str(error)
+    planner_error = run_metrics.get("planner_error")
+    if planner_error is not None:
+        return PLANNER_ERROR_STOP_REASON
+    # R1-04：其它规范化安全停止事实（如 RM65 执行层锁存的
+    # ``x_wall_violation``、恢复保持的 ``safety_filter_stop``）必须原样保留为
+    # failure_reason，不能被 legacy 的 ``ball_state_unavailable`` 启发式覆盖，
+    # 否则同一失败在 execution_stop_reason 与 failure_reason 两个字段上不一致。
+    if execution_stop_reason is not None:
+        return str(execution_stop_reason)
     if ball_unreachable:
         return "ball_unreachable"
     if stop_reason == "unsafe":
         return "safety_filter_stop"
+    # 未经 finalize 的调用方仍可能直接传 runner 原始停止原因：这里同样归一，
+    # 且禁止落入 ball_state_unavailable。
+    if stop_reason in {"timeout", TIMED_OUT_STOP_REASON}:
+        return TIMED_OUT_STOP_REASON
+    if stop_reason in {"cancelled", CANCELLED_STOP_REASON}:
+        return CANCELLED_STOP_REASON
+    if stop_reason in {"planner_error", PLANNER_ERROR_STOP_REASON}:
+        return PLANNER_ERROR_STOP_REASON
+    if stop_reason in {"episode_error", EPISODE_ERROR_STOP_REASON}:
+        return EPISODE_ERROR_STOP_REASON
     safe_steps = int(run_metrics.get("safe_steps", 0))
     total_steps = int(run_metrics.get("total_steps", 0))
     if stop_reason == "no_ball" or (
         stop_reason not in _POST_HIT_ALLOWED_STOP_REASONS
+        and stop_reason not in _NON_BALL_STATE_STOP_REASONS
         and safe_steps < total_steps
     ):
         return "ball_state_unavailable"
     return None
+
+
+# ---------------------------------------------------------------------------
+# Episode attempt 记录（S11/C-002：结构化失败元数据，JSON 原生）
+# ---------------------------------------------------------------------------
+
+
+def build_attempt_record(
+    *,
+    outcome: str,
+    failure_reason: str | None,
+    error: str | None,
+    traceback: str | None,
+    artifacts_available: bool,
+    artifact_committed: bool,
+    generation_id: int | str | None = None,
+    extra: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """构造一次回合尝试（attempt）的结构化记录（schema r1d_episode_attempt_v1）。
+
+    记录只包含 JSON 原生字段：运行期异常统一转成字符串（``error`` 用
+    ``repr``/``str`` 的调用方值，``traceback`` 为格式化文本），不携带异常
+    对象本身，避免序列化与跨进程传输失败。``extra`` 中的扩展字段并入顶层，
+    但不得覆盖本 schema 的既有字段（既有字段优先，保持单源事实）。
+
+    Args:
+        outcome: 尝试结论（如 ``"ok"``/``"failed"``/``"timed_out"``）。
+        failure_reason: 失败原因（正常为 ``None``）。
+        error: 运行期异常字符串（无异常为 ``None``）。
+        traceback: 格式化 traceback 文本（无异常为 ``None``）。
+        artifacts_available: 产物是否可用（attempt 目录里是否有可读产物）。
+        artifact_committed: 产物是否已原子提交（未提交时上层可安全重试/清理）。
+        generation_id: 生成代号（worker 重试/覆盖时用于区分尝试；可为 ``None``）。
+        extra: 附加 JSON 原生字段（只并入顶层，不覆盖既有 schema 字段）。
+
+    Returns:
+        可直接 ``json.dumps`` 的字典。
+    """
+    record: dict[str, Any] = {
+        "schema": "r1d_episode_attempt_v1",
+        "written_utc": datetime.now(timezone.utc).isoformat(),
+        "outcome": str(outcome),
+        "failure_reason": None if failure_reason is None else str(failure_reason),
+        "error": None if error is None else str(error),
+        "traceback": None if traceback is None else str(traceback),
+        "artifacts_available": bool(artifacts_available),
+        "artifact_committed": bool(artifact_committed),
+        "generation_id": generation_id,
+    }
+    if extra:
+        for key, value in dict(extra).items():
+            record.setdefault(str(key), value)
+    return record
+
+
+def write_attempt_record(path: Path, record: Mapping[str, Any]) -> None:
+    """把 attempt 记录原子写入 ``path``（best-effort，磁盘异常交由调用者）。
+
+    实现为同目录临时文件 + ``os.replace``：写入/fsync 成功后才替换目标文件，
+    任意一步失败都会清理临时文件并重抛。本函数**不吞**磁盘异常：调用方若
+    已在处理原始运行期异常，应在 ``except OSError`` 中记录写盘失败并继续
+    传播原始异常（不得用写盘失败覆盖原始异常）。
+
+    Args:
+        path: 目标文件路径（父目录不存在时自动创建）。
+        record: :func:`build_attempt_record` 产出的 JSON 原生字典。
+
+    Raises:
+        OSError: 创建目录、写临时文件、fsync 或 ``os.replace`` 失败。
+    """
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    payload = (
+        json.dumps(
+            dict(record),
+            ensure_ascii=False,
+            allow_nan=False,
+            indent=2,
+        )
+        + "\n"
+    )
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{target.name}.",
+        suffix=".tmp",
+        dir=str(target.parent),
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, target)
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 # ---------------------------------------------------------------------------
@@ -398,15 +884,31 @@ def _unreachable_result(
     rng: np.random.Generator,
     target_center: np.ndarray,
     workspace_radius: float,
+    workspace_center: np.ndarray | None = None,
     evaluation: dict[str, Any] | None = None,
     physics_snapshot: dict[str, Any] | None = None,
     evaluation_evidence: EvaluationEvidence | None = None,
+    safety_evidence: Mapping[str, Any] | None = None,
+    early_stop_cause: str | None = None,
+    ball_unreachable: bool = True,
+    evaluation_skipped_reason: str | None = None,
 ) -> V12EpisodeResult:
-    """构造「球不在工作空间」早退结果（旧脚本打印后 return 的等价物）。
+    """构造早退结果（不可达 / prepare 边界到期或取消共用同一 metrics 字面量）。
 
     行数说明（contracts §1.7）：约 170 行，主体是与 :func:`build_result`
     对照的 metrics 字面量镜像。两份字面量放在同一文件相邻位置，便于 schema
     漂移审查；抽成共享构造函数会掩盖“早退口径与正常路径独立”的事实，故不抽。
+
+    Args:
+        early_stop_cause: R3-05 终态原因。``None``（默认）表示既有
+            ``ball_unreachable`` 口径；``"timed_out"``/``"cancelled"`` 时把
+            failure_reason/stop_reason/post_hit_skipped_reason 改成超时/取消
+            事实，并写入 ``timed_out``/``cancelled`` 顶层标志。
+        ball_unreachable: 是否保留 ``unreachable=True`` 事实；正常不可达为
+            ``True``，prepare 已找到击球点但随后到期/取消（未进入执行）为
+            ``False``。
+        evaluation_skipped_reason: 评价协议存在但因早退跳过时写入 metrics
+            顶层的原因（``wall_timeout``/``cancelled``）；``None`` 不写键。
     """
     nq = int(execution.NQ)  # type: ignore[attr-defined]
     nx = int(execution.NX)  # type: ignore[attr-defined]
@@ -415,6 +917,12 @@ def _unreachable_result(
     x0[:nq] = np.asarray(bundle.init_q, dtype=np.float64)
     dt = float(config.dt)
     runtime = dict(config.runtime_overrides)
+    if early_stop_cause is None:
+        failure_reason = "ball_unreachable"
+        post_hit_skipped_reason = "ball_unreachable"
+    else:
+        failure_reason = _EARLY_STOP_FAILURE_REASONS[early_stop_cause]
+        post_hit_skipped_reason = _EARLY_STOP_LEGACY_STOP_REASONS[early_stop_cause]
     metrics: dict[str, Any] = {
         "total_steps": 0,
         "safe_steps": 0,
@@ -426,7 +934,7 @@ def _unreachable_result(
         "mpc_time_s": 0.0,
         "phase_timings": {"total_s": 0.0, "mpc_s": 0.0},
         "backend": dict(backend),
-        "failure_reason": "ball_unreachable",
+        "failure_reason": failure_reason,
         "runtime_overrides": dict(config.runtime_overrides),
         "ablation_mode": str(config.mpc_config.get("ablation_mode", "full")),
         "is_position_mode": str(config.actuator_mode) == "position",
@@ -451,12 +959,12 @@ def _unreachable_result(
         "p_ee_final": None,
         "p_racket_init": None,
         "post_hit_steps": 0,
-        "post_hit_skipped_reason": "ball_unreachable",
+        "post_hit_skipped_reason": post_hit_skipped_reason,
         "ball_speed_perturb_pct": float(
             runtime.get("ball_speed_perturb_pct", 0.0)
         ),
         "always_collision": bool(runtime.get("always_collision", False)),
-        "unreachable": True,
+        "unreachable": ball_unreachable,
         "proximity": {
             "ball_radius": float(config.scene_config.get("ball_radius", 0.033)),
             "racket_radius": (
@@ -485,10 +993,44 @@ def _unreachable_result(
         },
         "convergence": {},
         "workspace": {
-            "center": np.asarray(target_center).tolist(),
+            # B-005：显式 workspace_center 优先；None 回退 target_center（旧值）
+            "center": np.asarray(
+                target_center if workspace_center is None else workspace_center
+            ).tolist(),
             "radius": float(workspace_radius),
         },
     }
+
+    # A-002/A-004/A-105：有效物理身份、目标元数据与评价契约版本。
+    # 旧构建（RM65/无 metadata/physics 节）缺失这些事实时不写键，不伪造。
+    physics_identity = _physics_identity_from_snapshot(physics_snapshot)
+    if physics_identity is None:
+        bundle_identity = getattr(bundle, "physics_identity", None)
+        if isinstance(bundle_identity, Mapping):
+            physics_identity = dict(bundle_identity)
+    if physics_identity is not None:
+        metrics["physics_identity"] = physics_identity
+    target_metadata = _target_metadata_section(config)
+    if target_metadata is not None:
+        metrics["target_metadata"] = target_metadata
+    contract_version = _evaluation_contract_version(evaluation)
+    if contract_version is not None:
+        metrics["evaluation_contract_version"] = contract_version
+
+    # R3-05：prepare 返回边界已到期/取消时锁存终态事实：结果层按既有优先级
+    # 归一为 timed_out/cancelled + status=error；本路径没有执行步，不写轨迹。
+    if early_stop_cause is not None:
+        if early_stop_cause == "timed_out":
+            metrics["timed_out"] = True
+        else:
+            metrics["cancelled"] = True
+        metrics["stop_reason"] = _EARLY_STOP_LEGACY_STOP_REASONS[early_stop_cause]
+    if evaluation_skipped_reason is not None:
+        metrics["evaluation_skipped_reason"] = evaluation_skipped_reason
+
+    # S3/S5：早退路径没有执行步，但仍把 R1D 初始位形检查证据与规范化运行
+    # 状态写入 metrics 顶层；RM65/测试替身传 None，只写 None 不伪造 0。
+    _inject_execution_status(metrics, safety_evidence=safety_evidence)
 
     if str(bundle.robot_id) != "rm65":
         side = str(bundle.joint_names[0]).split("_", 1)[0]
@@ -505,6 +1047,7 @@ def _unreachable_result(
                 np.asarray(v0, dtype=np.float64),
             ),
             backend=backend,
+            workspace_center=workspace_center,
         )
         artifact.update(
             episode={
@@ -514,7 +1057,7 @@ def _unreachable_result(
                 "mpc_done": False,
                 "first_plan_ms": 0.0,
                 "wall_time_s": 0.0,
-                "failure_reason": "ball_unreachable",
+                "failure_reason": failure_reason,
             },
             hit={
                 "type": "miss",
@@ -577,11 +1120,16 @@ def build_unreachable_result(
     evaluation: dict[str, Any] | None = None,
     physics_snapshot: dict[str, Any] | None = None,
     evaluation_evidence: EvaluationEvidence | None = None,
+    safety_evidence: Mapping[str, Any] | None = None,
 ) -> V12EpisodeResult:
     """早退编排入口：由准备阶段快照构造 ``ball_unreachable`` 结果。
 
     Args:
         prep: ``hit_info is None`` 的准备阶段结果。
+        evaluation: 不可达协议的固定失败评分或 ``None``。
+        physics_snapshot: 物理参数快照或 ``None``。
+        evaluation_evidence: 评价证据（旧参数，当前早退路径不采集）。
+        safety_evidence: R1D 初始位形安全证据快照或 ``None``（RM65）。
 
     Returns:
         :class:`V12EpisodeResult`。
@@ -596,8 +1144,73 @@ def build_unreachable_result(
         rng=prep.rng,
         target_center=prep.target_center,
         workspace_radius=prep.workspace_radius,
+        # A-104/B-005：兼容旧测试的 SimpleNamespace 假 prep（无该字段→None）
+        workspace_center=getattr(prep, "workspace_center", None),
         evaluation=evaluation,
         physics_snapshot=physics_snapshot,
+        safety_evidence=safety_evidence,
+    )
+
+
+def build_early_stop_result(
+    prep: EpisodePreparation,
+    *,
+    cause: str,
+    evaluation: dict[str, Any] | None = None,
+    physics_snapshot: dict[str, Any] | None = None,
+    evaluation_evidence: EvaluationEvidence | None = None,
+    safety_evidence: Mapping[str, Any] | None = None,
+    evaluation_skipped_reason: str | None = None,
+) -> V12EpisodeResult:
+    """prepare 返回边界已到期/取消时构造共享早退结果（R3-05）。
+
+    与 :func:`build_unreachable_result` 共用同一 metrics 字面量（零步数、
+    空 history、prepare 已形成的初始位姿/来球快照），但把「未进入执行」的
+    原因锁存为 ``timed_out``/``cancelled`` 终态事实而不是 ``ball_unreachable``，
+    结果层因此归一为 ``status="error"`` 且带准确的 ``execution_outcome``。
+    本路径不推进仿真、不启动求解器/保持，也不伪造轨迹与停止次数。
+
+    Args:
+        prep: 准备阶段结果；``hit_info`` 为 None 时保留 ``unreachable=True``
+            事实，非 None 时写 ``unreachable=False``（已找到击球点但未执行）。
+        cause: 终态原因，只接受 ``"timed_out"`` 或 ``"cancelled"``。
+        evaluation: 评价结果；prepare 边界早退未执行协议，通常为 ``None``。
+        physics_snapshot: 物理参数快照或 ``None``。
+        evaluation_evidence: 评价证据（早退路径不采集）。
+        safety_evidence: R1D 初始位形安全证据快照或 ``None``（RM65）。
+        evaluation_skipped_reason: 评价协议存在但因早退跳过时写入 metrics
+            顶层的原因（``wall_timeout``/``cancelled``）；``None`` 不写键。
+
+    Returns:
+        :class:`V12EpisodeResult`。
+
+    Raises:
+        ValueError: ``cause`` 不在 ``{"timed_out", "cancelled"}`` 内。
+    """
+    if cause not in _EARLY_STOP_CAUSES:
+        raise ValueError(
+            "build_early_stop_result 只接受 timed_out/cancelled，"
+            f"收到 {cause!r}"
+        )
+    return _unreachable_result(
+        config=prep.config,
+        bundle=prep.bundle,
+        execution=prep.execution,
+        backend=prep.backend,
+        p0=prep.p0,
+        v0=prep.v0,
+        rng=prep.rng,
+        target_center=prep.target_center,
+        workspace_radius=prep.workspace_radius,
+        # A-104/B-005：兼容旧测试的 SimpleNamespace 假 prep（无该字段→None）
+        workspace_center=getattr(prep, "workspace_center", None),
+        evaluation=evaluation,
+        physics_snapshot=physics_snapshot,
+        evaluation_evidence=evaluation_evidence,
+        safety_evidence=safety_evidence,
+        early_stop_cause=cause,
+        ball_unreachable=getattr(prep, "hit_info", None) is None,
+        evaluation_skipped_reason=evaluation_skipped_reason,
     )
 
 
@@ -620,6 +1233,7 @@ def build_result(
     evaluation: dict[str, Any] | None = None,
     physics_snapshot: dict[str, Any] | None = None,
     evaluation_evidence: EvaluationEvidence | None = None,
+    safety_evidence: Mapping[str, Any] | None = None,
 ) -> V12EpisodeResult:
     """把运行期事实汇总为 ``V12EpisodeResult``（旧 L1033-1150 语义）。
 
@@ -642,6 +1256,11 @@ def build_result(
         post_hit_steps: 击打后实际执行步数。
         post_hit_skipped_reason: 跳过原因或 ``None``。
         dump_trajectory: 轨迹落盘路径或 ``None``。
+        evaluation: 评价协议评分或 ``None``。
+        physics_snapshot: 物理参数快照或 ``None``。
+        evaluation_evidence: 评价证据或 ``None``。
+        safety_evidence: 单源安全证据快照（S3 字段）或 ``None``（RM65/旧调用）；
+            仅写入 metrics 顶层，不改变既有数值/数组字段。
 
     Returns:
         :class:`V12EpisodeResult`。
@@ -664,6 +1283,7 @@ def build_result(
     ablation_mode = prep.ablation_mode
     shoulder_pos = prep.shoulder_pos
     shoulder_pos_source = prep.shoulder_pos_source
+    workspace_center = getattr(prep, "workspace_center", None)
     p_racket_init = prep.p_racket_init
     p0 = prep.p0
     v0 = prep.v0
@@ -777,10 +1397,16 @@ def build_result(
     time_arr = np.arange(X_arr.shape[0], dtype=np.float64) * dt
 
     # R08：终止原因优先于 mpc_done —— 安全拒绝/不可达不能被 done 掩盖。
+    # S3/S5：先把安全证据 + run_metrics 归一为运行状态，再以其规范化后的
+    # 停止原因参与 failure_reason 判定（观测类安全失败优先于 legacy 口径）。
+    execution_status = finalize_execution_status(
+        run_metrics, safety_evidence=safety_evidence,
+    )
     failure_reason = _resolve_failure_reason(
         run_metrics=run_metrics,
         ball_unreachable=ball_unreachable,
         stop_reason=str(run_metrics.get("stop_reason") or "") or None,
+        execution_stop_reason=execution_status["execution_stop_reason"],
     )
 
     metrics: dict[str, Any] = {
@@ -862,10 +1488,57 @@ def build_result(
         "convergence": dict(run_metrics.get("convergence", {}) or {}),
     }
 
+    # A-002/A-105：有效物理身份（P3 覆盖后以快照为准；缺失不写键）与
+    # 评价协议契约版本（从 evaluation/run_metrics 取，缺失不写）。
+    physics_identity = _physics_identity_from_snapshot(physics_snapshot)
+    if physics_identity is None:
+        bundle_identity = getattr(bundle, "physics_identity", None)
+        if isinstance(bundle_identity, Mapping):
+            physics_identity = dict(bundle_identity)
+    if physics_identity is not None:
+        metrics["physics_identity"] = physics_identity
+    contract_version = _evaluation_contract_version(evaluation, run_metrics)
+    if contract_version is not None:
+        metrics["evaluation_contract_version"] = contract_version
+
     # T6（R8 批准的最小集成）：把 SimComponent 在真实物理步采集的球—拍
     # 接触事件与新旧命中口径放入 result.metrics，供产物 writer 使用。
     # 只新增键，不改管线顺序/数值/筛选；旧 metric 键逐字不变。
     metrics.update(sim_component.contact_summary())
+
+    # S11/C-002：超时/取消/规划失败只在事实存在时提升到顶层 metrics，让
+    # _inject_execution_status 与最终产物看到同一份输入；正常路径键集不变。
+    # R1-04：运行终态事实必须**完整**保留（execution_stop_reason / error 等）。
+    # 否则 ``_inject_execution_status`` 只能从投影后的 metrics 再次归一化，
+    # 真实停止原因（如 RM65 ``x_wall_violation``、planning/planner 错误）会在
+    # 投影中丢失，被二次归一成 completed/ok，而 failure_reason 却仍是失败值。
+    if run_metrics.get("execution_stop_reason") is not None:
+        metrics["execution_stop_reason"] = run_metrics["execution_stop_reason"]
+    if bool(run_metrics.get("timed_out", False)):
+        metrics["timed_out"] = True
+    if bool(run_metrics.get("cancelled", False)):
+        metrics["cancelled"] = True
+    if bool(run_metrics.get("planning_failed", False)):
+        metrics["planning_failed"] = True
+    if run_metrics.get("planner_error") is not None:
+        metrics["planner_error"] = run_metrics["planner_error"]
+    if run_metrics.get("error") is not None:
+        metrics["error"] = run_metrics["error"]
+
+    # R2-06：已知的紧急制动计数必须在注入执行状态前提升到投影 metrics 顶层。
+    # ``_inject_execution_status`` 以投影后的 metrics 作为回退来源：若此处不
+    # 提升，RM65（无观察器 → safety_evidence=None）会把 run_metrics 里真实
+    # 存在的 0/正值重新解析成 None。单源语义：安全证据优先、其次 run_metrics
+    # （两者是同一 safety 对象计数的别名，不相加）；未知保持 None，不补 0。
+    emergency_stop_count = _resolve_emergency_stop_count(
+        run_metrics, safety_evidence,
+    )
+    if emergency_stop_count is not None:
+        metrics["emergency_stop_count"] = emergency_stop_count
+
+    # S3/S5（B3）：安全证据与运行状态写入 metrics 顶层；safety_evidence 保留
+    # 原始引用，未知值写 None 不伪造 0/false，旧键/数组不受影响。
+    _inject_execution_status(metrics, safety_evidence=safety_evidence)
 
     if robot_id != "rm65":
         side = str(bundle.joint_names[0]).split("_", 1)[0]
@@ -876,6 +1549,7 @@ def build_result(
             joint_names=tuple(bundle.joint_names),
             ball_initial=(p0_real, v0_real),
             backend=backend,
+            workspace_center=workspace_center,
         )
         artifact.update(
             episode={

@@ -189,6 +189,22 @@ def _mpc_workspace_center_pos(
     return np.asarray(config.target_center, dtype=np.float64).copy()
 
 
+def _mpc_explicit_workspace_center(
+    config: ResolvedV12Config,
+) -> np.ndarray | None:
+    """返回 ``MPCConfig.workspace_center`` 的显式值（B-005）。
+
+    RM65 返回 None（MPC 层回退 ``shoulder_pos``，与旧行为逐位等价）；
+    R1D 返回 ``config.target_center``（工作空间中心不再占用 shoulder_pos
+    槽位，``shoulder_pos`` 恢复为真实肩点/模型派生值）。该函数是
+    :func:`_mpc_workspace_center_pos` 旧槽位语义的显式字段版本，供
+    assembly 侧接线；旧函数保留给旧调用方/兼容导出。
+    """
+    if config.scene_config.get("shoulder_pos") is not None:
+        return None
+    return np.asarray(config.target_center, dtype=np.float64).copy()
+
+
 def _build_tube_config(cost_config: dict[str, Any]) -> TubeConfig:
     """从解析后的 cost 配置构建 ``TubeConfig``（缺省字段用 TubeConfig 默认）。"""
     tube_raw = cost_config.get("tube") or {}
@@ -502,6 +518,10 @@ class EpisodePreparation:
     v0_real: np.ndarray = field(default_factory=lambda: np.zeros(3))
     x0: np.ndarray = field(default_factory=lambda: np.zeros(0))
     physics_snapshot: dict[str, Any] | None = None
+    # A-104/B-005：MPC 工作空间中心显式值（RM65=None → 回退 shoulder_pos）
+    workspace_center: np.ndarray | None = None
+    # A-004/F-007：目标区域来源元数据（覆盖层声明 + 未声明 unknown）
+    target_metadata: dict[str, Any] | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -612,7 +632,9 @@ def prepare_episode(
     tube_cfg = _build_tube_config(cost_cfg)
 
     # P3 物理失配：必须在首次 reset/首步前应用，且只改执行模型。规划
-    # 模型保持标称估计；快照同时记录两套数组供产物审计。
+    # 模型保持标称估计；快照同时记录两套数组供产物审计。R1-09：快照
+    # 身份必须携带与任务声明一致的球物理解析值，否则 v3 生效物理身份
+    # 会因 ball_physics 段缺失而与物化派生值不一致。
     physics_snapshot: dict[str, Any] | None = None
     if physics_override is not None:
         physics_snapshot = apply_physics_override(
@@ -621,6 +643,7 @@ def prepare_episode(
             nominal_restitution=float(
                 scene_cfg.get("bounce_restitution", 0.75)
             ),
+            ball_physics=getattr(bundle, "ball_physics", None),
         )
         logger.info(
             "已应用 P3 物理覆盖 %s：damping×%.3f armature×%.3f mass×%.3f "
@@ -736,6 +759,10 @@ def prepare_episode(
         "p0": p0,
         "v0": v0,
         "physics_snapshot": physics_snapshot,
+        # B-005：工作空间中心走独立字段；RM65 None 保持旧 shoulder_pos 语义
+        "workspace_center": _mpc_explicit_workspace_center(config),
+        # A-004/F-007：目标区域元数据随回合携带（产物层据此写 target_metadata）
+        "target_metadata": config.target_metadata,
     }
 
     # ── 3. 击打点 + IK 可达性后过滤（旧 L716-758）───────────────────────

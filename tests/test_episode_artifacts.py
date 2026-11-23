@@ -25,6 +25,7 @@ import json
 import logging
 import re
 import shutil
+import struct
 import sys
 from dataclasses import replace
 from pathlib import Path
@@ -856,6 +857,45 @@ def _write_payload(directory: Path, payload: dict) -> None:
     )
 
 
+def _strip_new_protocol_signals(directory: Path) -> None:
+    """把新协议产物目录降级为旧格式（T5 显式 legacy 夹具）。
+
+    删除提交清单与发布中断标记，并从 payload 移除新协议信号字段；旧格式兼容
+    语义必须建立在“确实没有新协议信号”的目录上，不能在真 writer 产物字节上
+    做伪 legacy。
+    """
+    (directory / artifacts.ARTIFACT_COMMIT_NAME).unlink(missing_ok=True)
+    (directory / artifacts.INCOMPLETE_MARKER_NAME).unlink(missing_ok=True)
+    payload = _load_payload(directory)
+    payload.pop("artifact_commit_version", None)
+    payload.pop("generation_id", None)
+    _write_payload(directory, payload)
+
+
+def _binary_stl_bytes() -> bytes:
+    """构造可被 MuJoCo 解码的四面体二进制 STL（至少 4 顶点）。"""
+    header = b"test binary mesh".ljust(80, b" ")
+    vertices = [
+        (0.0, 0.0, 0.0),
+        (0.1, 0.0, 0.0),
+        (0.0, 0.1, 0.0),
+        (0.0, 0.0, 0.1),
+    ]
+    faces = [
+        (0, 1, 2),
+        (0, 2, 3),
+        (0, 3, 1),
+        (1, 2, 3),
+    ]
+    body = b""
+    for face in faces:
+        coords = []
+        for index in face:
+            coords.extend(vertices[index])
+        body += struct.pack("<12f", 0.0, 0.0, 0.0, *coords) + b"\x00\x00"
+    return header + struct.pack("<I", len(faces)) + body
+
+
 def _manifest_path(directory: Path) -> Path:
     """产物快照 manifest 路径。"""
     return (
@@ -930,14 +970,20 @@ def test_replay_rejects_tampered_manifest_asset_hash(
         json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
-    with pytest.raises(ValueError, match="依赖资产|哈希|不一致"):
+    # 新协议受控读取先校验提交清单登记的受控文件字节，篡改在清单层即拒绝
+    with pytest.raises(artifacts.ArtifactIntegrityError, match="受控文件|摘要|大小|清单"):
         artifacts.replay_episode_artifacts(target, viewer=False)
 
 
-def test_replay_rejects_tampered_mesh_file(
+def test_tampered_external_mesh_is_not_consumed_by_controlled_read(
     tmp_path: Path,
 ) -> None:
-    """新产物记录临时 mesh 哈希；mesh 被改后回放必须拒绝（含路径）。"""
+    """T4：受控读取只消费快照内自包含副本；外部记录源被改不影响。
+
+    原 ``test_replay_rejects_tampered_mesh_file`` 的前提是“外部 mesh 参与回放并
+    校验哈希”；新协议显式禁止外部源回退，因此语义反转为“外部篡改不被消费”。
+    回放本身需要完整机器人模型，本用例改为在受控读取层断言闭包来源。
+    """
     profile_path, written = _write_temp_robot_profile(
         tmp_path,
         model_xml=(
@@ -946,7 +992,7 @@ def test_replay_rejects_tampered_mesh_file(
             '<asset><mesh name="m" file="temp_mesh.STL"/></asset>'
             "</mujoco>\n"
         ),
-        asset_files={"temp_mesh.STL": b"solid temp\nendsolid temp\n"},
+        asset_files={"temp_mesh.STL": _binary_stl_bytes()},
     )
     config = replace(
         _parse_and_resolve(_RM65_SHORT_ARGV), robot_profile_path=profile_path
@@ -963,11 +1009,60 @@ def test_replay_rejects_tampered_mesh_file(
     assert entry["kind"] == "mesh"
     assert Path(entry["source"]).resolve() == mesh_path.resolve()
     assert entry["sha256"] == _sha256(mesh_path)
-    assert payload["input_sha256"]["assets"]
 
+    snapshot_meshes = sorted(
+        (
+            out
+            / artifacts.SNAPSHOT_DIR_NAME
+            / artifacts.SNAPSHOT_FILES_DIR_NAME
+            / "assets"
+        ).glob("*.STL")
+    )
+    assert len(snapshot_meshes) == 1
+    snapshot_bytes = snapshot_meshes[0].read_bytes()
+    assert snapshot_bytes == _binary_stl_bytes()
+
+    # 外部记录源被篡改：受控读取仍返回完整同一代，且快照副本字节未变
     mesh_path.write_bytes(b"solid tampered\nendsolid tampered\n")
-    with pytest.raises(ValueError, match="依赖资产|哈希|不一致"):
-        artifacts.replay_episode_artifacts(out, viewer=False)
+    view = artifacts.load_artifact_view(out)
+    assert view.legacy is False
+    assert view.generation_id == payload["generation_id"]
+    assert snapshot_meshes[0].read_bytes() == snapshot_bytes
+
+
+def test_controlled_read_rejects_tampered_snapshot_mesh_file(
+    tmp_path: Path,
+) -> None:
+    """篡改快照内受控 mesh 副本 → 受控完整性拒绝（T3/T4）。"""
+    profile_path, _written = _write_temp_robot_profile(
+        tmp_path,
+        model_xml=(
+            '<mujoco model="temp">'
+            '<compiler angle="degree"/>'
+            '<asset><mesh name="m" file="temp_mesh.STL"/></asset>'
+            "</mujoco>\n"
+        ),
+        asset_files={"temp_mesh.STL": _binary_stl_bytes()},
+    )
+    config = replace(
+        _parse_and_resolve(_RM65_SHORT_ARGV), robot_profile_path=profile_path
+    )
+    out = tmp_path / "tampered_snapshot_asset_episode"
+    artifacts.write_episode_artifacts(_fabricated_result(config, frames=4), out)
+    snapshot_meshes = sorted(
+        (
+            out
+            / artifacts.SNAPSHOT_DIR_NAME
+            / artifacts.SNAPSHOT_FILES_DIR_NAME
+            / "assets"
+        ).glob("*.STL")
+    )
+    assert len(snapshot_meshes) == 1
+    snapshot_meshes[0].write_bytes(b"solid tampered\nendsolid tampered\n")
+    with pytest.raises(
+        artifacts.ArtifactIntegrityError, match="受控文件|摘要|大小|清单"
+    ):
+        artifacts.load_artifact_view(out)
 
 
 def test_write_episode_artifacts_marks_missing_asset_references(
@@ -1009,6 +1104,7 @@ def test_replay_accepts_legacy_payload_without_asset_hashes(
     """旧 artifact 无 assets 键时仍可回放（仅警告，兼容 T6 之前产物）。"""
     target = tmp_path / "legacy_without_assets"
     shutil.copytree(real_episode_dir, target)
+    _strip_new_protocol_signals(target)
     payload = _load_payload(target)
     payload["input_sha256"].pop("assets", None)
     payload.pop("assets", None)

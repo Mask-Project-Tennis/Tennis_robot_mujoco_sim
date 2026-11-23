@@ -23,7 +23,11 @@ from src.robot.runtime_parameters import (
     load_runtime_parameters,
 )
 from src.sim.configuration.defaults import _arg, _is_explicit
-from src.sim.configuration.validation import _validate_overrides
+from src.sim.configuration.validation import (
+    _validate_ball_physics,
+    _validate_overrides,
+    _validate_target_metadata,
+)
 
 # 注册表需要的是仓库内 ``configs/`` 的绝对路径；显式派生而非读取 CWD。
 _CONFIGS_DIR = Path(__file__).resolve().parents[3] / "configs"
@@ -94,6 +98,10 @@ class _RobotSelection:
     overlay: dict[str, Any]
     overlay_origin: str | None
     path_sources: dict[str, str]
+    # A-101/A-102：任务配置 physics 节（规范化字典；无该节为 None）
+    task_physics: dict[str, Any] | None = None
+    # A-004/F-007：任务配置 metadata 节（点路径 → 来源/临时性元数据）
+    overlay_metadata: dict[str, Any] | None = None
 
 
 def _resolve_explicit_path(raw: Any, label: str) -> Path:
@@ -110,14 +118,35 @@ def _resolve_racket_path(raw: Any) -> Path | None:
     return _resolve_explicit_path(raw, "显式 --racket-config")
 
 
-def _load_task_overlay(path: Path, profile: RobotProfile) -> dict[str, Any]:
-    """加载并校验 R1D V12 任务覆盖 YAML。"""
+def _load_task_overlay(
+    path: Path,
+    profile: RobotProfile,
+) -> tuple[dict[str, Any], dict[str, Any] | None, dict[str, Any] | None]:
+    """加载并校验 R1D V12 任务覆盖 YAML。
+
+    顶层允许键：``schema_version`` / ``robot_id`` / ``overrides``
+    / ``physics``（球物理唯一来源）/ ``metadata``（目标区域来源元数据）。
+
+    Args:
+        path: 任务覆盖 YAML 路径。
+        profile: 机器人描述（校验 robot_id）。
+
+    Returns:
+        ``(overrides, task_physics, overlay_metadata)``：已经白名单校验的
+        覆盖映射；``physics`` 节规范化字典或 None；``metadata`` 规范化
+        元数据映射或 None。
+
+    Raises:
+        FileNotFoundError: 文件不存在。
+        ValueError: 顶层键未知、schema/robot_id 不匹配、physics/metadata
+            结构非法。
+    """
     if not path.is_file():
         raise FileNotFoundError(f"R1D V12 任务覆盖文件不存在: {path}")
     raw = yaml.safe_load(path.read_text(encoding="utf-8"))
     if not isinstance(raw, Mapping):
         raise ValueError(f"R1D V12 任务覆盖必须是映射: {path}")  # noqa: TRY004
-    allowed = {"schema_version", "robot_id", "overrides"}
+    allowed = {"schema_version", "robot_id", "overrides", "physics", "metadata"}
     unknown = set(raw.keys()) - allowed
     if unknown:
         raise ValueError(
@@ -131,7 +160,23 @@ def _load_task_overlay(path: Path, profile: RobotProfile) -> dict[str, Any]:
             f"{raw.get('robot_id')!r} != {profile.robot_id!r}"
         )
     overrides = raw.get("overrides") or {}
-    return _validate_overrides(overrides, origin=path.name)
+    physics_raw = raw.get("physics")
+    task_physics = (
+        None
+        if physics_raw is None
+        else _validate_ball_physics(physics_raw, origin=path.name)
+    )
+    metadata_raw = raw.get("metadata")
+    overlay_metadata = (
+        None
+        if metadata_raw is None
+        else _validate_target_metadata(metadata_raw, origin=path.name)
+    )
+    return (
+        _validate_overrides(overrides, origin=path.name),
+        task_physics,
+        overlay_metadata,
+    )
 
 
 def _check_compat_task(path: Path, profile: RobotProfile) -> None:
@@ -341,6 +386,8 @@ def _select_r1d(
         task_mode = "r1d_fixed_ball_compat"
         overlay: dict[str, Any] = {}
         overlay_origin: str | None = None
+        task_physics: dict[str, Any] | None = None
+        overlay_metadata: dict[str, Any] | None = None
         path_sources["task_path"] = "cli:--sim-task-config"
     else:
         if registry is None:
@@ -350,7 +397,9 @@ def _select_r1d(
                 "configs/robots/r1d_right.yaml"
             )
         task_path = registry.task_path
-        overlay = _load_task_overlay(task_path, profile)
+        overlay, task_physics, overlay_metadata = _load_task_overlay(
+            task_path, profile
+        )
         overlay_origin = task_path.name
         task_mode = "r1d_overlay"
         path_sources["task_path"] = f"registry:r1d_{registry.side}"
@@ -387,4 +436,6 @@ def _select_r1d(
         overlay=overlay,
         overlay_origin=overlay_origin,
         path_sources=path_sources,
+        task_physics=task_physics,
+        overlay_metadata=overlay_metadata,
     )

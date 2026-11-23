@@ -22,12 +22,18 @@ import json
 import logging
 import re
 import subprocess
+import sys
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
 REPO = Path(__file__).resolve().parents[2]
+# 脚本既支持 ``python scripts/video/pick_seeds.py`` 直接运行，也支持按模块导入；
+# 先显式注入仓库根，再导入受控读取入口（import 期无副作用）。
+sys.path.insert(0, str(REPO))
+from src.sim.artifacts.consumer_io import load_legacy_episode_npz
+
 VIDEO_ASSETS = REPO / "paper" / "video" / "assets"
 ENV_PY = Path("/home/fxy/.local/miniforge3/envs/mujoco_tennis/bin/python")
 
@@ -219,8 +225,9 @@ def verify_p0_pairing(d: dict) -> bool:
         argv = build_argv(json.dumps(base_cfg | {"--ablation": mode}), d["seed"],
                           [f"--dump-trajectory={npz_path}", "--no-plot"])
         got = run_v12(argv)
-        with np.load(npz_path, allow_pickle=False) as z:
-            meta = json.loads(str(z["metadata"]))
+        # 独立旧格式 episode NPZ（含 metadata）；位于受控新协议目录或使用协议文件名时显式拒绝。
+        z = load_legacy_episode_npz(npz_path)
+        meta = json.loads(str(z["metadata"]))
         p0, v0 = np.array(meta["p0"]), np.array(meta["v0"])
         same = (p0_ref is None) or (np.array_equal(p0, p0_ref) and np.array_equal(v0, v0_ref))
         p0_ref, v0_ref = p0, v0

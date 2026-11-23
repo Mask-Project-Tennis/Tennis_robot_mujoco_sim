@@ -15,6 +15,7 @@ snapshot 缺失时会误报“manifest 依赖资产条目数 0 与 payload 不�
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import re
@@ -262,6 +263,91 @@ def _write_payload(output_dir: Path, payload: dict) -> None:
     path = output_dir / artifacts.ARTIFACT_JSON_NAME
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
+def _write_snapshot_manifest(output_dir: Path, manifest: dict) -> None:
+    """写回快照 manifest（夹具构造用）。"""
+    path = (
+        output_dir
+        / artifacts.SNAPSHOT_DIR_NAME
+        / artifacts.SNAPSHOT_MANIFEST_NAME
+    )
+    path.write_text(
+        json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+
+def _strip_new_protocol_signals(output_dir: Path) -> None:
+    """把新协议产物目录降级为旧格式（T5 显式 legacy 夹具）。
+
+    删除提交清单与发布中断标记，并从 payload 移除新协议信号字段；旧格式兼容
+    语义必须建立在确实没有新协议信号的目录上。
+    """
+    (output_dir / artifacts.ARTIFACT_COMMIT_NAME).unlink(missing_ok=True)
+    (output_dir / artifacts.INCOMPLETE_MARKER_NAME).unlink(missing_ok=True)
+    payload = _load_payload(output_dir)
+    payload.pop("artifact_commit_version", None)
+    payload.pop("generation_id", None)
+    _write_payload(output_dir, payload)
+
+
+def _reseal_commit_manifest(output_dir: Path) -> None:
+    """按当前目录内容重建提交清单（模拟 writer 合法产出的新协议目录）。
+
+    仅用于夹具构造：修改 payload/快照后仍希望走新协议严格读取路径，读取端
+    仍按真实事务语义校验清单覆盖、generation 绑定与逐文件 sha256。
+    """
+    from src.sim.artifacts.transaction import (
+        build_commit_manifest,
+        write_commit_manifest,
+    )
+
+    payload = _load_payload(output_dir)
+    manifest = build_commit_manifest(
+        output_dir, generation_id=str(payload["generation_id"])
+    )
+    write_commit_manifest(output_dir, manifest)
+
+
+def _refresh_model_snapshot_bytes(
+    output_dir: Path, snapshot_model: Path, model_bytes: bytes
+) -> None:
+    """把快照 model 副本改为给定字节并同步 payload/manifest 引用。
+
+    仅用于夹具构造：生成“合法写入但内容含 include”的新协议目录，使读取端
+    能越过受控字节校验、走到 include 语义校验。
+    """
+    sha = hashlib.sha256(model_bytes).hexdigest()
+    size = len(model_bytes)
+    content_b64 = base64.b64encode(model_bytes).decode("ascii")
+    snapshot_model.write_bytes(model_bytes)
+
+    payload = _load_payload(output_dir)
+    payload["input_sha256"]["model"] = sha
+    for entry in payload.get("dependencies", {}).get("files", []):
+        if entry.get("role") == "model":
+            entry["sha256"] = sha
+            entry["size"] = size
+            entry["content_base64"] = content_b64
+    _write_payload(output_dir, payload)
+
+    manifest_path = (
+        output_dir
+        / artifacts.SNAPSHOT_DIR_NAME
+        / artifacts.SNAPSHOT_MANIFEST_NAME
+    )
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    for entry in manifest.get("files", []):
+        if entry.get("role") == "model":
+            entry["sha256"] = sha
+            entry["size"] = size
+    for entry in manifest.get("dependencies", {}).get("files", []):
+        if entry.get("role") == "model":
+            entry["sha256"] = sha
+            entry["size"] = size
+            entry["content_base64"] = content_b64
+    _write_snapshot_manifest(output_dir, manifest)
+    _reseal_commit_manifest(output_dir)
+
 
 def _loaded_site_pos(bundle: object, site: str = _RACKET_SITE) -> np.ndarray:
     """取回放 bundle 实际加载模型中的 site 位置。"""
@@ -335,6 +421,8 @@ def test_replay_materializes_when_snapshot_profile_points_at_snapshot_model(
     payload = _load_payload(output_dir)
     payload["config"]["robot_profile_path"] = str(work_dir / "missing_profile.yaml")
     _write_payload(output_dir, payload)
+    # 夹具是“合法写入后的新协议目录”：payload 变更后按当前字节重建提交清单
+    _reseal_commit_manifest(output_dir)
 
     bundle = artifacts.build_replay_bundle(output_dir)
     np.testing.assert_allclose(
@@ -350,15 +438,32 @@ def test_replay_rejects_tampered_snapshot_model_even_when_external_matches(
     snapshot_model = _snapshot_role_path(output_dir, "model")
     snapshot_model.write_text(_rm65_model_text(_TAMPERED_SITE_POS), encoding="utf-8")
 
-    with pytest.raises(ValueError, match="快照|哈希"):
+    # 新协议先按提交清单校验快照副本字节，篡改在受控读取层即拒绝
+    with pytest.raises(
+        artifacts.ArtifactIntegrityError, match="受控文件|摘要|清单|快照|哈希"
+    ):
         artifacts.build_replay_bundle(output_dir)
 
 
-def test_replay_falls_back_to_external_model_when_snapshot_model_missing(
+def test_replay_rejects_missing_snapshot_model_without_external_fallback(
     tmp_path: Path,
 ) -> None:
-    """仅缺快照 model.xml：外部模型哈希匹配时允许回放。"""
+    """T4：仅缺快照 model.xml 时明确拒绝，不得回退外部模型。"""
+    output_dir, _model_path, _ = _write_rm65_episode(tmp_path)
+    _snapshot_role_path(output_dir, "model").unlink()
+
+    with pytest.raises(
+        artifacts.ArtifactIntegrityError, match="缺失|受控文件|清单"
+    ):
+        artifacts.build_replay_bundle(output_dir)
+
+
+def test_legacy_replay_falls_back_to_external_model_when_snapshot_model_missing(
+    tmp_path: Path,
+) -> None:
+    """T5：真 legacy 目录保留“缺快照 model 且外部匹配时允许回放”。"""
     output_dir, model_path, _ = _write_rm65_episode(tmp_path)
+    _strip_new_protocol_signals(output_dir)
     _snapshot_role_path(output_dir, "model").unlink()
 
     payload = _load_payload(output_dir)
@@ -372,19 +477,31 @@ def test_replay_falls_back_to_external_model_when_snapshot_model_missing(
         _loaded_site_pos(bundle), _SNAPSHOT_SITE_POS, atol=1e-12
     )
 
+# ── R12：快照整体缺失时按外部来源验证（新协议拒绝 + legacy 孪生）────────
 
-# ── R12：快照整体缺失时按外部来源验证 ────────────────────────────────
 
-
-def test_replay_without_snapshot_uses_matching_external_sources(
+def test_replay_rejects_without_snapshot_even_when_external_sources_match(
     tmp_path: Path,
 ) -> None:
-    """整个 snapshot 缺失：按 payload 资产摘要验证外部文件并允许回放。"""
+    """T4：整个 snapshot 缺失时明确拒绝，即使外部来源哈希匹配。"""
     output_dir, _, _ = _write_rm65_episode(tmp_path)
     shutil.rmtree(output_dir / artifacts.SNAPSHOT_DIR_NAME)
 
+    with pytest.raises(
+        artifacts.ArtifactIntegrityError, match="缺失|受控文件|清单"
+    ):
+        artifacts.build_replay_bundle(output_dir)
+
+
+def test_legacy_replay_without_snapshot_uses_matching_external_sources(
+    tmp_path: Path,
+) -> None:
+    """T5：真 legacy 目录仍按 payload 资产摘要验证外部文件并允许回放。"""
+    output_dir, _, _ = _write_rm65_episode(tmp_path)
+    _strip_new_protocol_signals(output_dir)
+    shutil.rmtree(output_dir / artifacts.SNAPSHOT_DIR_NAME)
+
     payload = _load_payload(output_dir)
-    # R12：manifest 缺失时不得再报“依赖资产条目数 0 与 payload 不一致”
     assert artifacts._verify_model_assets(payload, output_dir) == []
     sources = artifacts._verify_and_resolve_sources(payload, output_dir)
     assert "model" in sources
@@ -399,8 +516,23 @@ def test_replay_without_snapshot_uses_matching_external_sources(
 def test_replay_rejects_tampered_external_model_without_snapshot(
     tmp_path: Path,
 ) -> None:
-    """无快照且外部模型被改：仍按哈希拒绝回放。"""
+    """T4：无快照且外部模型被改：新协议先因受控文件缺失明确拒绝。"""
     output_dir, model_path, _ = _write_rm65_episode(tmp_path)
+    shutil.rmtree(output_dir / artifacts.SNAPSHOT_DIR_NAME)
+    model_path.write_text(_rm65_model_text(_TAMPERED_SITE_POS), encoding="utf-8")
+
+    with pytest.raises(
+        artifacts.ArtifactIntegrityError, match="缺失|受控文件|清单"
+    ):
+        artifacts.build_replay_bundle(output_dir)
+
+
+def test_legacy_replay_rejects_tampered_external_model_without_snapshot(
+    tmp_path: Path,
+) -> None:
+    """T5：真 legacy 目录无快照且外部模型被改：按哈希拒绝回放。"""
+    output_dir, model_path, _ = _write_rm65_episode(tmp_path)
+    _strip_new_protocol_signals(output_dir)
     shutil.rmtree(output_dir / artifacts.SNAPSHOT_DIR_NAME)
     model_path.write_text(_rm65_model_text(_TAMPERED_SITE_POS), encoding="utf-8")
 
@@ -408,18 +540,31 @@ def test_replay_rejects_tampered_external_model_without_snapshot(
         artifacts.build_replay_bundle(output_dir)
 
 
-def test_replay_falls_back_to_external_profile_when_snapshot_role_missing(
+def test_replay_rejects_missing_snapshot_profile_without_external_fallback(
     tmp_path: Path,
 ) -> None:
-    """仅缺快照 profile：外部 profile 匹配时清除该 role 失败并回放。"""
+    """T4：仅缺快照 robot_profile 时明确拒绝，不得回退外部 profile。"""
     output_dir, _, _ = _write_rm65_episode(tmp_path)
+    _snapshot_role_path(output_dir, "robot_profile").unlink()
+
+    with pytest.raises(
+        artifacts.ArtifactIntegrityError, match="缺失|受控文件|清单"
+    ):
+        artifacts.build_replay_bundle(output_dir)
+
+
+def test_legacy_replay_falls_back_to_external_profile_when_snapshot_role_missing(
+    tmp_path: Path,
+) -> None:
+    """T5：真 legacy 目录缺快照 profile 且外部匹配时允许回放。"""
+    output_dir, _, _ = _write_rm65_episode(tmp_path)
+    _strip_new_protocol_signals(output_dir)
     _snapshot_role_path(output_dir, "robot_profile").unlink()
 
     bundle = artifacts.build_replay_bundle(output_dir)
     np.testing.assert_allclose(
         _loaded_site_pos(bundle), _SNAPSHOT_SITE_POS, atol=1e-12
     )
-
 
 # ── 物化正确性 ───────────────────────────────────────────────────────
 
@@ -499,10 +644,9 @@ def test_replay_rejects_snapshot_model_containing_include(tmp_path: Path) -> Non
         '  <include file="other.xml"/>\n'
         "</mujoco>\n"
     )
-    snapshot_model.write_text(include_text, encoding="utf-8")
-    payload = _load_payload(output_dir)
-    payload["input_sha256"]["model"] = _sha256(snapshot_model)
-    _write_payload(output_dir, payload)
+    _refresh_model_snapshot_bytes(
+        output_dir, snapshot_model, include_text.encode("utf-8")
+    )
 
     with pytest.raises(ValueError, match="include"):
         artifacts.build_replay_bundle(output_dir)

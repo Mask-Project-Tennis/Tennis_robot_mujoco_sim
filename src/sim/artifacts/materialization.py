@@ -3,11 +3,17 @@
 # 导入与分组风格。BLE001/TRY004/SIM102 为拆分前旧代码既有告警，
 # 行为不变，仅在此保留（记入报告）。
 
-"""模型快照物化与回放配置准备（D1）。
+"""模型快照物化与回放配置准备（D1 + T4）。
 
 把校验通过的快照模型物化为临时 XML + 临时 profile（Windows 非 ASCII
 路径映射到 ASCII 副本），临时目录生命周期绑定 bundle（``weakref.finalize``
 兜底）。
+
+新协议（T4）只消费本代快照闭包：依赖资产解析强制 ``snapshot_only``，
+模型原始位置必须来自快照清单的 ``model`` 条目，profile 必须来自已校验的
+``sources["robot_profile"]``；任何缺失都抛
+:class:`ArtifactIntegrityError`，绝不外部回退。旧格式保持原有“快照/仓库/
+记录来源”兼容解析。
 
 本模块的运行期直接依赖为 :mod:`types`、:mod:`encoding`、:mod:`config_codec`、
 :mod:`source_paths`、:mod:`dependencies` 与 :mod:`validation`（``V12RobotBundle``
@@ -30,6 +36,7 @@ if TYPE_CHECKING:  # pragma: no cover - 仅类型检查
     from src.sim.v12_robot_adapter import V12RobotBundle
 
 from src.sim.artifacts.types import (
+    ArtifactIntegrityError as ArtifactIntegrityError,
     DEPENDENCY_MANIFEST_VERSION as DEPENDENCY_MANIFEST_VERSION,
     DEPENDENCY_ROLE_MODEL as DEPENDENCY_ROLE_MODEL,
     EpisodeArtifacts as EpisodeArtifacts,
@@ -47,18 +54,18 @@ from src.sim.artifacts.dependencies import (
 )
 from src.sim.artifacts.validation import (
     _external_source_for_role as _external_source_for_role,
+    _is_new_protocol as _is_new_protocol,
     _resolved_model_path as _resolved_model_path,
 )
 
 _LOGGER = logging.getLogger(__name__)
 
 _MATERIALIZED_MODEL_PREFIX = "v12_replay_model_"
-def _model_origin_dir(payload: Mapping[str, Any], model_path: Path) -> Path:
-    """返回模型 XML 原始位置目录（解析相对 mesh/texture 路径的基准）。
+def _snapshot_manifest_model_source(model_path: Path) -> Path | None:
+    """从快照清单的 ``model`` 条目读取写入时记录的原始模型路径。
 
-    优先读取快照 manifest 中 ``model`` 条目的 ``source``（产物写入时记录
-    的原始绝对路径）；其次回退 payload config 解析出的外部模型父目录；
-    最后回退待物化模型自身所在目录。
+    只用于新协议（T4）解析相对 mesh/texture 引用；返回 ``None`` 表示
+    沿 ``model_path`` 祖先未找到快照清单或清单里没有可用 ``model`` 条目。
     """
     for parent in Path(model_path).resolve().parents:
         manifest_path = parent / SNAPSHOT_MANIFEST_NAME
@@ -67,14 +74,40 @@ def _model_origin_dir(payload: Mapping[str, Any], model_path: Path) -> Path:
         try:
             manifest = _read_json(manifest_path)
         except (OSError, ValueError):  # pragma: no cover - 破损 manifest
-            break
+            return None
         for item in manifest.get("files") or []:
             if not isinstance(item, Mapping) or item.get("role") != "model":
                 continue
             source = item.get("source")
             if source:
-                return Path(str(source)).parent
-        break
+                return Path(str(source))
+        return None
+    return None
+def _model_origin_dir(
+    payload: Mapping[str, Any],
+    model_path: Path,
+    *,
+    strict: bool | None = None,
+) -> Path:
+    """返回模型 XML 原始位置目录（解析相对 mesh/texture 路径的基准）。
+
+    新协议（T4）严格模式：只接受快照 manifest 中 ``model`` 条目的
+    ``source``（写入时记录的原始绝对路径）的父目录；缺失即
+    :class:`ArtifactIntegrityError`，**不**回退 payload config 解析出的
+    外部模型位置。
+
+    旧格式保持原兼容顺序：快照 manifest 的 model 条目 ``source`` →
+    payload config 解析出的外部模型父目录 → 待物化模型自身所在目录。
+    """
+    use_strict = _is_new_protocol(payload) if strict is None else bool(strict)
+    recorded = _snapshot_manifest_model_source(Path(model_path))
+    if recorded is not None:
+        return recorded.parent
+    if use_strict:
+        raise ArtifactIntegrityError(
+            "新协议模型必须来自版本化快照清单的 model 条目（含写入时记录的"
+            f"原始位置），缺失或不可读：{Path(model_path).resolve()}"
+        )
     external = _external_source_for_role(payload, "model")
     if external is not None:
         external_path = Path(external)
@@ -87,9 +120,21 @@ def _materialize_profile(
     sources: Mapping[str, Path],
     staging_dir: Path,
     model_xml: Path,
+    *,
+    strict: bool | None = None,
 ) -> Path:
-    """以原 robot profile 文本为模板，仅改 ``model_path`` 指向物化 XML。"""
+    """以原 robot profile 文本为模板，仅改 ``model_path`` 指向物化 XML。
+
+    新协议（T4）必须使用已校验的 ``sources["robot_profile"]``，缺失即
+    :class:`ArtifactIntegrityError`；旧格式保留“来源缺失则按 payload config
+    解析外部 profile”的兼容兜底。
+    """
+    use_strict = _is_new_protocol(payload) if strict is None else bool(strict)
     profile_path = sources.get("robot_profile")
+    if profile_path is None and use_strict:
+        raise ArtifactIntegrityError(
+            "新协议物化模型缺少经过校验的 robot profile 来源（快照闭包不完整）"
+        )
     if profile_path is None:
         profile_path = _external_source_for_role(payload, "robot_profile")
     if profile_path is None:
@@ -131,34 +176,52 @@ def _materialize_snapshot_model(
     模型同目录，使工厂 ``_arm_fragment_path`` 优先命中快照内容（F08）。
     Windows 非 ASCII 路径映射到 ASCII 副本。
 
+    新协议（T4）严格分支：模型摘要必须存在且与字节一致；装配依赖清单
+    必须非空且每条带 ``snapshot_path``；资产解析强制
+    ``snapshot_only=True``（只允许本代快照内普通文件、非符号链接、不越界、
+    哈希匹配，绝不回退仓库/记录来源）；模型条目必须有 ``source`` 或可从
+    快照清单 ``model`` 条目取得原始位置，否则
+    :class:`ArtifactIntegrityError`。旧格式保留原兼容语义。
+
     Args:
         payload: v2 产物 payload（提供模型哈希与依赖清单）。
         sources: :func:`_verify_and_resolve_sources` 的校验结果。
         model_path: 将被加载的模型文件（快照或外部回退）。
         output_dir: 产物目录（用于定位快照副本；缺省时从 ``model_path``
-            向上查找 ``snapshot/``，仍找不到则只用仓库/记录来源候选）。
+            向上查找 ``snapshot/``）。
 
     Returns:
         ``(temp_profile_path, cleanup)``；``cleanup`` 为无参可调用对象，
         删除本次物化的临时目录（构建成功/失败都必须调用）。
 
     Raises:
+        ArtifactIntegrityError: 新协议模型摘要缺失、依赖清单缺
+            ``snapshot_path``、快照根目录缺失、模型条目/原始位置缺失。
         ValueError: 模型字节哈希与记录不一致、XML 非 UTF-8、依赖缺失/
             哈希不一致、``<include>`` 未被清单记录，或 profile 无
             ``model_path``。
     """
+    strict = _is_new_protocol(payload)
     resolved_model = Path(model_path).resolve()
     try:
         raw = resolved_model.read_bytes()
     except OSError as exc:
         raise ValueError(f"读取待物化模型失败：{resolved_model}（{exc}）") from exc
     expected = str(payload.get("input_sha256", {}).get("model", "") or "")
+    if strict and not expected:
+        raise ArtifactIntegrityError(
+            "新协议产物缺少模型文件哈希（input_sha256['model']），"
+            f"无法证明模型快照未被篡改：{resolved_model}"
+        )
     actual = hashlib.sha256(raw).hexdigest()
     if expected and actual != expected:
-        raise ValueError(
+        message = (
             "回放模型文件哈希不一致，拒绝物化："
             f"{resolved_model}（期望 {expected}，实际 {actual}）"
         )
+        if strict:
+            raise ArtifactIntegrityError(message)
+        raise ValueError(message)
     try:
         model_text = raw.decode("utf-8")
     except UnicodeDecodeError as exc:
@@ -167,11 +230,27 @@ def _materialize_snapshot_model(
         ) from exc
 
     entries, legacy = _dependency_entries(payload)
+    if strict:
+        legacy = False
     if not entries:
-        raise ValueError(
+        message = (
             "产物缺少装配依赖条目（既无 dependencies 也无 assets.files），"
             f"无法证明装配闭包，拒绝物化：{resolved_model}"
         )
+        if strict:
+            raise ArtifactIntegrityError(message)
+        raise ValueError(message)
+    if strict:
+        missing_snapshot_path = [
+            str(item.get("asset_id") or item.get("relative_path") or "<未知>")
+            for item in entries
+            if not str(item.get("snapshot_path") or "")
+        ]
+        if missing_snapshot_path:
+            raise ArtifactIntegrityError(
+                "新协议依赖条目缺少 snapshot_path，不得回退仓库/记录来源："
+                + ", ".join(missing_snapshot_path)
+            )
     snapshot_dir = _snapshot_root_for(resolved_model)
     if snapshot_dir is None:
         snapshot_dir = _snapshot_root_for(sources.get("model"))
@@ -179,12 +258,22 @@ def _materialize_snapshot_model(
         candidate_dir = Path(output_dir) / SNAPSHOT_DIR_NAME
         if (candidate_dir / SNAPSHOT_MANIFEST_NAME).is_file():
             snapshot_dir = candidate_dir
+    if strict and snapshot_dir is None:
+        raise ArtifactIntegrityError(
+            "新协议物化模型找不到本代快照根目录（snapshot/manifest.json），"
+            f"拒绝物化：{resolved_model}"
+        )
     view: dict[str, Any] = {
         "dependencies": {"version": DEPENDENCY_MANIFEST_VERSION, "files": entries},
         "snapshot_dir": str(snapshot_dir) if snapshot_dir is not None else "",
     }
-    # F02：校验与消费共用这一份映射；任何缺失/哈希不符都会带 asset_id 抛错
-    resolved = resolve_verified_assets(view, _repo_root())
+    # F02：校验与消费共用这一份映射；任何缺失/哈希不符都会带 asset_id 抛错。
+    # 新协议（T4）只允许快照内副本；旧格式保留仓库/记录来源兜底候选。
+    resolved = resolve_verified_assets(
+        view,
+        _repo_root(),
+        snapshot_only=strict,
+    )
 
     model_entry = next(
         (
@@ -197,6 +286,13 @@ def _materialize_snapshot_model(
     )
     if model_entry is not None and model_entry.get("source"):
         logical_base = Path(str(model_entry["source"]))
+    elif strict:
+        # 新协议：依赖条目没记录 source 时，退回快照清单 model 条目的原始
+        # 位置（T4 允许的唯一依据），仍然不允许任何外部 config 回退。
+        logical_base = (
+            _model_origin_dir(payload, resolved_model, strict=True)
+            / resolved_model.name
+        )
     else:
         logical_base = _model_origin_dir(payload, resolved_model) / resolved_model.name
         if not legacy:
@@ -232,7 +328,9 @@ def _materialize_snapshot_model(
         # 无谓改变原有语义。
         xml_path = staging_dir / resolved_model.name
         xml_path.write_text(materialized_text, encoding="utf-8", newline="\n")
-        profile_path = _materialize_profile(payload, sources, staging_dir, xml_path)
+        profile_path = _materialize_profile(
+            payload, sources, staging_dir, xml_path, strict=strict
+        )
     except BaseException:
         cleanup()
         raise

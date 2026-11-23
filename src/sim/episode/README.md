@@ -11,7 +11,7 @@ L703-1480）。B2 把它拆成下列阶段模块；旧路径只保留 facade：
 | `assembly.py` | MPCConfig/MPCController、感知/安全/执行组件、`EpisodeRunner`、轨迹记录 hook 组装；RM65/R1D 分支差异 | `assemble_episode(prep, *, mpc_controller_cls, sim_component_cls, dump_trajectory, post_exec_hooks)` → `EpisodeAssembly` |
 | `hooks.py` | `TrajectoryRecorder` 构造与 `post_exec_hooks` 合并、球初态 history 播种 | `build_post_exec_hooks(...)`、`_seed_ball_history(...)` |
 | `post_hit.py` | 击打后 20 步保持（stop_reason 门控 + 逐帧 append） | `run_post_hit(prep=, assembly=, run_metrics=)`、`_apply_post_hit_phase`、`_run_post_hit_hold` |
-| `results.py` | 指标汇总、R1D 产物元数据、`V12EpisodeResult` 构造、dump_trajectory；透传 `evaluation` / `physics_snapshot` / `evaluation_evidence` | `build_result(...)`、`build_unreachable_result(prep, ...)` |
+| `results.py` | 指标汇总、R1D 产物元数据、`V12EpisodeResult` 构造、dump_trajectory；透传 `evaluation` / `physics_snapshot` / `evaluation_evidence`；失败生命周期终态与 attempt 记录 | `build_result(...)`、`build_unreachable_result(prep, ...)`、`finalize_execution_status(...)`、`build_attempt_record(...)`、`write_attempt_record(...)` |
 | `execution.py` | 编排：prepare → assemble → run → post_hit（legacy）/评价分支（恢复→**采集一次证据→同一对象评分**） → result | `run_v12_episode_impl(...)` |
 | `evaluation_protocol.py` | 唯一评价协议定义：字段校验、规范 JSON/hash helper（旧路径同对象转发） | `EvaluationProtocol`、`canonical_json`、`sha256_text` |
 | `assessment/records.py` | T7 评价冻结记录类型（唯一类定义）：`RecoveryOutcome`、`ContactEvidence`、`EvaluationEvidence` | `RecoveryOutcome`、`ContactEvidence`、`EvaluationEvidence` |
@@ -19,7 +19,7 @@ L703-1480）。B2 把它拆成下列阶段模块；旧路径只保留 facade：
 | `assessment/evidence.py` | T7 证据采集与组合入口（一次采集 + 一次评分，协议门禁先于采集）；E2d 的 worker 通过 `capture_evaluation_evidence` + `scoring.evaluate_evidence` 单次捕获、同对象评分并同步序列化 | `capture_evaluation_evidence`、`evaluate_episode` |
 | `assessment/recovery.py` | T7 恢复保持（`_hold_control` 控制生成 + `run_recovery_hold` 逐步 filter/execute；历史 logger 名 `src.sim.episode.evaluation`） | `_hold_control`、`run_recovery_hold` |
 | `evaluation.py` | 纯兼容 facade：只做同名重导出（`is` 相同、`__module__` 指向 `assessment.*`），不保留第二份实现 | 旧路径全部名字（`EvaluationProtocol`、`contact_success`、`run_recovery_hold`、`evaluate_episode`、历史私有 helper） |
-| `physics.py` | T7 物理失配覆盖：先拒绝共享执行/规划模型；只改执行模型 damping/armature/球拍质量/restitution，刷新派生常量并保存双环境快照（含派生字段） | `PhysicsOverride`、`apply_physics_override`、`capture_physics_snapshot` |
+| `physics.py` | T7 物理失配覆盖：先拒绝共享执行/规划模型；只改执行模型 damping/armature/球拍质量/restitution，刷新派生常量并保存双环境快照（含派生字段）；B5/S13 另提供有效物理身份 `effective_physics_identity`（`r1d_effective_physics_v1`，按构建后实际数组/override scale 派生） | `PhysicsOverride`、`apply_physics_override`、`capture_physics_snapshot`、`effective_physics_identity` |
 | `types.py` | 共享结果类型（B1/P1 迁入，唯一类定义） | `V12EpisodeResult` |
 
 ## T1 评价协议（`assessment/` / `evaluation.py` facade / `physics.py`）
@@ -33,11 +33,12 @@ L703-1480）。B2 把它拆成下列阶段模块；旧路径只保留 facade：
   三个可选参数；全部为 `None` 时保持 legacy 行为。
 - 评价模式主段预算取 `min(prep.total_steps, protocol.total_steps)`：准备阶段按
   真实击球时域 + 随挥算出的预算不得被协议总步数放大，协议总步数只作上限；
-  同时把安全器 `k_hit_remaining` 设为 `max(99, terminal_exempt_steps + 1)`，
-  即评价全程禁用终段速度豁免。主段 `runner.run(max_steps=<该预算>)`；安全
-  拒绝后不再推进物理步；只有正常 `mpc_done`/`max_steps` 才进入
-  `run_recovery_hold`，恢复段每步过同一 `PredictiveSafetyFilter`，不使用旧
-  `post_hit` 20 步未滤波保持。
+  同时把安全器 `k_hit_remaining` 设为 `int(protocol.k_hit_remaining)` 并接线
+  到 `assembly.safety`；若 `k_hit_remaining <= terminal_exempt_steps` 抛
+  `ValueError`（评价路径全程禁用终段速度豁免；B5/S12 D-002）。主段
+  `runner.run(max_steps=<该预算>)`；安全拒绝后不再推进物理步；只有正常
+  `mpc_done`/`max_steps` 才进入 `run_recovery_hold`，恢复段每步过同一
+  `PredictiveSafetyFilter`，不使用旧 `post_hit` 20 步未滤波保持。
 - 评价模式在 `prepare_episode` 之后、不可达早退之前拒绝生效的
   `first_plan_flight=True`（抛 `ValueError`）；首次飞行会改变物理步与评分口径，
   评价路径不支持。
@@ -142,6 +143,117 @@ L703-1480）。B2 把它拆成下列阶段模块；旧路径只保留 facade：
 - src 侧不做文件 IO、不启动后台 writer、不 import `scripts/`；证据落盘（
   `evidence.json`/`evidence.npz`）与 `completion.json` 的 artifacts 一致性检查由
   `scripts/exp/r1d_tuning_evidence.py` 与 worker 负责。
+
+## B3 执行安全观察与停止传播（S6/S7/S8；C-001/C-010/E-003）
+
+- **采集位置与采样语义**（`src/sim/contact_observation.py`）：`ContactObservation`
+  在每个真实执行物理步内、父 `BoundRobotEnv.step` 返回之后、弹跳解析/刷新之前
+  采样两阶段——`integrator_contacts` 复制本步积分后的 `data.contact`，并用
+  `post_state_query` 在独立 `MjData` 上按当前 `qpos` 做 `mj_forward` 后查询保护
+  对距离。不额外物理步、不改 `qpos/qvel/ctrl/qfrc_*`、不碰球拍掩码与 warm-start；
+  规划 scratch 数据不接入。初始位形用 `check_initial` 单列（不计
+  `executed_physical_steps`），相位顺序 `first_plan_flight → execution →
+  post_hit → recovery`（`begin_phase` 幂等且禁止回退）。
+- **覆盖范围**：`ProfileSimEnv.step`（普通 `execute`/`advance_ball`）、
+  `post_hit._run_post_hit_hold` 的直接 `step_full`、`run_recovery_hold` 内
+  `execute` 都经过同一步钩子；每物理步每 pair 每阶段最多一条事件，违例步按
+  物理步去重计数。
+- **停止传播**（只读可选属性 `executor.execution_stop_reason`）：`EpisodeRunner`
+  在初始位形、`first_plan_flight` 后、主循环 `execute` 后检查；观测停止时该
+  物理步计入 `total_steps` 但不计 `safe_steps`，终止优先级高于其他终态，
+  `stop_reason="execution_stop"`，且**仅该分支**返回额外
+  `execution_stop_reason`/`safety_stop_count`（正常/`no_ball` 路径字典键逐字
+  不变）。`post_hit`/`recovery` 直接步进也逐步检查并截断。BaseException 清理、
+  `mpc.stop` 恰一次与既有 stop-once 契约不变；RM65/fake 不强制观察器，也不
+  补假零。
+- **证据与状态**：`execution.py` 在不可达早退与正常返回前用同一
+  `ContactObserver.finalize()` 生成 contracts S3 version=1 的 `safety_evidence`，
+  注入 `run_metrics` 并传给 `build_result`/`build_unreachable_result`；结果与
+  产物顶层新增 `execution_outcome`（completed/failed）、`status`（ok/error）、
+  `execution_stop_reason`、`safety_evidence`、`emergency_stop_count`。未知值
+  写 `null`、不伪造 0；安全停止即 failed（即使此前已击中也失败）。产物写出
+  仍走 B2 事务提交，不新增文件。
+- **评分版本**：评价分支把 `safety_evidence` 传给 `capture_evaluation_evidence`
+  并在 `evaluate_evidence` 显式指定生效合同版本。B5/S12 起 R1D 默认
+  `r1d_protocol_scoring_v3`（可用环境变量
+  `R1D_EVALUATION_CONTRACT_VERSION` 显式覆盖，详见下节）；RM65/fake 保持
+  `legacy_v1`，历史 v2 重评分必须显式 `r1d_execution_safety_v2`。v2/v3 判据与
+  23 键输出见 `assessment/README.md`；legacy 输出逐字段不变。
+- **测试**：`tests/test_execution_contact_observation.py`（采样/无副作用/两阶段/
+  margin/异常/not_applicable）、`tests/test_episode_safety_evidence.py`（各相位
+  违例/停止传播/证据字段/真实 R1D 短回合 e2e/版本隔离）、
+  `tests/test_episode_assessment_current_behavior.py`（legacy 19 键 + v2 23 键
+  基线）、`tests/test_episode_runner.py` / `test_episode_decomposition.py`
+  （键集合与编排冻结）、`tests/test_sim_components.py` 共同钉住。
+
+## B4 失败生命周期与软 deadline（S11；C-002/E-101）
+
+`execution_outcome`/`status` 映射、软 deadline 的协作语义与 attempt 记录 schema 在本批
+冻结（`results.py`、`execution.py`、`episode_runner.py`；B3 的安全停止优先级不变）：
+
+- **execution_outcome（completed/failed/cancelled/timed_out）**：
+  `results.finalize_execution_status(run_metrics, *, safety_evidence=None, timed_out=False,
+  cancelled=False, execution_error=None)` 按优先级判定——hard safety（B3 观测停止/初始违例/
+  观测故障/恢复安全停止）→ `failed`；cancelled → `cancelled`；软 deadline（参数或
+  `run_metrics["timed_out"]`）→ `timed_out`；execution_error 或
+  `run_metrics["planner_error"]` → `failed`；其余 → `completed`。
+  **`status` 仅当 `execution_outcome="completed"` 时为 `"ok"`**，其余一律 `"error"`；
+  `execution_error` 键仅在非 None 时加入，普通产物键集/哈希不漂移。
+- **execution_stop_reason 规范化**：hard safety 的 B3 既有 reason
+  （`observed_forbidden_contact` / `observation_error` 等）优先；随后 `unsafe` →
+  `safety_filter_stop`、cancelled → `cancelled`、软 deadline → `wall_timeout`、
+  规划异常 → `planner_error`；`_resolve_failure_reason` 对 timed_out/cancelled/
+  planner_error 不落 `ball_state_unavailable`。
+- **软 deadline 是协作式的**：`EpisodeRunner.run(..., deadline_monotonic=...)`（仅关键字，
+  绝对 `time.monotonic()` 时刻）在三个检查点检查——首规划返回后、主循环顶、`mpc.step`
+  之前；到期只置内部 `timed_out` 并退出，**不执行当步**、不计 `safe_steps`、不调
+  `on_unsafe`、不加 `safety_stop_count`，`stop_reason="timeout"` 且仅该分支在 metrics
+  追加 `"timed_out": True`（正常路径键集逐字不变）。该机制**不能中断**正在执行的
+  native solver 调用；卡在求解器内部的进程由上层进程监督的硬超时兜底（worker/
+  调度器，见 `scripts/exp/README.md` §B4 失败生命周期与 worker/调度器退出码），
+  不得据此宣称硬实时或线程级强制停止。
+- **评价分支短路**：`execution.run_v12_episode_impl(..., soft_deadline_s=None)` 把
+  `soft_deadline_s`（或环境变量 `R1D_SOFT_DEADLINE_S`）折算成绝对时刻；run_metrics
+  超时时跳过恢复/证据采集/评分（`post_hit_steps=0`、`post_hit_skipped_reason="timeout"`、
+  `evaluation_skipped_reason="wall_timeout"`），但仍固化部分 `safety_evidence` 并按上述
+  优先级终态，不把未完成回合写成成功。
+- **attempt 记录（schema `r1d_episode_attempt_v1`）**：
+  `results.build_attempt_record(*, outcome, failure_reason, error, traceback,
+  artifacts_available, artifact_committed, generation_id=None, extra=None)` 产出 JSON
+  原生字段；`results.write_attempt_record(path, record)` 同目录临时文件 + `os.replace`
+  原子写。失败路径**不得**写伪成功 NPZ/completion，也不得吞掉原始异常：写盘 `OSError`
+  由调用方记录后继续传播原始异常（`write_attempt_record` 本身不吞）。
+- **测试**：`tests/test_episode_failure_lifecycle.py`（outcome/status/stop_reason 矩阵、
+  软 deadline 三检查点、attempt 记录原子写）、`tests/test_episode_safety_evidence.py`、
+  `tests/test_v12_episode_termination.py`（hard safety 优先与产物键集不变）共同钉住。
+
+## B5/S12 评分版本默认与执行链（`execution.py`）
+
+B5/S12 起 R1D 评价分支的默认评分合同是 `r1d_protocol_scoring_v3`；v2 降为
+显式历史版本，legacy_v1 输出不变（判据细节见 `assessment/README.md`）。
+
+- **默认与显式覆盖**：`execution.py` 常量
+  `DEFAULT_EVALUATION_CONTRACT_VERSION = "r1d_protocol_scoring_v3"`；
+  `_resolve_run_contract_version(protocol)` 读取 worker/测试专用环境变量
+  `R1D_EVALUATION_CONTRACT_VERSION`：未设置或 strip 后为空 → 默认 v3；非空时
+  必须在 `legacy_v1` / `r1d_execution_safety_v2` / `r1d_protocol_scoring_v3`
+  白名单内，否则抛 `ValueError`（fail fast）。版本只在评价路径解析，legacy
+  路径不读该变量。
+- **传播**：生效版本写入 `run_metrics["evaluation_contract_version"]`，并以
+  显式参数传给 `evaluate_evidence` / `evaluate_unreachable`；同时把 R1D 权威
+  拍面 geom 名经 `capture_evaluation_evidence` 传入证据（`face_geom_name`，
+  D-006）。不使用“按证据推断 v2”的旧路径。
+- **worker/task 绑定**：T7 worker 按 task schema 解析版本（v3 任务 →
+  `r1d_protocol_scoring_v3`，v2 任务 → `legacy_v1`），以环境变量注入本回合；
+  v3 任务的 `effective_physics_hash` 还必须与回合
+  `metrics.physics_identity.hash` 一致，否则写失败 completion
+  （`failure_reason=effective_physics_mismatch`）且不写 v2 产物。task schema
+  v3 的 8 字段载荷、campaign id 与 verify 重评分版本见 `scripts/exp/README.md`。
+- **旧产物重评分**：读取旧 completion/evaluation 时按其中已存的
+  `evaluation_contract_version` 重评分；旧记录无该字段视为 `legacy_v1`，历史
+  v2 结果必须显式 `r1d_execution_safety_v2`。不得用新默认 v3 去重评分旧证据/
+  旧缓存，也不得把不同版本的结果混用（身份隔离见
+  `src/sim/artifacts/README.md`）。
 
 ## E2b 评价 v2 契约（`evaluation_protocol.py` / `assessment/scoring.py`；旧路径 `evaluation.py` 为兼容 facade）
 
@@ -363,6 +475,11 @@ python -m pytest tests/test_r1d_tuning_schema.py tests/test_r1d_tuning_evaluatio
   tests/test_r1d_tuning_evaluation_boundaries.py tests/test_r1d_tuning_worker_numerical.py \
   tests/test_r1d_tuning_scheduler.py tests/test_r1d_tuning_results.py -q
 python -m ruff check src/sim/episode src/ilqt/episode_runner.py tests/test_episode_decomposition.py tests/test_episode_runner.py tests/test_r1d_tuning_evaluation.py
+# B4/S11 失败生命周期与软 deadline
+python -m pytest tests/test_episode_failure_lifecycle.py tests/test_episode_safety_evidence.py tests/test_v12_episode_termination.py -q
+# B5/S12 评分版本（v3 默认、env 覆盖、k_hit 接线、严格协议）
+python -m pytest tests/test_episode_scoring_v3.py tests/test_episode_protocol_strict.py \
+  tests/test_episode_safety_evidence.py tests/test_episode_assessment_current_behavior.py -q
 ```
 
 评价模式主段预算、恢复门禁、异常清理与“错误不进入评分”的契约由
@@ -376,6 +493,93 @@ hash、校验矩阵）、`tests/test_r1d_tuning_evaluation.py`（成功/失败�
 非有限矩阵、优先级、溢出、缺失值）与 `tests/test_r1d_tuning_worker_numerical.py`
 （fake 回合经真实 worker 写出失败 completion 且保留原始非有限轨迹）钉住。
 
+
+## 历史验证迁移（H1 / H2 / H3）
+
+原 `tests/test_episode_assessment_equivalence.py` 把物理/协议文件逐字 SHA 固定后
+比较“当前代码 vs 历史父提交”的整回合逐位等价；B1/S2 按 plan §8 把它拆成三层，
+当前分支不再运行整回合逐位等价合同（该合同由固定只读 history checkout 内的原
+文件继续执行）。三层职责：
+
+- **H1 历史整回合 oracle**：固定只读 checkout
+  `.worktrees/r1d-sim-integrity-history`（HEAD 冻结 `e8416ef05e24a6757bbf778615ed07c17c79134f`）
+  内原封不动的测试文件 + E3 父基点 `.worktrees/r1d-sim-integrity-base-e3`
+  （HEAD 冻结 `148a921fca64452cd9b551ff3c1313bdff454cef`）。命令 **cwd 必须为
+  history checkout**：
+
+  ```bash
+  cd /data/fxy/research/Tennis_robot_mujoco_sim/.worktrees/r1d-sim-integrity-history
+  EPISODE_ASSESSMENT_PHASE=E3 \
+  EPISODE_ASSESSMENT_BASE=/data/fxy/research/Tennis_robot_mujoco_sim/.worktrees/r1d-sim-integrity-base-e3 \
+  /home/fxy/.local/miniforge3/envs/mujoco_tennis/bin/python -m pytest -q \
+    tests/test_episode_assessment_equivalence.py tests/test_episode_assessment_baseline_contract.py
+  ```
+
+- **H2 当前 legacy 纯评分 oracle**：`tests/test_episode_assessment_equivalence.py`
+  （主测试，含固定证据输入与两 root 子进程）+ `tests/test_episode_assessment_baseline_contract.py`
+  （冻结身份/门禁单元回归）。环境变量只认
+  `EPISODE_ASSESSMENT_LEGACY_BASE=/data/fxy/research/Tennis_robot_mujoco_sim/.worktrees/r1d-sim-integrity-history`；
+  **缺失/空白/不存在/缺 marker/与当前 worktree 相同一律 pytest.fail，绝不 skip**，
+  旧变量 `EPISODE_ASSESSMENT_BASE` 不再被接受。冻结身份：HEAD `e8416ef`、
+  `src/sim/episode/execution.py` SHA256 `ea42c9d8…`、
+  `src/sim/episode/evaluation.py` SHA256 `4fe09548…`、历史 checkout 工作区干净
+  （`git status --porcelain --untracked-files=all`）。两个 root 用**同一份固定
+  序列化原始证据输入**（纯 NumPy/JSON，无 MuJoCo），分别调用纯评分
+  `scoring.evaluate_evidence` / `contact_success` / `evaluate_unreachable`；
+  共享字段逐字段严格比较（浮点按位、NaN 特判、类型严格），`safety` 逐键比较，
+  当前实现新增字段必须显式列入 `_ADDITIVE_NEW_METADATA` 并逐路径校验，不得整
+  字典忽略。B5 的 legacy_v1 显式选择只接在 `_score_current_legacy` 单点。
+  注意：S2 时父/新同源（同一 HEAD），H2 主测试属 harness 自校验；其防退化
+  价值在 B3/B5 引入行为变更后体现，比较器负例测试保证它有牙齿。运行：
+
+  ```bash
+  cd /data/fxy/research/Tennis_robot_mujoco_sim/.worktrees/r1d-sim-integrity-v1
+  EPISODE_ASSESSMENT_LEGACY_BASE=/data/fxy/research/Tennis_robot_mujoco_sim/.worktrees/r1d-sim-integrity-history \
+  PYTHONDONTWRITEBYTECODE=1 \
+  /home/fxy/.local/miniforge3/envs/mujoco_tennis/bin/python -m pytest -q \
+    tests/test_episode_assessment_equivalence.py tests/test_episode_assessment_baseline_contract.py
+  ```
+
+- **H3 当前行为基线**：`tests/test_episode_assessment_current_behavior.py`，
+  **不依赖** legacy base，验证当前分支纯评分两次子进程逐位一致、19 顶层键/
+  schema/index_convention/子字典键集结构基线、5 组 fixture 与 12 个边界 case
+  语义、`evaluate_episode` 包装层与纯评分一致、recovery 3 组 fixture 核心语义
+  与重复执行一致。B3/B5 在这里按新评分版本增加断言，而不是修改 H2 的 legacy
+  预期：
+
+  ```bash
+  cd /data/fxy/research/Tennis_robot_mujoco_sim/.worktrees/r1d-sim-integrity-v1
+  PYTHONDONTWRITEBYTECODE=1 \
+  /home/fxy/.local/miniforge3/envs/mujoco_tennis/bin/python -m pytest -q \
+    tests/test_episode_assessment_current_behavior.py
+  ```
+
+旧 nodeid → H1/H2/H3 归属表：
+
+| 旧 nodeid | 归属 | 当前验证位置 / 说明 |
+|---|---|---|
+| `equivalence.py::test_missing_base_env_fails_not_skips` | H2 | `test_missing_legacy_base_env_fails_not_skips`（+旧 env 不认负例、空白/不存在/marker/同 worktree 负例） |
+| `equivalence.py::test_fixture_parent_vs_new` | H2 + H3 | H2 `test_legacy_scoring_parent_vs_new`（纯评分 5 组 + supplement + 12 边界）；H3 承接 recovery 3 组语义与 `evaluate_episode` 包装层对比 |
+| `equivalence.py::test_fixture_runner_deterministic_on_new_root` | H3 | `test_current_scoring_is_deterministic_across_children`（+ recovery 重复执行） |
+| `equivalence.py::test_real_round_parent_vs_new` | H1 | 仅 history checkout 原文件执行；当前分支已删除整回合逐位等价 |
+| `baseline_contract.py::test_default_phase_is_e1` | H1 | E1 phase 概念只属于历史整回合合同 |
+| `baseline_contract.py::test_e3_phase_freezes_approved_parent` | H1 | 同上 |
+| `baseline_contract.py::test_unknown_or_blank_phase_fails_not_skips`（8 参数） | H1 | H2 替代：`test_missing_legacy_base_env_fails_not_skips` / `test_blank_legacy_env_fails_not_skips` |
+| `baseline_contract.py::test_clean_parent_accepted_for_both_phases`（2 参数） | H1 + H2 | H2 `test_identity_accepts_clean_pinned_root` + `test_real_git_clean_status_passes_and_tracked_change_rejected` |
+| `baseline_contract.py::test_dirty_parent_rejected_for_both_phases`（2 参数） | H1 + H2 | H2 `test_identity_rejects_dirty_status` + 真实 git 已跟踪改动拒绝 |
+| `baseline_contract.py::test_unreadable_parent_status_rejected` | H2 | `test_identity_rejects_unreadable_status` |
+| `baseline_contract.py::test_e1_rejects_identical_parent_new_execution` | H1 | E1 专属合同 |
+| `baseline_contract.py::test_e3_allows_identical_parent_new_execution` | H1 | E3 专属合同 |
+| `baseline_contract.py::test_e3_rejects_wrong_parent_head` | H2 | `test_identity_rejects_wrong_head`（钉死 `e8416ef`） |
+| `baseline_contract.py::test_e3_rejects_wrong_parent_execution_sha` | H2 | `test_identity_rejects_wrong_execution_sha` + 新增 `test_identity_rejects_wrong_evaluation_sha` |
+| `baseline_contract.py::test_phase_execution_shas_match_approved_commit_objects` | H2 | `test_frozen_commit_objects_match_pinned_shas`（改为冻结提交的 execution.py/evaluation.py 两个对象） |
+| `baseline_contract.py::test_real_git_clean_parent_passes_and_tracked_change_rejected` | H2 | `test_real_git_clean_status_passes_and_tracked_change_rejected` |
+| `baseline_contract.py::test_real_git_untracked_shadow_module_rejected_by_default` | H2 | `test_real_git_untracked_shadow_module_rejected`（`--untracked-files=all`） |
+| `baseline_contract.py::test_real_git_hidden_untracked_config_still_rejected` | H2 | `test_real_git_hidden_untracked_still_rejected`（仓库配置隐藏未跟踪仍拒绝） |
+
+说明：`src/sim/episode/assessment/README.md` 中旧的
+`EPISODE_ASSESSMENT_BASE=/abs/path/to/parent_worktree` 命令示例已过期，当前入口
+以本节为准（该文件不在 B1/S2 写 scope，改动列入 B1 报告遗留项）。
 
 ## 何时读
 

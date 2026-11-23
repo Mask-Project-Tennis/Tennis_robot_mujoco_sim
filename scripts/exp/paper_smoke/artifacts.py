@@ -1,4 +1,14 @@
 """产物路径与 metrics 辅助：v12_episode.json 指标提取、可搬移路径、NPZ 读取。
+
+读取协议（T1/T3，与 S4 的 ``src.sim.artifacts.transaction`` 对齐）：
+
+* 统一经 :func:`open_consumer_artifacts` 在**同一个 artifact 读锁范围**内完成
+  “判格式 + 完整物化读取”（R1-ART-01）：新协议目录持锁校验清单与全部登记
+  文件后返回**已完整物化**的 payload/数组，不把易变路径交给后续无锁
+  ``json.loads`` / ``np.load``；无任何新协议信号才是纯旧格式（legacy），
+  仍在读锁内保持原有裸读路径与日志文案。
+* 发布中断标记由读入口优先拒绝（``IncompleteArtifactError``）；任何受控读取
+  失败都不得降级 legacy。
 """
 
 from __future__ import annotations
@@ -11,28 +21,23 @@ from typing import Any
 
 import numpy as np
 
+from src.sim.artifacts import (
+    ARTIFACT_JSON_NAME,
+    ArtifactBusyError,
+    ArtifactIntegrityError,
+    IncompleteArtifactError,
+)
+from src.sim.artifacts.consumer_io import open_consumer_artifacts
+
 from .manifest import ARTIFACT_FIELDS
 from .tasks import _run_root_relative
 
 
-def _artifact_metrics(artifact_dir: str | Path) -> dict[str, Any]:
-    """从单次 R1D 产物 ``v12_episode.json`` 提取 runs.csv 追加列。"""
-    metrics: dict[str, Any] = {key: "" for key in ARTIFACT_FIELDS}
-    if not artifact_dir:
-        metrics["artifact_error"] = "missing_artifact_dir"
-        return metrics
-    path = Path(artifact_dir) / "v12_episode.json"
-    if not path.is_file():
-        metrics["artifact_error"] = "missing_v12_episode"
-        return metrics
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        metrics["artifact_error"] = f"invalid_v12_episode: {exc}"
-        return metrics
+def _metrics_from_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """从 ``v12_episode.json`` 的 payload 提取 runs.csv 追加列（读取口径不变）。"""
     hit = payload.get("hit") or {}
     episode = payload.get("episode") or {}
-    metrics.update({
+    metrics: dict[str, Any] = {
         "physical_hit": hit.get("physical_hit", ""),
         "physical_hit_type": hit.get("physical_hit_type", ""),
         "physical_hit_step": hit.get("physical_hit_step", ""),
@@ -41,13 +46,64 @@ def _artifact_metrics(artifact_dir: str | Path) -> dict[str, Any]:
         "ball_out_vy": hit.get("ball_out_vy", ""),
         "contact_event_count": len(hit.get("contact_events") or []),
         "artifact_error": "",
-    })
+    }
     # 结果行缺失但产物已写的字段由 artifact 补齐（保留 batch CSV 已有值）
     if not metrics["physical_hit_type"]:
         metrics["physical_hit_type"] = hit.get("legacy_hit_type", "")
     if "total_steps" in metrics:
         metrics["total_steps"] = episode.get("total_steps", "")
     return metrics
+
+
+def _artifact_metrics(artifact_dir: str | Path) -> dict[str, Any]:
+    """从单次 R1D 产物 ``v12_episode.json`` 提取 runs.csv 追加列。
+
+    新协议目录经受控会话读取 payload；legacy 目录保持原裸读行为。会话拒绝
+    （中断标记 / 清单缺失 / 摘要漂移 / 未登记兼容副本）时显式写
+    ``artifact_error``，绝不降级 legacy 也不返回未校验的数值。
+    """
+    metrics: dict[str, Any] = {key: "" for key in ARTIFACT_FIELDS}
+    if not artifact_dir:
+        metrics["artifact_error"] = "missing_artifact_dir"
+        return metrics
+    directory = Path(artifact_dir)
+    try:
+        # 判格式与读取必须在同一读锁内完成（R1-ART-01）；先不预加载，legacy
+        # 分支继续沿用旧的“缺文件/解析失败”文案。
+        with open_consumer_artifacts(
+            directory, load_arrays=False, load_payload=False
+        ) as access:
+            if access.legacy:
+                path = directory / ARTIFACT_JSON_NAME
+                if not path.is_file():
+                    metrics["artifact_error"] = "missing_v12_episode"
+                    return metrics
+                try:
+                    payload = json.loads(path.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError) as exc:
+                    metrics["artifact_error"] = f"invalid_v12_episode: {exc}"
+                    return metrics
+                metrics.update(_metrics_from_payload(payload))
+                return metrics
+            payload = access.read_json()
+            if not isinstance(payload, Mapping):
+                raise ArtifactIntegrityError(
+                    f"v12_episode.json 顶层不是 JSON 对象：{directory}"
+                )
+            metrics.update(_metrics_from_payload(payload))
+            return metrics
+    except IncompleteArtifactError as exc:
+        metrics["artifact_error"] = f"artifact_incomplete: {exc}"
+        return metrics
+    except FileNotFoundError as exc:
+        metrics["artifact_error"] = f"missing_v12_episode: {exc}"
+        return metrics
+    except ArtifactBusyError as exc:
+        metrics["artifact_error"] = f"artifact_busy: {exc}"
+        return metrics
+    except (ArtifactIntegrityError, OSError) as exc:
+        metrics["artifact_error"] = f"invalid_v12_episode: {exc}"
+        return metrics
 
 
 def _is_absolute_path_text(value: str) -> bool:

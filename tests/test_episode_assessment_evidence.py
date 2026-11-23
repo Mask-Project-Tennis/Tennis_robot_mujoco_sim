@@ -590,6 +590,123 @@ def test_evaluate_episode_returns_json_native_dict() -> None:
     json.dumps(result, allow_nan=False, ensure_ascii=False)
 
 
+def test_capture_passes_authoritative_face_geom_name() -> None:
+    """B5/S12：采集层透传权威拍面 geom 名（显式参数优先于装配属性）。
+
+    v3 评分只用权威名判断“拍面”，不得用几何名字子串或 ``hit_type`` 猜测；
+    采集层必须原样携带该名（缺失保持 ``None``，由评分层 fail-closed）。
+    """
+    sim = _FakeSimComponent()
+    _fill_histories(sim)
+    assembly = _assembly(sim)
+
+    # 1) 装配缺属性 → None（旧调用方/非 R1D 装配）。
+    default_evidence = _capture(sim, assembly=assembly)
+    assert default_evidence.face_geom_name is None
+
+    # 2) 装配提供权威名 → 透传。
+    assembly.contact_face_geom_name = "r_racket_face"
+    from_assembly = _capture(sim, assembly=assembly)
+    assert from_assembly.face_geom_name == "r_racket_face"
+
+    # 3) 显式 face_geom_name 优先于装配属性。
+    explicit = capture_evaluation_evidence(
+        prep=_prep(),
+        assembly=assembly,
+        run_metrics=_run_metrics(),
+        recovery=_recovery(),
+        face_geom_name="explicit_face",
+    )
+    assert explicit.face_geom_name == "explicit_face"
+
+    # 4) 显式 None → 回退装配属性（不是把 None 写死）。
+    fallback = capture_evaluation_evidence(
+        prep=_prep(),
+        assembly=assembly,
+        run_metrics=_run_metrics(),
+        recovery=_recovery(),
+        face_geom_name=None,
+    )
+    assert fallback.face_geom_name == "r_racket_face"
+
+
+def test_evaluate_episode_passes_face_geom_name_to_scoring(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """B5/S12：兼容入口把权威拍面名透传采集，评分看到同一份带名证据。"""
+    sim = _FakeSimComponent()
+    _fill_histories(sim)
+    assembly = _assembly(sim)
+    assembly.contact_face_geom_name = "r_racket_face"
+    seen: dict[str, Any] = {}
+    original_capture = evidence_module.capture_evaluation_evidence
+
+    def spy_capture(**kwargs: Any) -> EvaluationEvidence:
+        seen["capture_kwargs"] = kwargs
+        return original_capture(**kwargs)
+
+    def spy_score(evidence: EvaluationEvidence, protocol_arg: Any) -> dict[str, Any]:
+        seen["evidence"] = evidence
+        seen["protocol"] = protocol_arg
+        return {"sentinel": True}
+
+    monkeypatch.setattr(evidence_module, "capture_evaluation_evidence", spy_capture)
+    monkeypatch.setattr(scoring, "evaluate_evidence", spy_score)
+
+    result = evaluate_episode(
+        prep=_prep(),
+        assembly=assembly,
+        run_metrics=_run_metrics(),
+        protocol=EvaluationProtocol(),
+        recovery=_recovery(),
+    )
+
+    assert result == {"sentinel": True}
+    # 兼容入口自身 face_geom_name 默认 None，采集层据此回退装配属性。
+    assert seen["capture_kwargs"]["face_geom_name"] is None
+    assert seen["evidence"].face_geom_name == "r_racket_face"
+
+
+def test_evaluate_episode_defaults_to_v3_contract() -> None:
+    """B5/S12：适用安全证据 + 未显式传版本时兼容入口按 v3 评分。
+
+    legacy 19 键 + 4 键 = 23 键，版本值为 ``r1d_protocol_scoring_v3``；
+    历史 v2 只能显式传版本（本入口不暴露版本参数，故默认即 v3）。
+    """
+    sim = _FakeSimComponent()
+    _fill_histories(sim)
+    assembly = _assembly(sim)
+    assembly.contact_face_geom_name = "r_racket_face"
+    safety_evidence = {
+        "version": 1,
+        "applicability": "applicable",
+        "sampling_complete": True,
+        "executed_physical_steps": 3,
+        "observed_forbidden_contact_steps": 0,
+        "initial_forbidden_contact": False,
+        "first_observed_forbidden_contact": None,
+        "events": [],
+        "safety_stop_count": 0,
+        "emergency_stop_count": 0,
+        "incomplete_reasons": [],
+        "observation_error": None,
+    }
+
+    result = evaluate_episode(
+        prep=_prep(),
+        assembly=assembly,
+        run_metrics=_run_metrics(),
+        protocol=EvaluationProtocol(),
+        recovery=_recovery(),
+        safety_evidence=safety_evidence,
+    )
+
+    assert result["evaluation_contract_version"] == "r1d_protocol_scoring_v3"
+    assert result["safety_pass"] is True
+    assert "safety_evidence" in result
+    assert len(result) == 23
+
+
 def test_invalid_lifecycle_is_visible() -> None:
     """借用非深快照：capture 后外部改原数组/列表，证据会观察到变化。
 

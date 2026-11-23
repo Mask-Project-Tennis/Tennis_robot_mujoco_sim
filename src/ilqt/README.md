@@ -26,8 +26,9 @@
 | `replan_core.py` | 单次重规划 `do_replan`：击打点/权重调度/迭代策略/求解/结果封装 |
 | `mpc_controller.py` | `MPCController` 可组合规划模块（策略注入）+ `MPCConfig` / `MPCStepResult` |
 | `episode_runner.py` | `EpisodeRunner` 通用回合管线（4 组件 + 5 hook 插入点） |
+| `run_control.py` | 协作式执行控制原语：绝对 monotonic deadline、取消令牌协议/实现与检查函数（runner、首飞推进、post_hit、recovery 共用；取消优先于超时；不持有执行状态） |
 | `step_context.py` / `strategy_config.py` | hook 间上下文容器 / 策略注入容器（None → 默认实现） |
-| `async_replanner.py` | 异步重规划器（后台线程 iLQR、双缓冲控制序列） |
+| `async_replanner.py` | 异步重规划器（后台线程 iLQR、双缓冲控制序列；代际标记与迟到/跨代结果丢弃） |
 | `mpc_helpers.py` | JT 初始控制、后摆 warm-start、`fix_joint5`、R 退火调度 |
 | `jt_init.py` | 位置模式 JT 初始控制与后摆 warm-start 的分派/校验 |
 | `robot_env_protocol.py` | `RobotEnv` Protocol（`@runtime_checkable`，RM65Env/PlanningEnv/BoundRobotEnv 共同接口） |
@@ -52,6 +53,8 @@ from src.ilqt.cost_terms import TerminalHitTerm
 # 单次重规划与 MPC
 from src.ilqt.replan_core import do_replan
 from src.ilqt.mpc_controller import MPCController, MPCConfig, MPCStepResult
+# 异步重规划结果契约（generation/outcome/前缀校验见下文「异步重规划结果契约」）
+from src.ilqt.async_replanner import AsyncReplanner, PlanRequest, PlanResult
 # 回合管线
 from src.ilqt.episode_runner import EpisodeRunner
 from src.ilqt.step_context import StepContext
@@ -119,6 +122,50 @@ scripts/rm65_mpc_v12.py
 
 旧 `scripts/rm65_mpc_ilqr_5_5.py` 直接使用 `ILQTSolver` + `PlanningEnv` 的基线链路仍保留，
 但其中大量数值是历史脚本口径，不能当作现行 V12 默认值（见核心机制文档的「历史口径」说明）。
+
+## 异步重规划结果契约（B4/S10；B-001/B-002/B-007/B-008）
+
+`async_mode=True` 时，后台线程算出的结果必须经代际与前缀校验才能成为控制事实；
+B4 把这条边界固化为下列可观测契约（由 `tests/test_async_plan_generation.py`
+钉住；生产侧 `src/ilqt/async_replanner.py`，
+消费侧 `src/ilqt/mpc_controller.py` 的 `_apply_async_result()`）：
+
+- **代际标记**：`AsyncReplanner.start()` 每成功启动一代就把 `generation` 加一；
+  `submit()` 在锁内把 `PlanRequest.generation` 写为当前代际，后台线程发布结果前
+  再校验一次。`stop()` 等待线程退出（默认 join 5s），超时则保留线程引用并置
+  `stop_timed_out=True`（记 error 日志）；此时 `start()` 显式抛
+  `RuntimeError("上一代规划线程尚未退出，拒绝启动新代")`——不允许两代规划线程
+  叠加，也不把「线程没退出」误报为已停止。
+- **迟到/跨代结果丢弃**：发布前代际不符的结果直接丢弃并记
+  `ASYNC_DISCARD generation=...`；`MPCController` 侧代际不符返回 `ignored`
+  （`ASYNC_IGNORE ... reason=generation`），不写控制缓冲、不推进 `k_hit`。
+- **1..N 非空有效前缀**：异步结果按 `elapsed = step - request_step` 平移后，只接受
+  非空有效前缀（远段 JT 的 `U_mpc_full` horizon 可为 `2 × replan_interval`，
+  `U_buffer` 仍取前 `replan_interval` 行）。下列情况一律拒绝
+  并显式记录原因码，不静默接受：`request_step` 缺失/为负（`request_step`）、
+  `elapsed < 0`（`negative_elapsed`）、`elapsed >= len(U_mpc_full)`（`overrun`）、
+  `elapsed >= k_hit_new`（`k_hit`）、平移后为空（`empty_prefix`）。接受长度取
+  `replan_interval × {6,4,2,1}` 中可满足的最大档（不足一档取整段），真实长度记录在
+  `MPCController.async_prefix_len`；长度不足 `2 × replan_interval` 时置内部「短前缀」
+  标志，下一步的 `need_replan` 即被触发——**缓冲耗尽前就发起重规划**。应用成功时
+  `k_hit = max(1, k_hit_new - elapsed)`，并记 `ASYNC_APPLY ... prefix=... short=...`。
+- **规划终止可见**：`PlanResult.outcome ∈ {ok, degraded, unreachable, error}`。
+  `degraded`（`solver_ok=False`）仍走既有 JT fallback，不终止；`error`
+  （规划线程异常，`failure_reason="planner_exception"`）与 `unreachable`
+  （球不可达，`failure_reason="ball_unreachable"`）被记为 `planning_failed` /
+  `planning_error` / `ball_unreachable`，`step()` 立即返回 `phase="done"` 的保持控制
+  （`info.plan_outcome` 带原因）；`SimComponent.get_metrics()` **仅**在失败时追加
+  `planning_failed` / `planner_error` 键（正常路径键集逐字不变），失败经
+  `execution_outcome`/`failure_reason` 进入产物，不被当成正常完成。
+- **refine 建议仅遥测**：`refiner` 输出的击球点/时刻只写入
+  `MPCController.refine_suggestion` 属性与 `REFINE_SUGGEST` 日志；**不得**覆写
+  `_p_hit/_k_hit/_v_ball_hit/_n_des` 等控制事实或控制缓冲。下一次
+  `_build_replan_request` 的 `p_hit_current` / `k_hit_current` 仍取本次已求解结果；
+  自动采纳 refine 建议不在本批范围。
+- **击球时刻 guard 参考 request**：`replan_core` 的击球时刻候选保护（B-008）仅在
+  `not request.is_first_plan` 时生效，参考值取 `request.k_hit_current`（>0 时），否则
+  取本次 `k_hit_new`，钳到 `max(1, k_hit_ref - config.replan_interval)`；
+  `config.replan_interval` 语义不变。
 
 ## 感知与噪声（规划层上游输入）
 
@@ -218,9 +265,13 @@ off 模式 KF 与无 KF 逐位一致，low 噪声下 KF 相对恢复为 -4.6~-5.
   但当前 v8 走廊只使用位置 hinge（见 `src/ilqt/tube_cost.py`）。
 - 异步重规划（`async_replanner.py`）：V12 默认 `async_mode=False`（同步）。R1D 的异步是
   显式支持路径，条件是同时 `async_mode=True` 且注入独立的 `planning_env_factory`
-  （`mpc_controller.py:303-347`；绑定环境开异步却未注入工厂会显式 `ValueError`，不静默
-  改同步；装配侧 `src/sim/episode/assembly.py:271-279` 注入 bundle 工厂），
-  `tests/test_r1d_async_replanner.py` 覆盖该路径。
+  （`MPCController.__init__`（`src/ilqt/mpc_controller.py`）；绑定环境开异步却未注入工厂
+  会显式 `ValueError`，不静默改同步；装配侧 `assemble_episode`
+  （`src/sim/episode/assembly.py`）注入 bundle 工厂），
+  `tests/test_r1d_async_replanner.py` 覆盖该路径；结果契约（代际标记、1..N 有效前缀、
+  终止可见性、refine 仅遥测）见「异步重规划结果契约（B4/S10）」。
+- 软 deadline 与失败生命周期在回合层（`EpisodeRunner.run(deadline_monotonic=...)`），
+  不在规划线程内硬停求解器；见 [src/sim/episode/README.md §B4](../sim/episode/README.md#b4-失败生命周期与软-deadlines11c-002e-101)。
 - RM65 专属策略：`fix_joint5`、后摆 warm-start、关节 1 额外 R 退火；在绑定/R1D 环境上会被
   显式拒绝或走均匀退火。
 - 姿态/力矩相关量以 `src/robot/rm65_model.xml` 与运行参数 YAML 为准；未知硬件值保持 null，
@@ -233,6 +284,8 @@ off 模式 KF 与无 KF 逐位一致，low 噪声下 KF 相对恢复为 -4.6~-5.
 - 求解器/MPC/重规划：`tests/test_mpc.py`、`tests/test_replan_core.py`、
   `tests/test_mpc_controller.py`、`tests/test_episode_runner.py`、
   `tests/test_solver_backend_selection.py`、`tests/test_task2_replan_config_elimination.py`。
+- 异步规划生命周期：`tests/test_async_plan_generation.py`（代际/迟到丢弃/1..N 前缀/终止可见/
+  refine 仅遥测/击球时刻 guard 参考 request）。
 - 代价与 Tube：`tests/test_composite_cost.py`、`tests/test_cost_terms.py`、
   `tests/test_cost_protocol.py`、`tests/test_cost_regression.py`。
 - 规划环境与策略：`tests/test_planning_env.py`、`tests/test_planning_env_ball.py`、

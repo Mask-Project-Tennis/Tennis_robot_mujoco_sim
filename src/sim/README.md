@@ -23,6 +23,18 @@
 | `r1d_*`、`profile_*`、`env_factory.py` | R1D 七维执行/规划环境 |
 | `replay.py`、`hit_detection.py` | 轨迹回放与击打判定 |
 
+### 命中字段口径（R1D 的 legacy 与 physical 同源）
+
+- R1D 上 `hit.hit_type`（legacy）与 `hit.physical_hit_type`（physical）来自**同一**
+  `SimComponent` 接触判定：同一 `_collect_contact_events` 的 `distance_m<=0` 谓词、
+  同一 `racket_face` geom 对、同一 `face_speed_m_s>0.3` 阈值；因此
+  `legacy_vs_physical_divergence` 在 R1D 结构上**不可达**（恒无差异）。
+- 双字段保留用于 RM65 兼容（RM65 的 legacy 是接触名子串匹配、physical 是 geom 对，
+  口径不同）与诊断冗余；**不要为制造差异修改判据**。产物命中主字段取 legacy
+  `hit_type`，`physical_*` 字段用于交叉核对。
+- 字段与回放校验见 [docs/r1d_v12_usage.md §7](../../docs/r1d_v12_usage.md#7-产物与回放)
+  与 [artifacts/README.md](artifacts/README.md)。
+
 ## 稳定入口
 
 ```python

@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import logging
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -41,9 +42,57 @@ class NonFiniteArtifactContentError(ValueError):
     """
 
 
+class ArtifactBusyError(ValueError):
+    """产物目录已被其它写入者/读取者持有互斥锁（T1）。
+
+    约定冲突时**立即**失败，不等待、不按时间阈值偷锁；调用方应把该异常
+    视为受控协作范围内的正常拒绝，不得重试抢占或直接改写文件。
+    """
+
+
+class IncompleteArtifactError(ValueError):
+    """产物目录存在发布中断标记或清单清除未完成（T2/T3）。
+
+    该状态只能人工确认后清理，读取方不得降级 legacy、不得自动修补锁或
+    标记；首版不提供自动恢复。
+    """
+
+
+class ArtifactIntegrityError(ValueError):
+    """产物清单/文件摘要/跨代绑定不一致（T1/T3/T4）。
+
+    例如清单缺文件、哈希漂移、路径越界、未登记兼容副本、跨代回放等；
+    该异常表示“受控产物已不可信”，调用方不得吞掉后继续消费。
+    """
+
+
 EPISODE_SCHEMA = "v12_episode_v2"
 ARTIFACT_JSON_NAME = "v12_episode.json"
 ARTIFACT_NPZ_NAME = "v12_episode.npz"
+#: 产物提交清单（T1）：同代 JSON/NPZ/快照闭包/兼容投影的路径、SHA-256、字节数。
+ARTIFACT_COMMIT_NAME = "artifact_commit.json"
+ARTIFACT_COMMIT_VERSION = 1
+#: 发布中断标记（T2）：存在即表示该目录不是完整的一代，读取必须明确拒绝。
+INCOMPLETE_MARKER_NAME = ".artifact_incomplete"
+#: 同父目录互斥锁文件名前缀（T1）：``.<目标目录名>.artifact.lock``。
+ARTIFACT_LOCK_SUFFIX = ".artifact.lock"
+#: 兼容投影受控读取名单（T1）：新协议目录中出现但未登记在清单时拒绝消费。
+COMPAT_PROJECTION_WATCH_NAMES: tuple[str, ...] = (
+    "r1d_episode.json",
+    "r1d_episode.npz",
+)
+ARTIFACT_COMMIT_KINDS: frozenset[str] = frozenset(
+    {
+        "artifact_json",
+        "artifact_npz",
+        "snapshot_manifest",
+        "snapshot_config",
+        "snapshot_scene",
+        "snapshot_file",
+        "compat_json",
+        "compat_npz",
+    }
+)
 SNAPSHOT_DIR_NAME = "snapshot"
 SNAPSHOT_FILES_DIR_NAME = "files"
 SNAPSHOT_MANIFEST_NAME = "manifest.json"
@@ -127,11 +176,17 @@ _CONFIG_PATH_FIELDS = (
 _CONFIG_ARRAY_FIELDS = ("target_center", "kp", "kd")
 @dataclass(frozen=True)
 class EpisodeArtifacts:
-    """已落盘的 v2 产物（payload + 数组 + 目录）。"""
+    """已落盘的 v2 产物（payload + 数组 + 目录 + 提交代）。
+
+    ``generation_id`` 为 ``artifact_commit.json`` 记录的存储代标识（T3）：
+    新协议产物非空；纯旧格式为 ``None``（legacy）。该字段只用于受控读取
+    与跨代绑定，**不参与**算法评分/科学输入身份（T8）。
+    """
 
     payload: dict[str, Any]
     arrays: dict[str, np.ndarray]
     directory: Path
+    generation_id: str | None = None
 
     #: 便捷访问（与 NPZ 键一一对应）
     @property
@@ -167,3 +222,19 @@ class EpisodeReplayResult:
     speed: float
     viewer_opened: bool
     directory: Path
+
+
+@dataclass(frozen=True)
+class CompatProjection:
+    """``write_episode_artifacts`` 同事务发布的兼容投影数据（T1）。
+
+    只携带“投影本该写出的内容”，序列化与文件发布由 writer/事务层统一
+    完成，避免 artifacts 反向 import runner/episode。``arrays`` 必须包含
+    NPZ 所需的全部键（含 ``schema``/``simulation_only`` 等元数据数组），
+    且每个值都能被 :func:`numpy.asarray` 物化。
+    """
+
+    json_name: str
+    npz_name: str
+    payload: Mapping[str, Any]
+    arrays: Mapping[str, Any]

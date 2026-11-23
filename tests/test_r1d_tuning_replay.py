@@ -56,6 +56,7 @@ from scripts.exp import _run_r1d_tuning_episode as worker
 from scripts.exp import r1d_tuning_cases as cases
 from scripts.exp import r1d_tuning_schema as schema
 from scripts.exp import tuning_replay
+from src.sim import episode_artifacts as artifacts
 from src.sim.configuration.resolution import resolve_v12_config
 from src.sim.episode.physics import PhysicsOverride, apply_physics_override
 from src.sim.episode.types import V12EpisodeResult
@@ -337,10 +338,32 @@ def _update_completion_artifact(
     _dump_json(completion_path, completion)
 
 
+def _strip_v2_new_protocol_signals(attempt_dir: Path) -> None:
+    """把 attempt 内 v2 产物目录降级为旧格式（T5 显式 legacy 夹具）。
+
+    删除提交清单与发布中断标记，并从 payload 移除新协议信号字段；语义校验
+    用例（宽度/非有限/身份漂移）必须在真 legacy 目录上运行，否则会先被受控
+    完整性校验拒绝，覆盖不到原本要测的诊断分支。
+    """
+    episode_dir = attempt_dir / "v12_episode"
+    (episode_dir / artifacts.ARTIFACT_COMMIT_NAME).unlink(missing_ok=True)
+    (episode_dir / artifacts.INCOMPLETE_MARKER_NAME).unlink(missing_ok=True)
+    json_path = episode_dir / _V2_JSON
+    payload = _load_json(json_path)
+    payload.pop("artifact_commit_version", None)
+    payload.pop("generation_id", None)
+    _dump_json(json_path, payload)
+    # payload 字节变化必须同步 completion 摘要，否则回放先报 completion 漂移
+    _update_completion_artifact(
+        attempt_dir, "v12_episode", f"v12_episode/{_V2_JSON}"
+    )
+
+
 def _rewrite_v2_npz(
     attempt_dir: Path, mutate: Any
 ) -> None:
     """改写 v2 NPZ 数组并同步更新 completion 摘要。"""
+    _strip_v2_new_protocol_signals(attempt_dir)
     npz_path = attempt_dir / "v12_episode" / _V2_NPZ
     with np.load(npz_path, allow_pickle=False) as data:
         arrays = {key: np.asarray(data[key]) for key in data.files}
@@ -354,6 +377,7 @@ def _rewrite_v2_npz(
 
 def _rewrite_v2_payload(attempt_dir: Path, mutate: Any) -> None:
     """改写 v2 payload（JSON）并同步更新 completion 摘要。"""
+    _strip_v2_new_protocol_signals(attempt_dir)
     json_path = attempt_dir / "v12_episode" / _V2_JSON
     payload = _load_json(json_path)
     mutate(payload)
@@ -957,6 +981,29 @@ def test_replay_rejects_tampered_v2_identity(
     _rewrite_v2_payload(attempt_dir, _tamper_config)
     with pytest.raises(
         tuning_replay.TuningReplayError, match="actuator_mode"
+    ):
+        tuning_replay.load_tuning_replay(attempt_dir)
+
+
+def test_replay_rejects_tampered_v2_with_new_protocol_signals(
+    replay_case: SimpleNamespace, tmp_path: Path
+) -> None:
+    """保留新协议信号时，篡改 v2 NPZ 被受控完整性校验拒绝（不降级 legacy）。"""
+    root = _copy_campaign(replay_case, tmp_path)
+    attempt_dir = _attempt_dir_in(root, replay_case.task)
+    npz_path = attempt_dir / "v12_episode" / _V2_NPZ
+    with np.load(npz_path, allow_pickle=False) as data:
+        arrays = {key: np.asarray(data[key]) for key in data.files}
+    arrays["X"] = np.zeros((_FRAMES, 8), dtype=np.float64)
+    np.savez_compressed(npz_path, **arrays)
+    _update_completion_artifact(
+        attempt_dir, "v12_episode_npz", f"v12_episode/{_V2_NPZ}"
+    )
+
+    # 未删除提交清单：读取端先校验受控文件字节，必须先于数组语义拒绝
+    with pytest.raises(
+        tuning_replay.TuningReplayError,
+        match="受控文件|摘要|大小|清单|完整性",
     ):
         tuning_replay.load_tuning_replay(attempt_dir)
 

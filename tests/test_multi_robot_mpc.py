@@ -7,7 +7,9 @@
    warm-start 明确拒绝）、R 退火均匀（无关节 1 特殊衰减）；
    RM65（PlanningEnv，无 binding）同接口保持原行为（回归锁定）；
 3. 工作空间中心/半径显式来自当前侧配置（task YAML）并对模型校验
-   （中心 IK 可达 + 限位内），不能读 RM65 SHOULDER_POS；
+   （中心 IK 可达 + 限位内），不能读 RM65 SHOULDER_POS；task 中心本身为
+   provisional（左臂 [0.25, 0.25, 1.35] 的 IK 解超 wrist_pitch 限位），
+   可达性夹具统一由 _reachable_workspace_center 用实际 FK + 限位验证生成；
 4. IK 结果检查：solve_ik_checked 校验误差与限位，失败报告（ValueError）
    而不是带坏初值继续；随挥位置模式 IK 失败回退 hold 并告警；
 5. 同步七维短规划：有限解、成本不发散；滚动轨迹移位（buffer 消费 +
@@ -103,7 +105,7 @@ def _planning_env() -> ProfilePlanningEnv:
 
 def _make_limits(env: ProfilePlanningEnv) -> RobotLimits:
     """从环境同源参数构造 7 维 RobotLimits（不依赖 3.7 的新工厂）。"""
-    params = env._parameters  # noqa: SLF001 — 同源参数，测试内构造限位
+    params = env._parameters  # 同源参数，测试内构造限位
     return RobotLimits(
         q_lower=np.array(params.q_lower, dtype=np.float64),
         q_upper=np.array(params.q_upper, dtype=np.float64),
@@ -173,6 +175,66 @@ def _first_plan_request(env: ProfilePlanningEnv) -> PlanRequest:
     )
 
 
+# ---------- 可达工作空间中心夹具（B-003） ----------
+#
+# configs/r1d_sim_left.yaml 的 workspace_center（[0.25, 0.25, 1.35]，provisional）
+# 对当前模型几何上可达，但 IK 解需要 wrist_pitch（joint 5）约 -1.05 rad，超出
+# 模型限位 ±0.5236 rad，故不能作为“模型校验通过”的夹具目标。这里在测试侧用
+# 模型自身 FK 生成目标点，并用 solve_ik_checked + RobotLimits 复核其 IK 可达且
+# 限位内；不修改任何生产配置/限位来迁就测试。
+
+# 可达目标关节偏移：肩 pitch +0.35 rad、肘 +0.45 rad（均在 jnt_range 内）
+_REACHABLE_Q_OFFSET = np.array([0.35, 0.0, 0.0, 0.45, 0.0, 0.0, 0.0], dtype=np.float64)
+
+
+def _reachable_workspace_center(env: ProfilePlanningEnv) -> np.ndarray:
+    """返回由实际 FK 生成、并经实际 IK + 关节限位验证的可达工作空间中心。
+
+    构造与验证步骤：
+    1. 在配置初值 init_q 上叠加 ``_REACHABLE_Q_OFFSET`` 得到限位内的关节目标
+       q_goal，并断言其在 RobotLimits 的 q_lower/q_upper 内（限位验证）；
+    2. 用模型 FK（set_arm_state + get_ee_pos）计算 q_goal 对应的末端位置 target；
+    3. 以当前臂态为初值调用 solve_ik_checked，要求 IK 收敛（误差 < 2 cm）且解
+       在关节限位内（实际可达性验证）；
+    4. 断言 target 相对当前末端位置移动 > 0.3 m，保证下游收敛/预算断言有信号。
+
+    Args:
+        env: 规划环境；返回前恢复调用前的臂状态。
+
+    Returns:
+        世界系可达目标点，shape (3,)，单位 m。
+    """
+    limits = _make_limits(env)
+    x_restore = env.get_arm_state().copy()
+    q_init = x_restore[: env.NQ]
+    ee_init = env.get_ee_pos().copy()
+    try:
+        params = env._parameters  # 同源参数，测试内构造目标
+        q_goal = np.array(params.init_q, dtype=np.float64) + _REACHABLE_Q_OFFSET
+        # 限位验证：目标关节先验必须在模型 jnt_range 内（超限即夹具失效）
+        assert np.all(q_goal >= limits.q_lower), "可达夹具关节目标低于关节下界"
+        assert np.all(q_goal <= limits.q_upper), "可达夹具关节目标高于关节上界"
+
+        # 实际 FK：由模型前向运动学得到目标末端位置（球拍面中心）
+        env.set_arm_state(np.concatenate([q_goal, np.zeros(env.NQ)]))
+        target = env.get_ee_pos().copy()
+
+        # 实际 IK + 限位验证：以当前臂态为初值求解必须收敛且落在限位内
+        q_ik = solve_ik_checked(
+            env, target, q_init=q_init, robot_limits=limits, pos_tol=0.02,
+        )
+        assert q_ik.shape == (env.NQ,)
+        assert np.all(np.isfinite(q_ik))
+        assert np.all(q_ik >= limits.q_lower - 1e-9)
+        assert np.all(q_ik <= limits.q_upper + 1e-9)
+
+        # 目标须距当前末端足够远，否则下游“误差显著缩小”断言没有信号
+        assert np.linalg.norm(target - ee_init) > 0.3, "可达夹具目标离当前末端过近"
+    finally:
+        env.set_arm_state(x_restore)
+    return target
+
+
 # ==============================================================================
 # 1. 七维 warm-start
 # ==============================================================================
@@ -234,7 +296,14 @@ class TestSevenDimWarmStart:
         assert np.all(U <= cr[:, 1] + 1e-12)
 
     def test_position_jt_converges(self) -> None:
-        """位置 JT：多步后末端位置误差显著缩小。"""
+        """位置 JT：合理时域预算（40 步）后末端位置误差显著缩小。
+
+        B-004：目标点距初值约 0.50 m，位置模式受 max_tcp_speed=1.2 m/s 约束，
+        20 步（0.10 s）预算不足以满足 err_after < 0.5 * err_before（实测比值
+        约 0.64）；40 步（0.20 s）预算下比值约 0.23，保留原严格收敛断言。
+        短预算退化作为预算敏感性证据由 test_position_jt_short_budget_degrades
+        覆盖；不通过放宽阈值迁就旧预算。
+        """
         env = _planning_env()
         params = env._parameters  # noqa: SLF001
         env.configure_actuator_mode(
@@ -248,7 +317,7 @@ class TestSevenDimWarmStart:
         env.set_arm_state(x0)
         err_before = np.linalg.norm(env.get_ee_pos() - p_hit)
 
-        U = compute_jacobian_init_control_position(env, x0, p_hit, horizon=20)
+        U = compute_jacobian_init_control_position(env, x0, p_hit, horizon=40)
         x = x0.copy()
         for k in range(len(U)):
             x = env.step_from_state(x, U[k])
@@ -256,6 +325,49 @@ class TestSevenDimWarmStart:
         err_after = np.linalg.norm(env.get_ee_pos() - p_hit)
 
         assert err_after < 0.5 * err_before
+
+    def test_position_jt_short_budget_degrades(self) -> None:
+        """预算敏感性负例：短预算（20 步）不满足 40 步的严格收敛判据。
+
+        同一 env/x0/目标下，20 步预算仍能降低误差，但受 max_tcp_speed=1.2 m/s
+        与目标距离（约 0.50 m）限制，误差比约 0.64，不满足
+        err_after < 0.5 * err_before；40 步预算比值约 0.23，满足严格判据。
+        注释说明：这是“预算不足会退化”的确定性证据，不是要求短预算本身失败；
+        断言分别覆盖“短预算仍改善”“合理预算严格更优”“短预算不满足严格判据”。
+        """
+        env = _planning_env()
+        params = env._parameters  # noqa: SLF001
+        env.configure_actuator_mode(
+            "position",
+            np.array(params.kp, dtype=np.float64),
+            np.array(params.kd, dtype=np.float64),
+        )
+        env.reset()
+        x0 = env.get_arm_state()
+        p_hit = np.array(_task().workspace_center, dtype=np.float64)
+        env.set_arm_state(x0)
+        err_before = np.linalg.norm(env.get_ee_pos() - p_hit)
+        assert err_before > 0.3, "目标距离足够远，预算差异才有信号"
+
+        def rollout(horizon: int) -> float:
+            """按位置 JT 控制序列前推，返回末端到目标的最终误差。"""
+            U = compute_jacobian_init_control_position(
+                env, x0, p_hit, horizon=horizon,
+            )
+            x = x0.copy()
+            for k in range(len(U)):
+                x = env.step_from_state(x, U[k])
+            env.set_arm_state(x)
+            return float(np.linalg.norm(env.get_ee_pos() - p_hit))
+
+        err_short = rollout(20)
+        err_long = rollout(40)
+
+        assert err_short < err_before, "20 步短预算仍应改善误差"
+        assert err_long < err_short, "40 步预算应严格优于 20 步预算"
+        # 确定性负例：短预算不满足严格收敛判据，合理预算满足
+        assert err_short >= 0.5 * err_before
+        assert err_long < 0.5 * err_before
 
 
 # ==============================================================================
@@ -348,12 +460,19 @@ class TestWorkspaceValidation:
     """工作空间中心/半径来自当前侧配置并对模型校验。"""
 
     def test_valid_side_config_passes(self) -> None:
-        """task YAML 的工作区中心（IK 可达 + 限位内）通过校验。"""
+        """模型 FK/限位验证的可达中心通过工作空间校验（B-003 夹具整改）。
+
+        task YAML 的 workspace_center（[0.25, 0.25, 1.35]，provisional）对模型
+        几何可达，但 IK 解超 wrist_pitch 限位，不能作为“校验通过”的夹具目标；
+        此处改用 _reachable_workspace_center 生成并经实际 IK + 限位复核的目标，
+        保留“合法中心通过模型校验”的原意。不可达中心负例见下一个测试。
+        """
         env = _planning_env()
         task = _task()
+        target = _reachable_workspace_center(env)
         validate_workspace_against_model(
             env,
-            np.array(task.workspace_center, dtype=np.float64),
+            target,
             float(task.workspace_radius),
             robot_limits=_make_limits(env),
         )
@@ -398,11 +517,14 @@ class TestIKChecked:
     """solve_ik_checked：误差与限位校验，失败报告。"""
 
     def test_reachable_target_within_limits(self) -> None:
-        """可达目标：返回 q 有限、误差 < 容差、关节限位内。"""
+        """可达目标：返回 q 有限、误差 < 容差、关节限位内。
+
+        B-003：目标改由模型 FK 生成并经实际 IK + 限位复核（task YAML 中心的
+        IK 解超 wrist_pitch 限位，不可作为“可达”夹具）。
+        """
         env = _planning_env()
         limits = _make_limits(env)
-        task = _task()
-        target = np.array(task.workspace_center, dtype=np.float64)
+        target = _reachable_workspace_center(env)
 
         q = solve_ik_checked(
             env, target, q_init=env.get_arm_state()[: env.NQ],
@@ -517,7 +639,9 @@ class TestMPCControllerR1D:
         """start → step×N：u_cmd (7,) 有限，重规划触发，阶段合法。"""
         env = _planning_env()
         limits = _make_limits(env)
-        config = _make_config()
+        # B-003：工作空间中心须为模型 FK/限位验证的可达目标
+        # （task YAML 中心 [0.25,0.25,1.35] 的 IK 解超 wrist_pitch 限位）
+        config = _make_config(shoulder_pos=_reachable_workspace_center(env))
         mpc = MPCController(env, config, robot_limits=limits)
 
         task = _task()
@@ -552,6 +676,8 @@ class TestMPCControllerR1D:
         limits = _make_limits(env)
         # total_horizon 需覆盖来球到达（k_hit≈88 步），随挥由 planned 触发
         config = _make_config(
+            # B-003：可达工作空间中心（task YAML 中心 IK 解超 wrist_pitch 限位）
+            shoulder_pos=_reachable_workspace_center(env),
             follow_through_steps=4,
             total_horizon=100,
             follow_trigger="planned",
@@ -808,9 +934,17 @@ class TestAsyncRejection:
     """R1D + async → 入口明确拒绝（不静默改同步）。"""
 
     def test_controller_rejects_async_on_bound_env(self) -> None:
-        """MPCController（R1D + async_mode=True）→ ValueError。"""
+        """MPCController（R1D + async_mode=True）→ ValueError（明确异步拒绝）。
+
+        B-003：构造器先校验工作空间中心（mpc_controller.py 中 validate 先于
+        async 分支），故必须先给模型 FK/限位验证的可达中心，才能命中“异步”
+        拒绝路径，而不是工作空间校验错误。
+        """
         env = _planning_env()
-        config = _make_config(async_mode=True)
+        config = _make_config(
+            async_mode=True,
+            shoulder_pos=_reachable_workspace_center(env),
+        )
         with pytest.raises(ValueError, match="异步"):
             MPCController(env, config, robot_limits=_make_limits(env))
 

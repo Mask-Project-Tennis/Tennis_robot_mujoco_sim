@@ -28,10 +28,27 @@
 
 ### 必须事项
 1. **新建 Python 包目录必须创建 `__init__.py`**
-2. **新建源文件必须在 `tests/` 下创建对应测试**
+2. **新建源文件优先复用已有行为/依赖测试；只有实际行为缺口才新增测试**
+   （测试按行为而非“源文件镜像”组织；目录结构映射仅供定位现有覆盖，不要求一一对应）
 3. **导入使用绝对路径**：`from src.ilqt.solver import ILQTSolver`
 4. **文件路径使用 `pathlib.Path`**，不拼接字符串
 5. **中文 docstring 和中文注释**，英文变量名
+
+### 文档与导航维护规则
+
+- 新增/改名/移动文档后，必须从 [docs/README.md](../docs/README.md)、根
+  [AGENTS.md](../AGENTS.md) 或对应模块 README 可达；同步修所有入链（相对路径按文件深度）。
+- 文档引用源码用**符号/模块**定位，不写易漂移行号；历史数字带日期与平台，未核实显式标注；
+  仿真临时值不得写成硬件权威值。
+- `docs/architecture/`、`.workflow/` 等过程资料**不提交进仓库**；长期有效的结论迁移到
+  `docs/` 正式文档或模块 README。
+- 模块 README 只维护“何时读/职责/入口/依赖/不变量/验证”，不复制算法公式、实验数字与
+  脚本完整清单（这些各有单一事实来源）。
+- 目录职责变化时同步：模块 README → 根 AGENTS 路由 → `scripts/README.md`；根文档只保留
+  全局约束与路由，不复制局部细节。
+- 是否拆分模块/文件按**变更场景**判断（共同变更/共享知识/变化概率），不以行数硬阈值；
+  原则见 [framework_design.md §可维护性治理](framework_design.md#可维护性治理)
+  与 [docs/agent_maintainability_governance.md](../docs/agent_maintainability_governance.md)。
 
 ## 文件创建检查清单
 
@@ -41,8 +58,8 @@
 - [ ] 函数签名有类型提示
 - [ ] 公有函数有中文 docstring
 - [ ] 核心逻辑有中文注释
-- [ ] 对应 `tests/test_*.py` 已创建
-- [ ] 无循环导入
+- [ ] 已确认现有行为/依赖测试是否覆盖；仅缺口才新增 `tests/test_*.py`
+- [ ] 无循环导入（复用现有导入契约检查）
 
 ### 创建 MuJoCo 模型文件
 - [ ] 放在 `src/robot/` 目录

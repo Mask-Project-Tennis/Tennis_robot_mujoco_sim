@@ -143,10 +143,10 @@ Agent 基于聚合数据和关键数字自动生成事实性结论，结构与�
 
 按实验编号查找处理：
 
-- **exp 已在表中**：更新该行"报告"列填入新报告链接 `[YYYY-MM-DD](reports/YYYY-MM-DD_expN_*.md)`，"状态"列设为 ✅。不追加新行。
+- **exp 已在表中**：更新该行"报告"列填入新报告文件名 `reports/YYYY-MM-DD_expN_*.md`，"状态"列设为 ✅。不追加新行。
 - **exp 不在表中**（新实验）：末尾追加一行，匹配 5 列 schema：
   ```markdown
-  | expN | 实验名称 | [design](design/expN_*.md) | [YYYY-MM-DD](reports/YYYY-MM-DD_expN_*.md) | ✅ |
+  | expN | 实验名称 | `design/expN_*.md` | `reports/YYYY-MM-DD_expN_*.md` | ✅ |
   ```
 
 **去重**：该 exp 编号已在表中则只更新报告链接，不重复追加。

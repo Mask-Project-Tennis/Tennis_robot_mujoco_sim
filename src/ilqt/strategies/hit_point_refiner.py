@@ -87,7 +87,9 @@ class HybridRefiner:
         """初始化 refine 参数。
 
         Args:
-            shoulder_pos: 肩部位置 (3,)（工作空间中心参考）。
+            shoulder_pos: 工作空间参考点 (3,)（A-104：MPC 侧传
+                ``effective_workspace_center``；RM65 回退旧 shoulder_pos
+                值，行为逐位等价）。
             workspace_radius: 工作空间半径（m）。
             hit_lock_threshold: 防抖锁定阈值（k_hit ≤ 此值时锁定）。
             hard_margin_deg: 硬裕度阈值（°），低于此值视为高风险。

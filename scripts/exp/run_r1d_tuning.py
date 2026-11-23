@@ -849,10 +849,15 @@ def _execute_attempt(
         task_id=task.task_id,
         attempt_dir=attempt_dir,
     )
+    # 软预算：在硬超时之前给 worker 一个确定性的软截止时间（0.9×timeout），
+    # 由 execution 层在协作检查点读取 R1D_SOFT_DEADLINE_S 并写 timeout completion；
+    # 此处仅对真实子进程注入，不影响 argv / build_episode_command 的既有校验。
+    child_env = dict(env)
+    child_env["R1D_SOFT_DEADLINE_S"] = f"{max(1.0, float(timeout_s) * 0.9):.6f}"
     outcome = _run_episode_subprocess_with_cancel(
         command,
         cwd=PROJECT_ROOT,
-        env=env,
+        env=child_env,
         timeout_s=timeout_s,
         stdout_path=attempt_dir / "stdout.log",
         stderr_path=attempt_dir / "stderr.log",
@@ -1207,6 +1212,63 @@ def _stub_result_from_resolution(
     )
 
 
+def _build_summary(
+    config: CampaignConfig,
+    *,
+    run_id: str,
+    phase: str,
+    counts: Mapping[str, int],
+    attempted: int,
+    succeeded: int,
+    strict: bool,
+    workers: int = 1,
+    dry_run: bool = False,
+    interrupted_run: bool = False,
+    cancelled_extra: int = 0,
+) -> dict[str, Any]:
+    """构造 ``r1d_tuning_summary_v1`` 结束摘要。
+
+    该摘要同时用于两类出口：stdout 单行 JSON 事件（供上层消费者按行解析）
+    与 manifest.json 的 ``summary`` 附加键。``attempted`` 只统计本次实际启动
+    的新 attempt（resume 扫描出的跳过/复用行不计），``zero_attempted`` 单独
+    暴露“零尝试”，避免把 0 attempt 误读成全部成功。
+
+    E-103：``workers``/``concurrency_verified`` 记录本次并发设置与“并发正确性
+    是否已由本项目验证”。多 worker 并发尚未验证，``workers>1`` 时
+    ``concurrency_verified=False``；默认参数 1 兼容既有直接调用（
+    ``run_campaign`` 总是显式传入实际值）。
+    """
+    summary: dict[str, Any] = {
+        "schema": "r1d_tuning_summary_v1",
+        "event": "r1d_tuning_summary",
+        "run_id": run_id,
+        "campaign_id": config.campaign_id,
+        "phase": phase,
+        "workers": int(workers),
+        "concurrency_verified": bool(workers <= 1),
+        "attempted": int(attempted),
+        "succeeded": int(succeeded),
+        "failed": int(counts.get("failed", 0)),
+        "timed_out": int(counts.get("timeout", 0)),
+        "cancelled": int(counts.get("interrupted", 0)) + int(cancelled_extra),
+        "error": int(counts.get("error", 0)),
+        "invalid": int(counts.get("invalid", 0)),
+        "unknown": int(counts.get("unknown", 0)),
+        "skipped_resumed": int(counts.get("skipped", 0)),
+        "zero_attempted": int(attempted) == 0,
+        "strict": bool(strict),
+        "interrupted_run": bool(interrupted_run),
+    }
+    if dry_run:
+        summary["dry_run"] = True
+    return summary
+
+
+def _print_summary(summary: Mapping[str, Any]) -> None:
+    """把 summary 作为单行 JSON 打到 stdout（stdout 是 CLI 用户界面）。"""
+    print(json.dumps(dict(summary), ensure_ascii=False))
+
+
 def _write_manifest(
     config: CampaignConfig,
     root: Path,
@@ -1223,6 +1285,7 @@ def _write_manifest(
     started_utc: str,
     phase_start: Mapping[str, Any],
     plan: Mapping[str, Any],
+    summary: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """写阶段 run manifest（root/manifest.json，保留最新一次）。
 
@@ -1279,6 +1342,9 @@ def _write_manifest(
             {task.physics_condition_id for task in tasks}
         ),
     }
+    # summary 仅在调用方显式提供时附加：旧 manifest 缺该键即 legacy（不写 null）。
+    if summary is not None:
+        manifest["summary"] = dict(summary)
     atomic_write_json(root / "manifest.json", manifest)
     return manifest
 
@@ -1381,12 +1447,16 @@ def _run_locked(
     limit: int | None,
     phase_start: Mapping[str, Any],
     plan: Mapping[str, Any],
+    fail_on_zero_success: bool = False,
 ) -> int:
     """持锁后的主流程；主线程是 journal/CSV 的唯一写入者。
 
     resume 扫描会遍历一个任务的全部 attempt（按 attempt_id 升序），任何无效
     attempt 立即阻断本阶段；否则记录首个有效终态行，并继续扫描后续 attempt
     以发现“终态之后又损坏”的历史，绝不因为找到第一个终态就停止核对。
+
+    ``fail_on_zero_success`` 只改变退出码：默认 False 时保持既有语义；
+    启用时若本 run 实际尝试了任务但 0 个成功（或零尝试），返回 1。
     """
     run_id = _new_run_id()
     started_utc = _utc_now()
@@ -1398,6 +1468,9 @@ def _run_locked(
     resume_keys: list[str] = []
     planned: list[tuple[TaskSpec, int]] = []
     blocked_invalid = False
+    # 只统计本次实际启动的新 attempt；resume 扫描出的跳过/复用行不计入。
+    attempted = 0
+    succeeded = 0
 
     # 先做 resume/崩溃恢复：所有已存在 attempt 都先交给统一 verifier 分类。
     # R2-01：不能因为运行判定是 unknown/interrupted 就直接补跑；已声明产物
@@ -1533,7 +1606,7 @@ def _run_locked(
 
     def _emit_record(record: TaskRecord) -> None:
         """把一次完成的 attempt 写入 journal/CSV 并累计状态。"""
-        nonlocal blocked_invalid
+        nonlocal blocked_invalid, attempted, succeeded
         key = (record.task.task_id, record.attempt_id)
         row = _row_from_record(record, root)
         if key not in journal_keys:
@@ -1541,6 +1614,9 @@ def _run_locked(
             journal_keys.add(key)
         csv_writer.append(row)
         counts[str(row["status"])] += 1
+        attempted += 1
+        if str(row.get("safe_complete_success", "0")) == "1":
+            succeeded += 1
         if row["status"] == "invalid":
             blocked_invalid = True
 
@@ -1614,6 +1690,20 @@ def _run_locked(
     except KeyboardInterrupt:
         # 中断也写 manifest/run record/catalog（counts 含 interrupted），
         # 但绝不把它伪装成终态成功；随后把 KeyboardInterrupt 继续向上抛。
+        summary = _build_summary(
+            config,
+            run_id=run_id,
+            phase=phase,
+            counts=counts,
+            attempted=attempted,
+            succeeded=succeeded,
+            strict=bool(fail_on_zero_success),
+            workers=int(workers),
+            interrupted_run=True,
+            # 排队未启动的 attempt 也计入 cancelled，便于区分“已中断”与“未开始”。
+            cancelled_extra=sum(1 for future in futures if future.cancelled()),
+        )
+        _print_summary(summary)
         manifest = _write_manifest(
             config,
             root,
@@ -1629,11 +1719,23 @@ def _run_locked(
             started_utc=started_utc,
             phase_start=phase_start,
             plan=plan,
+            summary=summary,
         )
         _write_run_record(config, root, phase, manifest)
         _write_catalog(config, root, phase, manifest)
         raise
 
+    summary = _build_summary(
+        config,
+        run_id=run_id,
+        phase=phase,
+        counts=counts,
+        attempted=attempted,
+        succeeded=succeeded,
+        strict=bool(fail_on_zero_success),
+        workers=int(workers),
+    )
+    _print_summary(summary)
     manifest = _write_manifest(
         config,
         root,
@@ -1649,10 +1751,14 @@ def _run_locked(
         started_utc=started_utc,
         phase_start=phase_start,
         plan=plan,
+        summary=summary,
     )
     _write_run_record(config, root, phase, manifest)
     _write_catalog(config, root, phase, manifest)
     if blocked_invalid or counts.get("error", 0) or counts.get("unknown", 0):
+        return 1
+    # --fail-on-zero-success（opt-in）：默认语义不变；启用时零成功/零尝试即失败。
+    if fail_on_zero_success and (attempted == 0 or succeeded == 0):
         return 1
     return 0
 
@@ -1668,6 +1774,7 @@ def run_campaign(
     episode_command: Sequence[str] | None = None,
     timeout_s: float | None = None,
     limit: int | None = None,
+    fail_on_zero_success: bool = False,
 ) -> int:
     """运行一个阶段；返回 0 表示无基础设施错误，1 表示存在 error。
 
@@ -1681,11 +1788,22 @@ def run_campaign(
         episode_command: 测试注入的子进程命令；默认 T1 脚本。
         timeout_s: 覆盖配置的 900s。
         limit: 只运行前 N 个待跑任务（调试用）。
+        fail_on_zero_success: opt-in 严格退出：本 run 零尝试或零成功时返回 1；
+            默认 False 时退出码语义完全不变。
     """
     if phase not in PHASES:
         raise SchedulerError(f"未知阶段：{phase!r}")
     if workers <= 0:
         raise SchedulerError("workers 必须为正整数")
+    # E-103：多 worker 并发路径尚未做本项目范围内的并发正确性验证。默认保留
+    # 兼容行为（不改变并发/退出码），但显式告警，避免把未验证并发当成已实测。
+    if workers > 1:
+        LOGGER.warning(
+            "workers=%d：多进程并发未经本项目并发正确性验证；"
+            "默认保留兼容行为，本次运行不宣称并发性能/正确性实测"
+            "（见 scripts/exp/README.md）",
+            workers,
+        )
     root = resolve_campaign_root(config, campaign_root)
     tasks_path = phase_tasks_path(config, root, phase)
     if not tasks_path.is_file():
@@ -1735,13 +1853,40 @@ def run_campaign(
             )
         if planned_task_count == 0:
             # 两个模式都停止：不启动空实验，也不写 run record（避免伪造一次
-            # 什么都没跑的 run）；dry-run 与真实运行都直接成功返回。
+            # 什么都没跑的 run）；dry-run 与真实运行都直接成功返回（除非
+            # --fail-on-zero-success 显式要求零尝试即失败）。
             LOGGER.info(
                 "%s 阶段展开为 0 个任务（所有模式已停止），跳过执行",
                 phase,
             )
+            summary = _build_summary(
+                config,
+                run_id=_new_run_id(),
+                phase=phase,
+                counts={},
+                attempted=0,
+                succeeded=0,
+                strict=bool(fail_on_zero_success),
+                workers=int(workers),
+                dry_run=bool(dry_run),
+            )
+            _print_summary(summary)
+            if fail_on_zero_success and not dry_run:
+                return 1
             return 0
         if dry_run:
+            summary = _build_summary(
+                config,
+                run_id=_new_run_id(),
+                phase=phase,
+                counts={},
+                attempted=0,
+                succeeded=0,
+                strict=bool(fail_on_zero_success),
+                workers=int(workers),
+                dry_run=True,
+            )
+            _print_summary(summary)
             return 0
         return _run_locked(
             config,
@@ -1756,6 +1901,7 @@ def run_campaign(
             limit=limit,
             phase_start=phase_start,
             plan=plan,
+            fail_on_zero_success=bool(fail_on_zero_success),
         )
 
 
@@ -1788,6 +1934,12 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--limit", type=int, default=None, help="只跑前 N 个待跑任务"
     )
+    parser.add_argument(
+        "--fail-on-zero-success",
+        action="store_true",
+        default=False,
+        help="本 run 零尝试或零成功时以退出码 1 结束（默认关闭，行为不变）",
+    )
     return parser
 
 
@@ -1809,6 +1961,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             campaign_root=args.campaign_root,
             dry_run=bool(args.dry_run),
             limit=args.limit,
+            fail_on_zero_success=bool(args.fail_on_zero_success),
         )
     except (SchedulerError, ValueError, OSError) as exc:
         print(f"错误：{exc}", file=sys.stderr)

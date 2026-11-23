@@ -29,6 +29,7 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import json
+import os
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -50,9 +51,21 @@ import test_r1d_tuning_worker_numerical as base
 
 from scripts.exp import tuning_replay
 from scripts.exp._run_r1d_tuning_episode import (
+    _EVALUATION_CONTRACT_VERSION_ENV,
     _V12_EPISODE_DIR_NAME,
+    _check_effective_physics_identity,
+    _evaluation_contract_version_env,
+    _task_contract_version,
 )
-from scripts.exp.r1d_tuning_schema import EvaluationProtocol
+from scripts.exp.r1d_tuning_cases import build_tasks
+from scripts.exp.r1d_tuning_schema import (
+    EVALUATION_CONTRACT_VERSION_LEGACY,
+    EVALUATION_CONTRACT_VERSION_V3,
+    SCORING_CONTRACT_VERSION,
+    TASK_SCHEMA_VERSION_V3,
+    EvaluationProtocol,
+    load_campaign,
+)
 from src.sim.episode.assessment.evidence import (
     capture_evaluation_evidence,
 )
@@ -516,3 +529,96 @@ def _isolated_external_root(tmp_path: Path) -> Any:
             _TMP_ROOTS.pop("root", None)
         else:
             _TMP_ROOTS["root"] = previous
+
+# ---------------------------------------------------------------------------
+# B5/S12：worker 评分合同版本 helper（版本相关断言）
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture(scope="module")
+def v2_task(campaign: SimpleNamespace) -> Any:
+    """返回真实物化的 v2 任务（旧 schema，仅读兼容执行）。"""
+    return campaign.tasks[0]
+
+
+@pytest.fixture(scope="module")
+def v3_task(v2_task: Any) -> Any:
+    """返回同一科学配置物化出的 v3 任务（8 字段载荷 + 版本绑定）。"""
+    config = load_campaign(base._CONFIG_PATH)
+    config = dataclasses.replace(
+        config, task_schema_version=TASK_SCHEMA_VERSION_V3
+    )
+    return build_tasks(config, "P0")[0]
+
+
+def test_task_contract_version_follows_task_schema(v2_task: Any, v3_task: Any) -> None:
+    """v2 任务按历史 legacy 执行，v3 任务按新版评分合同执行。"""
+    assert _task_contract_version(v2_task) == EVALUATION_CONTRACT_VERSION_LEGACY
+    assert _task_contract_version(v3_task) == SCORING_CONTRACT_VERSION
+    assert SCORING_CONTRACT_VERSION == EVALUATION_CONTRACT_VERSION_V3
+
+
+def test_evaluation_contract_version_env_sets_and_restores(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """上下文管理器设置环境变量，退出后恢复原值（含未设置场景）。"""
+    monkeypatch.delenv(_EVALUATION_CONTRACT_VERSION_ENV, raising=False)
+    with _evaluation_contract_version_env(EVALUATION_CONTRACT_VERSION_V3):
+        assert os.environ[_EVALUATION_CONTRACT_VERSION_ENV] == (
+            EVALUATION_CONTRACT_VERSION_V3
+        )
+    assert _EVALUATION_CONTRACT_VERSION_ENV not in os.environ
+
+    monkeypatch.setenv(_EVALUATION_CONTRACT_VERSION_ENV, "previous-value")
+    with _evaluation_contract_version_env(EVALUATION_CONTRACT_VERSION_LEGACY):
+        assert os.environ[_EVALUATION_CONTRACT_VERSION_ENV] == (
+            EVALUATION_CONTRACT_VERSION_LEGACY
+        )
+    assert os.environ[_EVALUATION_CONTRACT_VERSION_ENV] == "previous-value"
+
+
+def test_evaluation_contract_version_env_rejects_unknown_version() -> None:
+    """白名单外版本在进入上下文之前即报错，且不得污染环境变量。"""
+    assert _EVALUATION_CONTRACT_VERSION_ENV not in os.environ
+    with pytest.raises(ValueError, match="不支持的评分合同版本"), (
+        _evaluation_contract_version_env("r1d_bogus_v9")
+    ):
+        pass
+    assert _EVALUATION_CONTRACT_VERSION_ENV not in os.environ
+
+
+def _result_with_physics_hash(value: Any) -> SimpleNamespace:
+    """构造带 ``metrics["physics_identity"]`` 的回合结果替身。"""
+    return SimpleNamespace(metrics={"physics_identity": {"hash": value}})
+
+
+def test_check_effective_physics_identity_v3(v3_task: Any) -> None:
+    """v3 任务核对执行侧物理身份：一致通过、缺失/不一致给出失败原因。"""
+    expected = v3_task.effective_physics_hash
+    assert isinstance(expected, str) and len(expected) == 64
+
+    ok, identity = _check_effective_physics_identity(
+        v3_task, _result_with_physics_hash(expected.upper())
+    )
+    assert ok is None
+    assert identity == {"hash": expected.upper()}
+
+    missing, missing_identity = _check_effective_physics_identity(
+        v3_task, SimpleNamespace(metrics={})
+    )
+    assert missing == "effective_physics_missing"
+    assert missing_identity is None
+
+    mismatch, mismatch_identity = _check_effective_physics_identity(
+        v3_task, _result_with_physics_hash("0" * 64)
+    )
+    assert mismatch == "effective_physics_mismatch"
+    assert mismatch_identity == {"hash": "0" * 64}
+
+
+def test_check_effective_physics_identity_v2_is_noop(v2_task: Any) -> None:
+    """v2 任务不校验物理身份（历史任务只读，不得因新字段改变结论）。"""
+    assert v2_task.effective_physics_hash is None
+    assert _check_effective_physics_identity(
+        v2_task, _result_with_physics_hash("f" * 64)
+    ) == (None, None)

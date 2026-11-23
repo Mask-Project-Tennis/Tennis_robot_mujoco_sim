@@ -70,7 +70,7 @@ def write_input_validation(
     ``None``）；``validated=True`` 的正常记录仍必须提供完整清单摘要。
 
     Args:
-        task: v2 可执行任务。
+        task: 可执行任务（v3 当前默认，v2 为显式 legacy 边界；v1 只读拒绝）。
         attempt_dir: 本次 attempt 目录（名字必须以 ``attempt-`` 开头）。
         input_manifest_hash: 输入清单的 SHA256 摘要；``validated=True`` 时
             必须是非空字符串，``validated=False`` 时允许 ``None``（不写该键）。

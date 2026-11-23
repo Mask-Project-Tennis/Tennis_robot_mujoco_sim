@@ -14,14 +14,20 @@
 ``validate_runtime_parameters(purpose="simulation")`` 复刻同一仿真预检
 （身份/关节序校验由 ``build_tennis_scene`` 承担），避免双重加载。
 
-执行器模式同步：``task.actuator_mode == "position"`` 时两个环境同时
-``configure_actuator_mode("position", kp, kd)``（增益取 runtime kp/kd，
-3.1 预检保证完整），保证规划与执行动力学一致；torque 模式保持构造默认。
+执行器与关节动力学同步（S13）：两环境由 ``build_r1d_env_pair`` 统一配置
+——位置模式同步 ``configure_actuator_mode("position", kp, kd)``（增益取
+runtime kp/kd，3.1 预检保证完整）、torque 模式显式 torque、runtime
+``joint_dynamics`` 注入 ``dof_damping``/``dof_armature``（缺节回退
+constants），返回前执行/规划数组 parity 断言。
 
-球初态：``execution.set_initial_ball_state(task.initial_ball_position,
-task.initial_ball_velocity)`` 把 task 球初态编入 reset 基准（reset 可
-重现发球初态）。球预测复用 ``BallPredictor``，绑定在 planning 侧
-（与 execution 物理球存储分离）。
+球初态（S13，A-103）：task 球初态同时写入 execution 物理球与 planning
+虚拟球的 reset 基准（``set_initial_ball_state`` 双侧同源），reset 可重现
+发球初态。球预测复用 ``BallPredictor``，绑定在 planning 侧（与 execution
+物理球存储分离）。
+
+时间步（S13）：runtime ``dt`` 与两模型 ``opt.timestep`` 在本工厂内做二方
+断言（1e-12）；四方一致性（含 config.dt）由 ``r1d.py`` 构建链调用
+``assert_r1d_timestep_consistency`` 完成。
 """
 
 from __future__ import annotations
@@ -31,8 +37,6 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from src.ilqt.profile_planning_env import ProfilePlanningEnv
-from src.robot.model_factory import load_robot_model
 from src.robot.racket_profile import RacketProfile
 from src.robot.robot_profile import RobotProfile
 from src.robot.runtime_parameters import (
@@ -77,10 +81,13 @@ def build_r1d_environments(
     2. 仿真完整性预检：``validate_runtime_parameters(purpose="simulation")``
        （复用场景回填后的同源参数，不二次加载模型）+ 位置模式 kp/kd
        完整性（同 3.1 规则）；
-    3. ``load_robot_model`` 组装裸模型（规划副本，独立编译实例）；
-    4. 构造 ``ProfileSimEnv``（执行）+ ``ProfilePlanningEnv``（规划）；
-    5. 位置模式同步配置两环境执行器；task 球初态编入 execution 的
-       reset 基准。
+    3. ``build_r1d_env_pair`` 统一构建执行/规划环境对：载入规划裸模型、
+       同步执行器配置（task 模式 + runtime/显式 kp/kd）、注入 runtime
+       ``joint_dynamics``（缺节回退 constants）、写入两侧 task 球初态，
+       并在返回前做环境 parity 断言；
+    4. 二方 dt 校验：``parameters.dt`` 与两模型 ``opt.timestep`` 一致
+       （四方断言 ``config.dt`` 由 ``r1d.py`` 构建链调用
+       ``assert_r1d_timestep_consistency`` 完成）。
 
     Args:
         profile: 机器人描述（robot_id 须为 unitree_r1d，侧别经 model_path
@@ -121,24 +128,44 @@ def build_r1d_environments(
                 f"仿真 PD 增益，当前为 None（不得隐式补默认值）（{context}）"
             )
 
-    # 3. 规划副本（裸模型独立编译：无球、无显式 pair、掩码全 0）
-    bare = load_robot_model(profile, parameters, racket_profile=racket_profile)
-
-    # 4. 环境构造（两个独立 model/data 实例）
-    execution = ProfileSimEnv(scene)
-    planning = ProfilePlanningEnv(bare)
-
-    # 5. 执行器模式同步（规划与执行动力学一致）
-    if task.actuator_mode == "position":
-        kp = np.asarray(filled.kp, dtype=np.float64)
-        kd = np.asarray(filled.kd, dtype=np.float64)
-        execution.configure_actuator_mode("position", kp, kd)
-        planning.configure_actuator_mode("position", kp, kd)
-
-    # task 球初态编入 reset 基准（reset 重现发球初态）
-    execution.set_initial_ball_state(
-        task.initial_ball_position, task.initial_ball_velocity
+    # 3. 统一构建执行/规划环境对（S13 单一入口）：内含规划裸模型载入、
+    #    执行器配置、关节阻尼/armature 注入、两侧球初态与 parity 断言。
+    #    joint_dynamics 显式传 None → 由 runtime joint_dynamics 节解析
+    #    （缺节回退 constants 并 warning）；球物理必须与场景组装同源。
+    # 延迟导入：robot_adapters 包 __init__ 导入 r1d.py 时会反向导入本模块，
+    # 顶层导入 r1d_envs 会形成循环导入。
+    from src.sim.robot_adapters.r1d_envs import (
+        TIMESTEP_ATOL,
+        build_r1d_env_pair,
     )
+
+    execution, planning = build_r1d_env_pair(
+        scene,
+        runtime_parameters=parameters,
+        task_parameters=task,
+        joint_dynamics=None,
+        ball_physics=scene.ball_physics,
+        actuator_mode=task.actuator_mode,
+        kp=filled.kp,
+        kd=filled.kd,
+        racket_profile=racket_profile,
+    )
+
+    # 4. 二方 dt 校验：runtime dt 必须与两模型编译时间步一致（1e-12）。
+    #    config.dt 的四方一致性由 r1d.py 构建链调用
+    #    assert_r1d_timestep_consistency 负责（此处无 resolved 配置）。
+    runtime_dt = float(parameters.dt)
+    for label, model in (
+        ("execution", execution.model),
+        ("planning", planning.model),
+    ):
+        model_dt = float(model.opt.timestep)
+        if abs(model_dt - runtime_dt) > TIMESTEP_ATOL:
+            raise ValueError(
+                f"R1D dt 不一致：runtime.dt={runtime_dt!r} 与 "
+                f"{label}.model.opt.timestep={model_dt!r} 不等"
+                "（配置/模型时间步必须一致）"
+            )
 
     logger.info(
         "R1D 环境对构造完成: execution(带球 nq=%d) + planning(裸 nq=%d) "

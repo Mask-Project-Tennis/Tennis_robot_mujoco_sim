@@ -35,8 +35,12 @@ import src.sim.artifacts.config_codec as artifacts_config_codec
 import src.sim.artifacts.dependencies as artifacts_dependencies
 import src.sim.artifacts.encoding as artifacts_encoding
 import src.sim.artifacts.materialization as artifacts_materialization
+import src.sim.artifacts.replay as artifacts_replay
 import src.sim.artifacts.serialization as artifacts_serialization
+import src.sim.artifacts.snapshot as artifacts_snapshot
 import src.sim.artifacts.source_paths as artifacts_source_paths
+import src.sim.artifacts.transaction as artifacts_transaction
+import src.sim.artifacts.types as artifacts_types
 import src.sim.artifacts.validation as artifacts_validation
 from src.sim import episode_artifacts as legacy
 from src.sim.configuration.resolution import resolve_v12_config
@@ -101,11 +105,36 @@ _MOVED_FOUNDATION_FUNCTIONS: tuple[tuple[Any, tuple[str, ...]], ...] = (
     ),
 )
 
+# facade 的 _ARTIFACT_MODULES 必须覆盖全部实现模块（含 B2 transaction）。
+# ``consumer_io`` 是子包内部模块（不导出到包/facade），只由依赖方向检查纳管，
+# 因此不在此集合中；长度断言由该集合推导，不固定计数。
+_EXPECTED_FACADE_ARTIFACT_MODULES: tuple[Any, ...] = (
+    artifacts_types,
+    artifacts_encoding,
+    artifacts_config_codec,
+    artifacts_source_paths,
+    artifacts_serialization,
+    artifacts_dependencies,
+    artifacts_snapshot,
+    artifacts_validation,
+    artifacts_materialization,
+    artifacts_replay,
+    artifacts_transaction,
+)
+
+# B2 事务 API：facade/包入口与 ``transaction`` 定义模块必须同一对象。
+_TRANSACTION_PUBLIC_EXPORTS: tuple[str, ...] = (
+    "load_artifact_view",
+    "artifact_read_session",
+    "ArtifactReadSession",
+    "ArtifactReadView",
+)
+
 # p0-signatures.txt 冻结的公开签名（拆分前逐字记录）。
 _EXPECTED_SIGNATURES = {
     "EpisodeArtifacts": (
         "(payload: 'dict[str, Any]', arrays: 'dict[str, np.ndarray]', "
-        "directory: 'Path') -> None"
+        "directory: 'Path', generation_id: 'str | None' = None) -> None"
     ),
     "EpisodeReplayResult": (
         "(payload: 'dict[str, Any]', ball_positions: 'np.ndarray', "
@@ -207,8 +236,19 @@ def test_facade_reexports_same_objects() -> None:
         "SNAPSHOT_CONFIG_NAME",
         "ARTIFACT_NPZ_NAME",
         "EPISODE_SCHEMA",
+        *_TRANSACTION_PUBLIC_EXPORTS,
     ):
         assert getattr(legacy, name) is getattr(artifacts_pkg, name), name
+
+    # B2 事务 API 的定义归属落在 transaction 模块（facade/包入口同一对象）。
+    for name in _TRANSACTION_PUBLIC_EXPORTS:
+        definition = getattr(artifacts_transaction, name)
+        assert getattr(legacy, name) is definition, name
+        assert getattr(artifacts_pkg, name) is definition, name
+        assert definition.__module__ == "src.sim.artifacts.transaction", (
+            name,
+            definition.__module__,
+        )
 
     for module, names in _PRIVATE_EXPORTS:
         for name in names:
@@ -462,11 +502,20 @@ def test_foundation_reexports_same_objects() -> None:
 def test_facade_artifact_modules_and_patch_forwarding(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """facade 的 _ARTIFACT_MODULES 含三新模块，属性 patch 转发且撤销后恢复。"""
+    """facade 的 _ARTIFACT_MODULES 覆盖全部实现模块，属性 patch 转发且撤销后恢复。"""
     module_objects = tuple(legacy._ARTIFACT_MODULES)
-    assert len(module_objects) == 10, [module.__name__ for module in module_objects]
-    for module in (artifacts_encoding, artifacts_config_codec, artifacts_source_paths):
-        assert module in module_objects, module.__name__
+    expected_modules = _EXPECTED_FACADE_ARTIFACT_MODULES
+    assert set(module_objects) == set(expected_modules), [
+        module.__name__ for module in module_objects
+    ]
+    # 长度由期望集合推导（不固定计数），同时排除重复注册。
+    assert len(module_objects) == len(expected_modules), [
+        module.__name__ for module in module_objects
+    ]
+    # consumer_io 是内部模块：不导出到 facade，也不注册转发。
+    assert all(
+        module.__name__ != "src.sim.artifacts.consumer_io" for module in module_objects
+    )
 
     original = legacy._sha256_bytes
     assert original is artifacts_encoding._sha256_bytes
@@ -484,3 +533,19 @@ def test_facade_artifact_modules_and_patch_forwarding(
     assert artifacts_encoding._sha256_bytes is original
     assert artifacts_serialization._sha256_bytes is original
     assert legacy._sha256_bytes is original
+
+    # B2 事务 API：patch facade 的事务入口同样必须转发到 transaction 模块。
+    original_view = legacy.load_artifact_view
+    assert original_view is artifacts_transaction.load_artifact_view
+
+    def fake_load_artifact_view(target_dir: Path) -> str:
+        """测试替身：返回固定哨兵值。"""
+        return "sentinel-view"
+
+    monkeypatch.setattr(legacy, "load_artifact_view", fake_load_artifact_view)
+    assert artifacts_transaction.load_artifact_view is fake_load_artifact_view
+    assert legacy.load_artifact_view is fake_load_artifact_view
+
+    monkeypatch.undo()
+    assert artifacts_transaction.load_artifact_view is original_view
+    assert legacy.load_artifact_view is original_view

@@ -37,6 +37,7 @@ from scripts.exp.tuning_gates.identity import (
     save_candidate_manifest,
     save_fixed_input_manifest,
     validate_freeze,
+    validate_physics_source_copies,
     verify_task_inputs_against_freeze,
     write_freeze,
 )
@@ -64,6 +65,7 @@ __all__ = [
     "validate_freeze",
     "validate_phase_decision",
     "validate_phase_start",
+    "validate_physics_source_copies",
     "verify_task_inputs_against_freeze",
     "write_freeze",
     "write_phase_decision",

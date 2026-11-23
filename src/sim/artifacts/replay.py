@@ -7,12 +7,25 @@
 
 依赖图最上层：``... ← materialization ← replay``。MuJoCo / viewer 只在
 函数内延迟导入，保证 ``import src.sim.artifacts`` 不触发重型依赖。
+
+新协议（T3）跨代一致性：
+* :func:`build_replay_bundle` 在**一次** :class:`ArtifactReadSession` 会话内
+  完成“读取视图 → 来源校验 → 配置重建 → 模型校验 → 模型快照物化 →
+  构建 bundle”，模型依赖物化到私有临时目录后才退出会话释放锁。
+* 新协议 bundle 构建成功后，模块级注册表记录 ``(规范化产物目录,
+  generation_id)``，并用 ``weakref.finalize`` 在 bundle 析构时清理；该绑定
+  只能由受控构建入口产生，调用者无法仅凭字符串冒充“已校验”。
+* :func:`replay_episode_artifacts` 在新协议下传入 ``bundle`` 时，必须已登记、
+  目录（``resolve()`` 后）与产物目录一致、代与当前提交清单代一致，否则抛
+  :class:`ArtifactIntegrityError`；``bundle=None`` 时在会话内构建并登记。
+* 旧格式（legacy）不强制绑定，保持原有行为。
 """
 
 from __future__ import annotations
 
 import logging
 import time
+import weakref
 from pathlib import Path
 from typing import Any, TYPE_CHECKING
 
@@ -22,10 +35,18 @@ if TYPE_CHECKING:  # pragma: no cover - 仅类型检查
     from src.sim.v12_robot_adapter import V12RobotBundle
 
 from src.sim.artifacts.types import (
+    ARTIFACT_COMMIT_NAME as ARTIFACT_COMMIT_NAME,
+    ArtifactIntegrityError as ArtifactIntegrityError,
     EpisodeArtifacts as EpisodeArtifacts,
     EpisodeReplayResult as EpisodeReplayResult,
 )
+from src.sim.artifacts.transaction import (
+    ArtifactReadSession as ArtifactReadSession,
+    canonical_target_dir as canonical_target_dir,
+    read_commit_manifest as read_commit_manifest,
+)
 from src.sim.artifacts.validation import (
+    _artifacts_from_view as _artifacts_from_view,
     _verify_and_resolve_sources as _verify_and_resolve_sources,
     _verify_loaded_model as _verify_loaded_model,
     load_episode_artifacts as load_episode_artifacts,
@@ -37,25 +58,115 @@ from src.sim.artifacts.materialization import (
 
 _LOGGER = logging.getLogger(__name__)
 
+#: 新协议 bundle 的受控代际绑定：``id(bundle) -> (规范化产物目录, generation)``。
+#: 只允许 :func:`_register_bundle_generation` 写入；``weakref.finalize`` 在
+#: bundle 析构时清理，避免注册表无界增长。
+_BUNDLE_GENERATIONS: dict[int, tuple[Path, str]] = {}
+def _forget_bundle_generation(key: int) -> None:
+    """弱引用终结器：bundle 析构时移除其代际绑定。"""
+    _BUNDLE_GENERATIONS.pop(key, None)
+def _register_bundle_generation(
+    bundle: V12RobotBundle,
+    directory: Path,
+    generation_id: str | None,
+) -> None:
+    """登记新协议 bundle 的 ``(规范化产物目录, generation)`` 绑定。
+
+    绑定只能由受控构建入口（:func:`build_replay_bundle` /
+    :func:`replay_episode_artifacts`）产生；旧格式（``generation_id`` 为
+    None）不登记，保持旧行为。
+    """
+    if generation_id is None:
+        return
+    key = id(bundle)
+    _BUNDLE_GENERATIONS[key] = (
+        canonical_target_dir(directory),
+        str(generation_id),
+    )
+    try:
+        weakref.finalize(bundle, _forget_bundle_generation, key)
+    except TypeError:  # pragma: no cover - 不可弱引用时退化为进程内驻留
+        _LOGGER.warning(
+            "bundle 不支持弱引用，代际绑定将在进程内保留：%s", type(bundle).__name__
+        )
+def _verify_bundle_generation(
+    bundle: V12RobotBundle,
+    directory: Path,
+    generation_id: str | None,
+) -> None:
+    """校验新协议传入 bundle 的受控代际绑定（T3）。
+
+    Raises:
+        ArtifactIntegrityError: bundle 未登记、绑定目录不一致、绑定代与当前
+            产物代不一致（产物已被新代覆盖），或无法读取当前提交清单。
+    """
+    key = id(bundle)
+    binding = _BUNDLE_GENERATIONS.get(key)
+    if binding is None:
+        raise ArtifactIntegrityError(
+            "回放传入的 bundle 不是受控构建入口产生的已登记实例，"
+            "无法证明其与当前产物同代，拒绝复用（新协议）"
+        )
+    bound_directory, bound_generation = binding
+    target_directory = canonical_target_dir(directory)
+    if bound_directory != target_directory:
+        raise ArtifactIntegrityError(
+            "回放传入的 bundle 绑定目录与目标产物目录不一致，拒绝复用："
+            f"{bound_directory} != {target_directory}"
+        )
+    manifest_path = target_directory / ARTIFACT_COMMIT_NAME
+    try:
+        manifest_generation = str(
+            read_commit_manifest(manifest_path).get("generation_id")
+        )
+    except (OSError, ValueError) as exc:
+        raise ArtifactIntegrityError(
+            f"回放产物目录缺少可读提交清单，无法核对 bundle 代：{manifest_path}（{exc}）"
+        ) from exc
+    if bound_generation != manifest_generation:
+        raise ArtifactIntegrityError(
+            "回放传入的 bundle 与当前产物代不一致（产物已被新代覆盖，"
+            f"拒绝拿旧数组/旧模型回放）：bundle={bound_generation}，"
+            f"当前={manifest_generation}"
+        )
 def build_replay_bundle(output_dir: Path) -> V12RobotBundle:
     """读取产物并构建回放用机器人 bundle（不打开 viewer）。
 
+    新协议（T3）在**单次**受控读取会话内完成：清单/哈希/数组物化 → 严格
+    来源解析 → 配置重建 → 模型文件复核 → 快照模型物化（私有临时目录）→
+    构建 bundle；退出会话后才释放产物锁。构建成功后登记 ``(产物目录,
+    generation)`` 绑定，供 :func:`replay_episode_artifacts` 拒绝跨代复用。
+
     快照模型优先：``_resolved_model_path`` 选中模型快照时，先把快照 XML
     物化为临时 XML/profile 再构建（快照目录不含 mesh 资产），保证加载的
-    几何来自快照而不是被改动/删除的外部模型（评审 R11）。只有快照模型
-    缺失、回退到外部模型时才直接使用原配置。
+    几何来自快照而不是被改动/删除的外部模型（评审 R11）。旧格式只有快照
+    模型缺失、回退到外部模型时才直接使用原配置。
 
     Raises:
-        ValueError: 快照/外部来源哈希不一致、实际加载模型被篡改，或
-            快照模型物化失败。
+        ArtifactIntegrityError: 新协议清单/快照/依赖闭包缺失或被篡改，
+            或模型无法严格解析。
+        ValueError: 旧格式快照/外部来源哈希不一致、实际加载模型被篡改，
+            或快照模型物化失败。
     """
-    artifacts = load_episode_artifacts(output_dir)
-    sources = _verify_and_resolve_sources(artifacts.payload, Path(output_dir))
-    config = _replay_config(artifacts.payload, sources)
-    model_path = _verify_loaded_model(artifacts.payload, sources)
-    return _build_replay_bundle_with_snapshot(
-        artifacts, sources, config, model_path
-    )
+    directory = Path(output_dir)
+    with ArtifactReadSession(directory) as session:
+        view = session.load_view()
+        artifacts = _artifacts_from_view(view, directory)
+        payload = artifacts.payload
+        sources = _verify_and_resolve_sources(
+            payload, directory, strict=not view.legacy
+        )
+        config = _replay_config(payload, sources)
+        model_path = _verify_loaded_model(payload, sources)
+        bundle = _build_replay_bundle_with_snapshot(
+            artifacts, sources, config, model_path
+        )
+        generation_id = view.generation_id
+        legacy = view.legacy
+    # 模型依赖已物化到私有临时目录（生命周期绑定 bundle），此处才释放锁。
+    if not legacy:
+        _register_bundle_generation(bundle, directory, generation_id)
+    return bundle
 def _replay_frames(
     execution: Any,
     bundle: V12RobotBundle,
@@ -154,33 +265,52 @@ def replay_episode_artifacts(
     显式传入 ``speed < 1``。回放**不会**改写 JSON/NPZ、也不会重新判定
     命中或合成反弹。
 
+    新协议（T3）在受控读取会话内重新核对 generation：传入的 ``bundle``
+    必须由受控入口构建且登记为本目录/本代，否则明确拒绝；``bundle=None``
+    时在会话内构建并登记。帧状态重建在锁内完成（数组已完整物化），
+    viewer 播放放到锁外，避免长时间占用产物锁。
+
     Args:
         output_dir: 产物目录。
         speed: 播放倍速（默认 1.0；仅 viewer=True 时生效）。
         viewer: 是否打开被动查看器（False 时纯计算）。
-        bundle: 可选的已构建 bundle（避免重复建模）。
+        bundle: 可选的已构建 bundle（避免重复建模）；新协议下必须已登记
+            且与当前产物同目录、同代。
 
     Returns:
         :class:`EpisodeReplayResult`（含 payload、球/拍位置历史与倍速）。
 
     Raises:
-        ValueError: 快照/外部来源哈希不一致，或缺 ``input_sha256`` 校验项。
+        ArtifactIntegrityError: 新协议清单/安全证据/来源校验失败，或传入
+            bundle 未登记/跨目录/跨代。
+        FileNotFoundError: 旧格式产物 JSON/NPZ 缺失。
+        ValueError: 旧格式快照/外部来源哈希不一致，或缺 ``input_sha256``
+            校验项。
     """
     directory = Path(output_dir)
-    artifacts = load_episode_artifacts(directory)
-    payload = artifacts.payload
-    sources = _verify_and_resolve_sources(payload, directory)
-    config = _replay_config(payload, sources)
-    model_path = _verify_loaded_model(payload, sources)
-    if bundle is None:
-        bundle = _build_replay_bundle_with_snapshot(
-            artifacts, sources, config, model_path
+    with ArtifactReadSession(directory) as session:
+        view = session.load_view()
+        artifacts = _artifacts_from_view(view, directory)
+        payload = artifacts.payload
+        sources = _verify_and_resolve_sources(
+            payload, directory, strict=not view.legacy
         )
-    execution = bundle.execution
-    joint_names = [str(name) for name in payload["joint_names"]]
-    ball_positions, racket_positions = _replay_frames(
-        execution, bundle, artifacts, joint_names
-    )
+        config = _replay_config(payload, sources)
+        model_path = _verify_loaded_model(payload, sources)
+        if bundle is not None:
+            if not view.legacy:
+                _verify_bundle_generation(bundle, directory, view.generation_id)
+        else:
+            bundle = _build_replay_bundle_with_snapshot(
+                artifacts, sources, config, model_path
+            )
+            if not view.legacy:
+                _register_bundle_generation(bundle, directory, view.generation_id)
+        execution = bundle.execution
+        joint_names = [str(name) for name in payload["joint_names"]]
+        ball_positions, racket_positions = _replay_frames(
+            execution, bundle, artifacts, joint_names
+        )
     viewer_opened = False
     if viewer:
         try:

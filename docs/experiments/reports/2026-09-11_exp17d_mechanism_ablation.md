@@ -5,7 +5,7 @@
 > **数据目录**: [experiment_data/exp17d_mechanism/](../../../experiment_data/exp17d_mechanism/)
 > **状态**: ✅ 完成
 > **背景**: 标称条件下的机制归因补测（论文章节 E3 / fig6(a) 数据源）。
-> full/none 档复用 [exp17a](2026-09-11_exp17a_noise_sweep.md) 无噪声格（口径一致）
+> full/none 档复用 [exp17a](2026-09-10_exp17a_noise_sweep.md) 无噪声格（口径一致）
 
 ## 目的
 

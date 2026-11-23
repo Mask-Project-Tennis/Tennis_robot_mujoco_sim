@@ -1,34 +1,123 @@
 """球轨迹预测器 — 解析抛物线 + 地面弹跳。
 
-纯数学单元，不依赖 MuJoCo。与 RM65Env._handle_ball_bounce 行为一致。
+纯数学单元，不依赖 MuJoCo。与 ``RM65Env._handle_ball_bounce`` /
+``ProfileSimEnv._handle_ball_bounce`` 行为一致。
+
+球物理参数（半径/恢复系数/切向摩擦）默认取共享常量
+``src.robot.constants``，但允许按任务解析出的 ``BallPhysicsConfig`` 显式
+覆盖（R1-09）：执行环境预测器、主规划环境预测器与独立 planning factory
+必须使用同一份解析值，缺省时行为与改动前逐位一致。
 """
+
+from __future__ import annotations
+
+import math
 
 import numpy as np
 
+from src.robot.constants import BALL_RADIUS as _BALL_RADIUS
 from src.robot.constants import BOUNCE_RESTITUTION as _BR
+from src.robot.constants import BOUNCE_TANGENTIAL_FRICTION as _BTF
 
 
 class BallPredictor:
     """球轨迹预测器 — 解析抛物线 + 地面弹跳。
 
-    纯数学单元，不依赖 MuJoCo。与 RM65Env._handle_ball_bounce 行为一致。
+    纯数学单元，不依赖 MuJoCo。与执行环境解析弹跳 handler 行为一致。
+
+    Attributes:
+        BALL_RADIUS: 类级默认球半径 (m)，来自 ``src.robot.constants``。
+        BOUNCE_RESTITUTION: 类级默认恢复系数，来自 ``src.robot.constants``。
+        BOUNCE_TANGENTIAL_FRICTION: 类级默认切向摩擦系数，来自常量。
+        ball_radius: 本预测器实际使用的球半径 (m)。
+        bounce_restitution: 本预测器实际使用的恢复系数。
+        bounce_friction: 本预测器实际使用的切向摩擦系数。
     """
 
-    BALL_RADIUS: float = 0.033       # 网球半径 (m)
-    BOUNCE_RESTITUTION: float = _BR  # 弹跳恢复系数（来自共享常量 src.robot.constants）
+    BALL_RADIUS: float = _BALL_RADIUS
+    BOUNCE_RESTITUTION: float = _BR
+    BOUNCE_TANGENTIAL_FRICTION: float = _BTF
 
-    def __init__(self, dt: float, g: float = 9.81) -> None:
+    def __init__(
+        self,
+        dt: float,
+        g: float = 9.81,
+        *,
+        ball_radius: float | None = None,
+        bounce_restitution: float | None = None,
+        bounce_friction: float | None = None,
+    ) -> None:
         """初始化球轨迹预测器。
 
         Args:
             dt: 仿真时间步长 (s)。
             g: 重力加速度 (m/s²)，向下为正。
+            ball_radius: 球半径 (m)；None 时取类级默认常量（缺省行为不变）。
+            bounce_restitution: 地面弹跳恢复系数；None 时取类级默认常量。
+            bounce_friction: 落地切向摩擦系数；None 时取类级默认常量。
+
+        Raises:
+            ValueError: dt/g 非正或非有限、半径非正、恢复系数/摩擦系数为负
+                或非有限。
         """
-        self._dt = dt
-        self._g = g
+        self._dt = float(dt)
+        self._g = float(g)
+        if not math.isfinite(self._dt) or self._dt <= 0.0:
+            raise ValueError(f"dt 必须为正有限值，收到 {dt!r}")
+        if not math.isfinite(self._g) or self._g <= 0.0:
+            raise ValueError(f"g 必须为正有限值，收到 {g!r}")
+        # 球物理参数：显式解析值优先，缺省回落到类级常量（行为与改动前一致）。
+        self.ball_radius = self._resolve_value(
+            "ball_radius",
+            ball_radius,
+            self.BALL_RADIUS,
+            positive=True,
+        )
+        self.bounce_restitution = self._resolve_value(
+            "bounce_restitution",
+            bounce_restitution,
+            self.BOUNCE_RESTITUTION,
+        )
+        self.bounce_friction = self._resolve_value(
+            "bounce_friction",
+            bounce_friction,
+            self.BOUNCE_TANGENTIAL_FRICTION,
+        )
         # 默认状态：原点静止
         self._pos = np.zeros(3)
         self._vel = np.zeros(3)
+
+    @staticmethod
+    def _resolve_value(
+        name: str,
+        value: float | None,
+        default: float,
+        *,
+        positive: bool = False,
+    ) -> float:
+        """解析并校验一个球物理参数（None 回落到默认值）。
+
+        Args:
+            name: 字段名（用于错误信息）。
+            value: 显式解析值；None 时使用 ``default``。
+            default: 缺省值（来自 ``src.robot.constants``）。
+            positive: True 时要求严格大于 0（半径）；False 时允许 0。
+
+        Returns:
+            校验后的 float 参数值。
+
+        Raises:
+            ValueError: 非有限、越界（半径非正或系数为负）。
+        """
+        resolved = float(default if value is None else value)
+        if not math.isfinite(resolved):
+            raise ValueError(f"{name} 必须为有限值，收到 {resolved!r}")
+        if positive:
+            if resolved <= 0.0:
+                raise ValueError(f"{name} 必须为正数，收到 {resolved!r}")
+        elif resolved < 0.0:
+            raise ValueError(f"{name} 必须为非负数，收到 {resolved!r}")
+        return resolved
 
     def set_state(self, pos: np.ndarray, vel: np.ndarray) -> None:
         """设置球状态（位置 + 速度）。
@@ -82,7 +171,8 @@ class BallPredictor:
           v_new = v + a*dt
           p_new = p + v*dt + 0.5*a*dt^2
         其中 a = [0,0,-g]。该更新在多步上严格等价于解析抛物线
-        p(t) = p0 + v0*t + 0.5*a*t^2。途中检测地面弹跳。
+        p(t) = p0 + v0*t + 0.5*a*t^2。途中检测地面弹跳（半径/恢复系数/
+        切向摩擦取本实例解析值，缺省即共享常量）。
 
         Args:
             p0: 初始位置 (3,)。
@@ -107,15 +197,14 @@ class BallPredictor:
             pos = pos + vel * dt + 0.5 * a * (dt ** 2)
             vel = vel + a * dt
 
-            # 弹跳检测：与 RM65Env._handle_ball_bounce 一致
-            if pos[2] < self.BALL_RADIUS and vel[2] < 0:
-                pos[2] = self.BALL_RADIUS
-                vel[2] = -vel[2] * self.BOUNCE_RESTITUTION
-                vel[0] *= 0.95
-                vel[1] *= 0.95
+            # 弹跳检测：与执行环境 _handle_ball_bounce 一致
+            if pos[2] < self.ball_radius and vel[2] < 0:
+                pos[2] = self.ball_radius
+                vel[2] = -vel[2] * self.bounce_restitution
+                vel[0] *= self.bounce_friction
+                vel[1] *= self.bounce_friction
 
             positions[k] = pos
             velocities[k] = vel
 
         return positions, velocities
-

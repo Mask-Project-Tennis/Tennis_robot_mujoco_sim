@@ -50,6 +50,16 @@ from pathlib import Path
 from typing import Any
 
 PROJECT = Path(__file__).resolve().parents[2]
+if str(PROJECT) not in sys.path:  # 直接以脚本路径执行时也应能 import src.*
+    sys.path.insert(0, str(PROJECT))
+
+from src.sim.artifacts import (
+    ArtifactBusyError,
+    ArtifactIntegrityError,
+    IncompleteArtifactError,
+)
+from src.sim.artifacts.consumer_io import open_consumer_artifacts
+
 SCHEMA = "r1d_smoke_case_stats_v1"
 JSON_ARTIFACTS = ("v12_episode.json", "r1d_episode.json")
 SEED_DIR_RE = re.compile(r"^seed(?P<seed>-?\d+)$")
@@ -390,15 +400,97 @@ def _row_artifact_path(row: dict[str, str], run_root: Path) -> Path | None:
     return path
 
 
+def _materialize_artifact(artifact_dir: Path) -> dict[str, Any]:
+    """在同一 artifact 读锁内一次性物化本目录需要的 JSON 快照。
+
+    R2-02：模式预筛与科学字段读取必须来自同一 generation。本函数只调用一次
+    :func:`open_consumer_artifacts`，在视图存活期间读完 ``v12_episode.json``
+    与提交清单登记的 ``r1d_episode.json``，返回快照；``collect_case_stats``
+    对每个 artifact 目录只物化一次，模式预筛与 ``_seed_entry`` 共用该快照，
+    禁止二次读锁造成跨代混合。
+
+    读取失败时 ``mode`` 为 None、``errors`` 记录受控读取失败原因（与旧
+    ``_parse_artifact`` 的落行语义一致），由 ``_seed_entry`` 显式记为该 seed
+    的 artifact_error，绝不静默当作目录缺失。
+
+    Args:
+        artifact_dir: ``seed<N>`` 产物目录。
+
+    Returns:
+        快照字典：``mode`` / ``payloads`` / ``files`` / ``errors`` / ``v12`` /
+        ``r1d`` / ``generation_id`` / ``legacy``。
+    """
+    snapshot: dict[str, Any] = {
+        "mode": None,
+        "payloads": [],
+        "files": [],
+        "errors": [],
+        "v12": None,
+        "r1d": None,
+        "generation_id": None,
+        "legacy": None,
+    }
+    try:
+        with open_consumer_artifacts(
+                artifact_dir, load_arrays=False, load_payload=False) as access:
+            snapshot["legacy"] = bool(access.legacy)
+            snapshot["generation_id"] = access.generation_id
+            if access.legacy:
+                for name in JSON_ARTIFACTS:
+                    path = artifact_dir / name
+                    if not path.is_file():
+                        continue
+                    snapshot["files"].append(name)
+                    payload = _read_json(path)
+                    if payload is None:
+                        snapshot["errors"].append(f"{name}: JSON 解析失败")
+                        continue
+                    snapshot["payloads"].append(payload)
+                    if name == "v12_episode.json":
+                        snapshot["v12"] = payload
+                    else:
+                        snapshot["r1d"] = payload
+            else:
+                registered = access.file_paths
+                snapshot["files"].append("v12_episode.json")
+                payload = access.read_json()
+                snapshot["payloads"].append(payload)
+                snapshot["v12"] = payload
+                for name in JSON_ARTIFACTS:
+                    if name == "v12_episode.json" or name not in registered:
+                        continue
+                    snapshot["files"].append(name)
+                    try:
+                        payload = access.read_json(name)
+                    except ArtifactIntegrityError as exc:
+                        snapshot["errors"].append(f"{name}: {exc}")
+                        continue
+                    snapshot["payloads"].append(payload)
+                    if name == "r1d_episode.json":
+                        snapshot["r1d"] = payload
+    except (IncompleteArtifactError, ArtifactBusyError,
+            ArtifactIntegrityError, FileNotFoundError, OSError) as exc:
+        snapshot["files"] = [
+            name for name in JSON_ARTIFACTS if (artifact_dir / name).is_file()]
+        snapshot["errors"].append(f"受控读取失败: {exc}")
+        return snapshot
+    for payload in snapshot["payloads"]:
+        value = _text_or_none(payload.get("mode"))
+        if value:
+            snapshot["mode"] = value.strip().lower()
+            break
+    return snapshot
+
+
 def _artifact_mode(artifact_dir: Path) -> str | None:
-    """读产物 JSON 声明的执行模式，用于拒绝把另一模式的产物算进本模式。"""
-    for name in JSON_ARTIFACTS:
-        payload = _read_json(artifact_dir / name)
-        if payload:
-            value = _text_or_none(payload.get("mode"))
-            if value:
-                return value.strip().lower()
-    return None
+    """兼容包装：单独调用时物化一次快照并返回执行模式。
+
+    ``collect_case_stats`` 主循环不再调用本函数（模式预筛与 per-seed 判定
+    共用 ``_materialize_artifact`` 快照），仅在外部/旧调用方单独使用时保留
+    原语义。读取失败返回 None（该 seed 的读取失败由 ``_parse_artifact`` 的
+    errors 显式落行）。
+    """
+    return _materialize_artifact(artifact_dir)["mode"]
 
 
 def _find_artifacts(run_root: Path, experiment: str, case: str) -> dict[int, Path]:
@@ -442,33 +534,46 @@ def _legacy_type_from_r1d(payload: dict[str, Any] | None) -> tuple[bool | None, 
 
 
 def _parse_artifact(artifact_dir: Path) -> dict[str, Any]:
-    """读 seed 目录下的 v2 / r1d episode JSON，返回判定所需字段与错误列表。"""
-    parsed: dict[str, Any] = {
-        "files": [],
-        "errors": [],
-        "v12": None,
-        "r1d": None,
+    """兼容包装：单独调用时物化一次快照并返回 ``v12`` / ``r1d`` 等字段。
+
+    ``collect_case_stats`` 主循环不再调用本函数（模式预筛与 per-seed 判定共用
+    ``_materialize_artifact`` 单代快照，R2-02）。返回结构与旧实现一致，仅在
+    单次调用时持一次读锁。
+    """
+    snapshot = _materialize_artifact(artifact_dir)
+    return {
+        "files": list(snapshot["files"]),
+        "errors": list(snapshot["errors"]),
+        "v12": snapshot["v12"],
+        "r1d": snapshot["r1d"],
     }
-    for name in JSON_ARTIFACTS:
-        path = artifact_dir / name
-        if not path.is_file():
-            continue
-        parsed["files"].append(name)
-        payload = _read_json(path)
-        if payload is None:
-            parsed["errors"].append(f"{name}: JSON 解析失败")
-            continue
-        if name == "v12_episode.json":
-            parsed["v12"] = payload
-        else:
-            parsed["r1d"] = payload
-    return parsed
 
 
-def _seed_entry(seed: int, row: dict[str, str] | None, artifact_dir: Path | None) -> dict[str, Any]:
-    """构造单个 seed 的判定记录（保留失败/超时/缺数据行）。"""
+def _seed_entry(
+    seed: int,
+    row: dict[str, str] | None,
+    artifact_dir: Path | None,
+    *,
+    materialized: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """构造单个 seed 的判定记录（保留失败/超时/缺数据行）。
+
+    ``materialized`` 为 :func:`_materialize_artifact` 返回的单代快照；传入时
+    不再读取产物目录（R2-02：模式判定与科学字段来自同一 generation）。未传入
+    时退回兼容包装 ``_parse_artifact``（仅在单独调用场景各物化一次）。
+    """
     row = row or {}
-    parsed = _parse_artifact(artifact_dir) if artifact_dir is not None else {"files": [], "errors": [], "v12": None, "r1d": None}
+    if materialized is not None:
+        parsed: dict[str, Any] = {
+            "files": list(materialized["files"]),
+            "errors": list(materialized["errors"]),
+            "v12": materialized["v12"],
+            "r1d": materialized["r1d"],
+        }
+    elif artifact_dir is not None:
+        parsed = _parse_artifact(artifact_dir)
+    else:
+        parsed = {"files": [], "errors": [], "v12": None, "r1d": None}
     v12 = parsed["v12"] or {}
     hit12 = v12.get("hit") if isinstance(v12.get("hit"), dict) else {}
     notes: list[str] = []
@@ -765,11 +870,26 @@ def collect_case_stats(
         path = _row_artifact_path(row, run_root)
         if path is not None and path.is_dir():
             artifact_dirs[seed] = path
+    # R2-02：每个 artifact 目录只物化一次（单次读锁、单代快照）；模式预筛与
+    # per-seed 判定共用同一快照，禁止二次读锁造成跨代混合。
+    materialized = {
+        seed: _materialize_artifact(path) for seed, path in artifact_dirs.items()
+    }
     if resolved_mode is not None:
         artifact_dirs = {
             seed: path
             for seed, path in artifact_dirs.items()
-            if _artifact_mode(path) in (None, resolved_mode)
+            if materialized[seed]["mode"] in (None, resolved_mode)
+        }
+        # R3-01：模式接受/拒绝必须同时约束产物目录与科学快照。被过滤目录的单代
+        # 快照必须一并收敛，否则 manifest 期望 seed / CSV seed 仍会经
+        # ``materialized.get(seed)`` 把被拒模式的科学字段回流到 ``_seed_entry``，
+        # 表现为 ``artifact_dir=""``、``source="artifact"``、``status="ok"`` 的
+        # 假阳性（把另一模式的 active 计入本模式分母/成功数）。
+        materialized = {
+            seed: snapshot
+            for seed, snapshot in materialized.items()
+            if seed in artifact_dirs
         }
 
     expected_seeds = set(manifest["seeds"])
@@ -785,7 +905,12 @@ def collect_case_stats(
     no_common_seed = bool(csv_seeds and artifact_seeds and not (csv_seeds & artifact_seeds))
 
     entries = [
-        _seed_entry(seed, rows_by_seed.get(seed), artifact_dirs.get(seed))
+        _seed_entry(
+            seed,
+            rows_by_seed.get(seed),
+            artifact_dirs.get(seed),
+            materialized=materialized.get(seed),
+        )
         for seed in all_seeds
     ]
     summary = aggregate(entries, no_common_seed=no_common_seed)

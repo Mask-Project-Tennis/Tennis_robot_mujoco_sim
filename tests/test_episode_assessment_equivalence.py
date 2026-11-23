@@ -1,223 +1,174 @@
-"""episode assessment 父/新版本逐位等价测试（E1/S4 默认，E3 阶段化基点）。
+"""H2：当前分支 legacy_v1 纯评分 oracle（对照冻结 e8416ef 实现）。
 
-本文件有两种运行模式，同时是 pytest 测试文件与子进程脚本：
+本文件是 B1/S2 历史验证迁移后的 **H2 层**测试（plan §8）：不再比较“整回合
+逐位等价”，也不再跑真实 MuJoCo 回合；改为用**固定、序列化的原始评分证据**
+输入，在两个只读 root 的子进程里分别调用同一组纯评分入口：
 
-1. **真实回合差分**（``test_real_round_parent_vs_new``，标记 ``slow``）：
-   用冻结 campaign ``configs/experiments/r1d_v12_tuning.yaml`` 的 P0
-   ``seed=10000`` 单 case，在父提交 checkout（由 ``EPISODE_ASSESSMENT_PHASE``
-   选择：默认 ``E1`` → ``HEAD=7426776``；``E3`` → ``HEAD=148a921``）与当前
-   worktree 两个只读 root 下分别执行 2 模式（torque/position）× 2 路径
-   （legacy/evaluation）共 8 个真实回合，另加 1 个父版本重复回合做确定性
-   自检；比较 6 个历史数组的逐位 SHA256、标量、metrics、evaluation 与
-   physics_snapshot（仅剔除 design §3.3 的墙钟路径与 ``meta.*`` 代码身份/
-   运行环境）。
-2. **轻量 fixture 差分**（``test_fixture_parent_vs_new``）：纯 NumPy 构造
-   evaluate/recovery 输入，两个 root 各自调用公共 facade
-   ``src.sim.episode.evaluation`` 的同一组名字，比较输出全字段。fixture
-   输入构造自 s0 goldens 生成器（``.workflow/.../s0/generate_goldens.py``），
-   输出由两个版本现算，不读取历史 goldens。
+- 历史 root：``EPISODE_ASSESSMENT_LEGACY_BASE`` 指向
+  ``.worktrees/r1d-sim-integrity-history``，其 ``HEAD`` 必须精确等于
+  ``e8416ef05e24a6757bbf778615ed07c17c79134f``（冻结旧实现）。
+- 当前 root：本 worktree（最终分支当前实现；S2 阶段两者同源，B3/B5 之后
+  才真正拉开差分）。
 
-环境门禁：父 checkout 绝对路径必须通过 ``EPISODE_ASSESSMENT_BASE`` 提供；
-缺失、空白、不存在或缺少仓库标记时一律 ``pytest.fail``，**绝不 skip**。
+比较策略（contracts.md S6）：
 
-阶段选择（``EPISODE_ASSESSMENT_PHASE``，缺省 ``E1``）：
+- **共享 legacy 字段严格逐字段比较**：``evaluate_evidence`` / ``contact_success``
+  / ``evaluate_unreachable`` 的全部输出（含 ``safety`` 每个键、异常类型与消息）
+  逐位对照；float 用 IEEE-754 位模式，bool/int/float 不互认，绝不忽略整个
+  ``safety`` 字典。
+- **新增版本元数据只能显式逐路径登记**：当前实现多出的字段必须命中
+  ``_ADDITIVE_NEW_METADATA``（S2 为空；B5 才可能按合同登记）并逐个校验值；
+  未登记的额外路径直接 fail。
+- **缺环境 / 错基点 / 模块解析错误一律 fail，不 skip**：环境缺失、空白、
+  不存在、缺仓库标记、与当前 worktree 相同、HEAD/status/源码 SHA 不符、
+  子进程 import 到其他副本，全部 ``pytest.fail``。
 
-- ``E1``（默认，S4 原合同）：父 ``HEAD=7426776``、父 execution.py 源码 SHA
-  ``d74994f8…``；当前 worktree 的 execution.py 必须已接线（父/新 SHA 不同，
-  否则 fail 并提示等待 S3）。
-- ``E3``：父 ``HEAD=148a921``（E2d 已批准最终提交，tree ``9ad6b5f…``）、
-  父 execution.py 源码 SHA ``ea42c9d8…``；允许父/新 execution.py 相同
-  （合法业务 no_change），但父 HEAD、父 execution.py SHA、物理/协议身份
-  漂移一律 fail。Q0 冻结后重跑使用 ``EPISODE_ASSESSMENT_PHASE=E3`` 并
-  ``EPISODE_ASSESSMENT_BASE`` 指向 E2d 只读 checkout。
+H1（历史完整回合 oracle，原 8+1 真实回合合同）不再由本文件承担，而是由
+history checkout 内的**原封不动**文件执行，命令（cwd 必须是 history）：
 
-未知或空白阶段值一律 ``pytest.fail``，**绝不 skip**。真实回合的 8+1 回合
-比较逻辑、字段期望与身份 pin 不随阶段变化，仅父基点合同按阶段选择。
+    EPISODE_ASSESSMENT_PHASE=E3 \\
+    EPISODE_ASSESSMENT_BASE=<ROOT>/.worktrees/r1d-sim-integrity-base-e3 \\
+    <PY> -m pytest -q \\
+        tests/test_episode_assessment_equivalence.py \\
+        tests/test_episode_assessment_baseline_contract.py
 
-子进程协议（父/新隔离的根因）：``python 本文件 --run-round/--run-fixture``，
-子进程 ``cwd=root``、``PYTHONPATH=root``（覆盖而非追加），保证 ``src`` 与
-``scripts`` 解析到目标 root 的代码，而不是当前工作目录。子进程运行前后校验
-``git status --porcelain`` 与 ``HEAD`` 不变，父 checkout 一旦被写盘即失败。
+旧 nodeid → H1/H2/H3 归属表（本文件历史版本的 4 个测试函数）：
+
+- ``test_missing_base_env_fails_not_skips`` → H2
+  ``test_missing_legacy_base_env_fails_not_skips``（新环境变量；旧
+  ``EPISODE_ASSESSMENT_BASE`` 明确不认，负例见
+  ``test_old_base_env_var_is_not_accepted``）。
+- ``test_fixture_parent_vs_new`` → H2 主测试
+  ``test_legacy_scoring_parent_vs_new``（纯评分 eval 5 组 + facade 补充输出 +
+  R1-01 边界语义）；旧 recovery 3 组的差分职责由 H3
+  ``tests/test_episode_assessment_current_behavior.py`` 承接（当前行为语义与
+  确定性），evaluate_episode 包装层由 H1 原文件与既有
+  ``tests/test_episode_assessment_evidence.py`` 承接。
+- ``test_fixture_runner_deterministic_on_new_root`` → H3
+  ``test_current_scoring_is_deterministic_across_children``（当前 root 两次子进程逐位一致）。
+- ``test_real_round_parent_vs_new`` → **仅 H1**：原 8+1 真实回合合同保留在
+  history checkout 原文件中执行，当前分支按 plan §8 删除该整回合等价合同。
+
+运行（cwd=实现 worktree，``$PY`` 为 conda 环境解释器）：
+
+    EPISODE_ASSESSMENT_LEGACY_BASE=<ROOT>/.worktrees/r1d-sim-integrity-history \\
+    PYTHONDONTWRITEBYTECODE=1 $PY -m pytest -q \\
+        tests/test_episode_assessment_equivalence.py \\
+        tests/test_episode_assessment_baseline_contract.py
+
+本文件同时是子进程脚本（``--run-legacy-scoring``），子进程 ``cwd=root``、
+``PYTHONPATH=root``（覆盖而非追加），保证 ``src`` 解析到目标 checkout；
+运行前后校验 ``git status --porcelain --untracked-files=all`` 与 ``HEAD``
+不变（历史 checkout 只读）。
 """
 
 from __future__ import annotations
 
 import argparse
-import copy
 import hashlib
 import importlib
 import json
-import logging
 import math
 import os
 import platform
-import re
 import struct
 import subprocess
 import sys
-import time
-from collections.abc import Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Sequence
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
 import pytest
 
-logger = logging.getLogger(__name__)
-
 # ---------------------------------------------------------------------------
-# 常量（全部内嵌，主进程不导入 src/scripts：父/新 root 只能由子进程解析）
+# 常量（内嵌；主进程不导入 src/，root 只由子进程解析）
 # ---------------------------------------------------------------------------
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _TEST_FILE = Path(__file__).resolve()
-_BASE_ENV_VAR = "EPISODE_ASSESSMENT_BASE"
+
+# H2 环境变量：只认显式 legacy 基点；旧 EPISODE_ASSESSMENT_BASE 已废弃。
+_LEGACY_BASE_ENV_VAR = "EPISODE_ASSESSMENT_LEGACY_BASE"
+_OLD_BASE_ENV_VAR = "EPISODE_ASSESSMENT_BASE"
 _REPO_MARKER = "src/sim/v12_episode.py"
 
-# 阶段选择：缺省 E1（S4 原合同）；E3 使用已批准的 E2d 父提交。
-_PHASE_ENV_VAR = "EPISODE_ASSESSMENT_PHASE"
-_DEFAULT_PHASE = "E1"
-
-# 设计/协议冻结身份（probe 实测，见 s4/probe-report.md；E1/E3 两阶段共用）。
-_PINNED_DESIGN_HASH = (
-    "59dc2dfcb1cf65f5c15b238d9cf77bc8453934e02491be2bbd33f5748f9989bf"
+# 冻结旧实现身份：HEAD 与两个评分路径关键源码 SHA256（B1 报告基线核验值）。
+_LEGACY_HEAD = "e8416ef05e24a6757bbf778615ed07c17c79134f"
+_LEGACY_EXECUTION_SHA = (
+    "ea42c9d816c030f7b2fee409e72df901d698b3abc11c855267399f90b49ea3ab"
 )
-_PINNED_PROTOCOL_HASH = (
-    "1757ba7e7a442a5d677f175d024a06aa98dbfdc84967da0ad376230f94ec6e6a"
+_LEGACY_EVALUATION_SHA = (
+    "4fe09548811d829c365d6519f8cb51638aa76f1d858dcbe45f0134f2fd4653c9"
 )
-_PROTOCOL_SHA = "a2160d998528ffbda05f80cabfe6d1eece70eeaf3cdda44283238e0172295a76"
-
-# 阶段化基点合同：父 HEAD 与父 execution.py 源码 SHA 都必须精确匹配。
-# 常量已用已批准 commit 对象核验（git cat-file -p <commit>:src/sim/episode/execution.py
-# | sha256sum）；E1 父 7426776、E3 父 148a921（E2d 最终提交，tree 9ad6b5f…）。
-_PHASE_CONTRACTS: dict[str, dict[str, object]] = {
-    "E1": {
-        "parent_head": "74267764e92ac6a8c5b0407507c7b9576e94ad71",
-        "parent_execution_sha": (
-            "d74994f853a3e0fa68c6659c7fcd7a073019fcba88256571aebf128ff9ed09fe"
-        ),
-        "require_new_execution": True,
-        "description": "E1/S4 合同：父 HEAD=7426776，且新版本 execution.py 必须已接线",
-    },
-    "E3": {
-        "parent_head": "148a921fca64452cd9b551ff3c1313bdff454cef",
-        "parent_execution_sha": (
-            "ea42c9d816c030f7b2fee409e72df901d698b3abc11c855267399f90b49ea3ab"
-        ),
-        "require_new_execution": False,
-        "description": (
-            "E3 合同：父 HEAD=148a921（E2d 已批准最终提交），"
-            "允许业务 no_change 时父/新 execution.py 相同"
-        ),
-    },
+_LEGACY_REL_FILES: dict[str, str] = {
+    "execution": "src/sim/episode/execution.py",
+    "evaluation": "src/sim/episode/evaluation.py",
 }
 
-
-@dataclass(frozen=True)
-class _BaselineContract:
-    """阶段化真实差分基点合同（父 HEAD + 父 execution.py 源码 SHA）。"""
-
-    phase: str
-    parent_head: str
-    parent_execution_sha: str
-    require_new_execution: bool
-    description: str
-
-
-def _resolve_baseline_contract() -> _BaselineContract:
-    """解析 ``EPISODE_ASSESSMENT_PHASE``；缺省 E1，未知或空白一律 fail（不 skip）。"""
-    raw = os.environ.get(_PHASE_ENV_VAR)
-    if raw is None:
-        phase = _DEFAULT_PHASE
-    else:
-        stripped = raw.strip()
-        if not stripped:
-            pytest.fail(
-                f"{_PHASE_ENV_VAR}={raw!r} 为空白；不设置表示默认 E1，"
-                "允许值只有 E1/E3；本测试不得 skip。",
-                pytrace=False,
-            )
-        phase = stripped
-    entry = _PHASE_CONTRACTS.get(phase)
-    if entry is None:
-        pytest.fail(
-            f"{_PHASE_ENV_VAR}={raw!r} 非法；只允许 E1（默认，父 7426776）"
-            "或 E3（Q0 冻结阶段，父 148a921）；本测试不得 skip。",
-            pytrace=False,
-        )
-    return _BaselineContract(
-        phase=phase,
-        parent_head=str(entry["parent_head"]),
-        parent_execution_sha=str(entry["parent_execution_sha"]),
-        require_new_execution=bool(entry["require_new_execution"]),
-        description=str(entry["description"]),
-    )
-
-
-_CAMPAIGN_ID_PATTERN = re.compile(r"^r1d-t7-[0-9a-f]{12}$")
-_CAMPAIGN_REL_PATH = Path("configs/experiments/r1d_v12_tuning.yaml")
-
-# 父/新必须同版本的物理/协议身份文件（真实回合输入同一性守卫）。
-_IDENTITY_REL_FILES = (
-    _CAMPAIGN_REL_PATH,
-    Path("docs/experiments/design/r1d_v12_parallel_tuning.md"),
-    Path("configs/scenarios/r1d_v12_active.yaml"),
-    Path("configs/robots/r1d_right.yaml"),
-    Path("configs/robots/r1d_v12_runtime_right.yaml"),
-    Path("configs/rackets/blade100_v9_reference.yaml"),
-    Path("configs/r1d_v12.yaml"),
-    Path("src/robot/r1d_model_right.xml"),
-    Path("src/sim/episode/evaluation_protocol.py"),
-)
-
-# 子进程内必须来自目标 root 的模块（防 PYTHONPATH/安装副本假通过）。
-_PROJECT_MODULES = (
-    "src.sim.v12_episode",
-    "src.sim.episode.execution",
+# 子进程内必须来自目标 root 的模块（防安装副本 / 错误 root 假通过）。
+_LEGACY_SCORING_MODULES: tuple[str, ...] = (
     "src.sim.episode.evaluation",
     "src.sim.episode.evaluation_protocol",
-    "src.sim.episode.physics",
-    "src.sim.episode.results",
-    "src.sim.episode.types",
-    "scripts.exp.r1d_tuning_schema",
-    "scripts.exp.r1d_tuning_cases",
-)
-_FIXTURE_MODULES = (
-    "src.sim.episode.evaluation",
-    "src.sim.episode.evaluation_protocol",
+    "src.sim.episode.assessment.records",
+    "src.sim.episode.assessment.scoring",
+    "src.sim.episode.assessment.evidence",
 )
 
-# 冻结 case 身份（campaign P0 seed=10000，probe 实测）。
-_EXPECTED_CASE: dict[str, Any] = {
-    "case_id": "case-1ac13be132e2fd27",
-    "seed": 10000,
-    "p0": [-3.8160185389946992, 1.3905557692036017, 2.118855062514749],
-    "v0": [
-        -6.72966292355001,
-        -1.9265609088207767,
-        0.13824682921501363,
-    ],
-    "p_hit": [
-        -11.765260169496713,
-        -0.8851448645537207,
-        1.1931842702780011,
-    ],
+# 显式展开未跟踪文件：只写 status --porcelain 会被仓库级
+# status.showUntrackedFiles 配置隐藏未跟踪源码。
+_GIT_STATUS_ARGS: tuple[str, ...] = (
+    "status",
+    "--porcelain",
+    "--untracked-files=all",
+)
+
+_SCORING_OUTPUT_SCHEMA = "s2_legacy_scoring_output_v1"
+
+# 纯评分 fixture 组（eval 5 组；recovery 3 组由 H3 复用同一构造器）。
+_SCORING_FIXTURE_KEYS: tuple[str, ...] = (
+    "eval_success_full",
+    "eval_no_contact",
+    "eval_main_safety_stop",
+    "eval_nonfinite",
+    "eval_contact_boundaries",
+)
+_RECOVERY_FIXTURE_KEYS: tuple[str, ...] = (
+    "recovery_safety_reject",
+    "recovery_execute_exception",
+    "recovery_torque_hold",
+)
+_EVAL_NONFINITE_CASES: tuple[str, ...] = ("tcp_nan", "tau_overflow")
+
+# R1-01 边界 fixture：contact_events 显式 None / 缺失键 / NaN / Inf 的逐 case 名称。
+_BOUNDARY_CASE_NAMES: tuple[str, ...] = (
+    "none_time_nonphysical",
+    "none_time_physical_nonface",
+    "none_time_physical_face",
+    "none_face_speed_physical_face",
+    "missing_fields_physical_face",
+    "missing_time_physical_face",
+    "nan_time_physical_face",
+    "inf_time_physical_face",
+    "inf_face_speed_physical_face",
+    "nan_distance_physical_face",
+    "none_distance_physical_face",
+    "none_nonphysical_then_valid",
+)
+
+# fixture 输入数组维度（R1D 单臂 7 DOF）。
+NQ = 7
+NU = 7
+DT = 0.005
+
+# 非有限值的 fixture 传输 token（与 s0 goldens 编码约定一致）。
+_NONFINITE_TOKENS: dict[str, float] = {
+    "NaN": math.nan,
+    "Infinity": math.inf,
+    "-Infinity": -math.inf,
 }
 
-# nominal 物理条件（PhysicsOverride.from_dict 的确定性输入）。
-_EXPECTED_PHYSICS_CONDITION: dict[str, Any] = {
-    "condition_id": "nominal",
-    "damping_scale": 1.0,
-    "armature_scale": 1.0,
-    "racket_mass_scale": 1.0,
-    "restitution": None,
-    "notes": "标称",
-    "apply_to": "execution_only",
-}
-
-# 默认评价协议 13 字段（fixture 输入构造用；与 EvaluationProtocol() 默认值一致）。
+# 默认评价协议 13 字段（与 EvaluationProtocol() 默认值一致）。
 _DEFAULT_PROTOCOL: dict[str, Any] = {
     "protocol_version": "v1",
     "total_steps": 500,
@@ -234,137 +185,54 @@ _DEFAULT_PROTOCOL: dict[str, Any] = {
     "legacy_post_hit_hold_steps": 20,
 }
 
-_MODES = ("torque", "position")
-_PATHS = ("legacy", "evaluation")
-_ARRAY_FIELDS = ("X", "U", "ball_pos", "ball_vel", "time", "racket_pos")
-_SCALAR_FIELDS = (
-    "robot_id",
-    "mode",
-    "joint_names",
-    "dt",
-    "racket_id",
-    "hit_type",
-    "hit_step",
-    "active_contact",
-    "passive_contact",
-    "v_ee_at_hit",
-    "p_ee_at_hit",
-    "ball_pos_at_hit",
-    "ball_out_speed",
-    "ball_out_vy",
-)
-
-# meta 中参与比较的输入身份字段；其余 meta（root/head/status/modules/env/
-# setup_s/wallclock/schema/python/platform/campaign_id/campaign_path）属于
-# 代码身份、运行环境或路径，按 design §3.3 排除。
-_META_COMPARED_KEYS = (
-    "case",
-    "mode",
-    "path",
-    "protocol",
-    "protocol_hash",
-    "physics_condition",
-    "resolved",
-    "design_hash",
-)
-
-# design §3.3 的 7 个墙钟路径 + evaluation.metrics.wall_time_s（恒 None 仍剔除）。
-_METRICS_WALL_CLOCK_PATHS = (
-    "wall_time_s",
-    "first_plan_ms",
-    "mpc_time_s",
-    "phase_timings.total_s",
-    "phase_timings.mpc_s",
-    "r1d_artifact.episode.first_plan_ms",
-    "r1d_artifact.episode.wall_time_s",
-)
-_EVALUATION_WALL_CLOCK_PATHS = ("metrics.wall_time_s",)
-
-_ENV_RECORD_KEYS = (
-    "PYTHONPATH",
-    "PYTHONDONTWRITEBYTECODE",
-    "PYTHONHASHSEED",
-    "MPLBACKEND",
-    "MUJOCO_GL",
-    "MPLCONFIGDIR",
-    "XDG_CACHE_HOME",
-)
-
-_ROUND_TIMEOUT_S = 1800
-_FIXTURE_TIMEOUT_S = 600
 _MAX_COLLECTED_DIFFS = 200
 _MAX_REPORTED_DIFFS = 20
+_SCORING_TIMEOUT_S = 600
 
-_REAL_SCHEMA = "s4_equivalence_round_v1"
-_FIXTURE_SCHEMA = "s4_fixture_output_v1"
-
-# fixture 八类（s0 goldens 同名对应 + R1-03 torque 恢复 + R1-01 边界），键即夹具名。
-_FIXTURE_KEYS = (
-    "eval_success_full",
-    "eval_no_contact",
-    "eval_main_safety_stop",
-    "eval_nonfinite",
-    "eval_contact_boundaries",
-    "recovery_safety_reject",
-    "recovery_execute_exception",
-    "recovery_torque_hold",
-)
-_EVAL_NONFINITE_CASES = ("tcp_nan", "tau_overflow")
-
-# R1-01 边界 fixture：contact_events 显式 None / 缺失键 / NaN / Inf 的逐 case 名称。
-_BOUNDARY_CASE_NAMES = (
-    "none_time_nonphysical",
-    "none_time_physical_nonface",
-    "none_time_physical_face",
-    "none_face_speed_physical_face",
-    "missing_fields_physical_face",
-    "missing_time_physical_face",
-    "nan_time_physical_face",
-    "inf_time_physical_face",
-    "inf_face_speed_physical_face",
-    "nan_distance_physical_face",
-    "none_distance_physical_face",
-    "none_nonphysical_then_valid",
+# 固定 fixture 输入字节的 SHA256（由 _serialize_fixtures(_build_scoring_fixtures())
+# 生成；实现期钉死。任何 fixture 内容变化都必须显式更新此常量并说明理由）。
+_SCORING_FIXTURE_SHA256 = (
+    "919b2eb87bfc6f4d19da80726591df7884eb929161a9b6e4312ec487508b1acc"
 )
 
-# fixture 输入的数组维度（R1D 单臂 7 DOF）。
-NQ = 7
-NU = 7
-DT = 0.005
-
-# 非有限值的 fixture 传输 token（与 s0 goldens 编码约定一致）。
-_NONFINITE_TOKENS: dict[str, float] = {
-    "NaN": math.nan,
-    "Infinity": math.inf,
-    "-Infinity": -math.inf,
-}
+# B5 新增版本元数据的显式白名单：路径 → 值校验器。S2 阶段必须为空；
+# 只允许按“逐路径 + 显式校验”放行，禁止忽略整个 safety 字典。
+_ADDITIVE_NEW_METADATA: dict[str, Callable[[Any], bool]] = {}
 
 
 # ---------------------------------------------------------------------------
-# 环境门禁与 git 只读守卫
+# 环境门禁：EPISODE_ASSESSMENT_LEGACY_BASE 缺失/无效一律 fail，不 skip
 # ---------------------------------------------------------------------------
 
 
-def _require_base_root() -> Path:
-    """读取并校验父 checkout 绝对路径；任何缺失/无效都 pytest.fail（不 skip）。
+def _require_legacy_base_root() -> Path:
+    """读取并校验冻结历史 checkout 的绝对路径；任何无效都 pytest.fail。
 
-    同时校验 ``EPISODE_ASSESSMENT_PHASE`` 合法（缺省 E1，允许 E1/E3），
-    非法阶段值与无效 base 一样 fail，绝不 skip。
+    只认 ``EPISODE_ASSESSMENT_LEGACY_BASE``。旧变量
+    ``EPISODE_ASSESSMENT_BASE`` 曾用于 H1 父基点，H2 不再接受（避免把
+    E3 父基点误当 legacy oracle）。
 
     Returns:
-        已解析的父 checkout 绝对路径。
+        已解析的历史 checkout 绝对路径。
 
     Raises:
-        pytest.fail.Exception: 未设置、空白、不存在、缺少仓库标记或与当前
-            worktree 相同；或阶段值非法。异常类型即 ``pytest.fail``，
-            测试不会被跳过。
+        pytest.fail.Exception: 未设置、空白、不存在、缺仓库标记或与当前
+            worktree 相同。异常类型即 ``pytest.fail``，测试绝不会被跳过。
     """
-    _resolve_baseline_contract()
-    raw = os.environ.get(_BASE_ENV_VAR)
+    raw = os.environ.get(_LEGACY_BASE_ENV_VAR)
+    old_raw = os.environ.get(_OLD_BASE_ENV_VAR)
     if raw is None or not raw.strip():
+        if old_raw is not None and old_raw.strip():
+            pytest.fail(
+                f"{_OLD_BASE_ENV_VAR}={old_raw!r} 是 H1 父基点旧变量，H2 legacy "
+                f"纯评分 oracle 只认 {_LEGACY_BASE_ENV_VAR}；请设置 "
+                f"{_LEGACY_BASE_ENV_VAR}=<history checkout>。本测试不得 skip。",
+                pytrace=False,
+            )
         pytest.fail(
-            f"必须设置环境变量 {_BASE_ENV_VAR} 为父提交 checkout 的绝对路径，"
-            "例如 EPISODE_ASSESSMENT_BASE=<父 worktree>；本测试不得 skip。",
+            f"必须设置环境变量 {_LEGACY_BASE_ENV_VAR} 为冻结历史 checkout 的绝对"
+            "路径（例如 <ROOT>/.worktrees/r1d-sim-integrity-history）；"
+            "本测试不得 skip。",
             pytrace=False,
         )
     candidate = Path(raw.strip()).expanduser()
@@ -372,36 +240,33 @@ def _require_base_root() -> Path:
         resolved = candidate.resolve()
     except OSError as exc:  # pragma: no cover - 仅在极端文件系统下触发
         pytest.fail(
-            f"{_BASE_ENV_VAR}={raw!r} 无法解析为路径：{exc}；本测试不得 skip。",
+            f"{_LEGACY_BASE_ENV_VAR}={raw!r} 无法解析为路径：{exc}；"
+            "本测试不得 skip。",
             pytrace=False,
         )
     if not resolved.is_dir():
         pytest.fail(
-            f"{_BASE_ENV_VAR}={raw!r} 不是已存在目录；本测试不得 skip。",
+            f"{_LEGACY_BASE_ENV_VAR}={raw!r} 不是已存在目录；本测试不得 skip。",
             pytrace=False,
         )
     if not (resolved / _REPO_MARKER).is_file():
         pytest.fail(
-            f"{_BASE_ENV_VAR}={raw!r} 缺少仓库标记 {_REPO_MARKER}，"
-            "不是有效的父 checkout；本测试不得 skip。",
+            f"{_LEGACY_BASE_ENV_VAR}={raw!r} 缺少仓库标记 {_REPO_MARKER}，"
+            "不是有效的 checkout；本测试不得 skip。",
             pytrace=False,
         )
     if resolved == _REPO_ROOT.resolve():
         pytest.fail(
-            f"{_BASE_ENV_VAR} 与当前 worktree 相同（{resolved}），差分无意义；"
-            "请指向父提交 checkout。",
+            f"{_LEGACY_BASE_ENV_VAR} 与当前 worktree 相同（{resolved}），"
+            "legacy 差分无意义；请指向冻结历史 checkout。",
             pytrace=False,
         )
     return resolved
 
 
-# 父目录干净性检查显式要求完整展开未跟踪文件：只写 `status --porcelain`
-# 会受用户全局/仓库级 status.showUntrackedFiles 配置影响而漏掉未跟踪源码。
-_GIT_STATUS_ARGS: tuple[str, ...] = (
-    "status",
-    "--porcelain",
-    "--untracked-files=all",
-)
+# ---------------------------------------------------------------------------
+# git 只读守卫与冻结身份校验
+# ---------------------------------------------------------------------------
 
 
 def _git(root: Path, *args: str) -> str | None:
@@ -418,8 +283,76 @@ def _git(root: Path, *args: str) -> str | None:
 
 
 def _git_snapshot(root: Path) -> tuple[str | None, str | None]:
-    """返回 (HEAD, 完整展开未跟踪文件的 status --porcelain) 快照；失败为 None。"""
+    """返回 (HEAD, 完整展开未跟踪文件的 status) 快照；失败为 None。"""
     return (_git(root, "rev-parse", "HEAD"), _git(root, *_GIT_STATUS_ARGS))
+
+
+def _assert_clean_root_status(root: Path, label: str) -> None:
+    """断言 root 工作区干净（必须用 --untracked-files=all 完整展开）。"""
+    status = _git(root, *_GIT_STATUS_ARGS)
+    if status is None:
+        pytest.fail(
+            f"{label} 无法读取 {root} 的 git 状态"
+            f"（git status --porcelain --untracked-files=all）；"
+            "本测试不得 skip。",
+            pytrace=False,
+        )
+    if status:
+        shown = "\n".join(status.splitlines()[:20])
+        pytest.fail(
+            f"{label} 必须为干净基线：{root} 的工作区有未提交改动：\n{shown}\n"
+            "（检查命令：git status --porcelain --untracked-files=all；"
+            "即使仓库配置 status.showUntrackedFiles=no 也不得隐藏未跟踪文件）\n"
+            "历史 checkout 只读；禁止在其上写盘。",
+            pytrace=False,
+        )
+
+
+def _assert_legacy_base_identity(root: Path) -> None:
+    """校验历史基线身份：干净 status、钉死 HEAD 与 execution/evaluation SHA。
+
+    Args:
+        root: ``_require_legacy_base_root()`` 返回的历史 checkout。
+
+    Raises:
+        pytest.fail.Exception: 缺仓库标记、status 不可读/不干净、HEAD 不符、
+            execution.py 或 evaluation.py SHA 不符。全部 fail，绝不 skip。
+    """
+    root = root.resolve()
+    if not (root / _REPO_MARKER).is_file():
+        pytest.fail(
+            f"历史基点 {root} 缺少仓库标记 {_REPO_MARKER}；本测试不得 skip。",
+            pytrace=False,
+        )
+    _assert_clean_root_status(root, "历史基点 checkout")
+    head = _git(root, "rev-parse", "HEAD")
+    if head is None:
+        pytest.fail(
+            f"历史基点 {root} 无法读取 HEAD；本测试不得 skip。", pytrace=False
+        )
+    if head != _LEGACY_HEAD:
+        pytest.fail(
+            f"历史基点 HEAD 不符：期望 {_LEGACY_HEAD}（冻结 e8416ef），"
+            f"实际 {head}；EPISODE_ASSESSMENT_LEGACY_BASE 必须指向 "
+            ".worktrees/r1d-sim-integrity-history。",
+            pytrace=False,
+        )
+    execution_sha = _sha256_file(root / _LEGACY_REL_FILES["execution"])
+    if execution_sha != _LEGACY_EXECUTION_SHA:
+        pytest.fail(
+            "历史基点 execution.py SHA 不符：期望 "
+            f"{_LEGACY_EXECUTION_SHA}，实际 {execution_sha}；历史 checkout "
+            "源码被改动或基点错误。",
+            pytrace=False,
+        )
+    evaluation_sha = _sha256_file(root / _LEGACY_REL_FILES["evaluation"])
+    if evaluation_sha != _LEGACY_EVALUATION_SHA:
+        pytest.fail(
+            "历史基点 evaluation.py SHA 不符：期望 "
+            f"{_LEGACY_EVALUATION_SHA}，实际 {evaluation_sha}；历史 checkout "
+            "源码被改动或基点错误。",
+            pytrace=False,
+        )
 
 
 def _assert_git_snapshot_unchanged(
@@ -460,17 +393,11 @@ def _sha256_file(path: Path) -> str | None:
         return None
 
 
-def _sha256_array(array: np.ndarray) -> str:
-    """按 float64 连续内存字节返回数组 SHA256（逐位比较的基准）。"""
-    contiguous = np.ascontiguousarray(array, dtype=np.float64)
-    return _sha256_bytes(contiguous.tobytes())
-
-
 def _module_records(
     root: Path,
     module_names: Sequence[str],
 ) -> dict[str, dict[str, str]]:
-    """导入模块并记录其文件相对路径与 SHA256；来源必须在 root 内。
+    """导入模块并记录文件相对路径与 SHA256；来源必须在 root 内。
 
     Args:
         root: 目标 checkout 根目录。
@@ -480,7 +407,7 @@ def _module_records(
         模块名 → {"file": root 相对路径, "sha256": 摘要}。
 
     Raises:
-        RuntimeError: 模块文件不在 root 下（说明解析到了其他副本）。
+        RuntimeError: 模块文件不在 root 下（解析到了其他副本）或不可读。
     """
     root = root.resolve()
     records: dict[str, dict[str, str]] = {}
@@ -527,14 +454,14 @@ def _validate_module_records(
         actual = _sha256_file(file_path)
         if actual != record.get("sha256"):
             pytest.fail(
-                f"{label} 模块 {name} SHA256 记录自相矛盾：记录={record.get('sha256')} "
-                f"实际={actual}",
+                f"{label} 模块 {name} SHA256 记录自相矛盾：记录="
+                f"{record.get('sha256')} 实际={actual}",
                 pytrace=False,
             )
 
 
 # ---------------------------------------------------------------------------
-# JSON / 非有限值工具
+# JSON / 非有限值 / 严格比较工具
 # ---------------------------------------------------------------------------
 
 
@@ -582,11 +509,6 @@ def _nonfinite_paths(payload: Any, prefix: str = "") -> list[str]:
     return paths
 
 
-# ---------------------------------------------------------------------------
-# 严格比较（float 按 IEEE-754 位模式；bool/int/float 不互认；-0.0 逐位）
-# ---------------------------------------------------------------------------
-
-
 def _float_bits(value: float) -> bytes:
     """返回 float 的 IEEE-754 big-endian 位模式（区分 -0.0 与 NaN 载荷）。"""
     return struct.pack("!d", float(value))
@@ -616,190 +538,158 @@ def _append_diff(
         return
     location = path or "<root>"
     diffs.append(
-        f"{location}: {reason}；父={_describe_value(left)} 新={_describe_value(right)}"
+        f"{location}: {reason}；历史={_describe_value(left)} "
+        f"当前={_describe_value(right)}"
     )
 
 
-def _compare_values(left: Any, right: Any, path: str, diffs: list[str]) -> None:
-    """递归比较两个 JSON 原生值并把差异追加到 diffs。"""
-    if type(left) is not type(right):
-        _append_diff(diffs, path, left, right, "类型不同")
+def _collect_shared_diffs(
+    history: Any,
+    current: Any,
+    path: str,
+    diffs: list[str],
+) -> None:
+    """递归比较“历史里存在”的字段；额外字段由 _collect_extra_paths 处理。"""
+    if type(history) is not type(current):
+        _append_diff(diffs, path, history, current, "类型不同")
         return
-    if isinstance(left, float):
-        if _float_bits(left) != _float_bits(right):
-            _append_diff(diffs, path, left, right, "float 位模式不同")
+    if isinstance(history, float):
+        if _float_bits(history) != _float_bits(current):
+            _append_diff(diffs, path, history, current, "float 位模式不同")
         return
-    if isinstance(left, dict):
-        left_keys = set(left)
-        right_keys = set(right)
-        if left_keys != right_keys:
-            missing = sorted(left_keys - right_keys)
-            extra = sorted(right_keys - left_keys)
+    if isinstance(history, dict):
+        for key in sorted(history):
+            child = f"{path}.{key}" if path else str(key)
+            if key not in current:
+                _append_diff(
+                    diffs, child, history[key], "<缺失>", "当前实现缺少 legacy 字段"
+                )
+                continue
+            _collect_shared_diffs(history[key], current[key], child, diffs)
+        return
+    if isinstance(history, (list, tuple)):
+        if len(history) != len(current):
             _append_diff(
                 diffs,
                 path,
-                left_keys,
-                right_keys,
-                f"字典键集不同（父独有={missing} 新独有={extra}）",
+                history,
+                current,
+                f"长度不同（{len(history)} vs {len(current)}）",
             )
-        for key in sorted(left_keys & right_keys):
-            _compare_values(
-                left[key],
-                right[key],
-                f"{path}.{key}" if path else str(key),
-                diffs,
+        for index in range(min(len(history), len(current))):
+            _collect_shared_diffs(
+                history[index], current[index], f"{path}[{index}]", diffs
             )
         return
-    if isinstance(left, (list, tuple)):
-        if len(left) != len(right):
-            _append_diff(diffs, path, left, right, f"长度不同（{len(left)} vs {len(right)}）")
-        for index in range(min(len(left), len(right))):
-            _compare_values(left[index], right[index], f"{path}[{index}]", diffs)
+    if history != current:
+        _append_diff(diffs, path, history, current, "值不同")
+
+
+def _collect_extra_paths(
+    history: Any,
+    current: Any,
+    path: str,
+    extras: list[str],
+) -> None:
+    """递归收集当前实现多出、历史里不存在的叶子路径。"""
+    if not isinstance(history, dict) or not isinstance(current, dict):
         return
-    if left != right:
-        _append_diff(diffs, path, left, right, "值不同")
+    for key in sorted(current):
+        child = f"{path}.{key}" if path else str(key)
+        if key not in history:
+            extras.append(child)
+            continue
+        _collect_extra_paths(history[key], current[key], child, extras)
 
 
-def _assert_payloads_equal(left: Any, right: Any, label: str) -> None:
-    """断言两个 JSON 原生 payload 逐位相等；失败时列出前 20 条差异路径。"""
-    diffs: list[str] = []
-    _compare_values(left, right, "", diffs)
-    if not diffs:
-        return
-    shown = diffs[:_MAX_REPORTED_DIFFS]
-    suffix = ""
-    if len(diffs) > _MAX_REPORTED_DIFFS:
-        suffix = (
-            f"\n...（共收集 {len(diffs)} 条差异，仅显示前 "
-            f"{_MAX_REPORTED_DIFFS} 条）"
-        )
-    pytest.fail(
-        f"{label} 存在逐位差异：\n" + "\n".join(shown) + suffix,
-        pytrace=False,
-    )
-
-
-def _drop_dotted_path(payload: Any, dotted: str) -> None:
-    """按点路径删除字典键；路径缺失时静默（不同版本字段可能缺省）。"""
-    parts = dotted.split(".")
+def _lookup_dotted(payload: Any, dotted: str) -> Any:
+    """按点路径取字典值；路径缺失返回 ``_MISSING`` 哨兵。"""
     node = payload
-    for part in parts[:-1]:
+    for part in dotted.split("."):
         if not isinstance(node, dict) or part not in node:
-            return
+            return _MISSING
         node = node[part]
-    if isinstance(node, dict):
-        node.pop(parts[-1], None)
+    return node
 
 
-def _prune_paths(payload: Any, dotted_paths: Sequence[str]) -> Any:
-    """深拷贝后按点路径剔除墙钟字段，原 payload 不被修改。"""
-    pruned = copy.deepcopy(payload)
-    for dotted in dotted_paths:
-        _drop_dotted_path(pruned, dotted)
-    return pruned
+class _Missing:
+    """内部缺失值哨兵（区分“字段缺失”与显式 None）。"""
+
+    def __repr__(self) -> str:
+        return "<缺失>"
 
 
-# ---------------------------------------------------------------------------
-# 子进程启动协议
-# ---------------------------------------------------------------------------
+_MISSING = _Missing()
 
 
-def _bootstrap_child(root: Path) -> None:
-    """子进程初始化：切换 cwd、覆盖 sys.path、禁止写 .pyc。"""
-    root = root.resolve()
-    if not (root / _REPO_MARKER).is_file():
-        raise SystemExit(f"--root 缺少仓库标记 {_REPO_MARKER}：{root}")
-    sys.dont_write_bytecode = True
-    os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
-    sys.path.insert(0, str(root))
-    os.chdir(root)
+def _assert_legacy_fields_equal(history: Any, current: Any, label: str) -> None:
+    """严格逐字段比较历史/当前输出；新字段仅可按显式白名单放行。
 
+    Args:
+        history: 冻结实现输出（JSON 原生 payload）。
+        current: 当前实现输出。
+        label: 失败信息前缀。
 
-def _prepare_output_dir(root: Path, out: Path) -> Path:
-    """解析输出目录并禁止其位于只读 root 内。"""
-    root = root.resolve()
-    out = out.resolve()
-    if out.is_relative_to(root):
-        raise SystemExit(f"输出目录不得位于只读 root 内：{out}")
-    out.mkdir(parents=True, exist_ok=True)
-    return out
-
-
-def _child_env(root: Path, cache_dir: Path) -> dict[str, str]:
-    """构造子进程环境：PYTHONPATH 覆盖为 root，缓存指向测试 tmp。"""
-    cache_dir = cache_dir.resolve()
-    matplotlib_dir = cache_dir / "matplotlib"
-    xdg_dir = cache_dir / "xdg-cache"
-    matplotlib_dir.mkdir(parents=True, exist_ok=True)
-    xdg_dir.mkdir(parents=True, exist_ok=True)
-    env = os.environ.copy()
-    env.pop("PYTHONPATH", None)
-    env.update(
-        {
-            "PYTHONPATH": str(root.resolve()),
-            "PYTHONDONTWRITEBYTECODE": "1",
-            "PYTHONHASHSEED": "0",
-            "MPLBACKEND": "Agg",
-            "MUJOCO_GL": "egl",
-            "MPLCONFIGDIR": str(matplotlib_dir),
-            "XDG_CACHE_HOME": str(xdg_dir),
-        }
-    )
-    return env
-
-
-def _invoke_child(
-    argv: Sequence[str],
-    *,
-    root: Path,
-    cache_dir: Path,
-    timeout: int,
-) -> subprocess.CompletedProcess[str]:
-    """启动本文件子进程执行一次 root 内任务；超时即 fail。"""
-    command = [sys.executable, str(_TEST_FILE), *argv]
-    try:
-        return subprocess.run(
-            command,
-            cwd=str(root.resolve()),
-            env=_child_env(root, cache_dir),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout,
-            check=False,
-        )
-    except subprocess.TimeoutExpired as exc:
-        stdout = exc.stdout if isinstance(exc.stdout, str) else ""
-        stderr = exc.stderr if isinstance(exc.stderr, str) else ""
+    Raises:
+        pytest.fail.Exception: 共享字段存在任何差异（含类型/位模式/字典键缺失）、
+            或当前出现了未登记白名单的额外字段、或白名单校验器拒绝该值。
+    """
+    diffs: list[str] = []
+    _collect_shared_diffs(history, current, "", diffs)
+    extras: list[str] = []
+    _collect_extra_paths(history, current, "", extras)
+    if diffs:
+        shown = diffs[:_MAX_REPORTED_DIFFS]
+        suffix = ""
+        if len(diffs) > _MAX_REPORTED_DIFFS:
+            suffix = (
+                f"\n...（共收集 {len(diffs)} 条差异，仅显示前 "
+                f"{_MAX_REPORTED_DIFFS} 条）"
+            )
         pytest.fail(
-            f"子进程超时（{timeout}s）：{' '.join(command)}\n"
-            f"stdout 尾部：\n{_tail_text(stdout)}\n"
-            f"stderr 尾部：\n{_tail_text(stderr)}",
+            f"{label} 共享 legacy 字段与冻结实现不一致：\n"
+            + "\n".join(shown)
+            + suffix,
             pytrace=False,
         )
-
-
-def _tail_text(text: str, limit: int = 500) -> str:
-    """返回末尾 limit 行文本。"""
-    lines = text.splitlines()
-    return "\n".join(lines[-limit:]) if lines else ""
-
-
-def _child_failure_message(
-    completed: subprocess.CompletedProcess[str],
-    label: str,
-) -> str:
-    """格式化子进程失败信息（stderr 尾 500 行）。"""
-    return (
-        f"{label} 子进程退出码 {completed.returncode}\n"
-        f"stdout 尾部：\n{_tail_text(completed.stdout)}\n"
-        f"stderr 尾部：\n{_tail_text(completed.stderr)}"
-    )
+    unlisted = [path for path in extras if path not in _ADDITIVE_NEW_METADATA]
+    if unlisted:
+        shown = "\n".join(unlisted[:_MAX_REPORTED_DIFFS])
+        suffix = ""
+        if len(unlisted) > _MAX_REPORTED_DIFFS:
+            suffix = f"\n...（共 {len(unlisted)} 条）"
+        pytest.fail(
+            f"{label} 出现未列入白名单的新字段（H2 禁止整体忽略 safety/未知字段）：\n"
+            + shown
+            + suffix,
+            pytrace=False,
+        )
+    for path in extras:
+        validator = _ADDITIVE_NEW_METADATA[path]
+        value = _lookup_dotted(current, path)
+        if not callable(validator):
+            pytest.fail(
+                f"{label} 白名单字段 {path} 的校验器不可调用：{validator!r}",
+                pytrace=False,
+            )
+        try:
+            accepted = bool(validator(value))
+        except (TypeError, ValueError) as exc:
+            pytest.fail(
+                f"{label} 白名单字段 {path} 校验器抛错：{type(exc).__name__}: {exc}",
+                pytrace=False,
+            )
+            return
+        if not accepted:
+            pytest.fail(
+                f"{label} 白名单字段 {path} 值不符合显式校验："
+                f"{_describe_value(value)}",
+                pytrace=False,
+            )
 
 
 # ---------------------------------------------------------------------------
-# fixture 输入编码（纯 NumPy，复制 s0/generate_goldens.py 的确定性构造）
+# fixture 输入编码（纯 NumPy；确定性公式逐字沿用 s0 goldens 构造）
 # ---------------------------------------------------------------------------
 
 
@@ -863,7 +753,9 @@ def _decode_loose_tree(value: Any) -> Any:
 def _decode_array(encoded: dict[str, Any]) -> np.ndarray:
     """解码 s0 goldens 约定的 float64 数组。"""
     if encoded.get("dtype") != "float64":
-        raise ValueError(f"fixture 数组 dtype 必须为 float64：{encoded.get('dtype')!r}")
+        raise ValueError(
+            f"fixture 数组 dtype 必须为 float64：{encoded.get('dtype')!r}"
+        )
     shape = tuple(int(size) for size in encoded["shape"])
     data = _decode_loose_tree(encoded["data"])
     array = np.asarray(data, dtype=np.float64)
@@ -974,7 +866,7 @@ def _build_eval_input(
     tcp_nan: bool = False,
     tau_overflow: bool = False,
 ) -> dict[str, Any]:
-    """构造一个 evaluate_episode fixture 输入 payload。"""
+    """构造一个纯评分 fixture 输入 payload（原始证据字段 + 协议）。"""
     history = _build_history_arrays(n_steps)
     if tcp_nan:
         history["tcp"][3] = math.nan
@@ -1001,12 +893,6 @@ def _build_eval_input(
         "last_stop_reason": last_stop_reason,
         "recovery": recovery,
         "wall_time_s": wall_time_s,
-        "execution": {
-            "x_frames": int(history["x"].shape[0]),
-            "u_tau_frames": int(history["u"].shape[0]),
-            "ball_frames": int(history["ball_pos"].shape[0]),
-            "tcp_frames": int(history["tcp"].shape[0]),
-        },
     }
 
 
@@ -1040,7 +926,7 @@ def _hold_control_reference() -> tuple[np.ndarray, np.ndarray]:
 
 
 def _torque_recovery_states() -> list[np.ndarray]:
-    """构造 torque 恢复 fixture 的 3 帧状态（每帧 [q(7), qdot(7)]，逐字复制 s0）。"""
+    """构造 torque 恢复 fixture 的 3 帧状态（每帧 [q(7), qdot(7)]）。"""
     q_ref, qdot_ref = _hold_control_reference()
     delta_a = np.array(
         [0.30, -0.02, 0.40, 0.00, -0.30, 0.03, 0.01], dtype=np.float64
@@ -1082,15 +968,57 @@ def _hold_control_model_xml() -> str:
 
 
 def _hold_gains() -> tuple[np.ndarray, np.ndarray]:
-    """返回 torque 恢复 fixture 的 PD 增益（full(2.0)/full(3.0)，逐字复制 s0）。"""
+    """返回 torque 恢复 fixture 的 PD 增益（full(2.0)/full(3.0)）。"""
     return (
         np.full((NU,), 2.0, dtype=np.float64),
         np.full((NU,), 3.0, dtype=np.float64),
     )
 
 
+def _build_recovery_input(
+    *,
+    protocol: dict[str, Any],
+    run_metrics: dict[str, Any],
+    states: Sequence[np.ndarray],
+    position_mode: bool,
+    start_step: int | None = None,
+    reject_at_filter_call: int | None = None,
+    reject_reason: str = "tcp_speed",
+    fail_at_execute_call: int | None = None,
+    mpc_ball_unreachable: bool = False,
+    hold_kp: np.ndarray | None = None,
+    hold_kd: np.ndarray | None = None,
+) -> dict[str, Any]:
+    """构造一个 run_recovery_hold fixture 输入 payload（H3 复用）。"""
+    q_lower, q_upper, qdot_max = _q_limits()
+    return {
+        "protocol": protocol,
+        "run_metrics": run_metrics,
+        "start_step": start_step,
+        "mode": "position" if position_mode else "torque",
+        "prep": {
+            "nq": NQ,
+            "nu": NU,
+            "dt": DT,
+            "q_lower": _encode_array(q_lower),
+            "q_upper": _encode_array(q_upper),
+            "qdot_max": _encode_array(qdot_max),
+            "execution_states": [_encode_array(state) for state in states],
+            "position_mode": bool(position_mode),
+            "hold_kp": None if hold_kp is None else _encode_array(hold_kp),
+            "hold_kd": None if hold_kd is None else _encode_array(hold_kd),
+        },
+        "assembly_behavior": {
+            "safety_reject_at_filter_call": reject_at_filter_call,
+            "safety_reject_reason": reject_reason,
+            "sim_execute_fail_at_call": fail_at_execute_call,
+            "mpc_ball_unreachable": bool(mpc_ball_unreachable),
+        },
+    }
+
+
 def _build_torque_recovery_input() -> dict[str, Any]:
-    """构造 torque 恢复 fixture 输入（PD + mj_rne 前馈 bias + ctrlrange 裁剪全链路）。"""
+    """构造 torque 恢复 fixture 输入（PD + mj_rne 前馈 bias + ctrlrange 裁剪）。"""
     protocol = _fixture_protocol(
         total_steps=4,
         min_post_contact_steps=0,
@@ -1192,7 +1120,7 @@ def _boundary_events(case_name: str) -> list[dict[str, Any]]:
 
 
 def _boundary_eval_input(case_name: str) -> dict[str, Any]:
-    """构造单个 R1-01 边界 case 的 evaluate_episode 输入（仅 contact_events 变化）。"""
+    """构造单个 R1-01 边界 case 的纯评分输入（仅 contact_events 变化）。"""
     protocol = _fixture_protocol(
         total_steps=24,
         min_post_contact_steps=0,
@@ -1226,50 +1154,8 @@ def _boundary_eval_input(case_name: str) -> dict[str, Any]:
     )
 
 
-def _build_recovery_input(
-    *,
-    protocol: dict[str, Any],
-    run_metrics: dict[str, Any],
-    states: Sequence[np.ndarray],
-    position_mode: bool,
-    start_step: int | None = None,
-    reject_at_filter_call: int | None = None,
-    reject_reason: str = "tcp_speed",
-    fail_at_execute_call: int | None = None,
-    mpc_ball_unreachable: bool = False,
-    hold_kp: np.ndarray | None = None,
-    hold_kd: np.ndarray | None = None,
-) -> dict[str, Any]:
-    """构造一个 run_recovery_hold fixture 输入 payload（torque 可带 PD 增益）。"""
-    q_lower, q_upper, qdot_max = _q_limits()
-    return {
-        "protocol": protocol,
-        "run_metrics": run_metrics,
-        "start_step": start_step,
-        "mode": "position" if position_mode else "torque",
-        "prep": {
-            "nq": NQ,
-            "nu": NU,
-            "dt": DT,
-            "q_lower": _encode_array(q_lower),
-            "q_upper": _encode_array(q_upper),
-            "qdot_max": _encode_array(qdot_max),
-            "execution_states": [_encode_array(state) for state in states],
-            "position_mode": bool(position_mode),
-            "hold_kp": None if hold_kp is None else _encode_array(hold_kp),
-            "hold_kd": None if hold_kd is None else _encode_array(hold_kd),
-        },
-        "assembly_behavior": {
-            "safety_reject_at_filter_call": reject_at_filter_call,
-            "safety_reject_reason": reject_reason,
-            "sim_execute_fail_at_call": fail_at_execute_call,
-            "mpc_ball_unreachable": bool(mpc_ball_unreachable),
-        },
-    }
-
-
-def _build_fixture_bundle() -> dict[str, Any]:
-    """构造 8 类 fixture 的完整输入 bundle（主进程写 JSON 用）。"""
+def _build_scoring_fixtures() -> dict[str, Any]:
+    """构造 H2 纯评分 5 组 fixture bundle（固定输入；键见 _SCORING_FIXTURE_KEYS）。"""
     full_protocol = _fixture_protocol(
         total_steps=24,
         min_post_contact_steps=4,
@@ -1293,35 +1179,6 @@ def _build_fixture_bundle() -> dict[str, Any]:
         "numerical_failure": False,
     }
     success_events = _success_contact_events(8)
-
-    recovery_protocol = _fixture_protocol(
-        total_steps=10,
-        min_post_contact_steps=0,
-        contact_deadline_step=0,
-        settle_window_steps=1,
-    )
-    recovery_run_metrics = {
-        "total_steps": 8,
-        "safe_steps": 8,
-        "mpc_done": True,
-        "stop_reason": "mpc_done",
-        "unsafe": False,
-    }
-    states = _recovery_states()
-    exception_protocol = _fixture_protocol(
-        total_steps=6,
-        min_post_contact_steps=0,
-        contact_deadline_step=0,
-        settle_window_steps=1,
-    )
-    exception_run_metrics = {
-        "total_steps": 2,
-        "safe_steps": 2,
-        "mpc_done": True,
-        "stop_reason": "mpc_done",
-        "unsafe": False,
-    }
-
     return {
         "eval_success_full": {
             "kind": "eval",
@@ -1413,6 +1270,39 @@ def _build_fixture_bundle() -> dict[str, Any]:
                 for case_name in _BOUNDARY_CASE_NAMES
             },
         },
+    }
+
+
+def _build_recovery_fixtures() -> dict[str, Any]:
+    """构造 H3 复用的 3 组 recovery fixture（输入序列化形式）。"""
+    recovery_protocol = _fixture_protocol(
+        total_steps=10,
+        min_post_contact_steps=0,
+        contact_deadline_step=0,
+        settle_window_steps=1,
+    )
+    recovery_run_metrics = {
+        "total_steps": 8,
+        "safe_steps": 8,
+        "mpc_done": True,
+        "stop_reason": "mpc_done",
+        "unsafe": False,
+    }
+    states = _recovery_states()
+    exception_protocol = _fixture_protocol(
+        total_steps=6,
+        min_post_contact_steps=0,
+        contact_deadline_step=0,
+        settle_window_steps=1,
+    )
+    exception_run_metrics = {
+        "total_steps": 2,
+        "safe_steps": 2,
+        "mpc_done": True,
+        "stop_reason": "mpc_done",
+        "unsafe": False,
+    }
+    return {
         "recovery_safety_reject": {
             "kind": "recovery",
             "input": _build_recovery_input(
@@ -1441,77 +1331,127 @@ def _build_fixture_bundle() -> dict[str, Any]:
     }
 
 
+def _build_shared_fixtures() -> dict[str, Any]:
+    """构造 5 组纯评分 + 3 组 recovery 的完整共享 fixture bundle（H3 复用）。"""
+    fixtures = dict(_build_scoring_fixtures())
+    fixtures.update(_build_recovery_fixtures())
+    return fixtures
+
+
+def _serialize_fixtures(fixtures: dict[str, Any]) -> bytes:
+    """把 fixture bundle 序列化为确定性严格 JSON 字节（输入同一性基准）。"""
+    text = json.dumps(
+        fixtures,
+        ensure_ascii=False,
+        sort_keys=True,
+        allow_nan=False,
+        separators=(",", ":"),
+    )
+    return text.encode("utf-8")
+
+
 # ---------------------------------------------------------------------------
-# fixture 子进程执行用的 stub 与输出装饰
+# 子进程启动协议
 # ---------------------------------------------------------------------------
 
 
-class _ExecutionStub:
-    """recovery 用执行环境 stub：按序返回固定关节状态。"""
-
-    def __init__(
-        self,
-        states: Sequence[np.ndarray],
-        *,
-        model: Any = None,
-        data: Any = None,
-    ) -> None:
-        """states 为按序返回的状态；torque fixture 额外注入 MuJoCo model/data。"""
-        self.NQ = NQ
-        self.NU = NU
-        self.model = model
-        self.data = data
-        self.states = [np.asarray(state, dtype=np.float64).copy() for state in states]
-        self.state_calls = 0
-
-    def get_arm_state(self) -> np.ndarray:
-        """返回下一帧状态；越界后重复最后一帧。"""
-        index = min(self.state_calls, len(self.states) - 1)
-        self.state_calls += 1
-        return self.states[index].copy()
+def _bootstrap_child(root: Path) -> None:
+    """子进程初始化：切换 cwd、覆盖 sys.path、禁止写 .pyc。"""
+    root = root.resolve()
+    if not (root / _REPO_MARKER).is_file():
+        raise SystemExit(f"--root 缺少仓库标记 {_REPO_MARKER}：{root}")
+    sys.dont_write_bytecode = True
+    os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
+    sys.path.insert(0, str(root))
+    os.chdir(root)
 
 
-class _SimExecuteStub:
-    """recovery 用执行器 stub：记录控制序列，可在指定调用抛异常。"""
-
-    def __init__(self, fail_at_call: int | None = None) -> None:
-        self.fail_at_call = fail_at_call
-        self.call_count = 0
-        self.controls: list[np.ndarray] = []
-
-    def execute(self, control: Any) -> None:
-        """记录一次执行；命中失败调用时抛 RuntimeError("boom")。"""
-        self.call_count += 1
-        if self.fail_at_call is not None and self.call_count == self.fail_at_call:
-            raise RuntimeError("boom")
-        self.controls.append(np.array(control, dtype=np.float64, copy=True))
+def _prepare_output_dir(root: Path, out: Path) -> Path:
+    """解析输出目录并禁止其位于只读 root 内。"""
+    root = root.resolve()
+    out = out.resolve()
+    if out.is_relative_to(root):
+        raise SystemExit(f"输出目录不得位于只读 root 内：{out}")
+    out.mkdir(parents=True, exist_ok=True)
+    return out
 
 
-class _SafetyFilterStub:
-    """recovery 用安全过滤器 stub：记录输入，可在指定调用拒绝。"""
+def _child_env(root: Path, cache_dir: Path) -> dict[str, str]:
+    """构造子进程环境：PYTHONPATH 覆盖为 root，缓存指向测试 tmp。"""
+    cache_dir = cache_dir.resolve()
+    matplotlib_dir = cache_dir / "matplotlib"
+    xdg_dir = cache_dir / "xdg-cache"
+    matplotlib_dir.mkdir(parents=True, exist_ok=True)
+    xdg_dir.mkdir(parents=True, exist_ok=True)
+    env = os.environ.copy()
+    env.pop("PYTHONPATH", None)
+    env.update(
+        {
+            "PYTHONPATH": str(root.resolve()),
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "PYTHONHASHSEED": "0",
+            "MPLBACKEND": "Agg",
+            "MUJOCO_GL": "egl",
+            "MPLCONFIGDIR": str(matplotlib_dir),
+            "XDG_CACHE_HOME": str(xdg_dir),
+        }
+    )
+    return env
 
-    def __init__(
-        self,
-        reject_at_call: int | None = None,
-        reject_reason: str = "tcp_speed",
-    ) -> None:
-        self.reject_at_call = reject_at_call
-        self.reject_reason = reject_reason
-        self.filter_calls = 0
-        self.last_stop_reason: str | None = None
-        self.inputs: list[tuple[np.ndarray, np.ndarray]] = []
 
-    def filter(self, u: Any, arm_state: Any) -> tuple[np.ndarray, bool]:
-        """返回 (控制量, 是否通过)；命中拒绝调用时置 last_stop_reason。"""
-        index = self.filter_calls
-        self.filter_calls += 1
-        u_array = np.asarray(u, dtype=np.float64).copy()
-        state_array = np.asarray(arm_state, dtype=np.float64).copy()
-        self.inputs.append((u_array, state_array))
-        if self.reject_at_call is not None and index == self.reject_at_call:
-            self.last_stop_reason = self.reject_reason
-            return u_array, False
-        return u_array, True
+def _invoke_child(
+    argv: Sequence[str],
+    *,
+    root: Path,
+    cache_dir: Path,
+    timeout: int,
+) -> subprocess.CompletedProcess[str]:
+    """启动本文件子进程执行一次 root 内任务；超时即 fail。"""
+    command = [sys.executable, str(_TEST_FILE), *argv]
+    try:
+        return subprocess.run(
+            command,
+            cwd=str(root.resolve()),
+            env=_child_env(root, cache_dir),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        stdout = exc.stdout if isinstance(exc.stdout, str) else ""
+        stderr = exc.stderr if isinstance(exc.stderr, str) else ""
+        pytest.fail(
+            f"子进程超时（{timeout}s）：{' '.join(command)}\n"
+            f"stdout 尾部：\n{_tail_text(stdout)}\n"
+            f"stderr 尾部：\n{_tail_text(stderr)}",
+            pytrace=False,
+        )
+
+
+def _tail_text(text: str, limit: int = 500) -> str:
+    """返回末尾 limit 行文本。"""
+    lines = text.splitlines()
+    return "\n".join(lines[-limit:]) if lines else ""
+
+
+def _child_failure_message(
+    completed: subprocess.CompletedProcess[str],
+    label: str,
+) -> str:
+    """格式化子进程失败信息（stderr 尾 500 行）。"""
+    return (
+        f"{label} 子进程退出码 {completed.returncode}\n"
+        f"stdout 尾部：\n{_tail_text(completed.stdout)}\n"
+        f"stderr 尾部：\n{_tail_text(completed.stderr)}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# 子进程：从序列化原始证据重建 EvaluationEvidence 并纯评分
+# ---------------------------------------------------------------------------
 
 
 def _decorate_result(output: Any) -> dict[str, Any]:
@@ -1526,24 +1466,97 @@ def _decorate_result(output: Any) -> dict[str, Any]:
     }
 
 
-def _capture_eval_case(
+def _contact_evidence_from_spec(event: dict[str, Any], contact_cls: Any) -> Any:
+    """按采集层缺省语义把序列化事件重建为 ContactEvidence。
+
+    缺键用采集层缺省（step=-1、time_s=0.0、face_speed_m_s=0.0、名称空串、
+    physical_contact=False、hit_type="miss"）；显式 None/NaN/Inf 原样保留，
+    绝不提前 int()/float() 归一（异常分类与顺序是父契约）。
+    """
+    return contact_cls(
+        step=event.get("step", -1),
+        time_s=event.get("time_s", 0.0),
+        ball_geom_name=str(event.get("ball_geom_name", "")),
+        other_geom_name=str(event.get("other_geom_name", "")),
+        surface_kind=str(event.get("surface_kind", "")),
+        distance_m=event.get("distance_m"),
+        face_speed_m_s=event.get("face_speed_m_s", 0.0),
+        physical_contact=bool(event.get("physical_contact", False)),
+        hit_type=str(event.get("hit_type", "miss")),
+    )
+
+
+def _evidence_from_spec(input_spec: dict[str, Any], records: Any) -> Any:
+    """把序列化原始证据 payload 重建为 EvaluationEvidence（纯数据，无 MuJoCo）。"""
+    histories = {
+        name: _decode_array(input_spec[name])
+        for name in (
+            "x_history",
+            "u_history",
+            "ball_pos_history",
+            "ball_vel_history",
+            "tcp_speed_history",
+            "tau_history",
+        )
+    }
+    raw_events = _decode_loose_tree(input_spec["contact_events"])
+    contact_events = tuple(
+        _contact_evidence_from_spec(event, records.ContactEvidence)
+        for event in raw_events
+    )
+    return records.EvaluationEvidence(
+        nq=int(input_spec["nq"]),
+        nu=int(input_spec["nu"]),
+        dt=input_spec["dt"],
+        history_includes_initial_state=bool(
+            input_spec["history_includes_initial_state"]
+        ),
+        x_history=[row.copy() for row in histories["x_history"]],
+        u_history=[row.copy() for row in histories["u_history"]],
+        ball_pos_history=[row.copy() for row in histories["ball_pos_history"]],
+        ball_vel_history=[row.copy() for row in histories["ball_vel_history"]],
+        tcp_speed_history=[
+            float(value) for value in histories["tcp_speed_history"]
+        ],
+        tau_history=[row.copy() for row in histories["tau_history"]],
+        contact_events=contact_events,
+        q_lower=_decode_array(input_spec["q_lower"]),
+        q_upper=_decode_array(input_spec["q_upper"]),
+        qdot_max=_decode_array(input_spec["qdot_max"]),
+        run_metrics=dict(input_spec["run_metrics"]),
+        last_stop_reason=input_spec["last_stop_reason"],
+        recovery=records.RecoveryOutcome(**input_spec["recovery"]),
+        wall_time_s=input_spec["wall_time_s"],
+    )
+
+
+def _score_evidence_spec(
     input_spec: dict[str, Any],
     *,
     protocol_cls: Any,
-    evaluate_episode: Any,
-    recovery_cls: Any,
+    records: Any,
+    scoring: Any,
 ) -> dict[str, Any]:
-    """执行单个 evaluate 边界 case；异常也作为可对照结果记录（type/message）。
+    """对单个序列化证据 payload 调唯一纯评分入口 evaluate_evidence。"""
+    evidence = _evidence_from_spec(input_spec, records)
+    protocol = protocol_cls.from_dict(input_spec["protocol"])
+    return scoring.evaluate_evidence(evidence, protocol)
 
-    边界契约要求父/新在两边的“成功或异常”行为完全一致：任何一边成功、另一边
-    抛异常都算失败，因此这里把异常本身也编码成与正常输出同构的记录。
-    """
+
+def _capture_scoring_case(
+    input_spec: dict[str, Any],
+    *,
+    protocol_cls: Any,
+    records: Any,
+    scoring: Any,
+) -> dict[str, Any]:
+    """执行单个边界 case；异常也编码成与正常输出同构的记录（父契约含异常）。"""
     try:
-        output = _execute_eval_spec(
+        output = _score_evidence_spec(
             input_spec,
             protocol_cls=protocol_cls,
-            evaluate_episode=evaluate_episode,
-            recovery_cls=recovery_cls,
+            records=records,
+            scoring=scoring,
         )
     except Exception as error:  # noqa: BLE001 - 边界契约要求对照异常本身
         error_record = _encode_loose_tree(
@@ -1568,194 +1581,27 @@ def _capture_eval_case(
     return decorated
 
 
-def _execute_eval_spec(
-    input_spec: dict[str, Any],
-    *,
-    protocol_cls: Any,
-    evaluate_episode: Any,
-    recovery_cls: Any,
-) -> dict[str, Any]:
-    """按 fixture 输入构造 fake prep/assembly 并调用 evaluate_episode。"""
-    arrays = {
-        name: _decode_array(input_spec[name])
-        for name in (
-            "x_history",
-            "u_history",
-            "ball_pos_history",
-            "ball_vel_history",
-            "tcp_speed_history",
-            "tau_history",
-        )
-    }
-    prep = SimpleNamespace(
-        execution=SimpleNamespace(
-            NQ=int(input_spec["nq"]),
-            NU=int(input_spec["nu"]),
-        ),
-        limits=SimpleNamespace(
-            q_lower=_decode_array(input_spec["q_lower"]),
-            q_upper=_decode_array(input_spec["q_upper"]),
-            qdot_max=_decode_array(input_spec["qdot_max"]),
-        ),
-        dt=float(input_spec["dt"]),
-    )
-    sim_component = SimpleNamespace(
-        X_history=[row.copy() for row in arrays["x_history"]],
-        U_history=[row.copy() for row in arrays["u_history"]],
-        ball_pos_history=[row.copy() for row in arrays["ball_pos_history"]],
-        ball_vel_history=[row.copy() for row in arrays["ball_vel_history"]],
-        contact_events=[
-            dict(event) for event in _decode_loose_tree(input_spec["contact_events"])
-        ],
-        tcp_speed_history=[float(value) for value in arrays["tcp_speed_history"]],
-        tau_history=[row.copy() for row in arrays["tau_history"]],
-        history_includes_initial_state=bool(input_spec["history_includes_initial_state"]),
-    )
-    assembly = SimpleNamespace(
-        sim_component=sim_component,
-        safety=SimpleNamespace(last_stop_reason=input_spec["last_stop_reason"]),
-    )
-    protocol = protocol_cls.from_dict(input_spec["protocol"])
-    recovery = recovery_cls(**input_spec["recovery"])
-    return evaluate_episode(
-        prep=prep,
-        assembly=assembly,
-        run_metrics=dict(input_spec["run_metrics"]),
-        protocol=protocol,
-        recovery=recovery,
-        wall_time_s=input_spec["wall_time_s"],
-    )
-
-
-def _execute_recovery_spec(
-    input_spec: dict[str, Any],
-    *,
-    protocol_cls: Any,
-    run_recovery_hold: Any,
-) -> dict[str, Any]:
-    """按 fixture 输入构造 stubs 并调用 run_recovery_hold，异常原样记录。"""
-    prep_spec = input_spec["prep"]
-    states = [_decode_array(encoded) for encoded in prep_spec["execution_states"]]
-    hold_kp = (
-        None
-        if prep_spec["hold_kp"] is None
-        else _decode_array(prep_spec["hold_kp"])
-    )
-    hold_kd = (
-        None
-        if prep_spec["hold_kd"] is None
-        else _decode_array(prep_spec["hold_kd"])
-    )
-    hold_control_spec = prep_spec.get("hold_control")
-    if hold_control_spec is None:
-        execution_stub = _ExecutionStub(states)
-    else:
-        # torque fixture：在子进程内用内联 XML 重建 model/data，保持与父/新同环境。
-        import mujoco
-
-        model = mujoco.MjModel.from_xml_string(str(hold_control_spec["model_xml"]))
-        data = mujoco.MjData(model)
-        data.qpos[:] = _decode_array(hold_control_spec["q_ref"])
-        data.qvel[:] = _decode_array(hold_control_spec["qdot_ref"])
-        mujoco.mj_forward(model, data)
-        expected_dims = (
-            int(hold_control_spec["nq"]),
-            int(hold_control_spec["nv"]),
-            int(hold_control_spec["nu"]),
-        )
-        actual_dims = (int(model.nq), int(model.nv), int(model.nu))
-        if actual_dims != expected_dims:
-            raise ValueError(
-                f"hold_control 模型维度不匹配：actual={actual_dims} "
-                f"expected={expected_dims}"
-            )
-        execution_stub = _ExecutionStub(states, model=model, data=data)
-    prep = SimpleNamespace(
-        execution=execution_stub,
-        limits=SimpleNamespace(
-            q_lower=_decode_array(prep_spec["q_lower"]),
-            q_upper=_decode_array(prep_spec["q_upper"]),
-            qdot_max=_decode_array(prep_spec["qdot_max"]),
-        ),
-        dt=float(prep_spec["dt"]),
-        is_position_mode=bool(prep_spec["position_mode"]),
-        bundle=SimpleNamespace(
-            hold_kp=hold_kp,
-            hold_kd=hold_kd,
-            # PT-R1-01：新恢复实现按 bundle 绑定的主动 dof 地址取前馈偏置；
-            # 该 fixture 的执行模型为 NU 个主动关节（无球自由关节），地址即 0..NU-1。
-            # 父实现（7426776）不读取该字段，额外属性对父/新对照无影响。
-            active_dof_indices=np.arange(NU, dtype=np.int64),
-        ),
-    )
-    behavior = input_spec["assembly_behavior"]
-    sim_stub = _SimExecuteStub(fail_at_call=behavior["sim_execute_fail_at_call"])
-    safety_stub = _SafetyFilterStub(
-        reject_at_call=behavior["safety_reject_at_filter_call"],
-        reject_reason=str(behavior["safety_reject_reason"]),
-    )
-    assembly = SimpleNamespace(
-        sim_component=sim_stub,
-        safety=safety_stub,
-        mpc=SimpleNamespace(ball_unreachable=bool(behavior["mpc_ball_unreachable"])),
-    )
-    protocol = protocol_cls.from_dict(input_spec["protocol"])
-    raised: Exception | None = None
-    outcome: Any = None
-    try:
-        outcome = run_recovery_hold(
-            prep=prep,
-            assembly=assembly,
-            protocol=protocol,
-            run_metrics=dict(input_spec["run_metrics"]),
-            start_step=input_spec["start_step"],
-        )
-    except Exception as exc:  # noqa: BLE001 - 契约要求原样记录异常类型/消息
-        raised = exc
-    output: dict[str, Any] = {
-        "recovery_outcome": None if outcome is None else outcome.to_dict(),
-        "outcome_returned": outcome is not None,
-        "filter_calls": safety_stub.filter_calls,
-        "execute_calls": sim_stub.call_count,
-        "executed_controls": [_encode_array(row) for row in sim_stub.controls],
-        "filter_inputs": [
-            {
-                "u_cmd": _encode_array(u_cmd),
-                "arm_state": _encode_array(arm_state),
-            }
-            for u_cmd, arm_state in safety_stub.inputs
-        ],
-        "raised": raised is not None,
-        "successful_execute_steps": len(sim_stub.controls),
-    }
-    if raised is not None:
-        output["exception_type"] = type(raised).__name__
-        output["exception_message"] = str(raised)
-        output["exception_args"] = [_jsonable(arg) for arg in raised.args]
-    return output
-
-
-def _execute_fixture_bundle(
+def _score_fixture_bundle(
     fixtures: dict[str, Any],
     *,
     protocol_cls: Any,
-    evaluate_episode: Any,
-    run_recovery_hold: Any,
-    recovery_cls: Any,
+    records: Any,
+    scoring: Any,
 ) -> dict[str, Any]:
-    """执行完整 fixture bundle 并返回逐类输出（含严格 JSON/非有限记录）。"""
+    """执行 5 组纯评分 fixture，返回逐类输出（含严格 JSON/非有限记录）。"""
     results: dict[str, Any] = {}
-    for key, spec in fixtures.items():
+    for key in _SCORING_FIXTURE_KEYS:
+        spec = fixtures[key]
         kind = spec.get("kind")
         if kind == "eval":
             results[key] = {
                 "kind": "eval",
                 **_decorate_result(
-                    _execute_eval_spec(
+                    _score_evidence_spec(
                         spec["input"],
                         protocol_cls=protocol_cls,
-                        evaluate_episode=evaluate_episode,
-                        recovery_cls=recovery_cls,
+                        records=records,
+                        scoring=scoring,
                     )
                 ),
             }
@@ -1763,1066 +1609,303 @@ def _execute_fixture_bundle(
             cases: dict[str, Any] = {}
             for case_name, case_input in spec["cases"].items():
                 cases[case_name] = _decorate_result(
-                    _execute_eval_spec(
+                    _score_evidence_spec(
                         case_input,
                         protocol_cls=protocol_cls,
-                        evaluate_episode=evaluate_episode,
-                        recovery_cls=recovery_cls,
+                        records=records,
+                        scoring=scoring,
                     )
                 )
             results[key] = {"kind": "eval_cases", "cases": cases}
         elif kind == "eval_boundary_cases":
             boundary_cases: dict[str, Any] = {}
             for case_name, case_input in spec["cases"].items():
-                boundary_cases[case_name] = _capture_eval_case(
+                boundary_cases[case_name] = _capture_scoring_case(
                     case_input,
                     protocol_cls=protocol_cls,
-                    evaluate_episode=evaluate_episode,
-                    recovery_cls=recovery_cls,
+                    records=records,
+                    scoring=scoring,
                 )
             results[key] = {"kind": "eval_boundary_cases", "cases": boundary_cases}
-        elif kind == "recovery":
-            results[key] = {
-                "kind": "recovery",
-                **_decorate_result(
-                    _execute_recovery_spec(
-                        spec["input"],
-                        protocol_cls=protocol_cls,
-                        run_recovery_hold=run_recovery_hold,
-                    )
-                ),
-            }
         else:
-            raise ValueError(f"未知 fixture kind：{kind!r}")
+            raise ValueError(f"未知纯评分 fixture kind：{kind!r}")
     return results
 
 
-def _execute_facade_supplement(
+def _execute_scoring_supplement(
     fixtures: dict[str, Any],
     *,
     protocol_cls: Any,
-    contact_success: Any,
-    evaluate_unreachable: Any,
+    scoring: Any,
 ) -> dict[str, Any]:
-    """补充调用 facade 的 contact_success / evaluate_unreachable（同一组名字）。"""
+    """补充调用 contact_success / evaluate_unreachable（同一组冻结入口）。"""
     success_input = fixtures["eval_success_full"]["input"]
     protocol = protocol_cls.from_dict(success_input["protocol"])
     events = _decode_loose_tree(success_input["contact_events"])
     return {
-        "contact_success_success_full": contact_success(events, protocol),
-        "unreachable_default": evaluate_unreachable(protocol),
-        "unreachable_custom": evaluate_unreachable(protocol, reason="no_hit_window"),
+        "contact_success_success_full": scoring.contact_success(events, protocol),
+        "unreachable_default": scoring.evaluate_unreachable(protocol),
+        "unreachable_custom": scoring.evaluate_unreachable(
+            protocol, reason="no_hit_window"
+        ),
     }
 
 
-# ---------------------------------------------------------------------------
-# 真实回合子进程
-# ---------------------------------------------------------------------------
-
-
-def _run_round_child(root: Path, mode: str, path: str, seed: int, out: Path) -> int:
-    """在目标 root 内执行一个真实回合，落盘 npz/json 证据。"""
-    total_start = time.perf_counter()
+def _run_legacy_scoring_child(root: Path, fixtures_path: Path, out: Path) -> int:
+    """子进程入口：在目标 root 内纯评分固定证据并落盘对照 payload。"""
     root = root.resolve()
     out = _prepare_output_dir(root, out)
     _bootstrap_child(root)
-    status_before = _git(root, "status", "--porcelain")
-    head_before = _git(root, "rev-parse", "HEAD")
-    if status_before is None or head_before is None:
-        raise SystemExit(f"无法读取 git 状态：{root}")
-
-    setup_start = time.perf_counter()
-    module_records = _module_records(root, _PROJECT_MODULES)
-    from scripts.exp.r1d_tuning_cases import build_cases, resolve_mode_config
-    from scripts.exp.r1d_tuning_schema import load_campaign
-    from src.sim.episode.evaluation_protocol import EvaluationProtocol
-    from src.sim.episode.physics import PhysicsOverride
-    from src.sim.v12_episode import run_v12_episode
-
-    campaign_path = root / _CAMPAIGN_REL_PATH
-    campaign = load_campaign(campaign_path)
-    matched = [case for case in build_cases(campaign, "P0") if int(case.seed) == int(seed)]
-    if len(matched) != 1:
-        raise SystemExit(f"P0 中 seed={seed} 的 case 命中 {len(matched)} 个，期望 1 个")
-    case = matched[0]
-    case_payload = {
-        "case_id": str(case.case_id),
-        "seed": int(case.seed),
-        "p0": [float(value) for value in np.asarray(case.p0).reshape(-1)],
-        "v0": [float(value) for value in np.asarray(case.v0).reshape(-1)],
-        "p_hit": [float(value) for value in np.asarray(case.p_hit).reshape(-1)],
-    }
-    if case_payload != _EXPECTED_CASE:
-        raise SystemExit(
-            f"冻结 case 身份不符：实际={case_payload!r} 期望={_EXPECTED_CASE!r}"
-        )
-    config = resolve_mode_config(
-        campaign,
-        mode,
-        {},
-        seed=int(case.seed),
-        output=str(out / "episode_output"),
-    )
-    nominal = next(
-        condition for condition in campaign.physical_conditions if condition.is_nominal
-    )
-    protocol = EvaluationProtocol() if path == "evaluation" else None
-    physics_override = PhysicsOverride.from_dict(nominal.to_dict())
-    p0 = np.asarray(case.p0, dtype=np.float64)
-    v0 = np.asarray(case.v0, dtype=np.float64)
-
-    meta: dict[str, Any] = {
-        "schema": _REAL_SCHEMA,
-        "root": str(root),
-        "python": sys.version,
-        "python_executable": sys.executable,
-        "platform": platform.platform(),
-        "numpy_version": np.__version__,
-        "env": {key: os.environ.get(key) for key in _ENV_RECORD_KEYS},
-        "head_before": head_before,
-        "status_before": status_before,
-        "modules": module_records,
-        "campaign_path": str(campaign_path),
-        "campaign_id": campaign.campaign_id,
-        "design_hash": campaign.design_hash,
-        "protocol_hash": campaign.evaluation_protocol.hash,
-        "case": case_payload,
-        "mode": mode,
-        "path": path,
-        "resolved": {
-            "actuator_mode": str(config.actuator_mode),
-            "seed": None if config.seed is None else int(config.seed),
-            "solver_backend": str(config.solver_backend),
-            "position_mode": bool(config.mpc_config.get("is_position_mode", False)),
-        },
-        "protocol": None if protocol is None else protocol.to_dict(),
-        "physics_condition": nominal.to_dict(),
-    }
-    meta["setup_s"] = time.perf_counter() - setup_start
-
-    run_start = time.perf_counter()
-    import mujoco
-
-    result = run_v12_episode(
-        config,
-        ball_initial_state=(p0, v0),
-        evaluation_protocol=protocol,
-        physics_override=physics_override,
-        first_plan_flight=False,
-    )
-    run_s = time.perf_counter() - run_start
-
-    arrays = {
-        name: np.ascontiguousarray(getattr(result, name), dtype=np.float64)
-        for name in _ARRAY_FIELDS
-    }
-    tag = f"{mode}-{path}"
-    npz_path = out / f"{tag}.npz"
-    np.savez_compressed(npz_path, **arrays)
-
-    evaluation = None if result.evaluation is None else _jsonable(result.evaluation)
-    metrics = _jsonable(result.metrics)
-    physics_snapshot = (
-        None if result.physics_snapshot is None else _jsonable(result.physics_snapshot)
-    )
-    meta.update(
-        {
-            "mujoco_version": getattr(mujoco, "__version__", "unknown"),
-            "head_after": _git(root, "rev-parse", "HEAD"),
-            "status_after": _git(root, "status", "--porcelain"),
-            "readonly_ok": (
-                _git(root, "rev-parse", "HEAD") == head_before
-                and _git(root, "status", "--porcelain") == status_before
-            ),
-            "wallclock": {
-                "setup_s": meta["setup_s"],
-                "run_s": run_s,
-                "total_s": time.perf_counter() - total_start,
-            },
-        }
-    )
-    payload: dict[str, Any] = {
-        "meta": meta,
-        "arrays": {
-            name: {
-                "shape": list(array.shape),
-                "dtype": str(array.dtype),
-                "sha256": _sha256_array(array),
-                "size": int(array.size),
-            }
-            for name, array in arrays.items()
-        },
-        "scalars": {name: _jsonable(getattr(result, name)) for name in _SCALAR_FIELDS},
-        "metrics": metrics,
-        "evaluation": evaluation,
-        "physics_snapshot": physics_snapshot,
-        "nonfinite_paths": {
-            "metrics": _nonfinite_paths(metrics, "metrics"),
-            "evaluation": _nonfinite_paths(evaluation, "evaluation"),
-            "physics_snapshot": _nonfinite_paths(physics_snapshot, "physics_snapshot"),
-        },
-        "strict_json": {
-            "metrics": _strict_json_record(metrics),
-            "evaluation": _strict_json_record(evaluation),
-            "physics_snapshot": _strict_json_record(physics_snapshot),
-        },
-        "npz": npz_path.as_posix(),
-    }
-    json_path = out / f"{tag}.json"
-    json_path.write_text(
-        json.dumps(payload, ensure_ascii=False, sort_keys=True, allow_nan=True),
-        encoding="utf-8",
-    )
-    logger.info(
-        "回合完成 root=%s tag=%s setup=%.2fs run=%.2fs readonly_ok=%s",
-        root,
-        tag,
-        meta["setup_s"],
-        run_s,
-        meta["readonly_ok"],
-    )
-    if not meta["readonly_ok"]:
-        logger.error("root git 状态变化，疑似写入目标 checkout：%s", root)
-        return 3
-    return 0
-
-
-# ---------------------------------------------------------------------------
-# fixture 子进程
-# ---------------------------------------------------------------------------
-
-
-def _run_fixture_child(root: Path, fixtures_path: Path, out: Path) -> int:
-    """在目标 root 下执行 fixture bundle 并落盘输出 JSON。"""
-    root = root.resolve()
-    out = _prepare_output_dir(root, out)
     fixtures_path = fixtures_path.resolve()
-    _bootstrap_child(root)
-    status_before = _git(root, "status", "--porcelain")
+
+    status_before = _git(root, *_GIT_STATUS_ARGS)
     head_before = _git(root, "rev-parse", "HEAD")
     if status_before is None or head_before is None:
         raise SystemExit(f"无法读取 git 状态：{root}")
 
-    module_records = _module_records(root, _FIXTURE_MODULES)
-    from src.sim.episode.evaluation import (
-        RecoveryOutcome,
-        contact_success,
-        evaluate_episode,
-        evaluate_unreachable,
-        run_recovery_hold,
-    )
-    from src.sim.episode.evaluation_protocol import EvaluationProtocol
+    module_records = _module_records(root, _LEGACY_SCORING_MODULES)
+    facade = importlib.import_module("src.sim.episode.evaluation")
+    protocol_cls = importlib.import_module(
+        "src.sim.episode.evaluation_protocol"
+    ).EvaluationProtocol
+    records = importlib.import_module("src.sim.episode.assessment.records")
+    scoring = importlib.import_module("src.sim.episode.assessment.scoring")
+    evidence = importlib.import_module("src.sim.episode.assessment.evidence")
 
-    raw = fixtures_path.read_bytes()
-    input_sha = _sha256_bytes(raw)
-    fixtures = json.loads(raw.decode("utf-8"))
-    results = _execute_fixture_bundle(
-        fixtures,
-        protocol_cls=EvaluationProtocol,
-        evaluate_episode=evaluate_episode,
-        run_recovery_hold=run_recovery_hold,
-        recovery_cls=RecoveryOutcome,
-    )
-    supplement_outputs = _execute_facade_supplement(
-        fixtures,
-        protocol_cls=EvaluationProtocol,
-        contact_success=contact_success,
-        evaluate_unreachable=evaluate_unreachable,
-    )
-    supplement = {
-        "outputs": _jsonable(supplement_outputs),
-        "strict_json": _strict_json_record(_encode_loose_tree(_jsonable(supplement_outputs))),
-        "nonfinite_paths": _nonfinite_paths(_jsonable(supplement_outputs)),
-    }
+    fixture_bytes = fixtures_path.read_bytes()
+    input_sha = _sha256_bytes(fixture_bytes)
+    fixtures = json.loads(fixture_bytes.decode("utf-8"))
 
+    results = _score_fixture_bundle(
+        fixtures,
+        protocol_cls=protocol_cls,
+        records=records,
+        scoring=scoring,
+    )
+    supplement = _decorate_result(
+        _execute_scoring_supplement(
+            fixtures,
+            protocol_cls=protocol_cls,
+            scoring=scoring,
+        )
+    )
+
+    status_after = _git(root, *_GIT_STATUS_ARGS)
     head_after = _git(root, "rev-parse", "HEAD")
-    status_after = _git(root, "status", "--porcelain")
-    readonly_ok = head_after == head_before and status_after == status_before
     payload = {
-        "schema": _FIXTURE_SCHEMA,
+        "schema": _SCORING_OUTPUT_SCHEMA,
         "root": str(root),
-        "python": sys.version,
+        "python": platform.python_version(),
         "python_executable": sys.executable,
         "modules": module_records,
         "head_before": head_before,
         "head_after": head_after,
         "status_before": status_before,
         "status_after": status_after,
-        "readonly_ok": readonly_ok,
+        "readonly_ok": bool(
+            head_before == head_after and status_before == status_after
+        ),
         "input_sha256": input_sha,
         "fixtures": results,
         "supplement": supplement,
+        "facade_checks": {
+            "evaluation_module_is_facade": Path(str(facade.__file__)).resolve()
+            == (root / _LEGACY_REL_FILES["evaluation"]).resolve(),
+            "facade_contact_success_is_scoring": facade.contact_success
+            is scoring.contact_success,
+            "facade_evaluate_unreachable_is_scoring": facade.evaluate_unreachable
+            is scoring.evaluate_unreachable,
+            "evidence_module_has_evaluate_episode": callable(
+                getattr(evidence, "evaluate_episode", None)
+            ),
+        },
     }
-    out.mkdir(parents=True, exist_ok=True)
-    json_path = out / "fixture-output.json"
-    json_path.write_text(
+    (out / "legacy-scoring-output.json").write_text(
         json.dumps(payload, ensure_ascii=False, sort_keys=True, allow_nan=True),
         encoding="utf-8",
     )
-    logger.info("fixture 完成 root=%s readonly_ok=%s out=%s", root, readonly_ok, json_path)
-    if not readonly_ok:
-        logger.error("root git 状态变化，疑似写入目标 checkout：%s", root)
-        return 3
     return 0
 
 
 # ---------------------------------------------------------------------------
-# 子进程入口
+# 父进程：fixture 落盘、子进程调度与 payload 校验
 # ---------------------------------------------------------------------------
 
 
-def _build_parser() -> argparse.ArgumentParser:
-    """构造子进程参数解析器。"""
-    parser = argparse.ArgumentParser(description="父/新版本差分测试子进程（E1/S4 默认，E3 阶段）")
-    mode_group = parser.add_mutually_exclusive_group(required=True)
-    mode_group.add_argument("--run-round", action="store_true", help="执行一个真实回合")
-    mode_group.add_argument("--run-fixture", action="store_true", help="执行 fixture bundle")
-    parser.add_argument("--root", type=Path, required=True, help="目标 checkout 根目录")
-    parser.add_argument("--out", type=Path, required=True, help="证据输出目录（不得在 root 内）")
-    parser.add_argument("--mode", choices=_MODES, help="执行器模式（--run-round 必填）")
-    parser.add_argument("--path", choices=_PATHS, help="评价路径（--run-round 必填）")
-    parser.add_argument("--seed", type=int, default=10000, help="P0 case seed")
-    parser.add_argument("--fixtures", type=Path, help="fixture 输入 JSON（--run-fixture 必填）")
-    return parser
-
-
-def _main(argv: Sequence[str] | None = None) -> int:
-    """子进程入口：按参数执行真实回合或 fixture bundle。"""
-    logging.basicConfig(level=logging.INFO, format="%(message)s")
-    parser = _build_parser()
-    args = parser.parse_args(argv)
-    if args.run_round:
-        if args.mode is None or args.path is None:
-            parser.error("--run-round 需要 --mode 与 --path")
-        return _run_round_child(
-            args.root,
-            mode=str(args.mode),
-            path=str(args.path),
-            seed=int(args.seed),
-            out=args.out,
-        )
-    if args.fixtures is None:
-        parser.error("--run-fixture 需要 --fixtures")
-    return _run_fixture_child(args.root, args.fixtures, args.out)
-
-
-# ---------------------------------------------------------------------------
-# 父进程侧：真实回合 payload 校验与比较
-# ---------------------------------------------------------------------------
-
-
-def _load_round_arrays(npz_path: Path) -> dict[str, np.ndarray]:
-    """读取 npz 中的 6 个历史数组（独立副本）。"""
-    with np.load(npz_path) as data:
-        return {name: np.array(data[name], dtype=np.float64, copy=True) for name in data.files}
-
-
-def _validate_round_payload(
-    payload: dict[str, Any],
-    arrays: dict[str, np.ndarray],
-    root: Path,
-    mode: str,
-    path: str,
-    label: str,
-) -> None:
-    """校验单回合证据自洽性（模块来源、只读、数组、严格 JSON、路径协议）。"""
-    root = root.resolve()
-    meta = payload.get("meta")
-    if not isinstance(meta, dict) or meta.get("schema") != _REAL_SCHEMA:
-        pytest.fail(f"{label} meta.schema 非法：{payload.get('meta')!r}", pytrace=False)
-    if meta.get("python_executable") != sys.executable:
+def _write_fixtures(tmp_path: Path) -> tuple[Path, str]:
+    """构造固定 fixture 并落盘；返回 (路径, 输入 SHA256)；SHA 不符即 fail。"""
+    fixtures = _build_scoring_fixtures()
+    if tuple(fixtures) != _SCORING_FIXTURE_KEYS:
         pytest.fail(
-            f"{label} 子进程解释器不符：{meta.get('python_executable')!r} "
-            f"期望 {sys.executable!r}",
+            "纯评分 fixture 键集不符：期望 "
+            f"{list(_SCORING_FIXTURE_KEYS)} 实际 {list(fixtures)}",
             pytrace=False,
         )
-    if meta.get("root") != str(root):
-        pytest.fail(f"{label} meta.root 不符：{meta.get('root')!r} 期望 {root}", pytrace=False)
-    if meta.get("mode") != mode or meta.get("path") != path:
+    payload = _serialize_fixtures(fixtures)
+    fixture_sha = _sha256_bytes(payload)
+    if fixture_sha != _SCORING_FIXTURE_SHA256:
         pytest.fail(
-            f"{label} mode/path 不符：{meta.get('mode')!r}/{meta.get('path')!r}",
+            "固定序列化证据输入的 SHA256 与钉死常量不符：期望 "
+            f"{_SCORING_FIXTURE_SHA256} 实际 {fixture_sha}；"
+            "若是有意修改 fixture，必须显式更新 _SCORING_FIXTURE_SHA256 并在"
+            "提交说明中给出理由。",
             pytrace=False,
         )
-    if meta.get("readonly_ok") is not True:
-        pytest.fail(f"{label} 子进程报告 root 被写盘（readonly_ok=False）", pytrace=False)
-    if meta.get("head_before") != meta.get("head_after"):
-        pytest.fail(f"{label} HEAD 前后不一致", pytrace=False)
-    if meta.get("status_before") != meta.get("status_after"):
-        pytest.fail(f"{label} git status 前后不一致", pytrace=False)
-    env_record = meta.get("env") or {}
-    if env_record.get("PYTHONPATH") != str(root):
-        pytest.fail(
-            f"{label} 子进程 PYTHONPATH 未覆盖为 root：{env_record.get('PYTHONPATH')!r}",
-            pytrace=False,
-        )
-    _validate_module_records(root, meta.get("modules") or {}, _PROJECT_MODULES, label)
-
-    recorded_arrays = payload.get("arrays")
-    if not isinstance(recorded_arrays, dict) or set(recorded_arrays) != set(_ARRAY_FIELDS):
-        pytest.fail(
-            f"{label} 数组字段集合不符：{sorted(recorded_arrays) if isinstance(recorded_arrays, dict) else recorded_arrays!r}",
-            pytrace=False,
-        )
-    if set(arrays) != set(_ARRAY_FIELDS):
-        pytest.fail(f"{label} npz 数组字段集合不符：{sorted(arrays)}", pytrace=False)
-    for name in _ARRAY_FIELDS:
-        array = arrays[name]
-        record = recorded_arrays[name]
-        if array.dtype != np.float64:
-            pytest.fail(f"{label} 数组 {name} dtype={array.dtype}，期望 float64", pytrace=False)
-        if list(array.shape) != list(record.get("shape", [])):
-            pytest.fail(
-                f"{label} 数组 {name} shape 记录不符：{record.get('shape')} vs {list(array.shape)}",
-                pytrace=False,
-            )
-        if int(record.get("size", -1)) != int(array.size):
-            pytest.fail(
-                f"{label} 数组 {name} size 记录不符：{record.get('size')} vs {array.size}",
-                pytrace=False,
-            )
-        actual_sha = _sha256_array(array)
-        if record.get("sha256") != actual_sha:
-            pytest.fail(
-                f"{label} 数组 {name} SHA256 记录与 npz 自相矛盾："
-                f"{record.get('sha256')} vs {actual_sha}",
-                pytrace=False,
-            )
-
-    nonfinite = payload.get("nonfinite_paths") or {}
-    if not isinstance(nonfinite, dict) or set(nonfinite) != {
-        "metrics",
-        "evaluation",
-        "physics_snapshot",
-    }:
-        pytest.fail(f"{label} nonfinite_paths 结构非法：{nonfinite!r}", pytrace=False)
-    for section, paths in nonfinite.items():
-        if paths:
-            pytest.fail(
-                f"{label} {section} 含非有限值（前 10 条）：{list(paths)[:10]}",
-                pytrace=False,
-            )
-    strict_records = payload.get("strict_json") or {}
-    if set(strict_records) != {"metrics", "evaluation", "physics_snapshot"}:
-        pytest.fail(f"{label} strict_json 结构非法：{strict_records!r}", pytrace=False)
-    for section, record in strict_records.items():
-        if not isinstance(record, dict) or record.get("ok") is not True:
-            pytest.fail(
-                f"{label} {section} 严格 JSON 序列化失败：{record!r}",
-                pytrace=False,
-            )
-
-    x_array = arrays["X"]
-    u_array = arrays["U"]
-    if x_array.ndim != 2 or x_array.shape[0] < 2:
-        pytest.fail(f"{label} X 形状不足以证明真实回合：{x_array.shape}", pytrace=False)
-    if u_array.ndim != 2 or u_array.shape[0] < 2:
-        pytest.fail(f"{label} U 形状不足以证明真实回合：{u_array.shape}", pytrace=False)
-    if x_array.shape[1] != 14 or u_array.shape[1] != 7:
-        pytest.fail(
-            f"{label} R1D 数组宽度不符：X{x_array.shape} U{u_array.shape}",
-            pytrace=False,
-        )
-    if arrays["time"].ndim != 1 or arrays["time"].shape[0] != x_array.shape[0]:
-        pytest.fail(f"{label} time 形状不符：{arrays['time'].shape}", pytrace=False)
-    if arrays["racket_pos"].shape != (x_array.shape[0], 3):
-        pytest.fail(
-            f"{label} racket_pos 形状不符：{arrays['racket_pos'].shape}",
-            pytrace=False,
-        )
-
-    evaluation = payload.get("evaluation")
-    if path == "legacy":
-        if evaluation is not None:
-            pytest.fail(f"{label} legacy 路径不应产生 evaluation：{evaluation!r}", pytrace=False)
-    else:
-        if not isinstance(evaluation, dict):
-            pytest.fail(f"{label} evaluation 路径缺少 evaluation 字典", pytrace=False)
-        if evaluation.get("protocol_hash") != _PINNED_PROTOCOL_HASH:
-            pytest.fail(
-                f"{label} evaluation.protocol_hash 不符：{evaluation.get('protocol_hash')!r}",
-                pytrace=False,
-            )
-        if int(evaluation.get("total_steps", 0)) <= 0:
-            pytest.fail(
-                f"{label} evaluation.total_steps 非正：{evaluation.get('total_steps')!r}",
-                pytrace=False,
-            )
-        if "recovery" not in evaluation:
-            pytest.fail(f"{label} evaluation 缺少 recovery 字段", pytrace=False)
+    fixtures_path = tmp_path / "legacy-scoring-fixtures.json"
+    fixtures_path.write_bytes(payload)
+    return fixtures_path, fixture_sha
 
 
-def _validate_expected_meta(meta: dict[str, Any], label: str) -> None:
-    """校验 meta 的冻结输入身份（case/design/protocol/campaign_id/协议有无）。"""
-    if meta.get("case") != _EXPECTED_CASE:
-        pytest.fail(
-            f"{label} 冻结 case 身份不符：实际={meta.get('case')!r} 期望={_EXPECTED_CASE!r}",
-            pytrace=False,
-        )
-    if meta.get("design_hash") != _PINNED_DESIGN_HASH:
-        pytest.fail(
-            f"{label} design_hash 不符：{meta.get('design_hash')!r}",
-            pytrace=False,
-        )
-    if meta.get("protocol_hash") != _PINNED_PROTOCOL_HASH:
-        pytest.fail(
-            f"{label} campaign protocol_hash 不符：{meta.get('protocol_hash')!r}",
-            pytrace=False,
-        )
-    if meta.get("physics_condition") != _EXPECTED_PHYSICS_CONDITION:
-        pytest.fail(
-            f"{label} physics_condition 不符：{meta.get('physics_condition')!r}",
-            pytrace=False,
-        )
-    campaign_id = str(meta.get("campaign_id", ""))
-    if not _CAMPAIGN_ID_PATTERN.match(campaign_id):
-        pytest.fail(
-            f"{label} campaign_id 不符合 ^r1d-t7-[0-9a-f]{{12}}$：{campaign_id!r}",
-            pytrace=False,
-        )
-    path = meta.get("path")
-    protocol = meta.get("protocol")
-    if path == "legacy" and protocol is not None:
-        pytest.fail(f"{label} legacy 路径不应携带 protocol", pytrace=False)
-    if path == "evaluation" and protocol is None:
-        pytest.fail(f"{label} evaluation 路径缺少 protocol", pytrace=False)
-
-
-def _assert_round_identity(
-    parent: dict[str, Any],
-    new: dict[str, Any],
-    label: str,
-) -> None:
-    """断言父/新输入身份一致（case/design/protocol/physics/resolved 等）。"""
-    _validate_expected_meta(parent["meta"], f"{label} 父版本")
-    _validate_expected_meta(new["meta"], f"{label} 新版本")
-    parent_identity = {key: parent["meta"].get(key) for key in _META_COMPARED_KEYS}
-    new_identity = {key: new["meta"].get(key) for key in _META_COMPARED_KEYS}
-    _assert_payloads_equal(parent_identity, new_identity, f"{label} 输入身份")
-
-
-def _array_difference_message(
-    left: np.ndarray,
-    right: np.ndarray,
-    label: str,
-) -> str:
-    """返回数组逐位差异摘要（前 20 个位置）。"""
-    left_bits = np.ascontiguousarray(left, dtype=np.float64).view(np.uint64)
-    right_bits = np.ascontiguousarray(right, dtype=np.float64).view(np.uint64)
-    positions = np.flatnonzero(left_bits.reshape(-1) != right_bits.reshape(-1))
-    lines = [
-        f"{label} 数组逐位不同：共 {positions.size} 处（shape={left.shape}）",
-    ]
-    for flat in positions[:20]:
-        index = tuple(int(item) for item in np.unravel_index(int(flat), left.shape))
-        lines.append(
-            f"  索引 {index}: 父={left[index]!r} "
-            f"(bits={_float_bits(float(left[index])).hex()}) "
-            f"新={right[index]!r} "
-            f"(bits={_float_bits(float(right[index])).hex()})"
-        )
-    if positions.size > 20:
-        lines.append(f"  ...（共 {positions.size} 处，仅显示前 20 处）")
-    return "\n".join(lines)
-
-
-def _assert_arrays_identical(
-    parent: dict[str, Any],
-    new: dict[str, Any],
-    label: str,
-) -> None:
-    """逐位比较 6 个历史数组（shape/dtype/字节 SHA256），并校验记录自洽。"""
-    parent_arrays = parent["arrays"]
-    new_arrays = new["arrays"]
-    parent_records = parent["payload"]["arrays"]
-    new_records = new["payload"]["arrays"]
-    for name in _ARRAY_FIELDS:
-        left = parent_arrays[name]
-        right = new_arrays[name]
-        if left.dtype != np.float64 or right.dtype != np.float64:
-            pytest.fail(
-                f"{label} 数组 {name} dtype 非 float64：{left.dtype}/{right.dtype}",
-                pytrace=False,
-            )
-        if left.shape != right.shape:
-            pytest.fail(
-                f"{label} 数组 {name} shape 不同：{left.shape} vs {right.shape}",
-                pytrace=False,
-            )
-        left_sha = _sha256_array(left)
-        right_sha = _sha256_array(right)
-        if parent_records[name].get("sha256") != left_sha:
-            pytest.fail(f"{label} 数组 {name} 父记录 sha 与 npz 不符", pytrace=False)
-        if new_records[name].get("sha256") != right_sha:
-            pytest.fail(f"{label} 数组 {name} 新记录 sha 与 npz 不符", pytrace=False)
-        if left_sha != right_sha:
-            pytest.fail(
-                _array_difference_message(left, right, f"{label} {name}"),
-                pytrace=False,
-            )
-
-
-def _comparable_round(payload: dict[str, Any]) -> dict[str, Any]:
-    """构造真实回合的可比较投影（仅剔除墙钟路径与 meta 代码身份/环境）。"""
-    meta = payload["meta"]
-    evaluation = payload["evaluation"]
-    if evaluation is not None:
-        evaluation = _prune_paths(evaluation, _EVALUATION_WALL_CLOCK_PATHS)
-    return {
-        "meta": {key: meta.get(key) for key in _META_COMPARED_KEYS},
-        "arrays": payload["arrays"],
-        "scalars": payload["scalars"],
-        "metrics": _prune_paths(payload["metrics"], _METRICS_WALL_CLOCK_PATHS),
-        "evaluation": evaluation,
-        "physics_snapshot": payload["physics_snapshot"],
-    }
-
-
-def _assert_clean_parent_status(base_root: Path) -> None:
-    """要求父 checkout 是干净基线（显式展开未跟踪文件，不依赖 Git 全局配置）。
-
-    只检查父目录；当前开发 worktree 允许携带待审修改参与差分。
-    显式传 ``--untracked-files=all``，避免用户全局/仓库级
-    ``status.showUntrackedFiles=no`` 让未跟踪源码（如模块遮蔽
-    ``src/ilqt/solver/__init__.py``）从门禁前漏掉。
-
-    Raises:
-        pytest.fail.Exception: ``status`` 读取失败或非空。
-    """
-    parent_status = _git(base_root, *_GIT_STATUS_ARGS)
-    if parent_status is None:
-        pytest.fail(
-            "无法读取父 checkout 的 git status --porcelain "
-            f"--untracked-files=all（父可能是非 git 目录或 git 不可用）："
-            f"{base_root!r}；本测试不得 skip。",
-            pytrace=False,
-        )
-    if parent_status:
-        pytest.fail(
-            "父 checkout 不是干净基线：git status --porcelain "
-            "--untracked-files=all 非空（显式展开未跟踪文件，不依赖 "
-            "status.showUntrackedFiles 配置），真实差分要求父为已批准固定提交的"
-            "干净只读 checkout；"
-            f"实际状态={parent_status!r}。仅父目录要求干净，当前开发 "
-            "worktree 的待审修改允许存在；本测试不得 skip。",
-            pytrace=False,
-        )
-
-
-def _assert_real_round_preconditions(
-    base_root: Path,
-    contract: _BaselineContract,
-) -> None:
-    """真实差分前置条件：父 HEAD/execution 冻结、阶段接线要求、身份同版本。
-
-    Args:
-        base_root: ``EPISODE_ASSESSMENT_BASE`` 指向的父 checkout。
-        contract: 由 ``_resolve_baseline_contract`` 解析出的阶段基点合同。
-
-    Raises:
-        pytest.fail.Exception: 父 checkout 的 ``git status --porcelain
-            --untracked-files=all`` 读取失败或非空（父不是干净基线）、
-            父 HEAD 或父 execution.py SHA 与阶段合同不符、新 execution.py
-            缺失、E1 阶段父/新 execution.py 相同、物理/协议身份文件不一致
-            或协议 SHA 漂移。全部 fail，绝不 skip。
-    """
-    # 先要求父 checkout 是干净基线：固定提交的只读 checkout 不允许既有改动。
-    _assert_clean_parent_status(base_root)
-    base_head = _git(base_root, "rev-parse", "HEAD")
-    if base_head != contract.parent_head:
-        pytest.fail(
-            f"{contract.phase} 阶段父 checkout HEAD 不符：实际={base_head!r} "
-            f"期望={contract.parent_head}（{contract.description}）",
-            pytrace=False,
-        )
-    parent_execution = _sha256_file(base_root / "src/sim/episode/execution.py")
-    new_execution = _sha256_file(_REPO_ROOT / "src/sim/episode/execution.py")
-    if parent_execution != contract.parent_execution_sha:
-        pytest.fail(
-            f"{contract.phase} 阶段父 execution.py SHA 不符（父 checkout 可能被改动）："
-            f"{parent_execution!r} 期望={contract.parent_execution_sha}",
-            pytrace=False,
-        )
-    if new_execution is None:
-        pytest.fail(
-            "当前 worktree 缺少 src/sim/episode/execution.py，无法做真实差分；"
-            "本测试不得 skip。",
-            pytrace=False,
-        )
-    if contract.require_new_execution and new_execution == parent_execution:
-        pytest.fail(
-            "S3 尚未完成（E1 阶段）：src/sim/episode/execution.py 的父/新 SHA 相同"
-            f"（{parent_execution}），新版本还未接线 capture→evaluate，"
-            "此时跑真实差分是假通过。请等待 S3 完成后再运行本测试（本测试不 skip）。"
-            "若当前任务是 E3 no_change，请显式设置 "
-            f"{_PHASE_ENV_VAR}=E3 并指向已批准 E2d 父 checkout。",
-            pytrace=False,
-        )
-    for relative in _IDENTITY_REL_FILES:
-        parent_sha = _sha256_file(base_root / relative)
-        new_sha = _sha256_file(_REPO_ROOT / relative)
-        if parent_sha is None or new_sha is None or parent_sha != new_sha:
-            pytest.fail(
-                f"物理/协议身份文件必须父/新同版本：{relative.as_posix()} "
-                f"父={parent_sha!r} 新={new_sha!r}",
-                pytrace=False,
-            )
-    protocol_sha = _sha256_file(_REPO_ROOT / "src/sim/episode/evaluation_protocol.py")
-    if protocol_sha != _PROTOCOL_SHA:
-        pytest.fail(
-            f"evaluation_protocol.py SHA 不符（协议被改动）：{protocol_sha!r}",
-            pytrace=False,
-        )
-
-
-def _run_real_round(
-    root: Path,
-    *,
-    mode: str,
-    path: str,
-    out_dir: Path,
-    cache_dir: Path,
-    label: str,
-) -> dict[str, Any]:
-    """父进程侧：启动一个真实回合子进程并校验/加载证据。"""
-    out_dir.mkdir(parents=True, exist_ok=True)
-    tag = f"{mode}-{path}"
-    argv = [
-        "--run-round",
-        "--root",
-        str(root.resolve()),
-        "--mode",
-        mode,
-        "--path",
-        path,
-        "--seed",
-        str(_EXPECTED_CASE["seed"]),
-        "--out",
-        str(out_dir.resolve()),
-    ]
-    completed = _invoke_child(
-        argv,
-        root=root,
-        cache_dir=cache_dir,
-        timeout=_ROUND_TIMEOUT_S,
-    )
-    if completed.returncode != 0:
-        pytest.fail(_child_failure_message(completed, label), pytrace=False)
-    json_path = out_dir / f"{tag}.json"
-    npz_path = out_dir / f"{tag}.npz"
-    if not json_path.is_file() or not npz_path.is_file():
-        pytest.fail(f"{label} 子进程未落盘证据：{json_path} / {npz_path}", pytrace=False)
-    payload = json.loads(json_path.read_text(encoding="utf-8"))
-    arrays = _load_round_arrays(npz_path)
-    _validate_round_payload(payload, arrays, root, mode, path, label)
-    episode_output = out_dir / "episode_output"
-    if episode_output.exists():
-        pytest.fail(
-            f"{label} 出现非预期磁盘产物 {episode_output}（run_v12_episode "
-            "dump_trajectory=None 时不应写 episode 产物）",
-            pytrace=False,
-        )
-    return {
-        "payload": payload,
-        "arrays": arrays,
-        "json_path": json_path,
-        "npz_path": npz_path,
-    }
-
-
-# ---------------------------------------------------------------------------
-# 父进程侧：fixture 子进程校验与比较
-# ---------------------------------------------------------------------------
-
-
-def _validate_fixture_payload(
-    payload: dict[str, Any],
+def _validate_scoring_payload(
+    payload: Any,
     root: Path,
     expected_input_sha: str,
     label: str,
+    expected_head: str | None = None,
 ) -> None:
-    """校验 fixture 子进程证据（schema/解释器/输入 sha/只读/模块/键集）。"""
+    """校验子进程 payload 的来源/只读/输入同一性，防止 harness 空转。"""
     root = root.resolve()
-    if payload.get("schema") != _FIXTURE_SCHEMA:
-        pytest.fail(f"{label} fixture schema 非法：{payload.get('schema')!r}", pytrace=False)
-    if payload.get("python_executable") != sys.executable:
+    if not isinstance(payload, dict):
+        pytest.fail(f"{label} payload 不是字典：{payload!r}", pytrace=False)
+    if payload.get("schema") != _SCORING_OUTPUT_SCHEMA:
         pytest.fail(
-            f"{label} 子进程解释器不符：{payload.get('python_executable')!r}",
+            f"{label} payload schema 不符：{payload.get('schema')!r}",
             pytrace=False,
         )
-    if payload.get("root") != str(root):
-        pytest.fail(f"{label} fixture root 不符：{payload.get('root')!r}", pytrace=False)
+    recorded_root = payload.get("root")
+    if not isinstance(recorded_root, str) or Path(recorded_root).resolve() != root:
+        pytest.fail(
+            f"{label} payload root 不符：记录={recorded_root!r} 期望={root!s}",
+            pytrace=False,
+        )
+    if payload.get("python_executable") != sys.executable:
+        pytest.fail(
+            f"{label} 子进程解释器不符：{payload.get('python_executable')!r} "
+            f"期望 {sys.executable!r}",
+            pytrace=False,
+        )
+    if payload.get("python") != platform.python_version():
+        pytest.fail(
+            f"{label} 子进程 Python 版本不符：{payload.get('python')!r} "
+            f"期望 {platform.python_version()!r}",
+            pytrace=False,
+        )
     if payload.get("input_sha256") != expected_input_sha:
         pytest.fail(
-            f"{label} fixture 输入 SHA256 不符：{payload.get('input_sha256')!r} "
-            f"期望 {expected_input_sha}",
+            f"{label} 输入 SHA256 不符：{payload.get('input_sha256')!r} "
+            f"期望 {expected_input_sha!r}；两个 root 必须评分同一份固定证据。",
             pytrace=False,
         )
     if payload.get("readonly_ok") is not True:
-        pytest.fail(f"{label} fixture 子进程报告 root 被写盘", pytrace=False)
-    if payload.get("head_before") != payload.get("head_after"):
-        pytest.fail(f"{label} fixture HEAD 前后不一致", pytrace=False)
-    if payload.get("status_before") != payload.get("status_after"):
-        pytest.fail(f"{label} fixture git status 前后不一致", pytrace=False)
-    _validate_module_records(root, payload.get("modules") or {}, _FIXTURE_MODULES, label)
-    fixtures = payload.get("fixtures") or {}
-    if set(fixtures) != set(_FIXTURE_KEYS):
         pytest.fail(
-            f"{label} fixture 键集不符：期望 {sorted(_FIXTURE_KEYS)} 实际 {sorted(fixtures)}",
+            f"{label} 只读校验失败：head/status 在子进程期间变化；"
+            f"HEAD={payload.get('head_before')!r}->{payload.get('head_after')!r} "
+            f"status={payload.get('status_before')!r}->"
+            f"{payload.get('status_after')!r}",
             pytrace=False,
         )
-    supplement = payload.get("supplement") or {}
-    if not isinstance(supplement, dict) or "outputs" not in supplement:
-        pytest.fail(f"{label} 缺少 facade 补充输出", pytrace=False)
-
-
-def _assert_output_guards(record: dict[str, Any], label: str) -> None:
-    """断言 fixture 输出的严格 JSON 成功且不含非有限值。"""
-    strict = record.get("strict_json") or {}
-    if strict.get("ok") is not True:
-        pytest.fail(f"{label} 严格 JSON 失败：{strict.get('error')!r}", pytrace=False)
-    if "encoded" not in record or "output" not in record:
-        pytest.fail(f"{label} 缺少 output/encoded 字段", pytrace=False)
-    paths = record.get("nonfinite_paths") or []
-    if paths:
+    before = (payload.get("head_before"), payload.get("status_before"))
+    after = (payload.get("head_after"), payload.get("status_after"))
+    if before != after:
+        pytest.fail(f"{label} HEAD/status 前后快照不一致：{before!r} vs {after!r}",
+                    pytrace=False)
+    if expected_head is not None and before[1] != "":
         pytest.fail(
-            f"{label} 输出含非有限值（前 10 条）：{paths[:10]}",
+            f"{label} root 不是干净基线（子进程开始前 status 非空）："
+            f"{before[1]!r}",
             pytrace=False,
         )
-
-
-def _assert_fixture_semantics(fixtures: dict[str, Any], label: str) -> None:
-    """断言 8 类 fixture 确实走到目标分支（防止 harness 空转假通过）。"""
-    success = fixtures["eval_success_full"]["output"]
-    if success.get("status") != "ok" or success.get("failure_reason") is not None:
+    if expected_head is not None and payload.get("head_before") != expected_head:
         pytest.fail(
-            f"{label}.eval_success_full 期望 ok/None，实际 "
-            f"{success.get('status')!r}/{success.get('failure_reason')!r}",
+            f"{label} HEAD 不是冻结提交：{payload.get('head_before')!r} "
+            f"期望 {expected_head!r}",
             pytrace=False,
         )
-    if success.get("contact_success") is not True:
-        pytest.fail(f"{label}.eval_success_full 未识别接接触成功", pytrace=False)
-    if success.get("safe_complete_success") is not True:
-        pytest.fail(f"{label}.eval_success_full 未判定安全完成成功", pytrace=False)
-
-    no_contact = fixtures["eval_no_contact"]["output"]
-    expected_no_contact = "no_qualified_contact:no_physical_contact"
-    if no_contact.get("failure_reason") != expected_no_contact:
+    _validate_module_records(
+        root, payload.get("modules"), _LEGACY_SCORING_MODULES, label
+    )
+    fixtures = payload.get("fixtures")
+    if not isinstance(fixtures, dict) or set(fixtures) != set(_SCORING_FIXTURE_KEYS):
         pytest.fail(
-            f"{label}.eval_no_contact failure_reason 不符："
-            f"{no_contact.get('failure_reason')!r}",
+            f"{label} fixtures 组不符："
+            f"{sorted(fixtures) if isinstance(fixtures, dict) else fixtures!r}",
             pytrace=False,
         )
-
-    safety_stop = fixtures["eval_main_safety_stop"]["output"]
-    if safety_stop.get("failure_reason") != "safety_filter_stop_after_contact":
-        pytest.fail(
-            f"{label}.eval_main_safety_stop failure_reason 不符："
-            f"{safety_stop.get('failure_reason')!r}",
-            pytrace=False,
-        )
-    safety_info = safety_stop.get("safety") or {}
-    if safety_info.get("stop_after_contact") is not True:
-        pytest.fail(f"{label}.eval_main_safety_stop 未标记接触后停止", pytrace=False)
-
-    expected_sources = {
-        "tcp_nan": "tcp_speed_history",
-        "tau_overflow": "metrics",
-    }
-    nonfinite_cases = fixtures["eval_nonfinite"]["cases"]
-    for case_name in _EVAL_NONFINITE_CASES:
-        output = nonfinite_cases[case_name]["output"]
-        safety_info = output.get("safety") or {}
-        if output.get("failure_reason") != "numerical_failure":
-            pytest.fail(
-                f"{label}.eval_nonfinite.{case_name} failure_reason 不符："
-                f"{output.get('failure_reason')!r}",
-                pytrace=False,
-            )
-        if safety_info.get("numerical_failure") is not True:
-            pytest.fail(
-                f"{label}.eval_nonfinite.{case_name} numerical_failure 标记缺失",
-                pytrace=False,
-            )
-        sources = safety_info.get("numerical_failure_sources") or []
-        expected_source = expected_sources[case_name]
-        if expected_source not in sources:
-            pytest.fail(
-                f"{label}.eval_nonfinite.{case_name} 非有限来源缺少 "
-                f"{expected_source!r}：{sources!r}",
-                pytrace=False,
-            )
-
-    reject = fixtures["recovery_safety_reject"]["output"]
-    outcome = reject.get("recovery_outcome") or {}
-    if reject.get("outcome_returned") is not True:
-        pytest.fail(f"{label}.recovery_safety_reject 未返回恢复结果", pytrace=False)
-    if (
-        outcome.get("steps") != 1
-        or outcome.get("failed") is not True
-        or outcome.get("safety_stop_reason") != "tcp_speed"
-    ):
-        pytest.fail(
-            f"{label}.recovery_safety_reject 恢复结果不符：{outcome!r}",
-            pytrace=False,
-        )
-    if reject.get("filter_calls") != 2 or reject.get("execute_calls") != 1:
-        pytest.fail(
-            f"{label}.recovery_safety_reject 调用次数不符："
-            f"filter={reject.get('filter_calls')} execute={reject.get('execute_calls')}",
-            pytrace=False,
-        )
-
-    exception = fixtures["recovery_execute_exception"]["output"]
-    if (
-        exception.get("raised") is not True
-        or exception.get("exception_type") != "RuntimeError"
-        or exception.get("exception_message") != "boom"
-    ):
-        pytest.fail(
-            f"{label}.recovery_execute_exception 异常未原样上抛："
-            f"{exception.get('exception_type')!r}/{exception.get('exception_message')!r}",
-            pytrace=False,
-        )
-    if (
-        exception.get("successful_execute_steps") != 2
-        or exception.get("filter_calls") != 3
-        or exception.get("execute_calls") != 3
-        or exception.get("outcome_returned") is not False
-    ):
-        pytest.fail(
-            f"{label}.recovery_execute_exception 调用/成功步数不符："
-            f"{exception.get('successful_execute_steps')!r}/"
-            f"{exception.get('filter_calls')!r}/{exception.get('execute_calls')!r}",
-            pytrace=False,
-        )
-
-    # R1-03 torque 恢复：PD + mj_rne 前馈 bias + ctrlrange 裁剪必须全链路触发。
-    torque = fixtures["recovery_torque_hold"]["output"]
-    if torque.get("raised") is not False or torque.get("outcome_returned") is not True:
-        pytest.fail(
-            f"{label}.recovery_torque_hold 未正常返回恢复结果："
-            f"raised={torque.get('raised')!r}",
-            pytrace=False,
-        )
-    torque_outcome = torque.get("recovery_outcome") or {}
-    if (
-        torque_outcome.get("start_step") != 2
-        or torque_outcome.get("end_step") != 4
-        or torque_outcome.get("steps") != 2
-        or torque_outcome.get("failed") is not False
-    ):
-        pytest.fail(
-            f"{label}.recovery_torque_hold 恢复结果不符：{torque_outcome!r}",
-            pytrace=False,
-        )
-    if torque.get("filter_calls") != 2 or torque.get("execute_calls") != 2:
-        pytest.fail(
-            f"{label}.recovery_torque_hold 调用次数不符："
-            f"filter={torque.get('filter_calls')} execute={torque.get('execute_calls')}",
-            pytrace=False,
-        )
-    torque_controls = torque.get("executed_controls") or []
-    if len(torque_controls) != 2:
-        pytest.fail(
-            f"{label}.recovery_torque_hold 执行步数不符：{len(torque_controls)}",
-            pytrace=False,
-        )
-    clipped = False
-    for encoded_row in torque_controls:
-        row = _decode_array(encoded_row)
-        if row.shape != (NU,):
-            pytest.fail(
-                f"{label}.recovery_torque_hold 控制维度不符：{row.shape}",
-                pytrace=False,
-            )
-        clipped = clipped or bool(np.any(row == 0.5) or np.any(row == -0.5))
-    if not clipped:
-        pytest.fail(
-            f"{label}.recovery_torque_hold 未触发 ctrlrange 裁剪（期望某步控制"
-            "精确等于 ±0.5）",
-            pytrace=False,
-        )
-    torque_filter_inputs = torque.get("filter_inputs") or []
-    if len(torque_filter_inputs) != 2:
-        pytest.fail(
-            f"{label}.recovery_torque_hold filter 输入步数不符："
-            f"{len(torque_filter_inputs)}",
-            pytrace=False,
-        )
-    for filter_input in torque_filter_inputs:
-        if _decode_array(filter_input["u_cmd"]).shape != (NU,):
-            pytest.fail(
-                f"{label}.recovery_torque_hold filter u_cmd 维度不符", pytrace=False
-            )
-        if _decode_array(filter_input["arm_state"]).shape != (2 * NU,):
-            pytest.fail(
-                f"{label}.recovery_torque_hold filter arm_state 维度不符",
-                pytrace=False,
-            )
-
-
-def _assert_fixture_guards(payload: dict[str, Any], label: str) -> None:
-    """断言 8 类 fixture 结构、严格 JSON、输出净化与目标分支语义。"""
-    fixtures = payload["fixtures"]
-    for key in _FIXTURE_KEYS:
-        entry = fixtures[key]
+    for key, entry in fixtures.items():
+        if not isinstance(entry, dict):
+            pytest.fail(f"{label}.{key} 不是字典：{entry!r}", pytrace=False)
         kind = entry.get("kind")
         if key == "eval_nonfinite":
-            if kind != "eval_cases":
-                pytest.fail(f"{label}.{key} kind 应为 eval_cases：{kind!r}", pytrace=False)
-            cases = entry.get("cases") or {}
-            if set(cases) != set(_EVAL_NONFINITE_CASES):
+            if kind != "eval_cases" or set(entry.get("cases") or {}) != set(
+                _EVAL_NONFINITE_CASES
+            ):
                 pytest.fail(
-                    f"{label}.{key} cases 不符：{sorted(cases)}",
+                    f"{label}.{key} case 结构不符：{entry.get('cases')!r}",
                     pytrace=False,
                 )
-            for case_name, case_record in cases.items():
-                _assert_output_guards(case_record, f"{label}.{key}.{case_name}")
         elif key == "eval_contact_boundaries":
-            if kind != "eval_boundary_cases":
+            if kind != "eval_boundary_cases" or set(
+                entry.get("cases") or {}
+            ) != set(_BOUNDARY_CASE_NAMES):
                 pytest.fail(
-                    f"{label}.{key} kind 应为 eval_boundary_cases：{kind!r}",
+                    f"{label}.{key} case 结构不符：{entry.get('cases')!r}",
                     pytrace=False,
                 )
-            boundary_cases = entry.get("cases") or {}
-            if set(boundary_cases) != set(_BOUNDARY_CASE_NAMES):
-                pytest.fail(
-                    f"{label}.{key} cases 不符：{sorted(boundary_cases)}",
-                    pytrace=False,
-                )
-            for case_name, case_record in boundary_cases.items():
-                _assert_output_guards(case_record, f"{label}.{key}.{case_name}")
-        else:
-            _assert_output_guards(entry, f"{label}.{key}")
-    _assert_fixture_semantics(fixtures, label)
-    supplement = payload["supplement"]
-    supplement_strict = supplement.get("strict_json") or {}
-    if supplement_strict.get("ok") is not True:
+        elif kind != "eval":
+            pytest.fail(
+                f"{label}.{key} kind 应为 eval：{kind!r}", pytrace=False
+            )
+    supplement = payload.get("supplement")
+    expected_supplement = {
+        "contact_success_success_full",
+        "unreachable_default",
+        "unreachable_custom",
+    }
+    if not isinstance(supplement, dict) or set(supplement) != {
+        "output",
+        "encoded",
+        "strict_json",
+        "nonfinite_paths",
+    }:
         pytest.fail(
-            f"{label} facade 补充输出严格 JSON 失败：{supplement_strict.get('error')!r}",
+            f"{label} facade 补充输出不是装饰记录：{supplement!r}",
             pytrace=False,
         )
-    supplement_paths = supplement.get("nonfinite_paths") or []
-    if supplement_paths:
+    supplement_output = supplement.get("output")
+    if not isinstance(supplement_output, dict) or set(
+        supplement_output
+    ) != expected_supplement:
         pytest.fail(
-            f"{label} facade 补充输出含非有限值：{supplement_paths[:10]}",
+            f"{label} facade 补充输出结构不符：{supplement_output!r}",
             pytrace=False,
         )
+    facade_checks = payload.get("facade_checks") or {}
+    for name in (
+        "evaluation_module_is_facade",
+        "facade_contact_success_is_scoring",
+        "facade_evaluate_unreachable_is_scoring",
+        "evidence_module_has_evaluate_episode",
+    ):
+        if facade_checks.get(name) is not True:
+            pytest.fail(
+                f"{label} facade/来源自检失败：{name}={facade_checks.get(name)!r}",
+                pytrace=False,
+            )
 
 
-def _run_fixture_root(
+def _run_scoring_root(
     root: Path,
     *,
     fixtures_path: Path,
     fixture_sha: str,
     out_dir: Path,
-    cache_dir: Path,
     label: str,
+    expected_head: str | None = None,
 ) -> dict[str, Any]:
-    """启动一次 fixture 子进程并校验/加载输出。"""
+    """启动一次纯评分子进程并校验/加载输出；失败即 fail。"""
     out_dir.mkdir(parents=True, exist_ok=True)
     argv = [
-        "--run-fixture",
+        "--run-legacy-scoring",
         "--root",
         str(root.resolve()),
         "--fixtures",
@@ -2833,20 +1916,49 @@ def _run_fixture_root(
     completed = _invoke_child(
         argv,
         root=root,
-        cache_dir=cache_dir,
-        timeout=_FIXTURE_TIMEOUT_S,
+        cache_dir=out_dir / "cache",
+        timeout=_SCORING_TIMEOUT_S,
     )
     if completed.returncode != 0:
         pytest.fail(_child_failure_message(completed, label), pytrace=False)
-    json_path = out_dir / "fixture-output.json"
+    json_path = out_dir / "legacy-scoring-output.json"
     if not json_path.is_file():
-        pytest.fail(f"{label} fixture 子进程未落盘输出：{json_path}", pytrace=False)
-    payload = json.loads(json_path.read_text(encoding="utf-8"))
-    _validate_fixture_payload(payload, root, fixture_sha, label)
+        pytest.fail(
+            f"{label} 子进程未落盘输出：{json_path}", pytrace=False
+        )
+    try:
+        payload = json.loads(json_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        pytest.fail(f"{label} 输出不可读：{exc}", pytrace=False)
+    _validate_scoring_payload(
+        payload, root, fixture_sha, label, expected_head=expected_head
+    )
     return payload
 
 
-# R1-01 边界 case 的父实现实测行为（success 分支字段 / 异常 type+message）。
+# ---------------------------------------------------------------------------
+# 语义守卫：严格 JSON / 目标分支 / 边界期望表
+# ---------------------------------------------------------------------------
+
+
+def _assert_output_guards(record: Any, label: str) -> None:
+    """断言单条输出记录严格 JSON 成功且无非有限值泄漏。"""
+    if not isinstance(record, dict):
+        pytest.fail(f"{label} 记录不是字典：{record!r}", pytrace=False)
+    strict = record.get("strict_json") or {}
+    if strict.get("ok") is not True:
+        pytest.fail(
+            f"{label} 严格 JSON 序列化失败：{strict.get('error')!r}",
+            pytrace=False,
+        )
+    nonfinite = record.get("nonfinite_paths") or []
+    if nonfinite:
+        pytest.fail(
+            f"{label} 输出含非有限值：{nonfinite[:10]}", pytrace=False
+        )
+
+
+# R1-01 边界 case 的冻结实现实测行为（success 分支字段 / 异常 type+message）。
 _BOUNDARY_EXPECTED: dict[str, dict[str, Any]] = {
     "none_time_nonphysical": {
         "raised": False,
@@ -2943,12 +2055,7 @@ _BOUNDARY_EXPECTED: dict[str, dict[str, Any]] = {
 
 
 def _assert_boundary_semantics(cases: dict[str, Any], label: str) -> None:
-    """断言 R1-01 边界 case 走到父实现实测的目标分支（success 或异常都在此钉住）。
-
-    期望值来自父 checkout 实跑（EPISODE_ASSESSMENT_BASE 指向的父实现），用于
-    防止 harness 空转 / 新根静默改变“显式 None、缺失键、NaN/Inf”的语义；父/新
-    输出的一致性本身由 _assert_payloads_equal 逐位对照。
-    """
+    """断言 R1-01 边界 case 走到冻结实现记录的完全相同分支（成功/异常都钉住）。"""
     if set(cases) != set(_BOUNDARY_CASE_NAMES):
         pytest.fail(
             f"{label} 边界 case 键集不符：期望 {sorted(_BOUNDARY_CASE_NAMES)} "
@@ -3018,218 +2125,341 @@ def _assert_boundary_semantics(cases: dict[str, Any], label: str) -> None:
                 )
 
 
-# ---------------------------------------------------------------------------
-# 测试 1：EPISODE_ASSESSMENT_BASE 缺失必须 fail（绝不 skip）
-# ---------------------------------------------------------------------------
+def _assert_scoring_fixture_semantics(fixtures: dict[str, Any], label: str) -> None:
+    """断言 5 组纯评分 fixture 的执行分支符合冻结实现语义。"""
+    success = (fixtures["eval_success_full"].get("output")) or {}
+    if (
+        success.get("status") != "ok"
+        or success.get("failure_reason") is not None
+        or success.get("contact_success") is not True
+        or success.get("safe_complete_success") is not True
+    ):
+        pytest.fail(
+            f"{label}.eval_success_full 语义不符：status="
+            f"{success.get('status')!r} failure_reason="
+            f"{success.get('failure_reason')!r} contact_success="
+            f"{success.get('contact_success')!r} safe_complete_success="
+            f"{success.get('safe_complete_success')!r}",
+            pytrace=False,
+        )
+    no_contact = (fixtures["eval_no_contact"].get("output")) or {}
+    if no_contact.get("failure_reason") != (
+        "no_qualified_contact:no_physical_contact"
+    ):
+        pytest.fail(
+            f"{label}.eval_no_contact failure_reason 不符："
+            f"{no_contact.get('failure_reason')!r}",
+            pytrace=False,
+        )
+    main_stop = (fixtures["eval_main_safety_stop"].get("output")) or {}
+    main_safety = main_stop.get("safety") or {}
+    if main_stop.get("failure_reason") != (
+        "safety_filter_stop_after_contact"
+    ) or main_safety.get("stop_after_contact") is not True:
+        pytest.fail(
+            f"{label}.eval_main_safety_stop 语义不符：failure_reason="
+            f"{main_stop.get('failure_reason')!r} safety="
+            f"{main_safety!r}",
+            pytrace=False,
+        )
+    nonfinite_cases = fixtures["eval_nonfinite"].get("cases") or {}
+    tcp_nan = (nonfinite_cases.get("tcp_nan") or {}).get("output") or {}
+    tcp_safety = tcp_nan.get("safety") or {}
+    tcp_sources = tcp_safety.get("numerical_failure_sources") or []
+    if (
+        tcp_nan.get("failure_reason") != "numerical_failure"
+        or tcp_safety.get("numerical_failure") is not True
+        or "tcp_speed_history" not in tcp_sources
+    ):
+        pytest.fail(
+            f"{label}.eval_nonfinite.tcp_nan 语义不符：failure_reason="
+            f"{tcp_nan.get('failure_reason')!r} safety={tcp_safety!r}",
+            pytrace=False,
+        )
+    tau_overflow = (nonfinite_cases.get("tau_overflow") or {}).get("output") or {}
+    tau_safety = tau_overflow.get("safety") or {}
+    tau_sources = tau_safety.get("numerical_failure_sources") or []
+    if (
+        tau_overflow.get("failure_reason") != "numerical_failure"
+        or tau_safety.get("numerical_failure") is not True
+        or "metrics" not in tau_sources
+    ):
+        pytest.fail(
+            f"{label}.eval_nonfinite.tau_overflow 语义不符：failure_reason="
+            f"{tau_overflow.get('failure_reason')!r} safety={tau_safety!r}",
+            pytrace=False,
+        )
 
 
-def test_missing_base_env_fails_not_skips(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """环境变量缺失/空白/路径无效/目录无效时都必须 pytest.fail，绝不 skip。"""
-    monkeypatch.delenv(_BASE_ENV_VAR, raising=False)
-    with pytest.raises(pytest.fail.Exception):
-        _require_base_root()
-
-    monkeypatch.setenv(_BASE_ENV_VAR, "   ")
-    with pytest.raises(pytest.fail.Exception):
-        _require_base_root()
-
-    missing_path = tmp_path / "not-existing-parent"
-    monkeypatch.setenv(_BASE_ENV_VAR, str(missing_path))
-    with pytest.raises(pytest.fail.Exception):
-        _require_base_root()
-
-    empty_dir = tmp_path / "empty-parent"
-    empty_dir.mkdir()
-    monkeypatch.setenv(_BASE_ENV_VAR, str(empty_dir))
-    with pytest.raises(pytest.fail.Exception):
-        _require_base_root()
-
-    # 把当前 worktree 指向自己同样无效（差分无意义）。
-    monkeypatch.setenv(_BASE_ENV_VAR, str(_REPO_ROOT))
-    with pytest.raises(pytest.fail.Exception):
-        _require_base_root()
-
-
-# ---------------------------------------------------------------------------
-# 测试 2：fixture 父/新差分（不依赖 S3 接线）
-# ---------------------------------------------------------------------------
-
-
-def test_fixture_parent_vs_new(tmp_path: Path) -> None:
-    """两个 root 各自执行同一份 fixture 输入，输出全字段与输入同一性一致。"""
-    base_root = _require_base_root()
-    new_root = _REPO_ROOT.resolve()
-    bundle = _build_fixture_bundle()
-    fixtures_text = json.dumps(
-        bundle,
-        ensure_ascii=False,
-        sort_keys=True,
-        allow_nan=False,
-    )
-    fixtures_path = tmp_path / "fixtures.json"
-    fixtures_path.write_text(fixtures_text, encoding="utf-8")
-    fixture_sha = _sha256_text(fixtures_text)
-
-    base_snapshot = _git_snapshot(base_root)
-    new_snapshot = _git_snapshot(new_root)
-
-    parent_payload = _run_fixture_root(
-        base_root,
-        fixtures_path=fixtures_path,
-        fixture_sha=fixture_sha,
-        out_dir=tmp_path / "parent",
-        cache_dir=tmp_path / "cache" / "parent",
-        label="父版本 fixture",
-    )
-    new_payload = _run_fixture_root(
-        new_root,
-        fixtures_path=fixtures_path,
-        fixture_sha=fixture_sha,
-        out_dir=tmp_path / "new",
-        cache_dir=tmp_path / "cache" / "new",
-        label="新版本 fixture",
-    )
-    _assert_fixture_guards(parent_payload, "父版本")
-    _assert_fixture_guards(new_payload, "新版本")
+def _assert_scoring_guards(payload: dict[str, Any], label: str) -> None:
+    """断言子进程 payload 的 5 组输出结构、严格 JSON 与目标分支语义。"""
+    fixtures = payload["fixtures"]
+    for key in _SCORING_FIXTURE_KEYS:
+        entry = fixtures[key]
+        if key in ("eval_nonfinite", "eval_contact_boundaries"):
+            for case_name, case_record in (entry.get("cases") or {}).items():
+                _assert_output_guards(case_record, f"{label}.{key}.{case_name}")
+        else:
+            _assert_output_guards(entry, f"{label}.{key}")
+    _assert_output_guards(payload["supplement"], f"{label}.supplement")
+    _assert_scoring_fixture_semantics(fixtures, label)
     _assert_boundary_semantics(
-        parent_payload["fixtures"]["eval_contact_boundaries"]["cases"], "父版本"
+        fixtures["eval_contact_boundaries"]["cases"], label
     )
-    _assert_boundary_semantics(
-        new_payload["fixtures"]["eval_contact_boundaries"]["cases"], "新版本"
-    )
-    _assert_payloads_equal(
-        parent_payload["fixtures"],
-        new_payload["fixtures"],
-        "fixture 输出（父 vs 新）",
-    )
-    _assert_payloads_equal(
-        parent_payload["supplement"],
-        new_payload["supplement"],
-        "facade 补充输出（父 vs 新）",
-    )
-    _assert_git_snapshot_unchanged(base_root, base_snapshot, "父 checkout")
-    _assert_git_snapshot_unchanged(new_root, new_snapshot, "新 worktree")
-
-
-def test_fixture_runner_deterministic_on_new_root(tmp_path: Path) -> None:
-    """当前 worktree 连跑两次 fixture 必须逐位一致（不依赖 EPISODE_ASSESSMENT_BASE）。"""
-    new_root = _REPO_ROOT.resolve()
-    bundle = _build_fixture_bundle()
-    fixtures_text = json.dumps(
-        bundle,
-        ensure_ascii=False,
-        sort_keys=True,
-        allow_nan=False,
-    )
-    fixtures_path = tmp_path / "fixtures.json"
-    fixtures_path.write_text(fixtures_text, encoding="utf-8")
-    fixture_sha = _sha256_text(fixtures_text)
-    snapshot = _git_snapshot(new_root)
-
-    first = _run_fixture_root(
-        new_root,
-        fixtures_path=fixtures_path,
-        fixture_sha=fixture_sha,
-        out_dir=tmp_path / "first",
-        cache_dir=tmp_path / "cache" / "first",
-        label="新版本 fixture 第一次",
-    )
-    second = _run_fixture_root(
-        new_root,
-        fixtures_path=fixtures_path,
-        fixture_sha=fixture_sha,
-        out_dir=tmp_path / "second",
-        cache_dir=tmp_path / "cache" / "second",
-        label="新版本 fixture 第二次",
-    )
-    _assert_fixture_guards(first, "新版本 fixture 第一次")
-    _assert_payloads_equal(
-        first["fixtures"],
-        second["fixtures"],
-        "fixture 重复运行输出",
-    )
-    _assert_payloads_equal(
-        first["supplement"],
-        second["supplement"],
-        "facade 补充输出重复运行",
-    )
-    _assert_git_snapshot_unchanged(new_root, snapshot, "新 worktree")
 
 
 # ---------------------------------------------------------------------------
-# 测试 3：真实 8(+1) 回合父/新差分（E1 需 S3 接线；E3 允许业务 no_change）
+# pytest 测试
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.slow
-def test_real_round_parent_vs_new(tmp_path: Path) -> None:
-    """父/新 × 2 模式 × 2 路径共 8 回合 + 1 回合父重复，逐位比较。
+def test_missing_legacy_base_env_fails_not_skips(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """缺失/空白 EPISODE_ASSESSMENT_LEGACY_BASE 必须 pytest.fail，绝不 skip。"""
+    monkeypatch.delenv(_LEGACY_BASE_ENV_VAR, raising=False)
+    monkeypatch.delenv(_OLD_BASE_ENV_VAR, raising=False)
+    with pytest.raises(pytest.fail.Exception) as excinfo:
+        _require_legacy_base_root()
+    message = str(excinfo.value)
+    assert _LEGACY_BASE_ENV_VAR in message
+    assert "skip" in message
 
-    父基点由 ``EPISODE_ASSESSMENT_PHASE`` 决定：默认 E1（父 7426776，要求
-    新 execution.py 已接线）；E3（父 148a921，允许业务 no_change 时父/新
-    execution.py 相同）。比较逻辑与字段期望不随阶段变化。
-    """
-    base_root = _require_base_root()
-    new_root = _REPO_ROOT.resolve()
-    contract = _resolve_baseline_contract()
-    _assert_real_round_preconditions(base_root, contract)
-    base_snapshot = _git_snapshot(base_root)
-    new_snapshot = _git_snapshot(new_root)
 
-    results: dict[tuple[str, str], dict[str, dict[str, Any]]] = {}
-    for mode in _MODES:
-        for path in _PATHS:
-            tag = f"{mode}-{path}"
-            parent = _run_real_round(
-                base_root,
-                mode=mode,
-                path=path,
-                out_dir=tmp_path / "parent" / tag,
-                cache_dir=tmp_path / "cache" / "parent" / tag,
-                label=f"父版本 {tag}",
-            )
-            new = _run_real_round(
-                new_root,
-                mode=mode,
-                path=path,
-                out_dir=tmp_path / "new" / tag,
-                cache_dir=tmp_path / "cache" / "new" / tag,
-                label=f"新版本 {tag}",
-            )
-            results[(mode, path)] = {"parent": parent, "new": new}
-            _assert_round_identity(parent["payload"], new["payload"], tag)
-            _assert_arrays_identical(parent, new, tag)
-            _assert_payloads_equal(
-                _comparable_round(parent["payload"]),
-                _comparable_round(new["payload"]),
-                f"{tag} 父 vs 新",
-            )
+def test_old_base_env_var_is_not_accepted(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """旧 H1 变量 EPISODE_ASSESSMENT_BASE 不得被 H2 接受（防回退/混用）。"""
+    monkeypatch.delenv(_LEGACY_BASE_ENV_VAR, raising=False)
+    monkeypatch.setenv(_OLD_BASE_ENV_VAR, str(tmp_path))
+    with pytest.raises(pytest.fail.Exception) as excinfo:
+        _require_legacy_base_root()
+    message = str(excinfo.value)
+    assert _LEGACY_BASE_ENV_VAR in message
+    assert _OLD_BASE_ENV_VAR in message
 
-    repeat = _run_real_round(
-        base_root,
-        mode="torque",
-        path="evaluation",
-        out_dir=tmp_path / "parent-repeat" / "torque-evaluation",
-        cache_dir=tmp_path / "cache" / "parent-repeat" / "torque-evaluation",
-        label="父版本 torque-evaluation 重复",
+
+@pytest.mark.parametrize("raw", ["", "   "])
+def test_blank_legacy_base_env_fails_not_skips(
+    monkeypatch: pytest.MonkeyPatch, raw: str
+) -> None:
+    """空白环境变量值必须 fail（不 skip），并给出明确修法。"""
+    monkeypatch.setenv(_LEGACY_BASE_ENV_VAR, raw)
+    with pytest.raises(pytest.fail.Exception) as excinfo:
+        _require_legacy_base_root()
+    assert _LEGACY_BASE_ENV_VAR in str(excinfo.value)
+
+
+def test_nonexistent_legacy_base_env_fails_not_skips(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """不存在的历史 checkout 路径必须 fail，不 skip。"""
+    missing = tmp_path / "does-not-exist"
+    monkeypatch.setenv(_LEGACY_BASE_ENV_VAR, str(missing))
+    with pytest.raises(pytest.fail.Exception) as excinfo:
+        _require_legacy_base_root()
+    assert "不是已存在目录" in str(excinfo.value)
+
+
+def test_base_without_repo_marker_fails_not_skips(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """缺少仓库标记的目录不是有效 checkout，必须 fail。"""
+    empty = tmp_path / "not-a-repo"
+    empty.mkdir()
+    monkeypatch.setenv(_LEGACY_BASE_ENV_VAR, str(empty))
+    with pytest.raises(pytest.fail.Exception) as excinfo:
+        _require_legacy_base_root()
+    assert _REPO_MARKER in str(excinfo.value)
+
+
+def test_current_worktree_rejected_as_legacy_base(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """把当前 worktree 当 legacy base 必须 fail（差分无意义）。"""
+    monkeypatch.setenv(_LEGACY_BASE_ENV_VAR, str(_REPO_ROOT))
+    with pytest.raises(pytest.fail.Exception) as excinfo:
+        _require_legacy_base_root()
+    assert "与当前 worktree 相同" in str(excinfo.value)
+
+
+def test_fixture_serialization_is_pinned() -> None:
+    """固定序列化证据输入的 SHA256 与钉死常量一致，且键集稳定。"""
+    fixtures = _build_scoring_fixtures()
+    assert tuple(fixtures) == _SCORING_FIXTURE_KEYS
+    payload = _serialize_fixtures(fixtures)
+    assert _sha256_bytes(payload) == _SCORING_FIXTURE_SHA256
+
+
+def test_boundary_expected_covers_all_cases() -> None:
+    """边界期望表与 fixture case 键集完全一致（防止新增 case 漏钉）。"""
+    assert set(_BOUNDARY_EXPECTED) == set(_BOUNDARY_CASE_NAMES)
+    fixture_cases = set(
+        _build_scoring_fixtures()["eval_contact_boundaries"]["cases"]
     )
-    first = results[("torque", "evaluation")]["parent"]
-    _assert_round_identity(
-        first["payload"],
-        repeat["payload"],
-        "父确定性自检 torque-evaluation",
+    assert fixture_cases == set(_BOUNDARY_CASE_NAMES)
+
+
+def test_module_validation_rejects_foreign_source(tmp_path: Path) -> None:
+    """模块来源越界（不在 root 下）必须 pytest.fail，不得静默通过。"""
+    records = {
+        "src.sim.episode.evaluation": {
+            "file": "../outside.py",
+            "sha256": "0" * 64,
+        }
+    }
+    with pytest.raises(pytest.fail.Exception) as excinfo:
+        _validate_module_records(
+            tmp_path, records, ("src.sim.episode.evaluation",), "unit"
+        )
+    assert "root" in str(excinfo.value)
+
+
+def test_comparator_rejects_single_safety_field_mutation() -> None:
+    """共享 safety 字段改动一个键即失败（禁止整体忽略 safety 字典）。"""
+    history = {
+        "status": "ok",
+        "safety": {"stop_after_contact": False, "numerical_failure": False},
+    }
+    current = {
+        "status": "ok",
+        "safety": {"stop_after_contact": True, "numerical_failure": False},
+    }
+    with pytest.raises(pytest.fail.Exception) as excinfo:
+        _assert_legacy_fields_equal(history, current, "unit")
+    assert "safety.stop_after_contact" in str(excinfo.value)
+
+
+def test_comparator_rejects_extra_safety_key() -> None:
+    """safety 多出未登记键必须失败（即使其它共享键相同）。"""
+    history = {"safety": {"stop_after_contact": False}}
+    current = {
+        "safety": {"stop_after_contact": False, "new_safety_field": 1}
+    }
+    with pytest.raises(pytest.fail.Exception) as excinfo:
+        _assert_legacy_fields_equal(history, current, "unit")
+    assert "safety.new_safety_field" in str(excinfo.value)
+
+
+def test_comparator_rejects_unlisted_extra_metadata() -> None:
+    """未列入白名单的额外顶层字段必须失败。"""
+    history = {"status": "ok"}
+    current = {"status": "ok", "evaluation_contract_version": "legacy_v1"}
+    with pytest.raises(pytest.fail.Exception) as excinfo:
+        _assert_legacy_fields_equal(history, current, "unit")
+    assert "evaluation_contract_version" in str(excinfo.value)
+
+
+def test_comparator_accepts_explicitly_allowlisted_metadata(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """显式登记且通过校验器的新字段可放行；值不符仍失败。"""
+    history = {"status": "ok"}
+    current = {"status": "ok", "evaluation_contract_version": "legacy_v1"}
+    monkeypatch.setitem(
+        _ADDITIVE_NEW_METADATA,
+        "evaluation_contract_version",
+        lambda value: value == "legacy_v1",
     )
-    _assert_arrays_identical(first, repeat, "父确定性自检 torque-evaluation")
-    _assert_payloads_equal(
-        _comparable_round(first["payload"]),
-        _comparable_round(repeat["payload"]),
-        "父确定性自检 torque-evaluation",
+    _assert_legacy_fields_equal(history, current, "unit")
+    bad = {"status": "ok", "evaluation_contract_version": "v3"}
+    with pytest.raises(pytest.fail.Exception) as excinfo:
+        _assert_legacy_fields_equal(history, bad, "unit")
+    assert "evaluation_contract_version" in str(excinfo.value)
+
+
+def test_comparator_rejects_missing_legacy_field() -> None:
+    """当前实现缺少历史共享字段必须失败。"""
+    history = {"status": "ok", "failure_reason": None}
+    current = {"status": "ok"}
+    with pytest.raises(pytest.fail.Exception) as excinfo:
+        _assert_legacy_fields_equal(history, current, "unit")
+    assert "failure_reason" in str(excinfo.value)
+
+
+def test_legacy_base_identity_pins_frozen_commit() -> None:
+    """真实历史基点必须通过 HEAD/status/execution/evaluation 四重身份校验。"""
+    base = _require_legacy_base_root()
+    _assert_legacy_base_identity(base)
+    assert _sha256_file(base / _LEGACY_REL_FILES["execution"]) == (
+        _LEGACY_EXECUTION_SHA
+    )
+    assert _sha256_file(base / _LEGACY_REL_FILES["evaluation"]) == (
+        _LEGACY_EVALUATION_SHA
     )
 
-    _assert_git_snapshot_unchanged(base_root, base_snapshot, "父 checkout")
-    _assert_git_snapshot_unchanged(new_root, new_snapshot, "新 worktree")
+
+def test_legacy_scoring_parent_vs_new(tmp_path: Path) -> None:
+    """H2 主测试：两个 root 对固定证据的纯评分输出逐字段严格对照。"""
+    base = _require_legacy_base_root()
+    _assert_legacy_base_identity(base)
+
+    fixtures_path, fixture_sha = _write_fixtures(tmp_path)
+    base_snapshot = _git_snapshot(base)
+    current_snapshot = _git_snapshot(_REPO_ROOT)
+    if base_snapshot[0] is None or base_snapshot[1] is None:
+        pytest.fail(f"无法读取历史基点 git 快照：{base_snapshot!r}", pytrace=False)
+    if current_snapshot[0] is None or current_snapshot[1] is None:
+        pytest.fail(f"无法读取当前 worktree git 快照：{current_snapshot!r}",
+                    pytrace=False)
+
+    history_payload = _run_scoring_root(
+        base,
+        fixtures_path=fixtures_path,
+        fixture_sha=fixture_sha,
+        out_dir=tmp_path / "history-output",
+        label="冻结历史实现",
+        expected_head=_LEGACY_HEAD,
+    )
+    current_payload = _run_scoring_root(
+        _REPO_ROOT,
+        fixtures_path=fixtures_path,
+        fixture_sha=fixture_sha,
+        out_dir=tmp_path / "current-output",
+        label="当前实现",
+    )
+    _assert_git_snapshot_unchanged(base, base_snapshot, "历史基点 checkout")
+    _assert_git_snapshot_unchanged(
+        _REPO_ROOT, current_snapshot, "当前 worktree"
+    )
+
+    _assert_scoring_guards(history_payload, "历史冻结实现")
+    _assert_scoring_guards(current_payload, "当前实现")
+    _assert_legacy_fields_equal(
+        history_payload["fixtures"],
+        current_payload["fixtures"],
+        "H2 纯评分 fixtures",
+    )
+    _assert_legacy_fields_equal(
+        history_payload["supplement"],
+        current_payload["supplement"],
+        "H2 facade 补充输出",
+    )
 
 
-# 子进程入口必须放在所有定义之后：pytest 收集本文件时不会触发。
+# ---------------------------------------------------------------------------
+# 子进程 CLI
+# ---------------------------------------------------------------------------
+
+
+def _main(argv: Sequence[str]) -> int:
+    """子进程入口：仅支持 --run-legacy-scoring 模式。"""
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--run-legacy-scoring", action="store_true")
+    parser.add_argument("--root")
+    parser.add_argument("--fixtures")
+    parser.add_argument("--out")
+    args, unknown = parser.parse_known_args(list(argv))
+    if unknown:
+        raise SystemExit(f"未知参数：{unknown!r}")
+    if not args.run_legacy_scoring:
+        raise SystemExit("子进程必须指定 --run-legacy-scoring")
+    if args.root is None or args.fixtures is None or args.out is None:
+        raise SystemExit("--run-legacy-scoring 需要 --root/--fixtures/--out")
+    return _run_legacy_scoring_child(
+        Path(args.root), Path(args.fixtures), Path(args.out)
+    )
+
+
 if __name__ == "__main__":
-    sys.exit(_main())
+    sys.exit(_main(sys.argv[1:]))

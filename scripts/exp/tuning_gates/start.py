@@ -16,6 +16,7 @@ from scripts.exp.r1d_tuning_schema import (
     MODES,
     PHASES,
     TASK_SCHEMA_VERSION_V2,
+    TASK_SCHEMA_VERSION_V3,
     TaskSpec,
     code_identity_digest,
     load_json,
@@ -43,6 +44,7 @@ from scripts.exp.tuning_gates.errors import GateError
 from scripts.exp.tuning_gates.identity import (
     _config_path,
     validate_freeze,
+    validate_physics_source_copies,
 )
 
 # ---------------------------------------------------------------------------
@@ -85,9 +87,12 @@ def _validate_tasks_for_start(
                 f"{phase} 任务 campaign_id 与配置不一致："
                 f"{task.campaign_id!r} != {campaign!r}"
             )
-        if task.schema_version != TASK_SCHEMA_VERSION_V2:
+        if task.schema_version not in (
+            TASK_SCHEMA_VERSION_V2,
+            TASK_SCHEMA_VERSION_V3,
+        ):
             raise GateError(
-                f"{phase} 任务不是 v2 可执行任务：{task.task_id}"
+                f"{phase} 任务不是 v2/v3 可执行任务：{task.task_id}"
                 f"（schema={task.schema_version!r}）"
             )
         if not task.is_executable:
@@ -468,6 +473,11 @@ def validate_phase_start(
         "timeout_s": timeout,
         "task_count": len(tasks),
     }
+    # v3 campaign 启动前校验“物理副本”：物化时冻结的 physics_estimates 必须
+    # 与执行时真正注入的生效物理参数逐项相等；v2 旧 campaign 完全跳过，保持
+    # 旧启动行为与结果键逐字节不变。
+    if getattr(config, "task_schema_version", None) == TASK_SCHEMA_VERSION_V3:
+        result.update(validate_physics_source_copies(config))
     if phase == "P0":
         result.update(
             _verify_p0_identity(config, tasks, repo_root=Path(repo_root))

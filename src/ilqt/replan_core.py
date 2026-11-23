@@ -181,11 +181,13 @@ def do_replan(
             )
 
     # 1. 查找击打点（时序/可达性：默认用当前观测，空间偏置只在目标几何生效；
+    #    A-104：可达性参考点为 effective_workspace_center（None → 旧 shoulder_pos
+    #    语义，逐位等价；R1D 用显式 target_center，肩点不再被工作空间中心占用）；
     #    shared_input_full 时改用受扰球态 —— chat12 审稿 C2 端到端统一输入口径）
     ball_pos_timing = ball_pos_goal if config.shared_input_full else ball_pos
     env_plan.set_ball_state(ball_pos_timing, ball_vel)
     hit_info_new = find_hitting_point_physics(
-        env_plan, ball_pos_timing, ball_vel, config.shoulder_pos, config.workspace_radius,
+        env_plan, ball_pos_timing, ball_vel, config.effective_workspace_center, config.workspace_radius,
         remaining_horizon,
     )
     if hit_info_new is None:
@@ -194,11 +196,28 @@ def do_replan(
             step, ball_pos, ball_vel, remaining_horizon,
         )
         result.ball_unreachable = True
+        # B4 §1.4：不可达是终止性出口，必须带分级结果与真实请求步
+        result.outcome = "unreachable"
+        result.failure_reason = "ball_unreachable"
+        result.request_step = step
         return result
 
     k_hit_candidate = hit_info_new["k_hit"]
-    if k_hit_candidate < max(10, k_hit_new // 4) and k_hit_new > 30:
-        k_hit_candidate = max(1, k_hit_new - config.replan_interval)
+    # B-008：候选击球时刻抖动限制的参考量改用请求携带的“当前剩余击球步数”。
+    # 旧实现用 state.k_hit_new 作参考，但首 plan 时该值为 total_horizon 哨兵，
+    # 会把真实击球时刻放大成接近总时域，导致远段错误覆盖；首 plan 没有上一轮
+    # 参考，直接跳过本保护。参考量非正时回退到 state.k_hit_new（保持旧兜底）。
+    k_hit_guard = (
+        request.k_hit_current
+        if request.k_hit_current and request.k_hit_current > 0
+        else k_hit_new
+    )
+    if (
+        not request.is_first_plan
+        and k_hit_guard > 30
+        and k_hit_candidate < max(10, k_hit_guard // 4)
+    ):
+        k_hit_candidate = max(1, k_hit_guard - config.replan_interval)
 
     # 时间扰动（衰减式）
     if abs(config.time_perturb_s) > 1e-6:
@@ -256,7 +275,7 @@ def do_replan(
         _ball_save = env_plan.get_ball_state()
         hit_window_sel = search_hit_window(
             env_plan, ball_pos_goal, ball_vel,
-            config.shoulder_pos, config.workspace_radius,
+            config.effective_workspace_center, config.workspace_radius,
             remaining_horizon, config.tube_cfg,
             ball_direction="y",
             current_step=0,
@@ -266,7 +285,7 @@ def do_replan(
         if hit_window_sel is None and ball_pos_goal is not ball_pos:
             hit_window_sel = search_hit_window(
                 env_plan, ball_pos, ball_vel,
-                config.shoulder_pos, config.workspace_radius,
+                config.effective_workspace_center, config.workspace_radius,
                 remaining_horizon, config.tube_cfg,
                 ball_direction="y",
                 current_step=0,
@@ -316,8 +335,12 @@ def do_replan(
     far_threshold_jt = config.far_threshold
     if k_hit_new > far_threshold_jt and not request.is_first_plan:
         ball_pos_save_jt, ball_vel_save_jt = env_plan.get_ball_state()
+        # B-002：JT 控制序列需要覆盖异步规划延迟（U_buffer 仍只取
+        # replan_interval 步，U_mpc_full/U_prev 用 2*replan_interval 提供
+        # 下一次 warm start 的尾部）。
+        jt_horizon = max(2 * config.replan_interval, config.replan_interval)
         u_jt = _jt_init_dispatch(
-            env_plan, x_current, p_follow_new, config.replan_interval, gain=60.0,
+            env_plan, x_current, p_follow_new, jt_horizon, gain=60.0,
             fix_joint5_angle=config.fix_joint5_angle,
         )
         env_plan.set_ball_state(ball_pos_save_jt, ball_vel_save_jt)
@@ -340,6 +363,9 @@ def do_replan(
             if len(request.U_prev) > 0
             else np.zeros((0, env_plan.NU))
         )
+        # 远段 JT 是正常结果的降级路径之一，outcome 保持 ok
+        result.outcome = "ok"
+        result.failure_reason = None
         logger.debug("FAR_JT step=%d k_hit=%d (JT gain=60, skip iLQR)", step, k_hit_new)
         return result
 
@@ -450,7 +476,7 @@ def do_replan(
             # 有偏搜索失败时退回真值球态，避免走廊/softmin 因偏置被整段关闭。
             hit_window_replan = search_hit_window(
                 env_plan, ball_pos_goal, ball_vel,
-                config.shoulder_pos, config.workspace_radius,
+                config.effective_workspace_center, config.workspace_radius,
                 remaining_horizon, tube_cfg_replan,
                 ball_direction="y",
                 current_step=0,
@@ -460,7 +486,7 @@ def do_replan(
             if hit_window_replan is None and ball_pos_goal is not ball_pos:
                 hit_window_replan = search_hit_window(
                     env_plan, ball_pos, ball_vel,
-                    config.shoulder_pos, config.workspace_radius,
+                    config.effective_workspace_center, config.workspace_radius,
                     remaining_horizon, tube_cfg_replan,
                     ball_direction="y",
                     current_step=0,
@@ -520,6 +546,14 @@ def do_replan(
     result.v_ball_hit_new = v_ball_hit_new
     result.n_des_new = n_des_new
     result.solver_ok = solver_ok
+    # B4 §1.4：solver 未收敛时仍走下方既有 JT fallback（非终止），标 degraded；
+    # 正常结果标 ok。error 只由 AsyncReplanner 的异常出口产生。
+    if solver_ok:
+        result.outcome = "ok"
+        result.failure_reason = None
+    else:
+        result.outcome = "degraded"
+        result.failure_reason = "solver_not_ok"
     result.iters_plan = iters_plan
     result.horizon_plan = horizon_plan
     result.fast_lin = fast_lin

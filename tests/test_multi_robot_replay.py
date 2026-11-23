@@ -176,6 +176,22 @@ def rm65_episode(
     artifacts.write_episode_artifacts(result, out)
     return out, result, profile
 
+def _strip_new_protocol_signals(directory: Path) -> None:
+    """把新协议产物目录降级为旧格式（T5 显式 legacy 夹具）。
+
+    删除提交清单与发布中断标记，并从 payload 移除新协议信号字段；旧格式兼容
+    语义必须建立在确实没有新协议信号的目录上。
+    """
+    (directory / artifacts.ARTIFACT_COMMIT_NAME).unlink(missing_ok=True)
+    (directory / artifacts.INCOMPLETE_MARKER_NAME).unlink(missing_ok=True)
+    json_path = directory / artifacts.ARTIFACT_JSON_NAME
+    payload = json.loads(json_path.read_text(encoding="utf-8"))
+    payload.pop("artifact_commit_version", None)
+    payload.pop("generation_id", None)
+    json_path.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+
 
 def test_replay_by_name_reproduces_racket_positions(
     rm65_episode: tuple[Path, object, Path],
@@ -218,27 +234,15 @@ def test_replay_missing_snapshot_with_mismatched_hash_is_rejected(
     rm65_episode: tuple[Path, object, Path],
     tmp_path: Path,
 ) -> None:
-    """删掉快照后，外部机器人描述哈希不符 → 明确拒绝回放。"""
-    out, _, profile = rm65_episode
+    """删掉快照后，新协议因受控文件缺失明确拒绝（T4：不回退外部来源）。"""
+    out, _, _ = rm65_episode
     copied = tmp_path / "episode_without_snapshot"
     shutil.copytree(out, copied)
     shutil.rmtree(copied / artifacts.SNAPSHOT_DIR_NAME)
-    # 外部机器人描述被篡改（model_path 指向不存在的文件 → 哈希改变）
-    tampered = profile.read_text(encoding="utf-8").replace(
-        f"model_path: {_RM65_MODEL_PATH.as_posix()}",
-        "model_path: /nonexistent/tampered_model.xml",
-    )
-    profile.write_text(tampered, encoding="utf-8")
-    try:
-        with pytest.raises(ValueError, match="哈希|不一致|快照"):
-            artifacts.replay_episode_artifacts(copied, viewer=False)
-    finally:
-        # 还原共享 fixture 的原始描述，避免影响同模块后续测试
-        original = tampered.replace(
-            "model_path: /nonexistent/tampered_model.xml",
-            f"model_path: {_RM65_MODEL_PATH.as_posix()}",
-        )
-        profile.write_text(original, encoding="utf-8")
+    with pytest.raises(
+        artifacts.ArtifactIntegrityError, match="受控文件|清单|缺失|快照"
+    ):
+        artifacts.replay_episode_artifacts(copied, viewer=False)
 
 
 def test_control_plot_labels_keep_rm65_legacy_defaults() -> None:
@@ -333,7 +337,10 @@ def test_replay_rejects_tampered_loaded_model_rm65(
         new='name="racket_center" pos="0 0 0.35"',
     )
     _patch_payload_profile(copied, mirror_profile, record_profile_sha=True)
-    with pytest.raises(ValueError, match="哈希|来源"):
+    # 新协议先校验提交清单闭包：快照缺失即受控完整性拒绝，不再回退外部模型
+    with pytest.raises(
+        artifacts.ArtifactIntegrityError, match="受控文件|清单|缺失|摘要"
+    ):
         artifacts.replay_episode_artifacts(copied, viewer=False)
 
     # 未篡改的原产物仍可正常回放，且复现 racket_pos
@@ -427,7 +434,10 @@ def test_replay_rejects_tampered_loaded_model_r1d(tmp_path: Path) -> None:
         new='name="racket_center" pos="0 0 0.05"',
     )
     _patch_payload_profile(copied, mirror_profile)
-    with pytest.raises(ValueError, match="哈希|来源"):
+    # 新协议先校验提交清单闭包：快照缺失即受控完整性拒绝
+    with pytest.raises(
+        artifacts.ArtifactIntegrityError, match="受控文件|清单|缺失|摘要"
+    ):
         artifacts.replay_episode_artifacts(copied, viewer=False)
 
 
@@ -514,7 +524,9 @@ def test_r1d_replay_uses_snapshot_when_runtime_and_racket_change(
     copied = tmp_path / "r1d_without_snapshot"
     shutil.copytree(out, copied)
     shutil.rmtree(copied / artifacts.SNAPSHOT_DIR_NAME)
-    with pytest.raises(ValueError, match="哈希|不一致|快照"):
+    with pytest.raises(
+        artifacts.ArtifactIntegrityError, match="受控文件|清单|缺失|快照"
+    ):
         artifacts.replay_episode_artifacts(copied, viewer=False)
 
 
@@ -527,6 +539,7 @@ def test_replay_warns_when_payload_lacks_model_hash(
     out, result, _ = rm65_episode
     copied = tmp_path / "episode_no_model_hash"
     shutil.copytree(out, copied)
+    _strip_new_protocol_signals(copied)
     json_path = copied / artifacts.ARTIFACT_JSON_NAME
     payload = json.loads(json_path.read_text(encoding="utf-8"))
     payload["input_sha256"].pop("model", None)

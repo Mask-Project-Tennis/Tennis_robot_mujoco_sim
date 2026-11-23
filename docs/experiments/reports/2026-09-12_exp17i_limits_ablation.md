@@ -2,7 +2,7 @@
 
 > **日期**: 2026-09-12（数据完成 16:15）
 > **编号**: exp17i
-> **数据目录**: [experiment_data/exp17i_limits_ablation/](../../experiment_data/exp17i_limits_ablation/)
+> **数据目录**: [experiment_data/exp17i_limits_ablation/](../../../experiment_data/exp17i_limits_ablation/)
 > **状态**: ✅ 完成
 > **背景**: 叙事协商中确认的新主张（Related Work Q5 相对版）——「限速越紧，鲁棒层相对点目标
 > 的增益越大」（鲁棒性预算与速度余量存在替代关系）。绝对版已被 exp16 证伪

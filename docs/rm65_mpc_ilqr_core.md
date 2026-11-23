@@ -104,7 +104,7 @@ l_terminal(x) = ½·‖p_ee(x) - p_hit‖²_{Q_p}
 ### 2.3 权重调度与 R 退火
 
 - 位置/速度终端权重按当前末端-击打点位置误差做 **sigmoid 调度**
-  （`src/ilqt/replan_core.py:351-355`）：
+  （`src/ilqt/replan_core.py::do_replan` 内的 sigmoid 权重调度，`Q_p_scale/Q_v_scale`）：
 
   ```
   s = 1 / (1 + exp(-(pos_err - 0.10) / 0.03))
@@ -180,7 +180,8 @@ tube_cost_k = ½ · s_k · Q_p_tube · max(0, ‖P_⊥(p_ee - p_ball,ref)‖ - r
   `mu_init=0.01`、`delta_0=1.6`、`alpha_list=[1.0,0.5,0.25,0.1,0.05,0.01]`、
   `lin_eps=1e-6`。`MPCConfig.solver_config` 可覆盖（R1D 必须透传，RM65 保持缺省）。
 - MPC 调用：`solve_few_iters(env, cost_fn, x0, U_init, max_iter=iters_plan,
-  skip_linesearch=True, limits=..., use_fast_lin=...)`（`replan_core.py:505-524`）。
+  skip_linesearch=True, limits=..., use_fast_lin=...)`（`do_replan` 的求解器调用，
+  参数以源码为准）。
   `skip_linesearch=True` → `forward_pass_single(alpha=0.5)`。
 - 正则化：Levenberg-Marquardt 风格，`mu` 在 `[mu_min, mu_max]` 内按 `delta_0` 调整；
   迭代被硬约束拒绝时增大正则并重试，连续失败置 `success=False`。
@@ -200,7 +201,7 @@ tube_cost_k = ½ · s_k · Q_p_tube · max(0, ‖P_⊥(p_ee - p_ball,ref)‖ - r
     仅旧 `5_5` 脚本实际消费 `--fd`（`use_analytical = not args.fd`）。V12 CLI 虽仍解析
     `--fd`（`scripts/rm65_mpc_v12.py`），但未传入求解器，开启前后均走解析线性化，不能
     用于对照实验。
-- 连续/离散形式（`linearize_analytical` docstring 与实现 `linearize.py:241-257`）：
+- 连续/离散形式（`linearize_analytical` 的 docstring 与实现，`src/dynamics/linearize.py`）：
 
   ```
   力矩模式:      A_c = [[0, I], [-M⁻¹H_q, -M⁻¹H_qdot]],  B_c = [0; M⁻¹]
@@ -227,9 +228,10 @@ tube_cost_k = ½ · s_k · Q_p_tube · max(0, ‖P_⊥(p_ee - p_ball,ref)‖ - r
 - `MPCController.step(...)`：按 `ReplanMode` 同步/异步重规划；同步返回
   `MPCStepResult`，异步由 `AsyncReplanner` 双缓冲提交并在执行层取用
   （V12 默认 `async_mode=False`；R1D 开启异步时需要 `async_mode=True` 且由
-  `planning_env_factory` 注入规划环境，`src/sim/episode/assembly.py:271-279` 已为
-  R1D 注入 bundle 工厂；未注入时 `MPCController`（`mpc_controller.py:303-347`）
-  显式 `ValueError`，见 `tests/test_r1d_async_replanner.py`）。
+  `planning_env_factory` 注入规划环境，`assemble_episode`（`src/sim/episode/assembly.py`）
+  已为 R1D 注入 bundle 工厂；未注入时 `MPCController.__init__`
+  （`src/ilqt/mpc_controller.py`）显式 `ValueError`，见
+  `tests/test_r1d_async_replanner.py`）。
 - `do_replan` 决策顺序（`src/ilqt/replan_core.py`）：
   1. 由当前球态搜索击打点，更新 `k_hit_new / p_hit_new / v_ball_hit_new / n_des_new`；
   2. 计算 `horizon_full = k_hit_new`、`horizon_plan = min(horizon_full, fixed_horizon)`；
@@ -238,17 +240,18 @@ tube_cost_k = ½ · s_k · Q_p_tube · max(0, ‖P_⊥(p_ee - p_ball,ref)‖ - r
   4. 计算 sigmoid 权重 scale 与迭代策略（首次/near/其他），选 warm-start：
      `U_prev` 长度 ≥ `horizon_full // 3` 时按 `horizon_full` 重采样并取前
      `horizon_plan` 步；否则用 JT 初始化（gain=30）或后摆模式的后摆轨迹
-     （`replan_core.py:380-406`）；
+     （`do_replan` 的 warm-start 分支，`_jt_init_dispatch(..., gain=30.0)`）；
   5. `build_production_cost` 组装代价、设置 R 退火、构建候选窗口与 Tube 代价；
   6. `solve_few_iters` 求解；
   7. 成功则 `fix_joint5` 后更新 `U_prev`：`len(U_mpc) > replan_interval` 取
-     `U_mpc[replan_interval:]`，否则取 `U_mpc[1:]`（短序列，`replan_core.py:534-538`）；
+     `U_mpc[replan_interval:]`，否则取 `U_mpc[1:]`（短序列，`do_replan` 的
+     `result.U_prev = U_mpc[...]` 分支）；
      失败则 JT fallback（gain=40），`U_buffer = u_jt[:replan_interval]`、`U_prev` 置空
-     （`replan_core.py:551-557`）。
+     （`do_replan` 的 `_jt_init_dispatch(..., gain=40.0)` 分支）。
 - 控制序列缓存 `U_buffer` 交给执行层，按阶段与可用长度分档（`buffer_interval =
   replan_interval`）：`len(U_mpc) ≥ 6×interval` 取 6×；`≥ 4×` 取 4×；
   `k_hit_new ≤ 30` 且 `≥ 2×` 取 2×；否则取 `min(len(U_mpc), interval)`
-  （`replan_core.py:541-550`）。远段 JT 分支固定取 `replan_interval` 步。
+  （`do_replan` 的 `buffer_interval` 分档）。远段 JT 分支固定取 `replan_interval` 步。
   `U_prev` 作为下一次 warm-start，见第 4、7 条。
 - 终止：`mpc_done`（击打/随挥完成）、`max_steps`、`no_ball`、`unsafe`
   （`EpisodeRunner.run` 的 `stop_reason`）。
@@ -256,8 +259,8 @@ tube_cost_k = ½ · s_k · Q_p_tube · max(0, ‖P_⊥(p_ee - p_ball,ref)‖ - r
   现行 V12 的命中判定由 MuJoCo 真实接触与 `ContactEvent`（`components/sim_component.py`
   的 `_collect_contact_events`/`_is_ball_racket_contact`）+ `src/sim/hit_detection.py`
   完成。
-- 但**解析反弹响应仍然存在**：首次命中后 `sim_component.py:414-425` 调用
-  `compute_rebound_velocity(..., e=0.8)` 并 `set_ball_vel`（`src/sim/replay.py` 共享），
+- 但**解析反弹响应仍然存在**：首次命中后 `SimComponent` 的接触恢复分支调用
+  `compute_rebound_velocity(..., e=0.8)`（定义在 `src/sim/replay.py`）并 `set_ball_vel`，
   用于驱动命中后的球速变化；因此不能把 `e=0.8` 反弹整体说成“已废弃/不是解析反弹”。
 
 ---
@@ -271,7 +274,10 @@ tube_cost_k = ½ · s_k · Q_p_tube · max(0, ‖P_⊥(p_ee - p_ball,ref)‖ - r
 
 1. **X 平面墙层**：臂不越过身体中线，取 `x_wall_limit = -0.1`；按
    `beta = [1.0, 0.6, 0.3, 0.0]` 递降寻找可行控制，仍越界则交下一层。X 墙 body 名由
-   `X_WALL_BODY_NAMES` 共享常量提供，缺名时显式 `ValueError`，不静默放行。
+   `X_WALL_BODY_NAMES` 共享常量（RM65 适配器写入 `V12RobotBundle.x_wall.body_names`）
+   提供；规划侧 `PredictiveSafetyFilter` 构造时校验缺名并显式 `ValueError`，执行侧
+   `assemble_episode._resolve_body_ids` 只做名称→ID 映射、不校验缺失（当前 RM65 常量
+   齐全，且规划侧滤波器先构造，不会静默放行越界）。
 2. **关节/制动约束层**：按 `beta = [0.8, 0.6, 0.4, 0.2, 0.0]` 递降
    （该层不含 1.0，因为层 1 已在 beta=1 检查过关节）。
    力矩模式 `u_try = beta·u`；位置模式 `u_try = q + beta·(u - q)`（beta=0 保持当前角度）。
@@ -294,12 +300,15 @@ tube_cost_k = ½ · s_k · Q_p_tube · max(0, ‖P_⊥(p_ee - p_ball,ref)‖ - r
    跳过该验证。
 
 > 安全滤波按执行路径分两层：**规划侧** `PredictiveSafetyFilter` 为 beta 递降 +
-> 紧急制动（本节 6.1–6.3）；**RM65 仿真执行组件** `SimComponent` 仍在 POST-step 对
-> 越过 X 平面墙的 body 施加 PD 推回（`src/ilqt/components/sim_component.py:345-363`，
-> `x_wall=-0.1`，力矩 `300*(init_q-q)-20*qdot`，位置模式用 `init_q`，推回后再
-> `step_full`）。该推回仅在 `hard_x_body_ids` 非空时触发（`src/sim/episode/assembly.py:291-299`
-> 的 RM65 路径）；R1D 的 `hard_x_body_ids` 为空、不触发 X 墙，由禁止接触检查承担。
-> 旧文档写成“没有 PD 推回分支”是把执行组件推回误当规划滤波的一部分。
+> 紧急制动（本节 6.1–6.3）；**RM65 仿真执行组件** `SimComponent` 在 POST-step 只做
+> 执行层锁存：`x_wall_enabled` 且 `hard_x_body_ids` 非空时，检查
+> `env.data.xpos[bid, 0] > x_wall_limit`，越界只写
+> `execution_stop_reason="x_wall_violation"`，由 runner 下一步停止；
+> **不做 PD 推回、也不做隐藏补步**（一次 `execute` 只推进一个 `dt`，C-003/C-008）。
+> 阈值/开关来自 `V12RobotBundle.x_wall`（RM65 为世界系 `limit=-0.1`），装配见
+> `assemble_episode`（`src/sim/episode/assembly.py`）；R1D 两参数缺省、完全跳过 X 墙，
+> 由禁止接触检查承担。旧 V11 实现曾做 PD 推回，旧文档据此写成“规划滤波含 PD 推回”，
+> 已按当前实现更正。
 
 ### 6.2 TCP 速度限制与 exp16 证据（G-052）
 
@@ -326,13 +335,14 @@ tube_cost_k = ½ · s_k · Q_p_tube · max(0, ‖P_⊥(p_ee - p_ball,ref)‖ - r
     （`predictive_safety.py:179`），类 docstring 说明“由上层每拍更新”
     （`predictive_safety.py:97-100`）。API 支持按击球剩余步更新，但默认 99
     等于全程不豁免。
-- 当前 V12 主路径**未逐步更新** `k_hit_remaining`：当前 `src/` 内该属性的唯一
-  写入点是评价模式 `src/sim/episode/execution.py:163-165`，把
-  `assembly.safety.k_hit_remaining` 设为 `max(99, terminal_exempt_steps + 1)`，
-  即保持 ≥99（`execution.py:158` 注释“不改 MPC 内部 _k_hit”）。其他 V12/R1D
-  装配（`src/sim/episode/assembly.py:294`、`src/sim/r1d_runner.py:162`）均未写入，
-  保持默认 99。因此终段豁免目前是 API 条件能力，不是 V12 实际生效行为；
-  本轮不建议为复测开启。
+- 当前 V12 主路径**默认不逐步更新** `k_hit_remaining`：`PredictiveSafetyFilter`
+  初始化默认 99（`predictive_safety.py:179`），普通 `assemble_episode`/R1D 装配
+  （`src/sim/episode/assembly.py`、`src/sim/r1d_runner.py`）都不写入。唯一显式写入点
+  是评价模式：`run_v12_episode`（`src/sim/episode/execution.py`）在
+  `evaluation_protocol is not None` 时把它设为协议值，并要求
+  `k_hit_remaining > terminal_exempt_steps`（D-002，评价全程禁止终段豁免；否则直接
+  `ValueError`）。因此终段豁免在普通 V12 运行不是实际生效行为，只是 API/评价模式
+  条件能力；本轮不建议为复测开启。
 - 所有 beta 均失败时：
   - 力矩模式：施加阻尼力矩 `u = -20·qdot`；
   - 位置模式：保持当前关节角度（hold）。
@@ -406,8 +416,9 @@ tube_cost_k = ½ · s_k · Q_p_tube · max(0, ‖P_⊥(p_ee - p_ball,ref)‖ - r
 3. 「运行代价」旧表述「控制力矩 + 关节加速度 + 控制变化率」方向正确但**不完整**：
    现行生产代价见 2.2 表（另有 `Q_qdot` 速度平滑、`QdotLimit`、`TcpSoft` 与终端项），
    且平滑权重受 `stage_weights` 的 far/mid/near 系数缩放。
-4. 旧文档把安全滤波只写成「X 墙 PD 推回」不完整：规划侧现行是 beta 递降 + 紧急制动，
-   RM65 执行组件另在 POST-step 做 X 墙 PD 推回（第六节末注）；R1D 不触发 X 墙。
+4. 旧文档把安全滤波只写成「X 墙 PD 推回」不完整且已过时：规划侧现行是 beta 递降 +
+   紧急制动；RM65 执行组件现行只在 POST-step 锁存 `x_wall_violation`
+   （无 PD 推回/补步，见第六节末注）；R1D 不触发 X 墙。
 
 ---
 

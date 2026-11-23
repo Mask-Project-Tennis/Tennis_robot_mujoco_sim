@@ -25,7 +25,8 @@ import sys
 import time
 import argparse
 import logging
-from collections.abc import Sequence
+import traceback
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 import numpy as np
@@ -470,6 +471,85 @@ def _print_r1d_result(
     )
 
 
+# 结构化终止状态（R1-04）：只有这三种代表“非正常完成”，需要非零退出。
+_TERMINAL_FAILURE_OUTCOMES = frozenset({"failed", "cancelled", "timed_out"})
+
+# 旧固定任务 payload 只有 ``episode.failure_reason``，按固定事实映射退出语义：
+# 安全/规划/脚本类失败 → failed；超时/取消显式区分；球的正常未命中
+# （failure_reason=None）与“不可达/未执行”（ball_unreachable）保持成功退出。
+_LEGACY_FAILURE_REASONS: dict[str, str] = {
+    "timed_out": "timed_out",
+    "timeout": "timed_out",
+    "cancelled": "cancelled",
+    "safety_filter_stop": "failed",
+    "observed_forbidden_contact": "failed",
+    "observation_error": "failed",
+    "safety_evidence_incomplete": "failed",
+    "planner_error": "failed",
+    "episode_error": "failed",
+}
+_LEGACY_SUCCESS_FAILURE_REASONS = frozenset({"ball_unreachable"})
+
+
+def _structured_terminal_outcome(result: V12EpisodeResult) -> str | None:
+    """读取共享管线结果的终端失败状态（R1-04）。
+
+    优先使用结果层归一后的 ``metrics["execution_outcome"]``（failed/cancelled/
+    timed_out 为终端失败）；兼容旧结果层缺失该键时回退到 ``timed_out`` /
+    ``cancelled`` 事实与 ``status == "error"``。已完成/普通未命中返回 None。
+
+    Args:
+        result: 共享 V12 管线回合结果。
+
+    Returns:
+        ``"failed"`` / ``"cancelled"`` / ``"timed_out"`` 或 None（成功语义）。
+    """
+    metrics = result.metrics if isinstance(result.metrics, Mapping) else {}
+    outcome = metrics.get("execution_outcome")
+    if isinstance(outcome, str) and outcome in _TERMINAL_FAILURE_OUTCOMES:
+        return outcome
+    if bool(metrics.get("timed_out", False)):
+        return "timed_out"
+    if bool(metrics.get("cancelled", False)):
+        return "cancelled"
+    if metrics.get("status") == "error":
+        return "failed"
+    return None
+
+
+def _legacy_payload_terminal_outcome(payload: object) -> str | None:
+    """读取旧固定任务入口 payload 的终端失败状态（R1-04 legacy 路径）。
+
+    旧 runner 输出 schema 没有结构化 ``execution_outcome`` 键；若未来出现则
+    优先消费。否则由 ``episode.failure_reason`` 的固定事实映射：安全/规划/
+    脚本类原因判 failed，超时/取消显式区分，正常未命中与不可达保持退出 0。
+
+    Args:
+        payload: ``run_r1d_episode`` 返回的 JSON 兼容字典。
+
+    Returns:
+        ``"failed"`` / ``"cancelled"`` / ``"timed_out"`` 或 None（成功语义）。
+    """
+    if not isinstance(payload, Mapping):
+        return None
+    outcome = payload.get("execution_outcome")
+    if isinstance(outcome, str) and outcome in _TERMINAL_FAILURE_OUTCOMES:
+        return outcome
+    if bool(payload.get("timed_out", False)):
+        return "timed_out"
+    if bool(payload.get("cancelled", False)):
+        return "cancelled"
+    if payload.get("status") == "error":
+        return "failed"
+    episode = payload.get("episode")
+    if not isinstance(episode, Mapping):
+        return None
+    reason = str(episode.get("failure_reason") or "").strip().lower()
+    if not reason or reason in _LEGACY_SUCCESS_FAILURE_REASONS:
+        return None
+    return _LEGACY_FAILURE_REASONS.get(reason, "failed")
+
+
 def _view_r1d_overlay(
     config: ResolvedV12Config, result: V12EpisodeResult
 ) -> None:
@@ -609,10 +689,53 @@ def _dispatch_robot_selection(
                 seed=args.seed,
                 viewer=args.viewer,
             )
+        except KeyboardInterrupt as exc:
+            # R2-05：旧固定任务入口的真实中断同样尽力留 cancelled 记录，
+            # 不写完整 v2 产物/不伪造轨迹；写盘失败只记日志，中断原样重抛。
+            _record_execution_failure(
+                None,
+                exc,
+                stage="run_r1d_episode",
+                robot_id="unitree_r1d",
+                output_dir=Path(output_dir),
+                outcome="cancelled",
+            )
+            logger.error(
+                "episode_cancelled=true robot=unitree_r1d path=legacy "
+                "stage=run_r1d_episode error_type=%s",
+                type(exc).__name__,
+            )
+            raise
         except (ValueError, FileNotFoundError, OSError) as exc:
+            # 旧固定任务入口保持参数/运行异常退出码 2，但尽力留下可审计记录。
+            _record_execution_failure(
+                None,
+                exc,
+                stage="run_r1d_episode",
+                robot_id="unitree_r1d",
+                output_dir=Path(output_dir),
+            )
+            logger.error(
+                "episode_failed=true robot=unitree_r1d stage=run_r1d_episode "
+                "error_type=%s error=%s",
+                type(exc).__name__,
+                exc,
+            )
             parser.error(str(exc))
             raise AssertionError("unreachable")  # pragma: no cover
         _print_r1d_result(result, output_dir)
+        # R1-04：旧固定任务入口也要消费结构化终止事实——安全/规划失败等
+        # 终端失败在产物（旧 runner 已写）保留后以非零码退出；正常未命中
+        # 与不可达仍成功退出。
+        legacy_outcome = _legacy_payload_terminal_outcome(result)
+        if legacy_outcome is not None:
+            logger.error(
+                "episode_terminal=%s robot=unitree_r1d path=legacy "
+                "output=%s",
+                legacy_outcome,
+                output_dir,
+            )
+            return 1
         return 0
 
     # R1D overlay（注册表任务 + serve 覆盖 provisional 球初态）→ 共享 V12 管线
@@ -620,13 +743,71 @@ def _dispatch_robot_selection(
     runtime_explicit = _runtime_explicit_options(parser, args, argv)
     try:
         result = run_v12_episode(config, **runtime_explicit)
+    except KeyboardInterrupt as exc:
+        # R2-05：overlay 路径真实中断同样尽力留 cancelled 记录；中断不写完整
+        # overlay 产物/不伪造轨迹，写盘失败只记日志，中断原样重抛。
+        _record_execution_failure(
+            None,
+            exc,
+            stage="run_v12_episode",
+            robot_id="unitree_r1d",
+            output_dir=Path(config.output_dir),
+            outcome="cancelled",
+        )
+        logger.error(
+            "episode_cancelled=true robot=unitree_r1d path=overlay "
+            "stage=run_v12_episode error_type=%s",
+            type(exc).__name__,
+        )
+        raise
     except (ValueError, FileNotFoundError, OSError) as exc:
+        # R1D overlay 保持运行异常退出码 2（参数/配置语义），但尽力留记录。
+        _record_execution_failure(
+            None,
+            exc,
+            stage="run_v12_episode",
+            robot_id="unitree_r1d",
+            output_dir=Path(config.output_dir),
+        )
+        logger.error(
+            "episode_failed=true robot=unitree_r1d stage=run_v12_episode "
+            "error_type=%s error=%s",
+            type(exc).__name__,
+            exc,
+        )
         parser.error(str(exc))
         raise AssertionError("unreachable")  # pragma: no cover
-    payload = write_v12_r1d_artifacts(result, Path(config.output_dir))
+    try:
+        payload = write_v12_r1d_artifacts(result, Path(config.output_dir))
+    except Exception as exc:
+        # overlay 写盘失败：显式 exit 1（不能沿用旧行为静默成功）。
+        _record_execution_failure(
+            result,
+            exc,
+            stage="artifact_write",
+            robot_id="unitree_r1d",
+            output_dir=Path(config.output_dir),
+        )
+        logger.error(
+            "artifact_write_failed=true robot=unitree_r1d "
+            "stage=artifact_write error_type=%s error=%s",
+            type(exc).__name__,
+            exc,
+        )
+        raise SystemExit(1) from exc
     if args.viewer:
         _view_r1d_overlay(config, result)
     _print_r1d_result(payload, Path(config.output_dir))
+    # R1-04：产物已写出（合法部分轨迹保留）后，再按结构化终止状态返回
+    # 非零码；completed/普通未命中仍为 0。
+    overlay_outcome = _structured_terminal_outcome(result)
+    if overlay_outcome is not None:
+        logger.error(
+            "episode_terminal=%s robot=unitree_r1d path=overlay output=%s",
+            overlay_outcome,
+            config.output_dir,
+        )
+        return 1
     return 0
 
 
@@ -809,17 +990,78 @@ def _view_rm65_episode(
         logger.warning("回放可视化失败: %s", exc)
 
 
+def _record_execution_failure(
+    result: V12EpisodeResult | None,
+    exc: BaseException,
+    *,
+    stage: str,
+    robot_id: str,
+    output_dir: Path | None,
+    outcome: str = "failed",
+) -> Path | None:
+    """尽力写旁路失败记录 ``<output>/execution_failure.json``。
+
+    该文件不属于 v2 受控产物集合、不进入 v12_episode 提交事务，仅用于让
+    基础设施失败可审计（``artifact_committed=false``）。任何写盘/构造异常
+    只记录日志，绝不覆盖或替换原始退出语义。
+
+    Args:
+        result: 回合结果；未完成执行时可为 None。
+        exc: 触发失败/写盘异常的原始异常。
+        stage: 失败阶段（如 ``run_v12_episode`` / ``artifact_write``）。
+        robot_id: ``rm65`` 或 ``unitree_r1d``。
+        output_dir: 输出根目录；None 时尝试从 result 配置推导。
+        outcome: attempt 结果枚举（``failed`` / ``timed_out`` / ``cancelled``）。
+
+    Returns:
+        写出的记录路径；未写成功时为 None。
+    """
+    # 延迟导入：保持 CLI 顶层导入轻量，也避免测试 import 期副作用。
+    from src.sim.episode.results import build_attempt_record, write_attempt_record
+
+    try:
+        resolved_dir = output_dir
+        if resolved_dir is None and result is not None:
+            resolved_dir = Path(result.config.output_dir)
+        if resolved_dir is None:
+            logger.warning("无输出目录，跳过 execution_failure.json 记录")
+            return None
+        record = build_attempt_record(
+            outcome=outcome,
+            failure_reason=stage,
+            error=f"{type(exc).__name__}: {exc}",
+            traceback="".join(
+                traceback.format_exception(type(exc), exc, exc.__traceback__)
+            ),
+            artifacts_available=False,
+            artifact_committed=False,
+            extra={
+                "record_kind": "cli_execution_failure",
+                "artifact_schema": "v12_execution_failure_v1",
+                "robot_id": robot_id,
+                "stage": stage,
+                "error_type": type(exc).__name__,
+                "error_message": str(exc),
+                "output_dir": str(resolved_dir),
+                "artifact_error_names": [],
+            },
+        )
+        path = resolved_dir / "execution_failure.json"
+        write_attempt_record(path, record)
+        logger.info("已写旁路失败记录：%s", path)
+        return path
+    except Exception:
+        logger.exception("写 execution_failure.json 失败（不改变原始失败语义）")
+        return None
+
+
 def _write_rm65_episode_artifacts(result: V12EpisodeResult) -> None:
-    """写出 RM65 回合的 v2 产物（失败不阻断旧 CLI 输出/退出码）。
+    """写出 RM65 回合的 v2 产物；失败时抛异常由调用方记录并退出。
 
     Args:
         result: 共享管线回合结果（成功或失败均可）。
     """
-    try:
-        payload = write_episode_artifacts(result, Path(result.config.output_dir))
-    except (OSError, ValueError, TypeError) as exc:
-        logger.warning("v2 产物写出失败（旧 CLI 行为不受影响）：%s", exc)
-        return
+    payload = write_episode_artifacts(result, Path(result.config.output_dir))
     logger.info(
         "v2 产物已写出：%s（schema=%s, hit=%s, physical=%s）",
         result.config.output_dir,
@@ -827,6 +1069,34 @@ def _write_rm65_episode_artifacts(result: V12EpisodeResult) -> None:
         payload["hit"]["legacy_hit_type"],
         payload["hit"]["physical_hit_type"],
     )
+
+
+def _write_rm65_episode_artifacts_with_failure_exit(
+    result: V12EpisodeResult,
+) -> None:
+    """写 RM65 v2 产物；写盘失败时记录旁路失败文件并以退出码 1 结束。
+
+    旧 CLI 曾静默吞掉写盘异常（warning 后继续），导致上层看到 exit 0 却
+    没有任何产物。这里改为显式失败：stderr 打 ``artifact_write_failed=true``，
+    尽力写 ``execution_failure.json``，然后 ``SystemExit(1)``。
+    """
+    try:
+        _write_rm65_episode_artifacts(result)
+    except Exception as exc:
+        _record_execution_failure(
+            result,
+            exc,
+            stage="artifact_write",
+            robot_id="rm65",
+            output_dir=Path(result.config.output_dir),
+        )
+        logger.error(
+            "artifact_write_failed=true robot=rm65 stage=artifact_write "
+            "error_type=%s error=%s",
+            type(exc).__name__,
+            exc,
+        )
+        raise SystemExit(1) from exc
 
 
 def main() -> None:
@@ -869,16 +1139,49 @@ def main() -> None:
             post_exec_hooks=hooks,
             **runtime_explicit,
         )
-    except (ValueError, FileNotFoundError, OSError) as exc:
-        parser.error(str(exc))
-        raise AssertionError("unreachable")  # pragma: no cover
+    except KeyboardInterrupt as exc:
+        # R2-05：真实 Ctrl-C 中断也必须留下结构化 cancelled attempt 记录；
+        # 中断不产生完整 v2 产物（artifacts_available/artifact_committed=False），
+        # 记录写盘失败只记日志，原异常语义保持——原样重抛 KeyboardInterrupt，
+        # 不吞、不转 SystemExit。
+        _record_execution_failure(
+            None,
+            exc,
+            stage="run_v12_episode",
+            robot_id="rm65",
+            output_dir=Path(config.output_dir),
+            outcome="cancelled",
+        )
+        logger.error(
+            "episode_cancelled=true robot=rm65 stage=run_v12_episode "
+            "error_type=%s",
+            type(exc).__name__,
+        )
+        raise
+    except Exception as exc:
+        # 运行期异常（含原三类文件/参数错误）：stderr 标记 episode_failed，
+        # 尽力写旁路失败记录，并以退出码 1 结束；参数错误仍由 parser.error 处理。
+        _record_execution_failure(
+            None,
+            exc,
+            stage="run_v12_episode",
+            robot_id="rm65",
+            output_dir=Path(config.output_dir),
+        )
+        logger.error(
+            "episode_failed=true robot=rm65 stage=run_v12_episode "
+            "error_type=%s error=%s",
+            type(exc).__name__,
+            exc,
+        )
+        raise SystemExit(1) from exc
 
     if bool(result.metrics.get("unreachable", False)):
         serve = dict(result.metrics["serve"])
         print("\n网球不在工作空间内，机械臂不击打！")
         print(f"  球初始位置: {np.round(np.asarray(serve['p0']), 3)}")
         print(f"  球初始速度: {np.round(np.asarray(serve['v0']), 3)}")
-        _write_rm65_episode_artifacts(result)
+        _write_rm65_episode_artifacts_with_failure_exit(result)
         return
 
     if step_timer is not None:
@@ -887,7 +1190,18 @@ def main() -> None:
             print(step_timer.latencies_line())
 
     _print_rm65_summary(result)
-    _write_rm65_episode_artifacts(result)
+    _write_rm65_episode_artifacts_with_failure_exit(result)
+
+    # R1-04：产物已写出后消费结构化终止状态；failed/cancelled/timed_out
+    # 以退出码 1 结束（completed/普通未命中仍成功返回）。
+    terminal_outcome = _structured_terminal_outcome(result)
+    if terminal_outcome is not None:
+        logger.error(
+            "episode_terminal=%s robot=rm65 output=%s",
+            terminal_outcome,
+            config.output_dir,
+        )
+        raise SystemExit(1)
 
     if dump_path is not None:
         logger.info(

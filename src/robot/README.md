@@ -116,12 +116,12 @@ assets/rm_65/
 | `configs/robots/r1d_left.yaml`、`r1d_right.yaml` | R1D 双侧描述（侧别由路径表达，阶段 2，非临时数值） |
 | `configs/robots/r1d_runtime_left.yaml`、`r1d_runtime_right.yaml` | R1D 运行参数；未知限值显式 `null`，禁止代填 |
 | `configs/robots/r1d_sim_runtime_left.yaml`、`r1d_sim_runtime_right.yaml` | R1D 仿真运行参数（仿真临时值，全部 provisional） |
-| `configs/robots/r1d_v12_runtime_right.yaml` | R1D×V12 运行参数（provisional） |
+| `configs/robots/r1d_v12_runtime_right.yaml` | R1D×V12 运行参数（provisional）；含 `joint_dynamics`（估计阻尼/armature，单一来源） |
 | `configs/robots/r1d_protocol_manifest.yaml` | R1D 整机控制协议 manifest（G1 冻结值 + null 待确认项，唯一协议事实来源） |
 | `configs/robots/r1d_hardware_left.yaml`、`r1d_hardware_right.yaml` | R1D 硬件配置模板（校准/限值/timing 待现场冻结） |
 | `configs/robots/d2_runtime.yaml` | D2 历史资产运行参数（不作 R1-A7-D 验收依据） |
 | `configs/r1d_sim_left.yaml`、`r1d_sim_right.yaml` | R1D 仿真任务配置（来球/工作区/MPC/代价） |
-| `configs/r1d_v12.yaml` | R1D×V12 任务覆盖（相对 V12 的稀疏差异） |
+| `configs/r1d_v12.yaml` | R1D×V12 任务覆盖（相对 V12 的稀疏差异）；含 `physics` 球物理与 `metadata.target` 来源标记 |
 | `configs/rackets/rm65_legacy.yaml`、`blade100_v9_reference.yaml` | 球拍档案（旧拍 XML 导出 / Wilson Blade 100 V9 参考） |
 | `configs/scenarios/r1d_stage3_reachable.yaml` | 阶段 3 固定可达案例（右臂三路径、seed 42、`expected_hit_type: active`） |
 | `configs/scenarios/r1d_v12_active.yaml` | R1D×V12 两模式固定案例冻结覆盖与复现命令 |
@@ -132,6 +132,10 @@ assets/rm_65/
 
 - 模型结构/DOF/关节顺序：`src/robot/rm65_model.xml`；球拍物理参数：`RacketProfile` 与 `configs/rackets/*.yaml`；R1D 协议槽位/冻结值：`configs/robots/r1d_protocol_manifest.yaml`。
 - 未知硬件参数保持显式 `null`，禁止用猜测值代填；仿真临时值标注 provisional，不得表述为真机实测。
+- R1D 关节阻尼/armature 单一来源：runtime `joint_dynamics` 节（`source=estimated`、`provisional=true` 估计值），缺节时 `resolve_joint_dynamics` 回退 `src/robot/constants.py` 标称值并告警；执行/规划/规划工厂统一经同一注入入口，禁止各处另写数值。
+- R1D 球物理（球半径/恢复系数/摩擦/质量）单一来源：task `physics` 节（`source=estimated_model`、`provisional=true`），缺节回退 constants 标称值并告警；数值写入 scene 并记录 sources。
+- R1D 目标区域（`target.center`/`offset`/`workspace_radius`）当前为 provisional/unknown 仿真值，来源与临时性随解析结果进入 `target_metadata`（`source`/`kind`/`provisional`）并写入产物；不得把 provisional 值转述为真机权威值。
+- R1D 有效物理身份由 `src/sim/episode/physics.py::effective_physics_identity`（`r1d_effective_physics_v1`）按构建后执行/规划模型的实际数组与 physics override scale 计算；可用时写入产物 `physics_identity` 与 `input_sha256["effective_physics"]`。旧产物缺该节按 unknown 读取，不回填。
 - 历史实测数字引用时必须附日期与报告路径；输入快照与哈希规则见 [src/sim/artifacts/README.md](../sim/artifacts/README.md)。
 
 ## 深子包与兼容 facade
@@ -156,12 +160,14 @@ assets/rm_65/
 - 描述 `configs/robots/r1d_{left,right}.yaml`（阶段 2，非临时数值）。
 - 仿真运行参数 `configs/robots/r1d_sim_runtime_{left,right}.yaml`（仿真临时值，全部 provisional）。
 - 仿真任务 `configs/r1d_sim_{left,right}.yaml`（来球/工作区/MPC/代价）。
+- R1D×V12 任务覆盖 `configs/r1d_v12.yaml`（`physics` 球物理单源、`metadata.target` 来源标记；`target.*` 数值 provisional）。
+- R1D×V12 运行参数 `configs/robots/r1d_v12_runtime_right.yaml`（provisional；`joint_dynamics` 为阻尼/armature 估计值单一来源）。
 - 固定可达案例 `configs/scenarios/r1d_stage3_reachable.yaml`（右臂三路径、seed 42、`expected_hit_type: active`）。
 
 ## R1D 模型与维度
 
 - 右臂 7 主动 DOF + 自由球；执行环境 `nq=14/nv=13`（7 臂 + 7 球 qpos / 7 臂 + 6 球 qvel），规划环境 `nq=nv=7`，`nu=7`；左臂固定姿态静态渲染。
-- R1D 执行侧球弹跳在 `ProfileSimEnv.step()` 中与 RM65 解析规则逐式一致：`z<r 且 vz<0 → z=r、vz=-vz*0.75、vx/vy*0.95`，其中 `r=0.033`（`BOUNCE_RESTITUTION=0.75`）。
+- R1D 执行侧球弹跳在 `ProfileSimEnv.step()` 中与 RM65 解析规则逐式一致：`z<r 且 vz<0 → z=r、vz=-vz*0.75、vx/vy*0.95`；球半径/恢复系数/切向摩擦来自 task `physics` 节（`source=estimated_model`/provisional），缺节回退 constants（`BALL_RADIUS=0.033`、`BOUNCE_RESTITUTION=0.75`、`BOUNCE_TANGENTIAL_FRICTION=0.95`）。
 - R1D×V12 路径的配置分层、球拍与产物规则见 [docs/r1d_v12_usage.md](../../docs/r1d_v12_usage.md) 与 [src/sim/artifacts/README.md](../sim/artifacts/README.md)。
 
 ## 测试

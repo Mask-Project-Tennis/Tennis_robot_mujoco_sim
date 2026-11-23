@@ -22,6 +22,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -39,9 +40,13 @@ from scripts.exp.r1d_tuning_candidates import (
 )
 from scripts.exp.r1d_tuning_schema import (
     CASE_SCHEMA_VERSION,
+    EVALUATION_CONTRACT_VERSION_V3,
     MODES,
     PHASES,
+    TASK_PAYLOAD_FIELDS,
+    TASK_PAYLOAD_FIELDS_V3,
     TASK_SCHEMA_VERSION_V2,
+    TASK_SCHEMA_VERSION_V3,
     CampaignConfig,
     CandidateSpec,
     CaseSpec,
@@ -49,6 +54,7 @@ from scripts.exp.r1d_tuning_schema import (
     atomic_write_json,
     atomic_write_text,
     build_task_identity,
+    build_task_payload,
     canonical_json,
     code_identity_digest,
     compute_case_id,
@@ -66,6 +72,9 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 
 #: case 生成器版本；任何公式/采样顺序变化必须递增。
 CASE_GENERATOR_VERSION = "r1d_tuning_case_v1"
+
+#: v3 有效物理身份摘要格式（64 位小写 SHA-256 十六进制）。
+_SHA256_PATTERN = re.compile(r"[0-9a-f]{64}")
 
 #: 网球半径（与 ``src.robot.constants.BALL_RADIUS`` 对齐）。
 BALL_RADIUS = 0.033
@@ -728,56 +737,113 @@ def _physics_files(campaign: CampaignConfig) -> dict[str, Path]:
     }
 
 
-def build_tasks(
+def _task_effective_physics_hash(
+    config: Any,
+    physics_condition: Mapping[str, Any],
+) -> str:
+    """按 worker 同一权威构建路径派生单个任务的执行侧有效物理身份摘要。
+
+    R1-03：v3 任务的 ``effective_physics_hash`` 必须逐任务派生，不能把
+    campaign 级物理文件摘要复制给全部任务（campaign 摘要只覆盖输入文件
+    内容，不覆盖构建后模型的实际数组）。派生路径与 worker 完全一致：
+
+    1. 真实 ``build_v12_robot(config)`` 构建执行/规划模型；
+    2. 用与任务 payload 完全一致的 ``physics_condition`` 构造
+       ``PhysicsOverride`` 并应用执行侧覆盖（标称条件同样走该路径——worker
+       恒传入 ``PhysicsOverride.from_dict(task.physics_condition)``）；
+    3. 取覆盖快照中 ``effective_physics_identity`` 的 ``hash``（含执行/规划
+       实际数组、覆盖条件和球物理解析值）。
+
+    Args:
+        config: 该 ``(mode, candidate)`` 已解析的 ``ResolvedV12Config``。
+        physics_condition: 任务物理条件字典（与写入科学载荷的完全一致）。
+
+    Returns:
+        64 位小写十六进制有效物理身份摘要。
+
+    Raises:
+        TypeError: 覆盖快照缺少 ``physics_identity`` 映射（内部结构契约破坏）。
+        ValueError: 构建/覆盖失败，或身份不可用、hash 不是合法摘要。
+    """
+    # 延迟 import：数据生成层只在 v3 物化时依赖 MuJoCo 构建链，v2 路径
+    # 保持纯数据生成、不构建任何模型。
+    from src.sim.episode.physics import PhysicsOverride, apply_physics_override
+    from src.sim.robot_adapters.factory import build_v12_robot
+
+    condition = dict(physics_condition)
+    # 标称恢复系数必须与 prepare_episode 同源（resolved scene_config）；
+    # 否则快照 applied_restitution 会与 worker 执行时不同。
+    nominal_restitution = float(
+        dict(config.scene_config).get("bounce_restitution", 0.75)
+    )
+    bundle = build_v12_robot(config)
+    snapshot = apply_physics_override(
+        bundle,
+        PhysicsOverride.from_dict(condition),
+        nominal_restitution=nominal_restitution,
+        ball_physics=getattr(bundle, "ball_physics", None),
+    )
+    identity = snapshot.get("physics_identity")
+    if not isinstance(identity, Mapping):
+        raise TypeError(
+            "有效物理身份派生失败：覆盖快照缺少 physics_identity 映射"
+            "（内部结构契约破坏）"
+        )
+    identity_hash = identity.get("hash")
+    if (
+        not isinstance(identity_hash, str)
+        or not _SHA256_PATTERN.fullmatch(identity_hash)
+    ):
+        raise ValueError(
+            "有效物理身份派生失败：快照 hash 不是 64 位小写十六进制："
+            f"{identity_hash!r}"
+        )
+    return identity_hash.lower()
+
+
+def build_phase_tasks(
     campaign: CampaignConfig,
     phase: str,
-    selected_candidates: Mapping[str, Sequence[str]] | None = None,
     *,
-    root: Path | None = None,
+    candidates_by_mode: Mapping[str, Sequence[str]],
+    cases: Sequence[CaseSpec],
+    conditions: Sequence[Any],
 ) -> list[TaskSpec]:
-    """生成某阶段全部任务；唯一展开规则是 :func:`expand_phase_plan`。
+    """把已展开的候选/case/条件多重集物化为任务列表（唯一物化实现）。
 
-    P0/P1 可直接生成；P2–P4 必须消费已校验的上游阶段决策
-    （``root/decisions/{上一阶段}.json``），显式传入的 ``selected_candidates``
-    必须与决策一致。空列表模式完全跳过，不补 baseline；P2–P4 允许 0 任务
-    （所有模式停止），P0/P1 仍要求非空。
+    本函数是 :func:`build_tasks` 的确定性内核：输入已校验的候选集、case
+    列表与物理条件列表，输出按 mode → 候选 → case → condition 顺序展开的
+    任务。``build_tasks`` 负责阶段策略（``expand_phase_plan`` +
+    ``_phase_conditions``），本函数不读取上游决策。
+
+    v2 任务的 ``physics_model_hash`` 与 task_id 逐字节不变（不构建模型）；
+    v3 任务的 ``effective_physics_hash`` 逐 (mode, candidate resolved
+    config, physics_condition) 用真实构建路径派生（同组合跨 case 复用，
+    seed 不参与模型构建），并同时写入科学载荷、task identity 与 task_id。
 
     Args:
         campaign: 冻结 campaign 配置。
-        phase: P0–P4。
-        selected_candidates: 可选的 ``mode → 候选 ID`` 映射；P2–P4 传入时
-            必须与上游决策集合相等（顺序无关）。
-        root: 覆盖 campaign 根目录（P2–P4 读决策用）。
+        phase: P0–P4（写入任务与身份）。
+        candidates_by_mode: 每个模式的候选 ID 序列（已按阶段策略裁剪）。
+        cases: 阶段 case 列表。
+        conditions: 阶段物理条件对象列表（含 nominal）。
 
     Returns:
-        按 mode → 候选 → case → condition 顺序展开的任务列表。
+        物化任务列表（顺序 = mode → 候选 → case → condition）。
 
     Raises:
-        ValueError: 阶段/决策/候选不一致。
-        CaseGenerationError: 任务展开与计划不一致或 P0/P1 为空。
+        ValueError: 候选不存在或 v3 有效物理身份派生失败。
     """
     if phase not in PHASES:
         raise ValueError(f"未知阶段：{phase!r}")
-    plan = expand_phase_plan(
-        campaign, phase, selected_candidates=selected_candidates, root=root
-    )
     generated = generate_candidates(campaign)
     by_mode_id = {
         mode: {
-            candidate.candidate_id: candidate for candidate in generated[mode]
+            candidate.candidate_id: candidate
+            for candidate in generated[mode]
         }
         for mode in MODES
     }
-    cases = build_cases(campaign, phase)
-    if [case.case_id for case in cases] != plan["case_ids"]:
-        raise CaseGenerationError(f"{phase} case 生成与展开计划不一致")
-    conditions = _phase_conditions(campaign, phase)
-    condition_ids = [condition.condition_id for condition in conditions]
-    if condition_ids != plan["condition_ids"]:
-        raise ValueError("physical_conditions 缺少 nominal 条件")
-    if phase in ("P0", "P1") and plan["task_count"] == 0:
-        raise CaseGenerationError(f"{phase} 任务展开为空（P0/P1 不允许）")
-
     code_hash = code_identity_digest(campaign.code_identity)
     physics_hash = compute_physics_model_hash(
         file_paths=_physics_files(campaign),
@@ -785,11 +851,22 @@ def build_tasks(
     )
     protocol = campaign.evaluation_protocol
     protocol_dict = protocol.to_dict()
+    # v3 campaign 的任务在科学载荷中额外绑定执行侧评分合同版本与逐任务
+    # 派生的有效物理身份摘要；v2 路径保持旧六字段载荷与旧 task id 逐字节
+    # 不变（不受本函数新增的 v3 派生逻辑影响）。
+    is_v3 = campaign.task_schema_version == TASK_SCHEMA_VERSION_V3
+    task_schema_version = (
+        TASK_SCHEMA_VERSION_V3 if is_v3 else TASK_SCHEMA_VERSION_V2
+    )
+    payload_fields = TASK_PAYLOAD_FIELDS_V3 if is_v3 else TASK_PAYLOAD_FIELDS
+    # 同一 (mode, resolved 覆盖, 条件) 的有效物理身份与 case 无关（seed/
+    # 输出目录不进入模型构建），跨 case 复用避免重复构建模型。
+    identity_cache: dict[tuple[str, str, str], str] = {}
 
     tasks: list[TaskSpec] = []
     for mode in MODES:
         base_overrides = campaign.baseline_overrides(mode)
-        for candidate_id in plan["candidates"][mode]:
+        for candidate_id in candidates_by_mode.get(mode, ()):
             candidate = by_mode_id[mode].get(candidate_id)
             if candidate is None:
                 raise ValueError(
@@ -809,6 +886,7 @@ def build_tasks(
                 key: _json_value(value)
                 for key, value in sorted(merged.items())
             }
+            overrides_key = canonical_json(task_overrides)
             for case in cases:
                 ball_initial_state = {
                     "p0": case.p0,
@@ -817,17 +895,42 @@ def build_tasks(
                 }
                 for condition in conditions:
                     physics_condition = condition.to_dict()
-                    # 生成顺序：科学载荷 → 载荷摘要 → v2 identity → task_id
-                    # → argv；argv/输出路径不参与科学摘要。
+                    effective_physics_hash: str | None = None
+                    if is_v3:
+                        cache_key = (
+                            mode,
+                            overrides_key,
+                            canonical_json(physics_condition),
+                        )
+                        effective_physics_hash = identity_cache.get(
+                            cache_key
+                        )
+                        if effective_physics_hash is None:
+                            effective_physics_hash = (
+                                _task_effective_physics_hash(
+                                    resolved, physics_condition
+                                )
+                            )
+                            identity_cache[cache_key] = (
+                                effective_physics_hash
+                            )
+                    # 生成顺序：科学载荷 → 载荷摘要 → v2/v3 identity →
+                    # task_id → argv；argv/输出路径不参与科学摘要。
+                    payload = build_task_payload(
+                        mode=mode,
+                        effective_config=effective,
+                        task_overrides=task_overrides,
+                        ball_initial_state=ball_initial_state,
+                        physics_condition=physics_condition,
+                        evaluation_protocol=protocol_dict,
+                        schema_version=task_schema_version,
+                        evaluation_contract_version=(
+                            EVALUATION_CONTRACT_VERSION_V3 if is_v3 else None
+                        ),
+                        effective_physics_hash=effective_physics_hash,
+                    )
                     payload_sha256 = task_payload_digest(
-                        {
-                            "mode": mode,
-                            "effective_config": effective,
-                            "task_overrides": task_overrides,
-                            "ball_initial_state": ball_initial_state,
-                            "physics_condition": physics_condition,
-                            "evaluation_protocol": protocol_dict,
-                        }
+                        payload, payload_fields=payload_fields
                     )
                     identity = build_task_identity(
                         code_identity_hash=code_hash,
@@ -840,6 +943,10 @@ def build_tasks(
                         phase=phase,
                         campaign_id=campaign.campaign_id,
                         payload_sha256=payload_sha256,
+                        evaluation_contract_version=(
+                            EVALUATION_CONTRACT_VERSION_V3 if is_v3 else None
+                        ),
+                        effective_physics_hash=effective_physics_hash,
                     )
                     task_id = compute_task_id(identity)
                     argv = _build_v12_argv(
@@ -851,7 +958,7 @@ def build_tasks(
                     )
                     tasks.append(
                         TaskSpec(
-                            schema_version=TASK_SCHEMA_VERSION_V2,
+                            schema_version=task_schema_version,
                             task_id=task_id,
                             campaign_id=campaign.campaign_id,
                             phase=phase,
@@ -877,8 +984,71 @@ def build_tasks(
                                 "evaluation": "protocol.json",
                             },
                             task_payload_sha256=payload_sha256,
+                            evaluation_contract_version=(
+                                EVALUATION_CONTRACT_VERSION_V3
+                                if is_v3
+                                else None
+                            ),
+                            effective_physics_hash=effective_physics_hash,
                         )
                     )
+    return tasks
+
+
+def build_tasks(
+    campaign: CampaignConfig,
+    phase: str,
+    selected_candidates: Mapping[str, Sequence[str]] | None = None,
+    *,
+    root: Path | None = None,
+) -> list[TaskSpec]:
+    """生成某阶段全部任务；唯一展开规则是 :func:`expand_phase_plan`。
+
+    P0/P1 可直接生成；P2–P4 必须消费已校验的上游阶段决策
+    （``root/decisions/{上一阶段}.json``），显式传入的 ``selected_candidates``
+    必须与决策一致。空列表模式完全跳过，不补 baseline；P2–P4 允许 0 任务
+    （所有模式停止），P0/P1 仍要求非空。
+
+    v3 任务的 ``effective_physics_hash`` 由 :func:`build_phase_tasks` 逐任务
+    派生（真实构建路径，不用 campaign 级文件摘要复制）；v2 任务字段与
+    task_id 保持历史逐字节不变。
+
+    Args:
+        campaign: 冻结 campaign 配置。
+        phase: P0–P4。
+        selected_candidates: 可选的 ``mode → 候选 ID`` 映射；P2–P4 传入时
+            必须与上游决策集合相等（顺序无关）。
+        root: 覆盖 campaign 根目录（P2–P4 读决策用）。
+
+    Returns:
+        按 mode → 候选 → case → condition 顺序展开的任务列表。
+
+    Raises:
+        ValueError: 阶段/决策/候选不一致。
+        CaseGenerationError: 任务展开与计划不一致或 P0/P1 为空。
+    """
+    if phase not in PHASES:
+        raise ValueError(f"未知阶段：{phase!r}")
+    plan = expand_phase_plan(
+        campaign, phase, selected_candidates=selected_candidates, root=root
+    )
+    cases = build_cases(campaign, phase)
+    if [case.case_id for case in cases] != plan["case_ids"]:
+        raise CaseGenerationError(f"{phase} case 生成与展开计划不一致")
+    conditions = _phase_conditions(campaign, phase)
+    condition_ids = [condition.condition_id for condition in conditions]
+    if condition_ids != plan["condition_ids"]:
+        raise ValueError("physical_conditions 缺少 nominal 条件")
+    if phase in ("P0", "P1") and plan["task_count"] == 0:
+        raise CaseGenerationError(f"{phase} 任务展开为空（P0/P1 不允许）")
+
+    tasks = build_phase_tasks(
+        campaign,
+        phase,
+        candidates_by_mode=plan["candidates"],
+        cases=cases,
+        conditions=conditions,
+    )
     actual_tuples = [
         (
             task.mode,

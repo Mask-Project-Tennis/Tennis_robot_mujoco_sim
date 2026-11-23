@@ -20,7 +20,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Literal, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 
 import mujoco
 import numpy as np
@@ -230,6 +230,10 @@ class V12RobotBundle:
         backend: 实际求解后端事实（``"cpp"`` / ``"python"``）。
         racket: R1D 球拍装配参数化事实（RM65 为 None，走 legacy 模型内嵌球拍）。
         robot_model_bundle: R1D 模型/绑定/球拍装配原始事实（RM65 为 None）。
+        physics_identity: A-102 有效物理身份（以构建后模型实际数组为准计算，
+            R1D 装配时写入；RM65 及旧构造保持 ``None``）。
+        ball_physics: 球物理解析值（R1D 来自 task/overlay 的
+            ``BallPhysicsConfig``；RM65 保持 ``None``）。
     """
 
     robot_id: str
@@ -253,6 +257,11 @@ class V12RobotBundle:
     # torque 模式只用于恢复保持，不参与主控制）。旧构造点保持 None。
     hold_kp: Array | None = None
     hold_kd: Array | None = None
+    # A-102 有效物理身份：R1D 装配时以构建后模型数组计算一次；旧构造/RM65
+    # 保持 None（产物侧据此区分“未记录”与“已记录”，不回填、不伪造）。
+    physics_identity: dict[str, Any] | None = None
+    # 球物理解析值（C 的 BallPhysicsConfig 或等价字典）；None 表示未解析。
+    ball_physics: Any = None
 
     @property
     def active_dof_indices(self) -> tuple[int, ...]:
@@ -471,6 +480,122 @@ def _body_geom_names(model: mujoco.MjModel, body_id: int) -> tuple[str, ...]:
     return tuple(names)
 
 
+def _is_body_in_subtree(
+    model: mujoco.MjModel, body_id: int, ancestor_id: int
+) -> bool:
+    """判断 body 是否位于 ancestor body 的子树内（含自身）。
+
+    MuJoCo 的 world body（id 0）以自身为父，因此向上遍历到自父即终止。
+
+    Args:
+        model: MuJoCo 模型。
+        body_id: 待判断 body id。
+        ancestor_id: 子树根 body id。
+
+    Returns:
+        在子树内返回 True。
+    """
+    current = int(body_id)
+    ancestor = int(ancestor_id)
+    while True:
+        if current == ancestor:
+            return True
+        parent = int(model.body_parentid[current])
+        if parent == current:
+            return False
+        current = parent
+
+
+def _validate_racket_face_contract(
+    model: mujoco.MjModel,
+    *,
+    racket_body: str,
+    racket_body_id: int,
+    racket_center_site: str,
+    racket_center_site_id: int,
+    racket_face_geom: str,
+    racket_face_geom_id: int,
+    face_tolerance_m: float,
+) -> None:
+    """校验 TCP/拍面几何契约（A-104：不造校准，只拒绝不自洽模型）。
+
+    校验项：
+
+    1. ``racket_center`` site 必须直接挂在拍体 body 上（TCP 与拍体同刚体）；
+    2. 拍体下每个 ``racket_geom`` 的 body 必须位于拍体子树内；
+    3. 拍面 geom 的 body 必须位于拍体子树内；
+    4. 初始位形（``qpos0``）下 ``racket_center`` site 世界坐标到拍面 geom
+       中心距离不得超过 ``geom_rbound + face_tolerance_m``。
+
+    Args:
+        model: MuJoCo 模型。
+        racket_body: 拍体 body 名（错误信息用）。
+        racket_body_id: 拍体 body id。
+        racket_center_site: 球拍中心 site 名（错误信息用）。
+        racket_center_site_id: 球拍中心 site id。
+        racket_face_geom: 拍面 geom 名（错误信息用）。
+        racket_face_geom_id: 拍面 geom id。
+        face_tolerance_m: 拍面容差（米）。
+
+    Raises:
+        ValueError: 任一项不自洽（错误信息含实测与期望值）。
+    """
+    tolerance = float(face_tolerance_m)
+    if not np.isfinite(tolerance) or tolerance < 0.0:
+        raise ValueError(
+            "face_tolerance_m 必须为非负有限值，"
+            f"收到 {face_tolerance_m!r}"
+        )
+    # 1) TCP site 必须挂在拍体 body 上（site_bodyid 是权威事实）。
+    site_body_id = int(model.site_bodyid[racket_center_site_id])
+    if site_body_id != int(racket_body_id):
+        raise ValueError(
+            f"球拍中心 site {racket_center_site!r} 必须挂在拍体 "
+            f"{racket_body!r} 上：实测 site body id={site_body_id}，"
+            f"期望拍体 body id={int(racket_body_id)}"
+        )
+    # 2) 拍体下全部 geom 必须属于拍体子树。
+    for geom_name in _body_geom_names(model, racket_body_id):
+        geom_id = _mj_id(model, mujoco.mjtObj.mjOBJ_GEOM, geom_name, "球拍 geom")
+        geom_body_id = int(model.geom_bodyid[geom_id])
+        if not _is_body_in_subtree(model, geom_body_id, racket_body_id):
+            raise ValueError(
+                f"拍体 {racket_body!r} 下 geom {geom_name!r} 的 body 不在拍体"
+                f"子树内：实测 geom body id={geom_body_id}，期望子树根 "
+                f"body id={int(racket_body_id)}"
+            )
+    # 3) 拍面 geom 必须属于拍体子树（允许挂在拍体的子 body 上）。
+    face_body_id = int(model.geom_bodyid[racket_face_geom_id])
+    if not _is_body_in_subtree(model, face_body_id, racket_body_id):
+        raise ValueError(
+            f"拍面 geom {racket_face_geom!r} 不属于拍体 {racket_body!r} "
+            f"子树：实测 geom body id={face_body_id}，期望子树根 "
+            f"body id={int(racket_body_id)}"
+        )
+    # 4) 初始位形下的 TCP—拍面中心距离容差：只校验、不做校准。
+    data = mujoco.MjData(model)
+    data.qpos[:] = model.qpos0
+    mujoco.mj_kinematics(model, data)
+    site_pos = np.asarray(
+        data.site_xpos[racket_center_site_id], dtype=np.float64
+    )
+    face_pos = np.asarray(
+        data.geom_xpos[racket_face_geom_id], dtype=np.float64
+    )
+    distance = float(np.linalg.norm(site_pos - face_pos))
+    rbound = float(model.geom_rbound[racket_face_geom_id])
+    allowed = rbound + tolerance
+    if not np.isfinite(distance) or distance > allowed:
+        raise ValueError(
+            f"球拍中心 site {racket_center_site!r} 初始位形到拍面 geom "
+            f"{racket_face_geom!r} 中心距离 {distance!r} m 超过允许 "
+            f"{allowed!r} m（拍面 rbound={rbound!r} + "
+            f"face_tolerance_m={tolerance!r}）；实测 site="
+            f"{site_pos.tolist()}、拍面中心={face_pos.tolist()}；"
+            "拒绝静默校准，请修正模型/site/geom 定义"
+        )
+
+
 def _resolve_geometry(
     model: mujoco.MjModel,
     *,
@@ -480,6 +605,8 @@ def _resolve_geometry(
     ball_geom: str,
     ball_joint: str,
     flange_body: str | None = None,
+    require_tcp_in_racket: bool = True,
+    face_tolerance_m: float = 0.05,
 ) -> RobotGeometry:
     """解析机器人几何事实（名称 + 编译后 id）。
 
@@ -491,22 +618,42 @@ def _resolve_geometry(
         ball_geom: 球 geom 名。
         ball_joint: 球自由关节名。
         flange_body: 法兰 body 名；None 时取拍体父 body。
+        require_tcp_in_racket: 是否校验 TCP/拍面几何契约（A-104）。默认 True；
+            旧模型/测试如显式关闭则跳过契约校验（仍解析 id）。
+        face_tolerance_m: TCP site 到拍面 geom 中心的附加容差（米）。
 
     Returns:
         :class:`RobotGeometry`。
+
+    Raises:
+        ValueError: 名称缺失，或 ``require_tcp_in_racket`` 为真且 TCP/拍面
+            契约不自洽。
     """
     racket_body_id = _mj_id(model, mujoco.mjtObj.mjOBJ_BODY, racket_body, "拍体")
+    racket_center_site_id = _mj_id(
+        model, mujoco.mjtObj.mjOBJ_SITE, racket_center_site, "球拍中心 site"
+    )
+    racket_face_geom_id = _mj_id(
+        model, mujoco.mjtObj.mjOBJ_GEOM, racket_face_geom, "拍面 geom"
+    )
+    if require_tcp_in_racket:
+        _validate_racket_face_contract(
+            model,
+            racket_body=racket_body,
+            racket_body_id=racket_body_id,
+            racket_center_site=racket_center_site,
+            racket_center_site_id=racket_center_site_id,
+            racket_face_geom=racket_face_geom,
+            racket_face_geom_id=racket_face_geom_id,
+            face_tolerance_m=float(face_tolerance_m),
+        )
     if flange_body is None:
         flange_body = _body_name(model, int(model.body_parentid[racket_body_id]))
     return RobotGeometry(
         racket_center_site=racket_center_site,
-        racket_center_site_id=_mj_id(
-            model, mujoco.mjtObj.mjOBJ_SITE, racket_center_site, "球拍中心 site"
-        ),
+        racket_center_site_id=racket_center_site_id,
         racket_face_geom=racket_face_geom,
-        racket_face_geom_id=_mj_id(
-            model, mujoco.mjtObj.mjOBJ_GEOM, racket_face_geom, "拍面 geom"
-        ),
+        racket_face_geom_id=racket_face_geom_id,
         ball_geom=ball_geom,
         ball_geom_id=_mj_id(model, mujoco.mjtObj.mjOBJ_GEOM, ball_geom, "球 geom"),
         racket_body=racket_body,

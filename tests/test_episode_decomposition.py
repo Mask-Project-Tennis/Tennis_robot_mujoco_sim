@@ -93,10 +93,17 @@ _PRIVATE_EXPORTS = [
 ]
 
 
-def _resolved_config() -> ResolvedV12Config:
-    """构造最小合法 ``ResolvedV12Config``（仅供编排测试，不参与真实解析）。"""
+def _resolved_config(robot_id: str = "rm65") -> ResolvedV12Config:
+    """构造最小合法 ``ResolvedV12Config``（仅供编排测试，不参与真实解析）。
+
+    Args:
+        robot_id: 机器人标识；默认 ``"rm65"``（legacy 作用域）。R1-07 之后
+            评分合同版本按 robot_id 作用域解析：RM65→legacy_v1、
+            R1D→r1d_protocol_scoring_v3，需要验证 v3 路径的用例应显式传
+            ``"unitree_r1d"``。
+    """
     return ResolvedV12Config(
-        robot_id="rm65",
+        robot_id=robot_id,
         task_mode="legacy_cli",
         robot_profile_path=None,
         runtime_path=None,
@@ -154,7 +161,7 @@ def test_private_compat_names_are_same_objects(
 
 
 def test_facade_signature_unchanged() -> None:
-    """facade 签名逐字保留（含 9 个 UNSET 覆盖参数与顺序）。"""
+    """facade 签名逐字保留（含 9 个 UNSET 覆盖参数与顺序；R3-03 追加取消令牌 keyword-only）。"""
     import inspect
 
     from src.sim.episode_runtime import UNSET
@@ -176,6 +183,7 @@ def test_facade_signature_unchanged() -> None:
         "ball_initial_state",
         "evaluation_protocol",
         "physics_override",
+        "cancellation",
     ]
     defaults = inspect.signature(v12_episode.run_v12_episode).parameters
     for name in (
@@ -192,7 +200,7 @@ def test_facade_signature_unchanged() -> None:
         assert defaults[name].default is UNSET, name
     assert defaults["dump_trajectory"].default is None
     assert defaults["post_exec_hooks"].default == ()
-    for name in ("ball_initial_state", "evaluation_protocol", "physics_override"):
+    for name in ("ball_initial_state", "evaluation_protocol", "physics_override", "cancellation"):
         assert defaults[name].default is None, name
 
 
@@ -318,6 +326,8 @@ def test_stage_order_and_injected_classes(monkeypatch: pytest.MonkeyPatch) -> No
     assert captured["run_kwargs"] == {
         "max_steps": 7,
         "first_plan_flight": False,
+        # B4/S11：EpisodeRunner.run 新增仅关键字 deadline_monotonic（无预算时显式传 None）
+        "deadline_monotonic": None,
     }
     assemble_kwargs = captured["assemble_kwargs"]
     assert isinstance(assemble_kwargs, dict)
@@ -391,7 +401,12 @@ def test_facade_stays_thin() -> None:
 
 
 def test_execution_orchestrator_stays_small() -> None:
-    """结构防回退：``run_v12_episode_impl`` 行数 < 250（只编排、不复制阶段）。"""
+    """结构防回退：``run_v12_episode_impl`` 行数 < 300（只编排、不复制阶段）。
+
+    B5/S12 起评价入口需要内联评分合同版本解析与 ``k_hit_remaining`` 校验
+    （design §1.3，D-002），实现由 250 行量级增至 279 行；上限从 250 调整为
+    300 以继续拦截“把阶段实现抄进编排器”，若再增长应先抽 helper。
+    """
     tree = ast.parse(EXECUTION_PATH.read_text(encoding="utf-8"))
     function = next(
         node
@@ -400,7 +415,7 @@ def test_execution_orchestrator_stays_small() -> None:
     )
     assert function.end_lineno is not None
     assert function.lineno is not None
-    assert function.end_lineno - function.lineno + 1 < 250
+    assert function.end_lineno - function.lineno + 1 < 300
 
     source = EXECUTION_PATH.read_text(encoding="utf-8")
     for stage_call in (
@@ -508,9 +523,12 @@ def test_evaluation_main_budget_preserves_prepared_horizon(
         captured["capture_kwargs"] = kwargs
         return "evidence-sentinel"
 
-    def fake_score(evidence: object, protocol: object) -> dict[str, object]:
+    def fake_score(
+        evidence: object, protocol: object, **kwargs: object
+    ) -> dict[str, object]:
         sequence.append("score")
         captured["evaluate_args"] = (evidence, protocol)
+        captured["score_kwargs"] = dict(kwargs)
         return {"status": "ok"}
 
     def fake_post_hit(**kwargs: object) -> tuple[int, None]:
@@ -530,8 +548,11 @@ def test_evaluation_main_budget_preserves_prepared_horizon(
     monkeypatch.setattr(execution, "run_post_hit", fake_post_hit)
     monkeypatch.setattr(execution, "build_result", fake_result)
 
+    # R1-07：评分合同版本按 robot_id 作用域解析；本用例验证 R1D 默认 v3
+    # 路径（RM65 现在解析为 legacy_v1，见评分合同按机器人作用域规格）。
     result = execution.run_v12_episode_impl(
-        _resolved_config(), evaluation_protocol=protocol
+        _resolved_config(robot_id="unitree_r1d"),
+        evaluation_protocol=protocol,
     )
 
     assert result == "result-sentinel"
@@ -547,9 +568,11 @@ def test_evaluation_main_budget_preserves_prepared_horizon(
     assert captured["run_kwargs"] == {
         "max_steps": expected_max_steps,
         "first_plan_flight": False,
+        # B4/S11：一致地显式传 deadline_monotonic=None（无软预算）
+        "deadline_monotonic": None,
     }
-    # 原安全器禁豁免设置必须保留：max(99, terminal_exempt_steps + 1)
-    assert fake_assembly.safety.k_hit_remaining == max(99, 20 + 1)
+    # D-002：评价路径 k_hit 直接取协议值（默认 99），不再 max(99, exempt+1)。
+    assert fake_assembly.safety.k_hit_remaining == protocol.k_hit_remaining == 99
     recovery_kwargs = captured["recovery_kwargs"]
     assert isinstance(recovery_kwargs, dict)
     assert recovery_kwargs["protocol"] is protocol
@@ -562,6 +585,10 @@ def test_evaluation_main_budget_preserves_prepared_horizon(
     assert capture_kwargs["run_metrics"]["stop_reason"] == "max_steps"
     assert capture_kwargs["recovery"] == "recovery-sentinel"
     assert captured["evaluate_args"] == ("evidence-sentinel", protocol)
+    # B5/S12：评分入口显式传生效评分合同版本（默认 v3）。
+    assert captured["score_kwargs"] == {
+        "evaluation_contract_version": scoring_module.EVALUATION_CONTRACT_VERSION_V3
+    }
     result_kwargs = captured["result_kwargs"]
     assert isinstance(result_kwargs, dict)
     assert result_kwargs["evaluation"] == {"status": "ok"}
@@ -636,7 +663,9 @@ def test_evaluation_rejects_effective_first_plan_flight(
         sequence.append("capture")
         return "evidence-sentinel"
 
-    def fake_score(evidence: object, protocol: object) -> dict[str, object]:
+    def fake_score(
+        evidence: object, protocol: object, **kwargs: object
+    ) -> dict[str, object]:
         sequence.append("score")
         return {"status": "ok"}
 
@@ -748,6 +777,8 @@ def test_legacy_budget_and_flight_unchanged(
     assert captured["run_kwargs"] == {
         "max_steps": 7,
         "first_plan_flight": True,
+        # B4/S11：legacy 预算/飞行语义不变，仅新增显式 deadline=None
+        "deadline_monotonic": None,
     }
     # legacy 分支不得触碰评价模式安全器设置
     assert not hasattr(fake_assembly, "safety")
@@ -1077,8 +1108,14 @@ def _install_s4_stage_spies(
         recorded["capture"] = kwargs
         return evidence_sentinel
 
-    def _evaluate(evidence: object, protocol: object) -> SimpleNamespace:
-        recorded["evaluate"] = {"evidence": evidence, "protocol": protocol}
+    def _evaluate(
+        evidence: object, protocol: object, **kwargs: object
+    ) -> SimpleNamespace:
+        recorded["evaluate"] = {
+            "evidence": evidence,
+            "protocol": protocol,
+            "kwargs": kwargs,
+        }
         return SimpleNamespace(recovery=recorded["capture"]["recovery"])
 
     def _build_result(**kwargs: object) -> SimpleNamespace:
@@ -1359,7 +1396,9 @@ def test_evaluation_runner_error_skips_recovery_and_result(
         capture_spy.append(dict(kwargs))
         raise AssertionError("主段异常后不得捕获评价证据")
 
-    def _evaluate(evidence: object, protocol: object) -> None:
+    def _evaluate(
+        evidence: object, protocol: object, **kwargs: object
+    ) -> None:
         evaluate_spy.append({"evidence": evidence, "protocol": protocol})
         raise AssertionError("主段异常后不得进入评价")
 
@@ -1413,7 +1452,9 @@ def test_evaluation_recovery_error_skips_evaluation_and_result(
         capture_spy.append(dict(kwargs))
         return SimpleNamespace(recovery=kwargs["recovery"])
 
-    def _evaluate(evidence: object, protocol: object) -> SimpleNamespace:
+    def _evaluate(
+        evidence: object, protocol: object, **kwargs: object
+    ) -> SimpleNamespace:
         evaluate_spy.append({"evidence": evidence, "protocol": protocol})
         return SimpleNamespace(recovery=None)
 

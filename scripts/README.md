@@ -37,6 +37,8 @@
 
 下列命令在仓库根目录执行；仿真/真机命令的边界与前置条件见各专题文档，未通过的验收能力不得当作已验收。
 
+**真机命令需现场授权（先读）**：`run_real_robot.py`、`replay_trajectory.py` 等真机入口执行**真机路径**前需现场授权，并满足对应机体既有前置——R1D 阶段 4 须 G3 实机只读通过、G4 全部确认项冻结（G3/G4 仅约束 Unitree R1D，不适用于 RM65）；RM65 按既有安全流程执行。`replay_trajectory.py` 未加 `--mock` 时**默认连接真机**，离线验证/流程演练必须显式加 `--mock`（FakeRobot，无真机）。本节仅汇总前置提示，不新增、不取消任何操作授权；详见 [src/real/README.md §安全红线](../src/real/README.md#安全红线先读)。
+
 ```bash
 # 仿真（力矩模式，默认）
 python scripts/rm65_mpc_v12.py --serve-box --ball-speed 7
@@ -64,6 +66,27 @@ python scripts/tools/rm65_joint_viewer.py
 ruff check src/ tests/ scripts/
 ```
 
+### CLI 退出码与失败证据（B4/S11；E-101）
+
+- 成功（`execution_outcome="completed"`）写出 v2 产物后返回 `0`；失败**非零退出**
+  并显式打 stderr：RM65 的运行期异常与写盘异常、R1D overlay 的写盘异常为 `exit 1`，
+  stderr 标 `episode_failed=true`（运行期）或 `artifact_write_failed=true`（写盘），
+  带 `robot_id`/`stage`/`error_type`；R1D overlay 与 R1D 固定任务入口
+  （`--sim-task-config`）的既有运行异常路径仍走 `parser.error`（`exit 2`）。
+- 失败时尽力在 `--output` 目录写旁路 `<output>/execution_failure.json`：它是
+  attempt 记录（schema `r1d_episode_attempt_v1`，extra 标
+  `record_kind="cli_execution_failure"`、`artifact_schema="v12_execution_failure_v1"`、
+  `artifact_committed=false`），不属于 v2 受控产物集合、不进 `v12_episode/` 事务，
+  记录 outcome/failure_reason/stage/robot_id/error_type/error_message/traceback；
+  该文件写不出来只记日志，不改变原始失败语义。
+- 参数/配置解析错误仍走 `parser.error`（argparse `exit 2`），不写成功产物、也不
+  改写既有参数校验与 R1D 既有入口的退出码边界。
+- 失败路径**不得**补写伪成功 completion/NPZ：产物写盘与运行异常分别显式失败，
+  不吞异常、不静默假装成功。
+- 测试：`tests/test_cli_failure_lifecycle.py`（CLI 退出码/失败记录、worker
+  timeout/interrupted completion、调度器 strict 退出与摘要）、
+  `tests/test_episode_failure_lifecycle.py`（runner 软 deadline/attempt 记录）。
+
 ## 核心算法脚本
 
 | 脚本 | 用途 | 关键特性 |
@@ -87,7 +110,7 @@ ruff check src/ tests/ scripts/
 | `rm65_evaluate.py` | 评估脚本（用法见 [docs/rm65_evaluate_usage.md](../docs/rm65_evaluate_usage.md)） |
 | `run_20hits_video.py` | 连续 20 次击打视频生成 |
 | `run_real_robot.py` | 真机入口（--robot-config 可选机器人描述，默认 configs/robots/rm65.yaml；描述加载/校验失败以日志+退出码 2 呈现）。真机边界与 RealRunner 生命周期见 [src/real/README.md](../src/real/README.md)，逐 API 测试见 [tools/test_real_robot/README.md](tools/test_real_robot/README.md) |
-| `replay_trajectory.py` | 轨迹回放（含 --speed 安全检查）；字段语义与真机重演见 [src/real/README.md §轨迹重演](../src/real/README.md#轨迹重演字段语义与真机重演) |
+| `replay_trajectory.py` | 真机轨迹重演 CLI（含 `--speed` 安全检查；**默认连接真机**：未加 `--mock` 时构造 `RobotInterface` 并 connect，会向真机下发关节命令；离线验证/流程演练必须加 `--mock` 使用 FakeRobot）。真机执行需**现场授权**并满足对应机体既有前置：R1D 阶段 4 须 G3 只读通过、G4 冻结（仅 R1D 作用域，不适用于 RM65）；本 CLI 当前真机后端为 RM65 `RobotInterface`，按 RM65 既有安全流程执行（见 [src/real/README.md §安全红线](../src/real/README.md#安全红线先读)）。`--speed` 默认 0.1、>1.0 拒绝（仅支持减速）。字段语义与三层速度防御见 [src/real/README.md §轨迹重演](../src/real/README.md#轨迹重演字段语义与真机重演) |
 | `trajectory_studio.py` | 轨迹交互式查看/编辑工具（CLI/TUI，可用 print 输出界面；用途与参数见脚本 docstring） |
 
 ## R1D 单臂控制 + 双侧渲染入口（阶段 3 旧路径，保留兼容）
@@ -195,6 +218,11 @@ python scripts/exp/run_r1d_paper_smoke.py \
   旧表头并要求新 campaign root 或重新物化。
 - E1 评价证据契约（`V12EpisodeResult.evaluation_evidence`）见
   [src/sim/episode/README.md §E2d](../src/sim/episode/README.md#e2d-单次捕获同对象评分结果携带证据executionpy--typespy--resultspy)。
+- B4/S11 退出码与失败语义：调度器按 `R1D_SOFT_DEADLINE_S = max(1.0, 0.9 × timeout)`
+  注入 worker 软 deadline（协作式，不中断 native solver），timeout/interrupted
+  attempt 只写非成功 completion；`--fail-on-zero-success` 为 opt-in（默认退出码
+  不变），结束输出单行 `r1d_tuning_summary_v1` 摘要并写入 manifest `summary` 键。
+  详见 `scripts/exp/README.md` §B4 失败生命周期与 worker/调度器退出码。
 
 ## tools/ — 独立工具（阶段 2 新增 3 个，阶段 4 新增 2 个）
 

@@ -1,8 +1,9 @@
 # R1D × V12 Parity 使用与复现指南
 
-> 版本：2026-11-19（T9 交付）
-> 适用范围：本仓库 `feat/r1d-v12-parity` 分支上的 R1D 单臂 V12 共享管线、
-> 实物规格球拍、两模式固定案例与论文实验 smoke 链路。
+> 版本：2026-11-19（T9 交付）；2026-11-23 增补 §6.3（B5/S13 物理身份与评分版本）
+> 适用范围：本仓库 `main` 分支上的 R1D 单臂 V12 共享管线、实物规格球拍、
+> 两模式固定案例与论文实验 smoke 链路。T9 交付记录日期为 2026-11-19；当时分支名
+> `feat/r1d-v12-parity` 已不存在，本文以当前工作区实测与带日期报告为准。
 > 本文只描述**已经实现并被测试/产物验证**的命令；超出本文范围的参数组合
 > 视为未验收。
 
@@ -15,7 +16,7 @@
 | 跑 R1D 闭环仿真/旧 stage3 兼容入口 | §5「R1D 其他常用入口」§5.1「阶段 3（r1d_runner）兼容入口」 |
 | 跑论文 smoke 链路（runner→统计→图表） | §8「论文实验 smoke 链路」 |
 | 用多机器人关节查看器 | §7 末尾「多机器人关节查看器」 |
-| 查配置分层、球拍来源 | §6「配置分层」§6.2「球拍（RacketProfile）与来源」 |
+| 查配置分层、球拍来源、物理身份/评分版本 | §6「配置分层」§6.2「球拍（RacketProfile）与来源」§6.3「物理身份、provisional 标记与评分版本」 |
 | 查留出集、非实时等限制 | §9「留出集与限制」 |
 | 查可版本控制的证据索引 | §10「证据索引」 |
 
@@ -117,26 +118,40 @@ python scripts/rm65_mpc_v12.py \
 冻结结果（v2 产物，`experiment_data/r1d_v12_parity/baseline/` 不含此项，
 逐回合产物在 `results/r1d_v12_parity/t7/` 与 `validation/`）：
 
-| 模式 | seed | physical_hit_type | step | face_speed [m/s] | distance [m] | failure_reason | wall [s] |
+| 模式 | seed | physical_hit_type | step | face_speed [m/s] | distance [m] | failure_reason | wall [s]（历史） |
 |---|---|---|---|---|---|---|---|
 | torque | 42 | active | 259 | 1.7893 | -0.007512 | null | ≈94.8 |
 | position | 42 | active | 255 | 0.8412 | -0.005437 | null | ≈59.0 |
 
+表中 wall 是 **2026-11-19 Windows 记录**（历史参考，不是当前平台实测）；平台迁移说明
+见 parity 报告附录 C。**2026-11-23 Linux x86_64 基线实测**（`00-baseline`，K-001 修复前；
+修复仅刷新派生常量，未重测耗时）：torque 首 plan ≈10.9 s / 整回合 ≈35.2 s，position
+首 plan ≈19.5 s / 整回合 ≈20.6 s（详见 §9 限制 1）；两平台数值不可互相外推。
+
 判据：`hit.physical_hit=true` 且 `physical_hit_type=active`，`contact_events` 中
 `surface_kind=face`、`physical_contact=true`、`distance_m<=0`，同一物理步
-`face_speed_m_s>0.3`。不得用 `pos_error`/回放合成反弹替代。
+`face_speed_m_s>0.3`。不得用 `pos_error`/回放合成反弹替代。R1D 上 legacy `hit_type`
+与 `physical_hit_type` 同源（见 §7 同源说明）；不得把两者的结构冗余误读成两套独立判据。
 
 验收测试：
 
 ```bash
 python -m pytest tests/test_r1d_v12_acceptance.py -q
-# 3 passed；会真实跑两模式固定案例（约 2.5–4 分钟）
+# 3 passed（2026-11-23 Linux x86_64 复测；真实跑两模式固定案例，约 1–4 分钟）
 ```
 
 带日期证据：上述硬验收数字/耗时、判据与复现命令见
-[2026-11-18 R1D×V12 parity 报告](experiments/reports/2026-11-18-r1d-v12-parity.md) §5.3；
-留出集（seeds 0–9 × 两模式）见同报告 §6。测试入口是 `tests/test_r1d_v12_acceptance.py`；
-全量 `pytest tests/` 的 T0 既有失败口径见 §9 第 5 条。历史数字引用必须带日期。
+[2026-11-18 R1D×V12 parity 报告](experiments/reports/2026-11-18-r1d-v12-parity.md) §5.3
+与附录 D（2026-11-23 复测勘误）；留出集（seeds 0–9 × 两模式）见同报告 §6。
+测试入口是 `tests/test_r1d_v12_acceptance.py`；全量 `pytest tests/` 的 T0 既有失败口径见 §9 第 5 条。
+历史数字引用必须带日期。
+
+**2026-11-23 K-001 复测勘误（Linux x86_64）**：`7426776`（2026-11-22，“refresh MuJoCo
+derived constants after overrides”）物理修复后，torque 固定案例 face_speed 由
+`1.7893074867918355` 变为 `1.7893126535479662`（接触步 259、`contact_distance` 不变，
+物理语义未变）；冻结场景值已按本机实测更新（`1e-12` 判据不变，未回退常量刷新）。
+修复前 2026-11-23 两次独立实测为 1 failed / 2 passed；此前“3 passed”的历史值为修复前口径。
+Windows/default 期望值（1.7893074935443316）未在本机复验，不得据 Linux 实测外推。
 
 ## 5. R1D 其他常用入口
 
@@ -194,9 +209,9 @@ python scripts/rm65_mpc_v12.py \
 | 层 | 文件 | 职责 |
 |---|---|---|
 | 机器人描述 | `configs/robots/rm65.yaml`、`configs/robots/r1d_right.yaml` | robot_id / model_path / 主动关节名；无任务数值 |
-| 运行参数 | `configs/robots/rm65.yaml` 对应 runtime、`r1d_v12_runtime_right.yaml` | init_q、PD、限位、底座/升降/躯干、球拍安装；R1D 值多为 provisional |
+| 运行参数 | `configs/robots/rm65.yaml` 对应 runtime、`r1d_v12_runtime_right.yaml` | init_q、PD、限位、底座/升降/躯干、球拍安装；R1D 值多为 provisional；`joint_dynamics` 为估计阻尼/armature 单一来源 |
 | V12 任务 | `configs/default.yaml` → `v5_active_hit.yaml` → `mpc.yaml` → CLI | 所有机器人的共同解析基线 |
-| R1D 覆盖 | `configs/r1d_v12.yaml` | 只放确有差异字段（target 等），不复制基线 |
+| R1D 覆盖 | `configs/r1d_v12.yaml` | 只放确有差异字段（`target.*`、`physics` 球物理、`metadata.target` 来源标记），不复制基线 |
 | 球拍 | `configs/rackets/blade100_v9_reference.yaml`、`rm65_legacy.yaml` | 几何/质量/COM/惯量/安装/来源；TCP=拍面中心 |
 | 场景冻结 | `configs/scenarios/r1d_v12_active.yaml` | 两模式覆盖、共同物理、seed、哈希、复现命令 |
 
@@ -246,6 +261,52 @@ legacy 布局——白线口径应以 `fixed_scene_params` 的 court 字段为�
 （自 `src/robot/rm65_model.xml` 导出，`provenance=legacy_model`）。不改 XML/URDF；
 替换球拍或标定安装需重跑 T7 验收与留出集。
 
+### 6.3 物理身份、provisional 标记与评分版本（B5/S13）
+
+B5/S13 起，R1D×V12 的物理参数各自只有**一个生效来源**，临时性/来源随产物
+落盘，不再散落在代码常量或注释里：
+
+- **关节阻尼/armature（runtime `joint_dynamics`）**：唯一来源是
+  `configs/robots/r1d_v12_runtime_right.yaml` 的 `joint_dynamics` 节
+  （`source: estimated`、`provisional: true`，
+  `dof_damping=[2.0,2.0,1.0,0.5,0.3,0.2,0.1]`、
+  `dof_armature=[0.2,0.2,0.1,0.05,0.03,0.02,0.01]`）。缺节时
+  `resolve_joint_dynamics` 回退 `src/robot/constants.py` 标称估算值并告警；
+  执行/规划/规划工厂统一经同一注入入口，数值逐项不变。该组仍为
+  estimated/provisional，**不是真机权威值**。
+- **球物理（task `physics`）**：唯一来源是 `configs/r1d_v12.yaml` 的
+  `physics` 节（`source: estimated_model`、`provisional: true`；
+  `ball_radius=0.033`、`bounce_restitution=0.75`、`bounce_friction=0.95`、
+  `ball_mass=0.058`），写入 scene 并记录 sources；缺节回退 constants 标称值
+  并告警。替换为实测值需显式更新该节并重跑固定案例/留出集。
+- **目标区域来源（`metadata`）**：`configs/r1d_v12.yaml` 的
+  `metadata.target.center` 记录 `source: configs/r1d_sim_right.yaml`、
+  `kind: provisional`、`provisional: true` 与 note；`configs/r1d_sim_right.yaml`
+  是 **R1D 阶段 3 仿真场景的目标配置**，因此这些 `target.*` 是**仿真临时值，
+  不是硬件权威数值**，T4 真机确认前不得转述为真机期望/验收值。解析结果携带
+  `target_metadata`，产物在 v2 payload **顶层条件写** `target_metadata`
+  （每个目标路径为 `{value, source, kind, provisional}` 短键；运行时
+  `metadata`/`metrics` 内亦保留同名节，见
+  [src/sim/artifacts/README.md](../src/sim/artifacts/README.md)）；历史产物缺
+  该字段按 `kind: unknown` 读取、**不回填、不造值**。未知来源标 `kind: unknown`。
+- **有效物理身份 `r1d_effective_physics_v1`**：
+  `src/sim/episode/physics.py::effective_physics_identity` 以**构建后**的
+  执行/规划 `MjModel` 实际数组（dof_damping/armature/frictionloss、执行器
+  数组、`opt`、球 geom/质量/摩擦、拍体质量惯量）与 physics override
+  条件/scale 派生 canonical JSON 摘要；规划/执行不 parity 时先抛
+  `ValueError`。可用时产物写 `physics_identity` 并把 hash 写入
+  `input_sha256["effective_physics"]`；RM65/fake 不写。旧产物缺该节按
+  unknown 读取、**不回填**。
+- **评分合同版本**：R1D 评价默认
+  `evaluation_contract_version="r1d_protocol_scoring_v3"`（B5/S12），写入
+  产物顶层；历史 v2 重评分必须显式 `r1d_execution_safety_v2`，legacy 旧
+  19 键输出不变。产物不伪造缺失版本。
+- **哈希影响与 campaign**：修改上述 YAML（`physics`/`metadata`/
+  `joint_dynamics` 或任何被哈希的配置）会改变相关 `input_sha256` 角色
+  （`task`/`runtime`/`effective_physics` 等），因此固定案例冻结哈希需按
+  A-020 归因。既有旧 campaign/旧产物不自动升级、不重写冻结哈希；需要新
+  结论时应新建 revision/campaign 重新物化。旧产物仍按只读历史证据引用。
+
 ## 7. 产物与回放
 
 每个回合输出（`--output DIR`）：
@@ -263,6 +324,9 @@ v2 JSON 关键字段（以 `serialization.build_episode_payload` 实际输出为
 scene_snapshot/assets/target/workspace_radius/ball_initial/backend/phase_timings/
 wall_time_s/failure_reason/episode/hit/units/control/proximity/note`
 （依赖闭包写入后追加 `dependencies`；无 `config_sha256`，配置整体在 `config` 字典中）。
+R1D 回合还按可用性条件追加 `target_metadata` / `physics_identity` /
+`evaluation_contract_version`，`input_sha256` 可含 `effective_physics` 角色（见
+§6.3 与 [src/sim/artifacts/README.md](../src/sim/artifacts/README.md)）。
 字段与回放校验规则见 [src/sim/artifacts/README.md](../src/sim/artifacts/README.md)。
 `hit.contact_events[]` 为真实物理接触事件：
 
@@ -274,6 +338,15 @@ face_speed_m_s, physical_contact, hit_type
 
 只有 `distance_m<=0` 才记为 `physical_contact`；正距离 margin 只进
 `proximity`，不产生 hit。失败/安全停止回合也会落盘 `failure_reason`。
+
+**R1D 上 legacy 与 physical 命中字段同源（诊断冗余，不是两套判据）**：
+`hit_type`（legacy）与 `physical_hit_type` 在 R1D 上都来自同一 `SimComponent`
+接触判定——同一 `_collect_contact_events` 的 `distance_m<=0` 谓词、同一
+`racket_face` geom 对、同一 `face_speed_m_s>0.3` 阈值，因此
+`legacy_vs_physical_divergence` 在 R1D 结构上不可达（恒为无差异）。保留双字段
+是为了 RM65 兼容（RM65 的 legacy 为接触名子串匹配、physical 为 geom 对判定，
+两者口径不同）与诊断冗余；**不要为制造差异而修改判据**。产物命中主字段取
+legacy `hit_type`，`physical_*` 字段用于交叉核对。
 
 回放：
 
@@ -371,15 +444,19 @@ smoke 规模，未跑完整批量。
 
 限制：
 
-1. **不是实时**：R1D 固定案例单回合 wall 约 59–95 s，首 plan 36–61 s（Python FD）；
-   论文计时章节不得引用本机 R1D 数值作为实时性能。
-2. **R1D 关节阻尼/armature 为估计值**：R1D 官方 URDF 未声明，V12 路径在
-   `src/sim/v12_robot_adapter.py` 构造时向内存模型注入
-   `damping=(2,2,1,0.5,0.3,0.2,0.1)`、`armature=(0.2,0.2,0.1,0.05,0.03,0.02,0.01)`
-   （estimated/provisional；参考 RM65 同口径，不改 XML/URDF）。替换官方值需
-   重跑 T7 验收与留出集。该组常量仅存在于代码层，**不写入 v2 产物/snapshot
-   哈希**；因此旧产物仍可通过哈希回放，但动力学不会随常量变化复现（已知限制，
-   详见 T7 报告 §3.2）。
+1. **不是实时**：R1D 固定案例单回合 wall 在 2026-11-19 Windows 记录为约 59–95 s、
+   首 plan 36–61 s（Python FD，历史记录）；2026-11-23 Linux x86_64 基线实测
+   （`00-baseline`，K-001 修复前）torque 首 plan ≈10.9 s / 整回合 ≈35.2 s，position
+   首 plan ≈19.5 s / 整回合 ≈20.6 s。均为离线量级，论文计时章节不得引用本机 R1D
+   数值作为实时性能；两平台耗时不可互相外推。
+2. **R1D 关节阻尼/armature 为估计值**：R1D 官方 URDF 未声明，B5/S13 起唯一
+   来源是 runtime `joint_dynamics`（`dof_damping=(2,2,1,0.5,0.3,0.2,0.1)`、
+   `dof_armature=(0.2,0.2,0.1,0.05,0.03,0.02,0.01)`，`source=estimated`、
+   `provisional=true`；缺节回退 constants 并告警），执行/规划统一注入，不改
+   XML/URDF。替换为官方/实测值需更新该节并重跑 T7 验收与留出集。该组数值现已
+   进入有效物理身份（产物 `physics_identity` 与
+   `input_sha256["effective_physics"]`）；旧产物无该节按 unknown 读取，仍按
+   历史只读证据引用（详见 T7 报告 §3.2 与 §6.3）。
 3. **左臂只渲染**：左臂固定姿态，不参与控制；左侧固定案例不承担验收。
 4. **R1D X 墙未启用**（`enabled=false`），中线保护由 T2 的命名保护接触对承担；
    不要把 RM65 的 `world_x/-0.1` 直接套到 R1D。

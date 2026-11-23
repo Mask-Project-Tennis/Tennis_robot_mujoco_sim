@@ -2,7 +2,7 @@
 
 > **日期**: 2026-09-12（数据完成 2026-09-11 22:41）
 > **编号**: exp17h
-> **数据目录**: [experiment_data/exp17h_extreme/](../../experiment_data/exp17h_extreme/)
+> **数据目录**: [experiment_data/exp17h_extreme/](../../../experiment_data/exp17h_extreme/)
 > **状态**: ✅ 完成
 > **背景**: [exp17g](2026-09-11_exp17g_spatial_power.md) 定案「走廊单独显著但被时间窗覆盖」后，
 > 为「走廊贡献是条件性的、集中在高扰动与紧余量区域」叙事补两个维度的证据。

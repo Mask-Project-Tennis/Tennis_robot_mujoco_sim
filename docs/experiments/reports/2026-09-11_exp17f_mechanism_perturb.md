@@ -5,7 +5,7 @@
 > **数据目录**: [experiment_data/exp17f_mechanism_perturb/](../../../experiment_data/exp17f_mechanism_perturb/)
 > **状态**: ✅ 完成
 > **背景**: exp17d 标称四档显示 softmin 主导标称性能，本实验在**扰动网格**下补
-> tube_only / softmin_only 两档，与 [exp17b](2026-09-11_exp17b_perturb_grid.md) 的
+> tube_only / softmin_only 两档，与 [exp17b](2026-09-10_exp17b_perturb_grid.md) 的
 > full / none 拼成完整四档 × 5×4 网格，供 C2 机制归因
 
 ## 目的

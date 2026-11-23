@@ -44,6 +44,7 @@ import mujoco
 import render_hits as rh  # 复用尾迹常量 / 包装模型 / 叠加绘制 / 输出目录
 from PIL import Image, ImageDraw
 
+from src.sim.artifacts.consumer_io import load_legacy_episode_npz
 from src.utils.mujoco_loader import load_mujoco_model
 
 OUT_DIR = rh.OUT_DIR
@@ -87,7 +88,8 @@ def main() -> None:
                         help="接触窗口段播放速度")
     args = parser.parse_args()
 
-    rec = np.load(args.npz)
+    # 独立旧格式 episode NPZ（含 metadata）；位于受控新协议目录或使用协议文件名时显式拒绝。
+    rec = load_legacy_episode_npz(args.npz)
     md = json.loads(str(rec["metadata"]))
     q_actual = np.asarray(rec["q_actual"])
     ball = np.asarray(rec["ball_pos"])

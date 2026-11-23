@@ -46,6 +46,8 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+from src.sim.artifacts.consumer_io import open_consumer_artifacts
+
 if TYPE_CHECKING:
     from scripts.exp.r1d_tuning_schema import AttemptResult, CampaignConfig, TaskSpec
     from src.sim.configuration.types import ResolvedV12Config
@@ -100,6 +102,10 @@ _METADATA_IDENTITY_FIELDS = ("mode", "candidate_id", "case_id", "physics_conditi
 
 class TuningReplayError(RuntimeError):
     """attempt 证据回放重建/校验失败（输入不完整、摘要漂移或身份不符）。"""
+
+
+class TuningReplayGenerationError(TuningReplayError, ValueError):
+    """分次读取 v2 产物时发现代际（generation）变化：拒绝旧数组配新模型。"""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1057,24 +1063,107 @@ def _verify_v2_consumption_binding(
             )
 
 
-def _load_v2_artifacts(v2_dir: Path) -> SimpleNamespace:
-    """用既有 reader/bundle 构建器读取 v2 产物（不复制第二套加载器）。"""
-    from src.sim.artifacts import build_replay_bundle, load_episode_artifacts
+def _v2_payload_and_config(
+    payload: Any,
+) -> tuple[Any, Any]:
+    """校验 payload 类型并恢复保存的 v12 配置（读取口径不变）。"""
+    if not isinstance(payload, Mapping):
+        raise TuningReplayError("v2 payload 必须是 JSON 对象")
+    return payload, _load_saved_config(payload)
+
+
+def _load_v2_artifacts_controlled(v2_dir: Path) -> SimpleNamespace:
+    """新协议目录：同一受控会话内分次读取并核对 generation（T3）。
+
+    ``load_episode_artifacts`` 与 ``build_replay_bundle`` 是两次独立读取；本函数
+    在**同一把产物锁**（同线程重入）内先物化 payload，再两次调用既有入口，
+    最后再次 ``load_view`` 核对 generation 未变。generation 变化即抛
+    :class:`TuningReplayGenerationError`，禁止旧数组配新模型。
+    """
+    from src.sim.artifacts import (
+        ArtifactBusyError,
+        artifact_read_session,
+        build_replay_bundle,
+        load_episode_artifacts,
+    )
 
     try:
-        artifacts = load_episode_artifacts(v2_dir)
-        bundle = build_replay_bundle(v2_dir)
+        with artifact_read_session(v2_dir) as session:
+            first = session.load_view()
+            artifacts = load_episode_artifacts(v2_dir)
+            bundle = build_replay_bundle(v2_dir)
+            second = session.load_view()
+    except TuningReplayGenerationError:
+        raise
+    except ArtifactBusyError as exc:
+        raise TuningReplayError(
+            f"v2 产物正被并发写入，拒绝回放：{v2_dir}：{exc}"
+        ) from exc
     except (OSError, ValueError, TypeError, KeyError) as exc:
         raise TuningReplayError(
             f"v2 产物无法读取/重建 V12RobotBundle：{v2_dir}：{exc}"
         ) from exc
-    payload = artifacts.payload
-    if not isinstance(payload, Mapping):
-        raise TuningReplayError("v2 payload 必须是 JSON 对象")
-    config = _load_saved_config(payload)
+    first_generation = first.generation_id
+    if second.generation_id != first_generation:
+        raise TuningReplayGenerationError(
+            "v2 产物在读取期间被替换："
+            f"generation {first_generation} -> {second.generation_id}"
+            f"（{v2_dir}）；拒绝旧数组配新模型，请重试回放"
+        )
+    artifacts_generation = getattr(artifacts, "generation_id", None)
+    if (artifacts_generation is not None
+            and str(artifacts_generation) != str(first_generation)):
+        raise TuningReplayGenerationError(
+            "v2 产物读取结果的 generation 与受控清单不一致："
+            f"artifacts={artifacts_generation}，清单={first_generation}"
+            f"（{v2_dir}）；拒绝旧数组配新模型"
+        )
+    payload, config = _v2_payload_and_config(first.payload)
     return SimpleNamespace(
         artifacts=artifacts, payload=payload, config=config, bundle=bundle
     )
+
+
+def _load_v2_artifacts(v2_dir: Path) -> SimpleNamespace:
+    """用既有 reader/bundle 构建器读取 v2 产物（不复制第二套加载器）。
+
+    R1-ART-01：格式判定与读取在同一个 artifact 读锁内完成。新协议目录在锁内
+    走 :func:`_load_v2_artifacts_controlled`（同线程只读重入，受控会话内读取并
+    核对 generation）；legacy 目录同样在锁内保持原有裸读调用与错误文案。
+    """
+    from src.sim.artifacts import (
+        ArtifactBusyError,
+        build_replay_bundle,
+        load_episode_artifacts,
+    )
+
+    try:
+        with open_consumer_artifacts(
+                v2_dir, load_arrays=False, load_payload=False) as access:
+            if not access.legacy:
+                return _load_v2_artifacts_controlled(v2_dir)
+            try:
+                artifacts = load_episode_artifacts(v2_dir)
+                bundle = build_replay_bundle(v2_dir)
+            except (OSError, ValueError, TypeError, KeyError) as exc:
+                raise TuningReplayError(
+                    f"v2 产物无法读取/重建 V12RobotBundle：{v2_dir}：{exc}"
+                ) from exc
+            payload, config = _v2_payload_and_config(artifacts.payload)
+            return SimpleNamespace(
+                artifacts=artifacts, payload=payload, config=config,
+                bundle=bundle,
+            )
+    except TuningReplayError:
+        raise
+    except ArtifactBusyError as exc:
+        raise TuningReplayError(
+            f"v2 产物正被并发写入，拒绝回放：{v2_dir}：{exc}"
+        ) from exc
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        raise TuningReplayError(
+            f"v2 产物无法读取/重建 V12RobotBundle：{v2_dir}：{exc}"
+        ) from exc
 
 
 def _verify_v2_identity(

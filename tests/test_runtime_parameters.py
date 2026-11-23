@@ -8,6 +8,7 @@ simulation 完整性预检、数组不别名输入、手构与 YAML 共用校验
 
 from __future__ import annotations
 
+import logging
 import os
 import subprocess
 import sys
@@ -19,11 +20,17 @@ import numpy as np
 import pytest
 import yaml
 
+from src.robot.constants import (
+    R1D_ESTIMATED_DOF_ARMATURE,
+    R1D_ESTIMATED_DOF_DAMPING,
+)
 from src.robot.robot_profile import RobotProfile
 from src.robot.runtime_parameters import (
+    JointDynamicsConfig,
     RobotRuntimeParameters,
     SceneParameters,
     load_runtime_parameters,
+    resolve_joint_dynamics,
     validate_runtime_parameters,
 )
 
@@ -205,6 +212,31 @@ def _write_runtime(
     path = directory / filename
     path.write_text(yaml.safe_dump(data, allow_unicode=True), encoding="utf-8")
     return path
+
+
+# ---------- joint_dynamics 节 helper ----------
+
+
+def _runtime_dict_with_joint_dynamics(
+    *, section: dict[str, Any] | None = None, provisional: bool = True
+) -> dict[str, Any]:
+    """D2 运行参数字典 + 合法 joint_dynamics 节（支持按需覆盖节内容）。"""
+    data = _d2_runtime_dict()
+    values: dict[str, Any] = {
+        "source": "estimated",
+        "provisional": provisional,
+        "dof_damping": [0.4, 0.4, 0.2, 0.1, 0.06, 0.04, 0.02],
+        "dof_armature": [0.04, 0.04, 0.02, 0.01, 0.006, 0.004, 0.002],
+    }
+    if section is not None:
+        values.update(section)
+    data["joint_dynamics"] = values
+    data["provisional_fields"] = [
+        *data["provisional_fields"],
+        "joint_dynamics.dof_damping",
+        "joint_dynamics.dof_armature",
+    ]
+    return data
 
 
 # ---------- 测试 ----------
@@ -773,3 +805,146 @@ class TestPurity:
         assert result.returncode == 0, (
             f"意外副作用: {result.stdout}\n{result.stderr}"
         )
+
+
+class TestJointDynamicsSection:
+    """可选 ``joint_dynamics`` 节解析、回退与拒绝（C 任务 A-001/A-101）。"""
+
+    def test_absent_section_falls_back_to_constants_with_warning(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """缺节 → 解析回退 constants 标称估算值并记录 warning（非静默）。"""
+        profile = _d2_profile(tmp_path)
+        path = _write_runtime(tmp_path, _d2_runtime_dict())
+        params = load_runtime_parameters(path, profile)
+        assert params.joint_dynamics is None
+
+        with caplog.at_level(
+            logging.WARNING, logger="src.robot.runtime_parameters"
+        ):
+            resolved = resolve_joint_dynamics(params)
+        assert "回退" in caplog.text
+        assert "constants.py" in caplog.text
+        assert resolved.source == "constants.py"
+        assert resolved.provisional is True
+        assert tuple(float(v) for v in resolved.dof_damping) == (
+            R1D_ESTIMATED_DOF_DAMPING
+        )
+        assert tuple(float(v) for v in resolved.dof_armature) == (
+            R1D_ESTIMATED_DOF_ARMATURE
+        )
+
+    def test_explicit_section_parsed_and_values_frozen(self, tmp_path: Path) -> None:
+        """显式节按 YAML 数值解析；数组只读且解析结果不被静默改写。"""
+        profile = _d2_profile(tmp_path)
+        path = _write_runtime(tmp_path, _runtime_dict_with_joint_dynamics())
+        params = load_runtime_parameters(path, profile)
+
+        dynamics = params.joint_dynamics
+        assert isinstance(dynamics, JointDynamicsConfig)
+        assert dynamics.source == "estimated"
+        assert dynamics.provisional is True
+        assert dynamics.dof_damping == pytest.approx(
+            [0.4, 0.4, 0.2, 0.1, 0.06, 0.04, 0.02]
+        )
+        assert dynamics.dof_armature == pytest.approx(
+            [0.04, 0.04, 0.02, 0.01, 0.006, 0.004, 0.002]
+        )
+        assert "joint_dynamics.dof_damping" in params.provisional_fields
+        assert "joint_dynamics.dof_armature" in params.provisional_fields
+
+        # 冻结 + 只读副本：任何修改都显式失败，不能静默污染生效值。
+        with pytest.raises(ValueError):
+            dynamics.dof_damping[0] = 9.0  # type: ignore[index]
+        with pytest.raises(AttributeError):
+            dynamics.source = "tampered"  # type: ignore[misc]
+        with pytest.raises(ValueError):
+            dynamics.values["dof_armature"][0] = 9.0  # type: ignore[index]
+
+    def test_resolve_returns_explicit_section_unchanged(self, tmp_path: Path) -> None:
+        """显式节经 resolve 原样返回（不再回退/不再复制出第二套数值）。"""
+        profile = _d2_profile(tmp_path)
+        path = _write_runtime(tmp_path, _runtime_dict_with_joint_dynamics())
+        params = load_runtime_parameters(path, profile)
+        resolved = resolve_joint_dynamics(params)
+        assert resolved is params.joint_dynamics
+        assert resolved.source == "estimated"
+
+    def test_provisional_false_supported(self, tmp_path: Path) -> None:
+        """provisional 可显式 False（真机权威确认后的合法形态）。"""
+        profile = _d2_profile(tmp_path)
+        path = _write_runtime(
+            tmp_path,
+            _runtime_dict_with_joint_dynamics(
+                section={"provisional": False},
+                provisional=False,
+            ),
+        )
+        params = load_runtime_parameters(path, profile)
+        assert params.joint_dynamics is not None
+        assert params.joint_dynamics.provisional is False
+
+    @pytest.mark.parametrize(
+        "section, expected",
+        [
+            ({"source": ""}, "必须是非空字符串"),
+            ({"provisional": "yes"}, "必须是布尔值"),
+            ({"dof_damping": 0.1}, "必须是数值列表"),
+            ({"dof_damping": [0.4] * 6}, "长度必须一致"),
+            ({"dof_damping": [0.4] * 6, "dof_armature": [0.04] * 6},
+             "与 joint_names 长度"),
+            ({"dof_damping": [0.0, *([0.4] * 6)]}, "必须逐元素为正数"),
+            ({"dof_armature": [float("nan"), *([0.04] * 6)]}, "含 NaN/Inf"),
+        ],
+        ids=[
+            "空source",
+            "非布尔provisional",
+            "非列表数组",
+            "两数组长度不一致",
+            "与关节数不一致",
+            "非正数",
+            "NaN",
+        ],
+    )
+    def test_invalid_section_rejected(
+        self, tmp_path: Path, section: dict[str, Any], expected: str
+    ) -> None:
+        """非法节内容在加载期抛 ValueError（不落入运行时静默接受）。"""
+        profile = _d2_profile(tmp_path)
+        path = _write_runtime(
+            tmp_path, _runtime_dict_with_joint_dynamics(section=section)
+        )
+        with pytest.raises(ValueError, match=expected):
+            load_runtime_parameters(path, profile)
+
+    def test_missing_and_unknown_keys_rejected(self, tmp_path: Path) -> None:
+        """节内 4 键必须全给；未知键拒绝（防拼写错误静默忽略）。"""
+        profile = _d2_profile(tmp_path)
+        missing = _runtime_dict_with_joint_dynamics()
+        del missing["joint_dynamics"]["provisional"]  # type: ignore[index]
+        path = _write_runtime(tmp_path, missing)
+        with pytest.raises(ValueError, match="缺少键"):
+            load_runtime_parameters(path, profile)
+
+        unknown = _runtime_dict_with_joint_dynamics()
+        unknown["joint_dynamics"]["extra"] = 1  # type: ignore[index]
+        path = _write_runtime(tmp_path, unknown, filename="runtime_unknown.yaml")
+        with pytest.raises(ValueError, match="含未知键"):
+            load_runtime_parameters(path, profile)
+
+    def test_hand_built_object_uses_same_validation(self, tmp_path: Path) -> None:
+        """手构 RobotRuntimeParameters 与 YAML 共用长度校验。"""
+        profile = _d2_profile(tmp_path)
+        params = _build_d2_params()
+        short = JointDynamicsConfig(
+            dof_damping=[0.4] * 6,
+            dof_armature=[0.04] * 6,
+            source="hand",
+            provisional=True,
+        )
+        with pytest.raises(ValueError, match="形状"):
+            validate_runtime_parameters(
+                replace(params, joint_dynamics=short),
+                profile,
+                purpose="kinematics",
+            )

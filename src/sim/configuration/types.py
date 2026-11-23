@@ -112,6 +112,12 @@ class ResolvedV12Config:
             max_tcp / terminal_exempt_steps / dq_max_fraction / qdot_max /
             dq_max 的规范化记录；解析阶段为空，由 ``run_v12_episode``
             用 ``dataclasses.replace`` 回填）。
+        target_metadata: 覆盖层声明的目标区域来源/临时性元数据（点路径如
+            ``target.center`` → ``{source, kind, provisional, note?}``）；
+            未声明覆盖层（RM65 或旧 R1D 任务文件）为 None，保持旧产物语义。
+        ball_physics: 任务配置 ``physics`` 节解析出的
+            :class:`src.sim.sim_config.BallPhysicsConfig`；缺节为 None，
+            由下游 :func:`resolve_ball_physics` 回退 constants 标称值并 warning。
     """
 
     robot_id: str
@@ -144,6 +150,8 @@ class ResolvedV12Config:
     sources: dict[str, str]
     explicit_options: frozenset[str]
     runtime_overrides: dict[str, Any] = field(default_factory=dict)
+    target_metadata: dict[str, Any] | None = None
+    ball_physics: Any = None
 
     def __post_init__(self) -> None:
         """冻结数组并深拷贝所有可变容器，防止跨解析共享状态。"""
@@ -168,6 +176,13 @@ class ResolvedV12Config:
             "runtime_overrides",
             _freeze_value(dict(self.runtime_overrides)),
         )
+        # A-004/F-007：目标区域元数据同样深拷贝冻结（None 保持 None）
+        if self.target_metadata is not None:
+            object.__setattr__(
+                self,
+                "target_metadata",
+                _freeze_value(dict(self.target_metadata)),
+            )
         for name in ("target_center", "kp", "kd"):
             value = getattr(self, name)
             if value is not None:

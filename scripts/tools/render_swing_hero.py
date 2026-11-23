@@ -42,6 +42,7 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any, Self
 
 import mujoco
 import numpy as np
@@ -53,7 +54,14 @@ sys.path.insert(0, str(REPO_ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import render_ball_trail as rbt  # noqa: E402  (sys.path 先注入脚本目录，见上)
 
-from src.utils.mujoco_loader import load_mujoco_model  # noqa: E402
+from src.sim.artifacts import (  # noqa: E402
+    ARTIFACT_JSON_NAME,
+    ArtifactBusyError,
+    ArtifactIntegrityError,
+    IncompleteArtifactError,
+)
+from src.sim.artifacts.consumer_io import open_consumer_artifacts
+from src.utils.mujoco_loader import load_mujoco_model
 
 MODEL_XML = REPO_ROOT / "src" / "robot" / "rm65_model.xml"
 R1D_MODEL_RIGHT = REPO_ROOT / "src" / "robot" / "r1d_model_right.xml"
@@ -158,7 +166,7 @@ def _load_robot_config(robot_config: Path) -> dict:
         raise FileNotFoundError(f"机器人配置不存在: {cfg_path}")
     raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
     if not isinstance(raw, dict):
-        raise ValueError(f"机器人配置不是 YAML 映射: {cfg_path}")
+        raise TypeError(f"机器人配置不是 YAML 映射: {cfg_path}")
     return raw
 
 
@@ -247,21 +255,8 @@ def resolve_output_path(path: str | Path) -> Path:
     return p
 
 
-def _read_sidecar_metadata(npz_path: Path) -> dict:
-    """读取与 NPZ 同名的 JSON sidecar（v12_episode.json / r1d_episode.json）。
-
-    T7 的 `v12_episode.npz` 本身没有 metadata，但同目录 `v12_episode.json`
-    带 robot_id / joint_names / dt / hit.physical_hit_step，足以选模型与 k_ref。
-    """
-    side = npz_path.with_suffix(".json")
-    if not side.is_file():
-        return {}
-    try:
-        raw = json.loads(side.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return {}
-    if not isinstance(raw, dict):
-        return {}
+def _metadata_from_payload(raw: dict[str, Any], side_name: str) -> dict:
+    """从 sidecar payload 提取渲染元数据（字段口径不变）。"""
     md: dict = {}
     for key in ("robot_id", "joint_names", "dt", "seed", "mode"):
         if raw.get(key) is not None:
@@ -275,8 +270,79 @@ def _read_sidecar_metadata(npz_path: Path) -> dict:
     elif hit:
         # v12 产物里 miss 记为 hit_step=-1 / physical_hit=false；没有可渲染的接触帧
         md["_no_hit"] = not (hit.get("physical_hit") or hit.get("legacy_hit"))
-    md["_sidecar"] = side.name
+    md["_sidecar"] = side_name
     return md
+
+
+def _read_sidecar_metadata(npz_path: Path) -> dict:
+    """读取与 NPZ 同名的 JSON sidecar（legacy 目录）。
+
+    T7 的 `v12_episode.npz` 本身没有 metadata，但同目录 `v12_episode.json`
+    带 robot_id / joint_names / dt / hit.physical_hit_step，足以选模型与 k_ref。
+    新协议目录改由 `_read_protocol_episode` 在同一受控会话内读取（见 `load_episode`），
+    这里只保留 legacy 裸读行为。
+    """
+    side = npz_path.with_suffix(".json")
+    if not side.is_file():
+        return {}
+    try:
+        raw = json.loads(side.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    return _metadata_from_payload(raw, side.name)
+
+
+class _MaterializedEpisode:
+    """已完整物化的回放数组容器，替代 ``np.load`` 句柄（支持 with/files/npz[name]）。
+
+    新协议目录不得把 NPZ 路径交给后续无锁 ``np.load``（T3），故先在受控会话内
+    把全部数组读进内存，再以与 ``NpzFile`` 相同的读取接口供 ``load_episode`` 使用。
+    """
+
+    def __init__(self, arrays: dict[str, np.ndarray]) -> None:
+        self._arrays = arrays
+
+    @property
+    def files(self) -> list[str]:
+        return list(self._arrays)
+
+    def __getitem__(self, key: str) -> np.ndarray:
+        return self._arrays[key]
+
+    def __contains__(self, key: object) -> bool:
+        return key in self._arrays
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *exc_info: object) -> bool:
+        return False
+
+
+def _read_protocol_episode(
+    access: Any,
+    npz_path: Path,
+) -> tuple[dict[str, np.ndarray], dict[str, Any], str]:
+    """在**同一个受控读锁**内物化 NPZ 数组与 sidecar payload（同代）。
+
+    调用方 :func:`load_episode` 已通过 :func:`open_consumer_artifacts` 取得读锁
+    （R1-ART-01）；这里按清单读取 NPZ：sidecar 优先同目录同名 JSON，未登记时
+    回退已登记的主产物 ``v12_episode.json``。未登记副本/发布中断标记/摘要漂移
+    一律由受控读取显式失败，禁止退回裸读。
+
+    Returns:
+        ``(arrays, payload, side_name)``。
+    """
+    side = npz_path.with_suffix(".json")
+    arrays = access.read_npz(npz_path.name)
+    registered = access.file_paths
+    if side.name != ARTIFACT_JSON_NAME and side.name in registered:
+        return arrays, access.read_json(side.name), side.name
+    # canonical 产物没有同名 sidecar：权威元数据在已登记的主 JSON 里，必须经同一
+    # 持锁视图读取（`access.payload` 仅 `load_payload=True` 时物化，此处恒为空）。
+    return arrays, access.read_json(ARTIFACT_JSON_NAME), ARTIFACT_JSON_NAME
 
 
 def _dt_from_time_arrays(npz, keys: set[str]) -> float:
@@ -349,14 +415,51 @@ def load_episode(path: str | Path, *, robot_config: Path | None = None,
     if not npz_path.is_file():
         raise FileNotFoundError(f"回放 NPZ 不存在: {npz_path}")
 
-    with np.load(npz_path, allow_pickle=True) as npz:
+    # R1-ART-01：格式判定 + 完整物化必须在同一个 artifact 读锁范围内完成。
+    # 新协议目录在锁内物化数组与 sidecar payload（同代，T1/T3）；legacy 目录
+    # 也在锁内 np.load 并把全部数组复制进内存，锁释放后不再 lazy 读文件。
+    protocol_payload: dict[str, Any] | None = None
+    protocol_side = ""
+    legacy_sidecar: dict[str, Any] = {}
+    try:
+        with open_consumer_artifacts(
+                npz_path.parent, load_arrays=False, load_payload=False) as access:
+            if access.legacy:
+                try:
+                    with np.load(npz_path, allow_pickle=True) as data:
+                        legacy_arrays = {
+                            name: np.array(data[name], copy=True)
+                            for name in data.files
+                        }
+                except (OSError, ValueError) as exc:
+                    raise ValueError(
+                        f"回放 NPZ 无法读取：{npz_path}：{exc}") from exc
+                legacy_sidecar = _read_sidecar_metadata(npz_path)
+                npz_source: Any = _MaterializedEpisode(legacy_arrays)
+            else:
+                protocol_arrays, protocol_payload, protocol_side = (
+                    _read_protocol_episode(access, npz_path))
+                npz_source = _MaterializedEpisode(protocol_arrays)
+    except IncompleteArtifactError as exc:
+        raise ValueError(f"回放产物目录存在发布中断标记，拒绝渲染：{exc}") from exc
+    except ArtifactIntegrityError as exc:
+        raise ValueError(f"回放产物受控读取失败：{exc}") from exc
+    except ArtifactBusyError as exc:
+        raise ValueError(f"回放产物目录正被并发写入，拒绝渲染：{exc}") from exc
+    except FileNotFoundError as exc:
+        raise ValueError(f"回放产物缺少受控文件：{exc}") from exc
+
+    with npz_source as npz:
         keys = set(npz.files)
         if "metadata" in keys:
             metadata = json.loads(str(npz["metadata"]))
             if not isinstance(metadata, dict):
                 raise ValueError(f"回放 NPZ metadata 不是 JSON 对象: {npz_path}")
+        elif protocol_payload is not None:
+            metadata = _metadata_from_payload(protocol_payload, protocol_side)
         else:
-            metadata = _read_sidecar_metadata(npz_path)
+            # legacy sidecar 已在读锁内读取并物化，锁外不再触碰文件
+            metadata = legacy_sidecar
         if metadata.get("_no_hit"):
             raise ValueError(
                 f"回放无命中（miss）：{npz_path} 的 sidecar 记录 physical/legacy hit "

@@ -195,6 +195,8 @@ def capture_evaluation_evidence(
     run_metrics: Mapping[str, Any],
     recovery: RecoveryOutcome,
     wall_time_s: float | None = None,
+    safety_evidence: Mapping[str, Any] | None = None,
+    face_geom_name: str | None = None,
 ) -> EvaluationEvidence:
     """在写者停止后采集一次回合的只读评价证据。
 
@@ -206,12 +208,26 @@ def capture_evaluation_evidence(
     初始帧标志来自 ``assembly.sim_component``，``dt``/限位来自 ``prep``，
     ``nq``/``nu`` 只从 ``prep.execution`` 的 ``NQ``/``NU`` 读取。
 
+    ``safety_evidence`` 是 B3/S8 新增的**单源执行安全证据快照**（合同 S3）：
+    采集层只原样透传调用方（编排层由观察器 finalize 得到的同一份映射），
+    不读取 ``hit_type``/``X_history`` 反推、不补键、不伪造未知值；``None``
+    表示无安全证据。
+
+    ``face_geom_name`` 是 B5/S12 新增的**权威拍面 geom 名**（D-006 单源）：
+    未显式传入时优先读取 ``assembly.contact_face_geom_name``（R1D 由
+    ``bundle.geometry.racket_face_geom`` 解析）；两者都缺失时保持 ``None``，
+    v3 评分据此 fail-closed，不用 ``surface_kind``/``hit_type`` 反推。
+
     Args:
         prep: 准备阶段结果（``execution``/``limits``/``dt``）。
         assembly: 组装阶段结果（``sim_component``/``safety``）。
         run_metrics: 主控制段指标；必须是 ``Mapping``。
         recovery: 恢复保持的最终不可变结果。
         wall_time_s: 回合墙钟耗时（可选），原样保留（含非有限值）。
+        safety_evidence: 执行安全证据快照（合同 S3，可选）；原样透传，
+            不复制、不修改。
+        face_geom_name: 权威拍面 geom 名（B5/S12，可选）；``None`` 时回退到
+            ``assembly.contact_face_geom_name``。
 
     Returns:
         冻结的 :class:`EvaluationEvidence`；数组/列表字段借用调用方对象。
@@ -229,6 +245,13 @@ def capture_evaluation_evidence(
     execution = prep.execution
     nq = int(execution.NQ)
     nu = int(execution.NU)
+    # B5/S12：显式入参优先；否则从装配结果取单源拍面名（fake assembly
+    # 可能没有该属性，getattr 默认 None 保持旧测试替身兼容）。
+    resolved_face_geom_name = (
+        face_geom_name
+        if face_geom_name is not None
+        else getattr(assembly, "contact_face_geom_name", None)
+    )
     return EvaluationEvidence(
         nq=nq,
         nu=nu,
@@ -256,6 +279,11 @@ def capture_evaluation_evidence(
         last_stop_reason=getattr(safety, "last_stop_reason", None),
         recovery=recovery,
         wall_time_s=wall_time_s,
+        # B3/S8：单源安全证据原样透传（不复制/不补默认值）；None 表示
+        # 无新证据。
+        safety_evidence=safety_evidence,
+        # B5/S12：权威拍面 geom 名随证据透传到 v3 评分（None=fail-closed）。
+        face_geom_name=resolved_face_geom_name,
     )
 
 
@@ -267,6 +295,8 @@ def evaluate_episode(
     protocol: EvaluationProtocol,
     recovery: RecoveryOutcome,
     wall_time_s: float | None = None,
+    safety_evidence: Mapping[str, Any] | None = None,
+    face_geom_name: str | None = None,
 ) -> dict[str, Any]:
     """旧 ``evaluate_episode`` 的唯一兼容入口：一次采集 + 一次纯评分。
 
@@ -275,6 +305,14 @@ def evaluate_episode(
     （早于任何 prep/assembly 属性读取），这里保持同一异常顺序：先做纯类型
     门禁，再采集一次、评分一次。
 
+    ``safety_evidence`` 是 B3/S8 新增的可选执行安全证据快照：原样透传给
+    :func:`capture_evaluation_evidence`，评分版本仍由评分层依据证据自身推断
+    （不新增必需位置参数，保持旧调用方/fake 兼容）。
+
+    ``face_geom_name`` 是 B5/S12 新增的可选权威拍面 geom 名：原样透传给
+    :func:`capture_evaluation_evidence`（未传时由采集层回退读取
+    ``assembly.contact_face_geom_name``），同样不新增必需参数。
+
     Args:
         prep: 准备阶段结果。
         assembly: 组装阶段结果。
@@ -282,6 +320,8 @@ def evaluate_episode(
         protocol: 评价协议。
         recovery: 恢复保持的最终不可变结果。
         wall_time_s: 回合墙钟耗时（可选）。
+        safety_evidence: 执行安全证据快照（合同 S3，可选）。
+        face_geom_name: 权威拍面 geom 名（B5/S12，可选）。
 
     Returns:
         JSON 原生的评价字典。
@@ -306,5 +346,7 @@ def evaluate_episode(
         run_metrics=run_metrics,
         recovery=recovery,
         wall_time_s=wall_time_s,
+        safety_evidence=safety_evidence,
+        face_geom_name=face_geom_name,
     )
     return evaluate_evidence(evidence, protocol)

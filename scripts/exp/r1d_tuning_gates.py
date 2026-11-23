@@ -35,6 +35,7 @@ from scripts.exp.r1d_tuning_schema import (
     sha256_file as sha256_file,
     sha256_payload as sha256_payload,
     TASK_SCHEMA_VERSION_V2 as TASK_SCHEMA_VERSION_V2,
+    TASK_SCHEMA_VERSION_V3 as TASK_SCHEMA_VERSION_V3,
     TaskSpec as TaskSpec,
 )
 from scripts.exp.tuning_gates import seams as _seams
@@ -138,6 +139,7 @@ from scripts.exp.tuning_gates.identity import (
     save_candidate_manifest as save_candidate_manifest,
     save_fixed_input_manifest as save_fixed_input_manifest,
     validate_freeze as validate_freeze,
+    validate_physics_source_copies as validate_physics_source_copies,
     verify_task_inputs_against_freeze as verify_task_inputs_against_freeze,
     write_freeze as write_freeze,
 )

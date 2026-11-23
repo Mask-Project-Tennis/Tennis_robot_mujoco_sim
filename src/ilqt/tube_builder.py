@@ -62,7 +62,9 @@ def search_hit_window(
         env: RM-65 环境实例。
         ball_pos: 球当前位置。
         ball_vel: 球当前速度。
-        shoulder_pos: 肩关节世界坐标。
+        shoulder_pos: 工作空间参考点世界坐标（A-104：MPC 侧传
+            ``effective_workspace_center``；RM65 回退旧 shoulder_pos 值，
+            行为逐位等价）。
         workspace_radius: 工作空间半径。
         horizon: 规划步数上限。
         config: Tube 配置。

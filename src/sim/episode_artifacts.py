@@ -8,6 +8,7 @@ D1 拆分后实现位于 :mod:`src.sim.artifacts` 子包：
 - :mod:`src.sim.artifacts.serialization`：JSON/哈希/配置往返/payload；
 - :mod:`src.sim.artifacts.dependencies`：资产扫描、依赖清单与暂存；
 - :mod:`src.sim.artifacts.snapshot`：产物写入与快照元数据；
+- :mod:`src.sim.artifacts.transaction`：产物事务（暂存/锁/清单/受控读取）；
 - :mod:`src.sim.artifacts.validation`：读取、来源优先级与哈希校验；
 - :mod:`src.sim.artifacts.materialization`：模型快照物化；
 - :mod:`src.sim.artifacts.replay`：bundle 构建与回放。
@@ -22,9 +23,19 @@ import logging
 import tempfile as tempfile
 
 from src.sim.artifacts.types import (
+    ARTIFACT_COMMIT_KINDS as ARTIFACT_COMMIT_KINDS,
+    ARTIFACT_COMMIT_NAME as ARTIFACT_COMMIT_NAME,
+    ARTIFACT_COMMIT_VERSION as ARTIFACT_COMMIT_VERSION,
     ARTIFACT_JSON_NAME as ARTIFACT_JSON_NAME,
+    ARTIFACT_LOCK_SUFFIX as ARTIFACT_LOCK_SUFFIX,
     ARTIFACT_NPZ_NAME as ARTIFACT_NPZ_NAME,
     ASSET_XML_TAGS as ASSET_XML_TAGS,
+    COMPAT_PROJECTION_WATCH_NAMES as COMPAT_PROJECTION_WATCH_NAMES,
+    ArtifactBusyError as ArtifactBusyError,
+    ArtifactIntegrityError as ArtifactIntegrityError,
+    CompatProjection as CompatProjection,
+    INCOMPLETE_MARKER_NAME as INCOMPLETE_MARKER_NAME,
+    IncompleteArtifactError as IncompleteArtifactError,
     DEPENDENCY_ASSET_ROLES as DEPENDENCY_ASSET_ROLES,
     DEPENDENCY_MANIFEST_VERSION as DEPENDENCY_MANIFEST_VERSION,
     DEPENDENCY_ROLE_ARM_FRAGMENT as DEPENDENCY_ROLE_ARM_FRAGMENT,
@@ -122,6 +133,12 @@ from src.sim.artifacts.snapshot import (
     _write_snapshot_metadata as _write_snapshot_metadata,
     write_episode_artifacts as write_episode_artifacts,
 )
+from src.sim.artifacts.transaction import (
+    ArtifactReadSession as ArtifactReadSession,
+    ArtifactReadView as ArtifactReadView,
+    artifact_read_session as artifact_read_session,
+    load_artifact_view as load_artifact_view,
+)
 
 from src.sim.artifacts.validation import (
     _external_source_for_role as _external_source_for_role,
@@ -172,6 +189,7 @@ from src.sim.artifacts import replay as _replay_module
 from src.sim.artifacts import serialization as _serialization_module
 from src.sim.artifacts import snapshot as _snapshot_module
 from src.sim.artifacts import source_paths as _source_paths_module
+from src.sim.artifacts import transaction as _transaction_module
 from src.sim.artifacts import types as _types_module
 from src.sim.artifacts import validation as _validation_module
 
@@ -186,6 +204,7 @@ _ARTIFACT_MODULES = (
     _validation_module,
     _materialization_module,
     _replay_module,
+    _transaction_module,
 )
 
 

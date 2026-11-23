@@ -37,6 +37,7 @@ sys.path.insert(0, str(REPO_ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import render_ball_trail as rbt
 
+from src.sim.artifacts.consumer_io import load_legacy_episode_npz
 from src.utils.mujoco_loader import load_mujoco_model  # noqa: E402
 
 MODEL_XML = REPO_ROOT / "src" / "robot" / "rm65_model.xml"
@@ -109,7 +110,8 @@ def main() -> None:
                     help="输出 PNG（相对仓库根；同名 .json 附带关键点）")
     args = ap.parse_args()
 
-    rec = np.load(args.episode, allow_pickle=True)
+    # 独立旧格式 episode NPZ（含 metadata）；位于受控新协议目录或使用协议文件名时显式拒绝。
+    rec = load_legacy_episode_npz(args.episode)
     md = json.loads(str(rec["metadata"]))
     ball = np.asarray(rec["ball_pos"], dtype=float)
     q = np.asarray(rec["q_actual"], dtype=float)

@@ -164,11 +164,21 @@ def _install_captures(monkeypatch: pytest.MonkeyPatch) -> _Captures:
             record["always_collision"] = bool(self._always_collision)
 
     def _capture_run(
-        self: Any, max_steps: int = 500, first_plan_flight: bool = False
+        self: Any,
+        max_steps: int = 500,
+        first_plan_flight: bool = False,
+        *,
+        deadline_monotonic: float | None = None,
     ) -> dict[str, Any]:
+        # B4/S11：EpisodeRunner.run 新增仅关键字软 deadline；这里记录并原样转发，
+        # 既有运行时恢复断言（max_steps/first_plan_flight）不变。
         captures.last["first_plan_flight"] = bool(first_plan_flight)
+        captures.last["deadline_monotonic"] = deadline_monotonic
         return real_run(
-            self, max_steps=max_steps, first_plan_flight=first_plan_flight
+            self,
+            max_steps=max_steps,
+            first_plan_flight=first_plan_flight,
+            deadline_monotonic=deadline_monotonic,
         )
 
     monkeypatch.setattr(v12_episode_module, "build_v12_robot", _build_bundle)

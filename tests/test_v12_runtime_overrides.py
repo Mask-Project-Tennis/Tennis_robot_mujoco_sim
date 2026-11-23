@@ -27,9 +27,12 @@ from typing import Any
 
 import numpy as np
 import pytest
+import yaml
 
 from src.ilqt.robot_limits import RobotLimits
 from src.robot.constants import INIT_Q_REAL
+from src.robot.robot_profile import load_robot_profile
+from src.sim.configuration.selection import _load_task_overlay
 from src.sim.episode_artifacts import (
     SNAPSHOT_CONFIG_NAME,
     _write_snapshot_metadata,
@@ -58,6 +61,19 @@ def _resolve_rm65_snapshot() -> ResolvedV12Config:
         _args(serve_box=True, ball_speed=7.0, seed=42, no_plot=True),
         frozenset({"--serve-box", "--ball-speed", "--seed", "--no-plot"}),
     )
+
+
+def _resolve_r1d_snapshot() -> ResolvedV12Config:
+    """解析 R1D 注册表入口配置（overlay 含 physics/metadata 新节）。"""
+    return resolve_v12_config(
+        _args(robot_config="configs/robots/r1d_right.yaml", seed=42, no_plot=True),
+        frozenset({"--robot-config", "--seed", "--no-plot"}),
+    )
+
+
+def _r1d_profile() -> Any:
+    """加载 R1D 描述（overlay 解析需要 profile 做身份/关节序校验）。"""
+    return load_robot_profile(REPO_ROOT / "configs" / "robots" / "r1d_right.yaml")
 
 
 def _fake_bundle(nu: int = 6) -> SimpleNamespace:
@@ -326,3 +342,79 @@ def test_snapshot_resolved_config_matches_config_payload(tmp_path: Path) -> None
     assert on_disk == payload["config"]
     assert on_disk["runtime_overrides"] == cfg.runtime_overrides
     assert config_from_dict(on_disk) == cfg
+
+
+# ---------------------------------------------------------------------------
+# B5：overlay physics/metadata 白名单与解析结果 round-trip
+# ---------------------------------------------------------------------------
+
+
+def test_overlay_accepts_physics_and_metadata_sections(tmp_path: Path) -> None:
+    """overlay 顶层允许 physics/metadata（B5 新增），且解析结果可消费。"""
+    overlay = yaml.safe_load((REPO_ROOT / "configs" / "r1d_v12.yaml").read_text())
+    path = tmp_path / "overlay.yaml"
+    path.write_text(yaml.safe_dump(overlay, allow_unicode=True), encoding="utf-8")
+
+    overrides, task_physics, overlay_metadata = _load_task_overlay(
+        path, _r1d_profile()
+    )
+    assert overrides["target.center"] == pytest.approx([-11.75, -0.9, 1.25])
+    # overlay 层返回规范化字典，由 config 解析层再构造 BallPhysicsConfig。
+    assert task_physics is not None
+    assert float(task_physics["ball_radius"]) == pytest.approx(0.033)
+    assert float(task_physics["bounce_friction"]) == pytest.approx(0.95)
+    assert task_physics["source"] == "estimated_model"
+    assert task_physics["provisional"] is True
+    assert overlay_metadata is not None
+    assert overlay_metadata["target.center"]["kind"] == "provisional"
+    assert overlay_metadata["target.center"]["source"] == (
+        "configs/r1d_sim_right.yaml"
+    )
+
+
+def test_overlay_rejects_unknown_top_level_key(tmp_path: Path) -> None:
+    """白名单扩到 5 键后，其它顶层键仍必须拒绝（不能静默忽略）。"""
+    overlay = yaml.safe_load((REPO_ROOT / "configs" / "r1d_v12.yaml").read_text())
+    overlay["unexpected_section"] = {"x": 1}
+    path = tmp_path / "overlay_bad.yaml"
+    path.write_text(yaml.safe_dump(overlay, allow_unicode=True), encoding="utf-8")
+    with pytest.raises(ValueError, match="未知顶层键"):
+        _load_task_overlay(path, _r1d_profile())
+
+
+def test_resolved_r1d_config_carries_new_sections() -> None:
+    """解析结果暴露 target_metadata/ball_physics，且旧 target 数值字段不变。"""
+    cfg = _resolve_r1d_snapshot()
+    assert cfg.target_metadata is not None
+    assert set(cfg.target_metadata) == {
+        "target.center",
+        "target.offset",
+        "target.workspace_radius",
+    }
+    center_meta = cfg.target_metadata["target.center"]
+    assert center_meta["kind"] == "provisional"
+    assert center_meta["provisional"] is True
+    assert cfg.ball_physics is not None
+    assert float(cfg.ball_physics.ball_radius) == pytest.approx(0.033)
+    assert float(cfg.ball_physics.bounce_restitution) == pytest.approx(0.75)
+    # 旧 target 数值仍存在且类型不变（list / float）。
+    assert cfg.target_center == pytest.approx([-11.75, -0.9, 1.25])
+    payload = config_to_dict(cfg)
+    assert isinstance(payload["target_center"], list)
+    assert isinstance(payload["target_offset"], float)
+    assert isinstance(payload["workspace_radius"], float)
+
+
+def test_config_roundtrip_preserves_target_metadata_and_ball_physics() -> None:
+    """config_to_dict → config_from_dict 保留 metadata/ball physics 新字段。"""
+    cfg = _resolve_r1d_snapshot()
+    payload = config_to_dict(cfg)
+    assert isinstance(payload["target_metadata"], dict)
+    # config 层保留 BallPhysicsConfig 类型（产物层负责 JSON 化）。
+    assert payload["ball_physics"] == cfg.ball_physics
+
+    restored = config_from_dict(payload)
+    assert restored == cfg
+    assert restored.target_metadata == cfg.target_metadata
+    assert restored.ball_physics == cfg.ball_physics
+    assert type(restored.ball_physics) is type(cfg.ball_physics)

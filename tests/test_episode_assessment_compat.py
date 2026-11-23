@@ -154,6 +154,8 @@ _PARENT_SIGNATURES: dict[str, dict[str, Any]] = {
     "evaluate_episode": {
         "pos": [],
         "defaults": [],
+        # B3/S8：在父快照末尾新增可选 keyword ``safety_evidence``（单源
+        # 执行安全证据透传；不新增必需位置参数，旧调用方契约保持不变）。
         "kwonly": [
             "prep",
             "assembly",
@@ -161,8 +163,9 @@ _PARENT_SIGNATURES: dict[str, dict[str, Any]] = {
             "protocol",
             "recovery",
             "wall_time_s",
+            "safety_evidence",
         ],
-        "kw_defaults": [None, None, None, None, None, "None"],
+        "kw_defaults": [None, None, None, None, None, "None", "None"],
         "vararg": None,
         "kwarg": None,
     },
@@ -174,6 +177,19 @@ _PARENT_SIGNATURES: dict[str, dict[str, Any]] = {
         "vararg": None,
         "kwarg": None,
     },
+}
+
+# B5/S12 在父快照之后追加的 keyword-only 可选参数（additive 演进）：
+# 不新增必需位置参数、默认 None，旧调用方零改动。父快照保持历史原样，测试
+# 比较时先从实际契约剥离这些尾部字段再严格对账，同时单独断言它们确实是
+# keyword-only 且默认 None——防止把“新增可选参数”误当成放宽父契约。
+_ADDITIVE_KEYWORD_ONLY_EVOLUTIONS: dict[str, tuple[str, ...]] = {
+    "evaluate_episode": ("face_geom_name",),
+    "evaluate_unreachable": ("evaluation_contract_version",),
+    # R1-08：恢复保持段增加可选绝对软 deadline 与可注入单调时钟（分别默认
+    # None），在物理步/滤波前检查到期；R2-05 再追加协作取消令牌（默认 None）。
+    # 均为 keyword-only 尾部参数，旧调用方零改动。
+    "run_recovery_hold": ("deadline_monotonic", "clock", "cancellation"),
 }
 
 # 旧 facade 仍导出的私有 helper 中，父/新输入要求确有差异的清单（R2-04 显式记录）。
@@ -299,6 +315,28 @@ def test_facade_signatures_match_parent_contract() -> None:
         # facade 仍必须是同一对象转发（反 wrapper），但兼容性证据来自父快照。
         assert facade_fn is source_fn, name
         actual = _signature_contract(facade_fn)
+        additive = _ADDITIVE_KEYWORD_ONLY_EVOLUTIONS.get(name, ())
+        if additive:
+            # 追加参数必须是 keyword-only、默认 None，且位于签名尾部。
+            parameters = inspect.signature(facade_fn).parameters
+            for added in additive:
+                assert added in parameters, (name, added)
+                parameter = parameters[added]
+                assert parameter.kind is inspect.Parameter.KEYWORD_ONLY, (
+                    name,
+                    added,
+                )
+                assert parameter.default is None, (name, added)
+            assert actual["kwonly"][-len(additive) :] == list(additive), (
+                name,
+                actual["kwonly"],
+            )
+            # 剥离 additive 尾部字段后逐项对照父契约。
+            actual = {
+                **actual,
+                "kwonly": actual["kwonly"][: -len(additive)],
+                "kw_defaults": actual["kw_defaults"][: -len(additive)],
+            }
         assert actual == expected, (
             f"{name} 调用契约偏离父 {_PARENT_SHA}：{actual} != {expected}"
         )
@@ -453,7 +491,7 @@ def test_execution_import_structure_is_ast_based() -> None:
 
 
 def test_recovery_module_dependency_direction() -> None:
-    """recovery 只依赖标准库/numpy/mujoco/records/scoring/protocol，不反向依赖。"""
+    """recovery 只依赖标准库/numpy/mujoco/run_control/records/scoring/protocol。"""
     source = (_ROOT / "src/sim/episode/assessment/recovery.py").read_text(
         encoding="utf-8"
     )
@@ -480,8 +518,12 @@ def test_recovery_module_dependency_direction() -> None:
         "logging",
         "collections.abc",
         "typing",
+        "time",  # R1-08：恢复保持段软 deadline 使用 time.monotonic 注入时钟
         "mujoco",
         "numpy",
+        # R2-04/R2-05：恢复保持段复用共享协作原语（deadline/取消判定），
+        # 属于 ilqt 基础层，不反向依赖 sim/episode 编排模块。
+        "src.ilqt.run_control",
         "src.sim.episode.assessment.records",
         "src.sim.episode.assessment.scoring",
         "src.sim.episode.evaluation_protocol",
@@ -626,9 +668,10 @@ def _install_stage_spies(
         captured["evidence"] = evidence
         return evidence
 
-    def fake_score(evidence: Any, protocol: Any) -> dict[str, Any]:
+    def fake_score(evidence: Any, protocol: Any, **kwargs: Any) -> dict[str, Any]:
         events.append("score")
         captured["score_args"] = (evidence, protocol)
+        captured["score_kwargs"] = kwargs
         return {"schema": "spy_evaluation"}
 
     def fake_unreachable(*args: Any, **kwargs: Any) -> dict[str, Any]:
@@ -673,6 +716,12 @@ def test_execution_stage_order_unchanged(monkeypatch: pytest.MonkeyPatch) -> Non
     assert capture_kwargs["assembly"] is assembly
     assert capture_kwargs["wall_time_s"] >= 0.0
     assert captured["score_args"] == (captured["evidence"], protocol)
+    # B5/S12：评分合同版本显式传入（默认 v3）；采集透传 fake 装配缺失的
+    # 权威拍面 geom 名（None，评分层据此 fail-closed）。
+    assert captured["score_kwargs"] == {
+        "evaluation_contract_version": scoring_module.EVALUATION_CONTRACT_VERSION_V3
+    }
+    assert capture_kwargs["face_geom_name"] is None
     build_kwargs = captured["build_result"]
     assert build_kwargs["evaluation"] == {"schema": "spy_evaluation"}
     assert build_kwargs["evaluation_evidence"] is captured["evidence"]
@@ -694,6 +743,9 @@ def test_execution_stage_order_unchanged(monkeypatch: pytest.MonkeyPatch) -> Non
     )
     assert result.kind == "unreachable"
     assert events == ["prepare", "unreachable_eval", "unreachable_result"]
+    assert captured["unreachable_args"][1] == {
+        "evaluation_contract_version": scoring_module.EVALUATION_CONTRACT_VERSION_V3
+    }
     assert captured["build_unreachable"]["evaluation"] == {"schema": "spy_unreachable"}
     assert captured["build_unreachable"]["physics_snapshot"] is prep.physics_snapshot
 
@@ -731,6 +783,243 @@ def test_execution_stage_order_unchanged(monkeypatch: pytest.MonkeyPatch) -> Non
             _resolved_config_stub(), evaluation_protocol=protocol
         )
     assert events == ["prepare"]
+
+
+# ---------------------------------------------------------------------------
+# 3b) 评价合同版本解析与 k_hit 接线（B5/S12 D-002 / S12-tests）
+# ---------------------------------------------------------------------------
+
+
+def _protocol_with_k_hit(*, total_steps: int = 5, k_hit_remaining: int = 99) -> EvaluationProtocol:
+    """构造小规模协议并显式指定 ``k_hit_remaining``（D-002 接线用）。"""
+    return EvaluationProtocol(
+        total_steps=total_steps,
+        min_post_contact_steps=0,
+        contact_deadline_step=0,
+        settle_window_steps=1,
+        k_hit_remaining=k_hit_remaining,
+    )
+
+
+def _run_evaluation_stage(
+    monkeypatch: pytest.MonkeyPatch,
+    protocol: EvaluationProtocol,
+    *,
+    prep: SimpleNamespace | None = None,
+    assembly: SimpleNamespace | None = None,
+    register_spies: bool = True,
+) -> tuple[dict[str, Any], list[str]]:
+    """用 fake prep/assembly 跑一次评价分支，返回捕获字典与事件序列。"""
+    events: list[str] = []
+    captured: dict[str, Any] = {}
+    prep_obj = _fake_prep(total_steps=3) if prep is None else prep
+    assembly_obj = (
+        _fake_assembly(captured=captured) if assembly is None else assembly
+    )
+    _install_execution_stubs(
+        monkeypatch,
+        prep=prep_obj,
+        assembly=assembly_obj,
+        events=events,
+        captured=captured,
+    )
+    if register_spies:
+        _install_stage_spies(monkeypatch, events, captured)
+    execution_module.run_v12_episode_impl(
+        _resolved_config_stub(), evaluation_protocol=protocol
+    )
+    return captured, events
+
+
+def test_execution_wires_protocol_k_hit_remaining(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """D-002：``protocol.k_hit_remaining`` 真实写入安全预算（不再被 99 掩盖）。"""
+    protocol = _protocol_with_k_hit(total_steps=5, k_hit_remaining=120)
+    captured: dict[str, Any] = {}
+    assembly = _fake_assembly(captured=captured)
+    prep = _fake_prep(total_steps=3)  # terminal_exempt_steps=20
+    _run_evaluation_stage(
+        monkeypatch, protocol, prep=prep, assembly=assembly
+    )
+    assert assembly.safety.k_hit_remaining == 120
+    assert captured["run_kwargs"]["max_steps"] == 3
+
+
+def test_execution_default_k_hit_remaining_stays_99(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """协议默认 ``k_hit_remaining=99`` 时行为与历史一致（默认 99 保持）。"""
+    protocol = _small_protocol(5)
+    assert protocol.k_hit_remaining == 99
+    captured: dict[str, Any] = {}
+    assembly = _fake_assembly(captured=captured)
+    _run_evaluation_stage(monkeypatch, protocol, assembly=assembly)
+    assert assembly.safety.k_hit_remaining == 99
+
+
+@pytest.mark.parametrize("k_hit_remaining", [20, 19, 1])
+def test_execution_rejects_k_hit_not_above_terminal_exempt(
+    monkeypatch: pytest.MonkeyPatch, k_hit_remaining: int
+) -> None:
+    """D-002：``k_hit_remaining <= terminal_exempt_steps`` 必须抛 ValueError。"""
+    protocol = _protocol_with_k_hit(total_steps=5, k_hit_remaining=k_hit_remaining)
+    captured: dict[str, Any] = {}
+    assembly = _fake_assembly(captured=captured)
+    prep = _fake_prep(total_steps=3)  # terminal_exempt_steps=20
+    events: list[str] = []
+    _install_execution_stubs(
+        monkeypatch, prep=prep, assembly=assembly, events=events, captured=captured
+    )
+    _install_stage_spies(monkeypatch, events, captured)
+    with pytest.raises(ValueError) as excinfo:
+        execution_module.run_v12_episode_impl(
+            _resolved_config_stub(), evaluation_protocol=protocol
+        )
+    message = str(excinfo.value)
+    assert "k_hit_remaining" in message
+    assert "terminal_exempt_steps" in message
+    assert str(k_hit_remaining) in message
+    assert "20" in message
+    # 拒绝发生在 runner.run 之前：不产生恢复/采集/评分阶段，也不跑回合。
+    assert events == ["prepare", "assemble"]
+    assert "run_kwargs" not in captured
+
+
+def test_execution_evaluation_contract_version_defaults_to_v3(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """未设置环境变量时评价路径默认 v3，并显式传给评分层/写入 metrics。"""
+    monkeypatch.delenv("R1D_EVALUATION_CONTRACT_VERSION", raising=False)
+    protocol = _small_protocol(5)
+    captured, events = _run_evaluation_stage(monkeypatch, protocol)
+    assert events == ["prepare", "assemble", "recovery", "capture", "score"]
+    assert captured["score_kwargs"] == {
+        "evaluation_contract_version": scoring_module.EVALUATION_CONTRACT_VERSION_V3
+    }
+    assert (
+        captured["build_result"]["run_metrics"]["evaluation_contract_version"]
+        == scoring_module.EVALUATION_CONTRACT_VERSION_V3
+    )
+
+
+@pytest.mark.parametrize(
+    "version",
+    [
+        "legacy_v1",
+        "r1d_execution_safety_v2",
+        "r1d_protocol_scoring_v3",
+    ],
+)
+def test_execution_env_contract_version_override(
+    monkeypatch: pytest.MonkeyPatch, version: str
+) -> None:
+    """``R1D_EVALUATION_CONTRACT_VERSION`` 白名单值显式覆盖默认 v3。"""
+    monkeypatch.setenv("R1D_EVALUATION_CONTRACT_VERSION", version)
+    captured, _events = _run_evaluation_stage(monkeypatch, _small_protocol(5))
+    assert captured["score_kwargs"] == {"evaluation_contract_version": version}
+    assert (
+        captured["build_result"]["run_metrics"]["evaluation_contract_version"]
+        == version
+    )
+
+
+@pytest.mark.parametrize("raw", ["", "   "])
+def test_execution_blank_env_contract_version_uses_default(
+    monkeypatch: pytest.MonkeyPatch, raw: str
+) -> None:
+    """环境变量为空/纯空白时回退默认 v3（不当作显式值）。"""
+    monkeypatch.setenv("R1D_EVALUATION_CONTRACT_VERSION", raw)
+    captured, _events = _run_evaluation_stage(monkeypatch, _small_protocol(5))
+    assert captured["score_kwargs"] == {
+        "evaluation_contract_version": scoring_module.EVALUATION_CONTRACT_VERSION_V3
+    }
+
+
+def test_execution_invalid_env_contract_version_rejected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """环境变量取值不在白名单→ValueError（不静默回退默认）。"""
+    monkeypatch.setenv("R1D_EVALUATION_CONTRACT_VERSION", "r1d_bogus_v9")
+    events: list[str] = []
+    captured: dict[str, Any] = {}
+    _install_execution_stubs(
+        monkeypatch,
+        prep=_fake_prep(total_steps=3),
+        assembly=_fake_assembly(captured=captured),
+        events=events,
+        captured=captured,
+    )
+    _install_stage_spies(monkeypatch, events, captured)
+    with pytest.raises(ValueError) as excinfo:
+        execution_module.run_v12_episode_impl(
+            _resolved_config_stub(), evaluation_protocol=_small_protocol(5)
+        )
+    message = str(excinfo.value)
+    assert "R1D_EVALUATION_CONTRACT_VERSION" in message
+    assert "r1d_bogus_v9" in message
+    assert "r1d_protocol_scoring_v3" in message
+    # 非法版本在 prepare 之前失败（不留半初始化执行状态）。
+    assert events == []
+
+
+def test_execution_legacy_path_ignores_contract_version_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """无评价协议（legacy 路径）不解析版本环境变量，非法值也不影响。"""
+    monkeypatch.setenv("R1D_EVALUATION_CONTRACT_VERSION", "r1d_bogus_v9")
+    events: list[str] = []
+    captured: dict[str, Any] = {}
+    assembly = _fake_assembly(captured=captured)
+    _install_execution_stubs(
+        monkeypatch,
+        prep=_fake_prep(total_steps=3),
+        assembly=assembly,
+        events=events,
+        captured=captured,
+    )
+    _install_stage_spies(monkeypatch, events, captured)
+    result = execution_module.run_v12_episode_impl(_resolved_config_stub())
+    assert result.kind == "built"
+    assert events == ["prepare", "assemble", "post_hit"]
+    assert "score" not in events and "capture" not in events
+
+
+def test_execution_passes_authoritative_face_geom_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """采集层透传装配的权威拍面 geom 名 ``contact_face_geom_name``。"""
+    protocol = _small_protocol(5)
+    assembly = _fake_assembly(captured={})
+    assembly.contact_face_geom_name = "r_racket_face"
+    captured, _events = _run_evaluation_stage(
+        monkeypatch, protocol, assembly=assembly
+    )
+    assert captured["capture_kwargs"]["face_geom_name"] == "r_racket_face"
+
+
+def test_execution_unreachable_contract_version_default_v3(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """不可达早退也显式传版本（默认 v3），并在 metrics 记录版本。"""
+    monkeypatch.delenv("R1D_EVALUATION_CONTRACT_VERSION", raising=False)
+    events: list[str] = []
+    captured: dict[str, Any] = {}
+    _install_execution_stubs(
+        monkeypatch,
+        prep=_fake_prep(hit_info=None, total_steps=3),
+        assembly=_fake_assembly(captured=captured),
+        events=events,
+        captured=captured,
+    )
+    _install_stage_spies(monkeypatch, events, captured)
+    execution_module.run_v12_episode_impl(
+        _resolved_config_stub(), evaluation_protocol=_small_protocol(5)
+    )
+    assert events == ["prepare", "unreachable_eval", "unreachable_result"]
+    assert captured["unreachable_args"][1] == {
+        "evaluation_contract_version": scoring_module.EVALUATION_CONTRACT_VERSION_V3
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -775,10 +1064,11 @@ def test_wrapper_capture_score_once(monkeypatch: pytest.MonkeyPatch) -> None:
         return sentinel_evidence
 
     def score_spy(
-        evidence: object, protocol_arg: EvaluationProtocol
+        evidence: object, protocol_arg: EvaluationProtocol, **kwargs: Any
     ) -> dict[str, Any]:
         events.append("score")
         captured["score_args"] = (evidence, protocol_arg)
+        captured["score_kwargs"] = kwargs
         return sentinel_payload
 
     monkeypatch.setattr(execution_module, "run_recovery_hold", recovery_spy)
@@ -794,15 +1084,26 @@ def test_wrapper_capture_score_once(monkeypatch: pytest.MonkeyPatch) -> None:
     assert captured["capture_kwargs"]["recovery"] is sentinel_recovery
     assert captured["capture_kwargs"]["prep"] is prep
     assert captured["capture_kwargs"]["assembly"] is assembly
+    # B3/S8：单源安全证据透传——采集层新增可选 ``safety_evidence`` keyword
+    # （本用例 fake assembly 无 contact_observer，故透传 None，不伪造证据）。
+    # B5/S12：采集层新增可选 ``face_geom_name`` keyword（透传权威拍面 geom 名）。
     assert set(captured["capture_kwargs"]) == {
         "prep",
         "assembly",
         "run_metrics",
         "recovery",
         "wall_time_s",
+        "safety_evidence",
+        "face_geom_name",
     }
+    assert captured["capture_kwargs"]["safety_evidence"] is None
+    assert captured["capture_kwargs"]["face_geom_name"] is None
+    assert captured["build_result"]["safety_evidence"] is None
     assert captured["score_args"][0] is sentinel_evidence
     assert captured["score_args"][1] is protocol
+    assert captured["score_kwargs"] == {
+        "evaluation_contract_version": scoring_module.EVALUATION_CONTRACT_VERSION_V3
+    }
     assert captured["build_result"]["evaluation"] is sentinel_payload
 
     # --- legacy：不采集、不评分 ---

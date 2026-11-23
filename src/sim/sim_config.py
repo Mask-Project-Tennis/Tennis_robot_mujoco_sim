@@ -22,6 +22,7 @@
 
 from __future__ import annotations
 
+import logging
 import math
 from dataclasses import dataclass
 from pathlib import Path
@@ -30,12 +31,21 @@ from typing import Any, Literal, NoReturn, cast
 import numpy as np
 import yaml
 
+from src.robot.constants import (
+    BALL_MASS,
+    BALL_RADIUS,
+    BOUNCE_RESTITUTION,
+    BOUNCE_TANGENTIAL_FRICTION,
+    R1D_RACKET_BODY,
+)
 from src.robot.model_factory import load_robot_model
 from src.robot.robot_profile import RobotProfile
 from src.robot.runtime_parameters import (
     RobotRuntimeParameters,
     validate_runtime_parameters,
 )
+
+logger = logging.getLogger(__name__)
 
 # §共享接口契约中的数组类型别名
 Array = np.ndarray
@@ -76,6 +86,75 @@ _VECTOR_FIELDS = (
 # 三个透传配置节（值结构由 3.5-3.8 消费方定义，此处只要求映射结构）
 _CONFIG_SECTIONS = ("solver_config", "mpc_config", "cost_config")
 
+# 任务配置文件可选顶层字段（缺省不报错；缺省语义见 resolve_ball_physics 等）
+_OPTIONAL_TASK_FIELDS = ("physics", "racket_body_name")
+
+# physics 节允许的键与必填键（ball_mass 可省略，缺省用 constants.BALL_MASS）
+_PHYSICS_FIELDS = (
+    "source",
+    "provisional",
+    "ball_radius",
+    "bounce_restitution",
+    "bounce_friction",
+    "ball_mass",
+)
+_PHYSICS_REQUIRED_FIELDS = (
+    "source",
+    "provisional",
+    "ball_radius",
+    "bounce_restitution",
+    "bounce_friction",
+)
+
+
+@dataclass(frozen=True)
+class BallPhysicsConfig:
+    """球物理参数（半径/恢复系数/切向摩擦/质量）— ``physics`` 节解析结果。
+
+    数值来自仿真任务配置的 ``physics`` 节；缺节时由
+    :func:`resolve_ball_physics` 回退到 ``src/robot/constants.py`` 的标称值并
+    保留 provisional 语义。所有数值为仿真/估算口径，不得转述为真机实测值。
+
+    Attributes:
+        ball_radius: 球半径（m），有限正数。
+        bounce_restitution: 法向恢复系数，范围 [0, 1]。
+        bounce_friction: 落地弹跳切向速度保留比例，范围 [0, 1]
+            （0=完全吸收切向速度，1=无切向损失）。
+        ball_mass: 球质量（kg），有限正数。
+        source: 数值来源说明（任务配置路径或 "constants.py"）。
+        provisional: 是否为临时/估算值；True 表示非真机权威数值。
+    """
+
+    ball_radius: float
+    bounce_restitution: float
+    bounce_friction: float
+    ball_mass: float
+    source: str
+    provisional: bool
+
+    def __post_init__(self) -> None:
+        """校验数值有限性/范围与来源元数据（bool 不作为数值接受）。"""
+        context = "构造输入"
+        object.__setattr__(
+            self,
+            "ball_radius",
+            _positive_float(self.ball_radius, "ball_radius", context),
+        )
+        object.__setattr__(
+            self,
+            "ball_mass",
+            _positive_float(self.ball_mass, "ball_mass", context),
+        )
+        for name in ("bounce_restitution", "bounce_friction"):
+            value = _finite_float(getattr(self, name), name, context)
+            if not 0.0 <= value <= 1.0:
+                _reject(name, f"{value} 超出 [0, 1]", context)
+            object.__setattr__(self, name, value)
+        if not isinstance(self.source, str) or not self.source.strip():
+            _reject("source", "必须是非空字符串", context)
+        if not isinstance(self.provisional, bool):
+            _reject("provisional", "必须是布尔值", context)
+
 
 @dataclass(frozen=True)
 class SimTaskConfig:
@@ -99,6 +178,10 @@ class SimTaskConfig:
         solver_config: 求解器透传配置（3.5 消费）。
         mpc_config: MPC 透传配置（3.8 消费）。
         cost_config: 代价权重透传配置（3.6 消费）。
+        ball_physics: 可选球物理参数；None = 未提供 physics 节，由
+            :func:`resolve_ball_physics` 回退 constants 标称值并 warning。
+        racket_body_name: 球拍安装链根 body 名（默认 constants.R1D_RACKET_BODY），
+            供带球场景跳过拍子树 geom 时按名解析，不再硬编码字面量。
     """
 
     robot_id: str
@@ -116,6 +199,8 @@ class SimTaskConfig:
     solver_config: dict[str, Any]
     mpc_config: dict[str, Any]
     cost_config: dict[str, Any]
+    ball_physics: BallPhysicsConfig | None = None
+    racket_body_name: str = R1D_RACKET_BODY
 
     def __post_init__(self) -> None:
         """冻结数组为只读 float64 副本、dict 浅拷贝、校验标量与名称。"""
@@ -155,6 +240,17 @@ class SimTaskConfig:
             if not isinstance(value, dict):
                 _reject(field, "必须是映射结构", context)
             object.__setattr__(self, field, dict(value))
+        if self.ball_physics is not None and not isinstance(
+            self.ball_physics, BallPhysicsConfig
+        ):
+            _reject(
+                "ball_physics", "必须是 BallPhysicsConfig 或 None", context
+            )
+        if not isinstance(self.racket_body_name, str) or not (
+            self.racket_body_name.strip()
+        ):
+            _reject("racket_body_name", "必须是非空字符串", context)
+        object.__setattr__(self, "racket_body_name", self.racket_body_name.strip())
         _check_names(self, context)
 
 
@@ -183,7 +279,8 @@ def load_sim_task_config(path: Path, profile: RobotProfile) -> SimTaskConfig:
         raise ValueError(f"任务配置文件必须是映射结构（文件: {path}）")
 
     # 未知字段检查（先于字段级校验，尽早暴露拼写错误）
-    unknown = sorted(map(str, set(raw) - set(_TASK_FIELDS)))
+    known_fields = set(_TASK_FIELDS) | set(_OPTIONAL_TASK_FIELDS)
+    unknown = sorted(map(str, set(raw) - known_fields))
     if unknown:
         raise ValueError(f"未知字段 {unknown}（文件: {path}）")
     for field in _TASK_FIELDS:
@@ -237,6 +334,44 @@ def load_sim_task_config(path: Path, profile: RobotProfile) -> SimTaskConfig:
         solver_config=_require_mapping(raw, "solver_config", path),
         mpc_config=_require_mapping(raw, "mpc_config", path),
         cost_config=_require_mapping(raw, "cost_config", path),
+        ball_physics=_require_ball_physics(raw, path),
+        racket_body_name=_require_optional_name(
+            raw, "racket_body_name", path, default=R1D_RACKET_BODY
+        ),
+    )
+
+
+def resolve_ball_physics(task: SimTaskConfig) -> BallPhysicsConfig:
+    """解析生效的球物理参数（缺 physics 节回退 constants 标称值并 warning）。
+
+    供 ``build_tennis_scene``/``ProfileSimEnv``/R1D 构建链读取「唯一生效」的
+    球半径、恢复系数、切向摩擦与质量，避免各处再写字面量副本。
+
+    Args:
+        task: 仿真任务配置；``ball_physics`` 非 None 时直接返回其配置。
+
+    Returns:
+        生效的 BallPhysicsConfig；缺节时返回由 ``src/robot/constants.py``
+        标称值构造的配置（source="constants.py"、provisional=True）。
+    """
+    if task.ball_physics is not None:
+        return task.ball_physics
+    logger.warning(
+        "仿真任务配置未提供 physics 节，球物理回退 src/robot/constants.py "
+        "标称值（ball_radius=%s, bounce_restitution=%s, bounce_friction=%s, "
+        "ball_mass=%s；为 provisional 标称口径，不代表真机权威测量）",
+        BALL_RADIUS,
+        BOUNCE_RESTITUTION,
+        BOUNCE_TANGENTIAL_FRICTION,
+        BALL_MASS,
+    )
+    return BallPhysicsConfig(
+        ball_radius=BALL_RADIUS,
+        bounce_restitution=BOUNCE_RESTITUTION,
+        bounce_friction=BOUNCE_TANGENTIAL_FRICTION,
+        ball_mass=BALL_MASS,
+        source="constants.py",
+        provisional=True,
     )
 
 
@@ -347,6 +482,20 @@ def _positive_float(value: Any, field: str, context: str) -> float:
     return result
 
 
+def _finite_float(value: Any, field: str, context: str) -> float:
+    """把标量转为有限 float（bool/非数值/NaN/Inf 拒绝）。
+
+    Raises:
+        ValueError: 值是 bool、非数值类型或 NaN/Inf。
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        _reject(field, "必须是数值标量（bool 不作为数值接受）", context)
+    result = float(value)
+    if not math.isfinite(result):
+        _reject(field, "含 NaN/Inf", context)
+    return result
+
+
 def _positive_int(value: Any, field: str, context: str) -> int:
     """把标量转为严格正整数（bool 拒绝）。
 
@@ -413,6 +562,75 @@ def _require_str(raw: dict[str, Any], field: str, path: Path) -> str:
     if not isinstance(value, str) or not value.strip():
         _reject(field, "必须是非空字符串", f"文件: {path}")
     return value
+
+
+def _require_ball_physics(
+    raw: dict[str, Any], path: Path
+) -> BallPhysicsConfig | None:
+    """解析可选 physics 节：null/缺省 → None；映射 → 严格解析球物理参数。
+
+    节内 source/provisional/ball_radius/bounce_restitution/bounce_friction
+    必填，ball_mass 可省略（缺省 constants.BALL_MASS）；未知键拒绝。
+
+    Raises:
+        ValueError: 结构错误、未知/缺失键、类型不符或数值越界。
+    """
+    value = raw.get("physics")
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        _reject("physics", "必须是映射结构或 null", f"文件: {path}")
+    unknown = sorted(map(str, set(value) - set(_PHYSICS_FIELDS)))
+    if unknown:
+        _reject("physics", f"含未知键 {unknown}", f"文件: {path}")
+    for key in _PHYSICS_REQUIRED_FIELDS:
+        if key not in value:
+            _reject("physics", f"缺少键 {key}", f"文件: {path}")
+
+    source = value["source"]
+    if not isinstance(source, str) or not source.strip():
+        _reject("physics.source", "必须是非空字符串", f"文件: {path}")
+    provisional = value["provisional"]
+    if not isinstance(provisional, bool):
+        _reject("physics.provisional", "必须是布尔值", f"文件: {path}")
+
+    scalars = {
+        field: _finite_float(
+            value[field], f"physics.{field}", f"文件: {path}"
+        )
+        for field in (
+            "ball_radius",
+            "bounce_restitution",
+            "bounce_friction",
+        )
+    }
+    if "ball_mass" in value:
+        ball_mass = _finite_float(
+            value["ball_mass"], "physics.ball_mass", f"文件: {path}"
+        )
+    else:
+        ball_mass = BALL_MASS
+
+    return BallPhysicsConfig(
+        ball_radius=scalars["ball_radius"],
+        bounce_restitution=scalars["bounce_restitution"],
+        bounce_friction=scalars["bounce_friction"],
+        ball_mass=ball_mass,
+        source=source.strip(),
+        provisional=provisional,
+    )
+
+
+def _require_optional_name(
+    raw: dict[str, Any], field: str, path: Path, *, default: str
+) -> str:
+    """解析可选名称字段：缺省/None → default；给出时须为非空字符串。"""
+    value = raw.get(field)
+    if value is None:
+        return default
+    if not isinstance(value, str) or not value.strip():
+        _reject(field, "必须是非空字符串", f"文件: {path}")
+    return value.strip()
 
 
 def _require_name_list(

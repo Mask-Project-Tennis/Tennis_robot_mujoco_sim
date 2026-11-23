@@ -10,11 +10,16 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from scripts.exp.r1d_tuning_schema import (
     ATTEMPT_SCHEMA_VERSION,
+    EVALUATION_CONTRACT_VERSION_LEGACY,
+    EVALUATION_CONTRACT_VERSIONS,
+    TASK_SCHEMA_VERSION_V2,
+    TASK_SCHEMA_VERSION_V3,
     AttemptResult,
     TaskSpec,
     atomic_write_text,
@@ -53,7 +58,6 @@ from scripts.exp.tuning_evidence.identity import (
     _check_resolution_identity,
     _evidence_identity_for_write,
     _protocol_from_task,
-    _require_executable_task,
     _require_protocol,
     _resolve_within_root,
     _task_identity,
@@ -81,6 +85,14 @@ from scripts.exp.tuning_evidence.store import (
 from src.sim.episode.assessment.records import EvaluationEvidence
 from src.sim.episode.evaluation_protocol import EvaluationProtocol
 
+#: completion.execution_metadata 中记录“实际生效物理身份”的字段名；与 worker
+#: 写入路径（``scripts/exp/_run_r1d_tuning_episode.py``）保持同一事实来源。
+_EFFECTIVE_PHYSICS_IDENTITY_FIELD = "effective_physics_identity"
+
+#: v12 回合产物 artifact 键（worker 在 attempt 目录写
+#: ``v12_episode/v12_episode.json``，其顶层持久化 ``physics_identity``）。
+_V12_EPISODE_ARTIFACT = "v12_episode"
+
 
 def write_unreachable_evidence(
     evaluation: Mapping[str, Any],
@@ -88,6 +100,7 @@ def write_unreachable_evidence(
     destination: Path,
     *,
     identity: Mapping[str, str],
+    evaluation_contract_version: str | None = None,
 ) -> dict[str, dict[str, Any]]:
     """写入球不可达的专门失败证据（只写 ``evidence.json``）。
 
@@ -100,12 +113,14 @@ def write_unreachable_evidence(
         protocol: 评价协议。
         destination: attempt 目录。
         identity: 六个身份键。
+        evaluation_contract_version: 本轮生效评分合同版本；``None`` 表示
+            保持调用方默认（本函数不自行推断，保持写入路径显式）。
 
     Returns:
         ``{"evidence_json": {path, sha256, size}}``。
 
     Raises:
-        ValueError: 结果不是合法不可达失败格式、身份/协议不符。
+        ValueError: 结果不是合法不可达失败格式、身份/协议不符，或版本非法。
     """
     if not isinstance(evaluation, Mapping):
         raise TypeError(
@@ -115,6 +130,10 @@ def write_unreachable_evidence(
     destination = Path(destination)
     normalized_identity = _evidence_identity_for_write(destination, identity)
     _check_protocol_identity(protocol, normalized_identity)
+    if evaluation_contract_version is not None:
+        _normalize_contract_version(
+            evaluation_contract_version, field="write_unreachable_evidence"
+        )
 
     evaluation_dict = dict(evaluation)
     reason = evaluation_dict.get("failure_reason")
@@ -122,7 +141,11 @@ def write_unreachable_evidence(
         raise ValueError(
             "不可达证据的 failure_reason 必须是非空字符串（不可达原因）"
         )
-    expected = evaluate_unreachable(protocol, reason=reason)
+    expected = evaluate_unreachable(
+        protocol,
+        reason=reason,
+        evaluation_contract_version=evaluation_contract_version,
+    )
     if evaluation_dict != expected:
         raise ValueError(
             "不可达证据与 evaluate_unreachable 固定失败字典不一致："
@@ -148,8 +171,14 @@ def _build_unreachable_evaluation(
     payload: Mapping[str, Any],
     protocol: EvaluationProtocol,
     verified: Mapping[str, Path],
+    *,
+    evaluation_contract_version: str | None = None,
 ) -> dict[str, Any]:
-    """由已校验 JSON 重建并核对不可达固定失败字典。"""
+    """由已校验 JSON 重建并核对不可达固定失败字典。
+
+    重算时必须使用与写入/重评分一致的生效版本（``evaluation_contract_version``），
+    否则版本字段（legacy 19 键 vs v2/v3 23 键）会与已存记录不逐字节一致。
+    """
     if payload.get("kind") != "unreachable":
         raise EvidenceIntegrityError(
             f"read_unreachable_evidence 只接受 kind='unreachable'："
@@ -183,7 +212,11 @@ def _build_unreachable_evaluation(
     reason = evaluation_dict.get("failure_reason")
     if not isinstance(reason, str) or not reason:
         raise EvidenceIntegrityError("不可达评价缺少 failure_reason")
-    expected = evaluate_unreachable(protocol, reason=reason)
+    expected = evaluate_unreachable(
+        protocol,
+        reason=reason,
+        evaluation_contract_version=evaluation_contract_version,
+    )
     if evaluation_dict != expected:
         raise EvidenceIntegrityError(
             "不可达评价与 evaluate_unreachable 固定失败字典不一致"
@@ -196,13 +229,23 @@ def read_unreachable_evidence(
     *,
     identity: Mapping[str, str],
     artifacts: Mapping[str, Any],
+    evaluation_contract_version: str | None = None,
 ) -> tuple[dict[str, Any], EvaluationProtocol]:
-    """读回球不可达专门失败证据（``kind="unreachable"``）。"""
+    """读回球不可达专门失败证据（``kind="unreachable"``）。
+
+    ``evaluation_contract_version`` 必须与写入时一致；调用方通常先由
+    已存 evaluation 记录解析版本后再传入。
+    """
     payload, protocol, _root, verified = _read_evidence_document(
         Path(source), identity=identity, artifacts=artifacts
     )
     _require_digest_artifact(artifacts, EVIDENCE_JSON_ARTIFACT)
-    evaluation = _build_unreachable_evaluation(payload, protocol, verified)
+    evaluation = _build_unreachable_evaluation(
+        payload,
+        protocol,
+        verified,
+        evaluation_contract_version=evaluation_contract_version,
+    )
     return evaluation, protocol
 
 
@@ -298,6 +341,132 @@ def _read_completion_evaluation_artifact(
     return dict(payload)
 
 
+def _normalize_contract_version(version: Any, *, field: str) -> str:
+    """校验评分合同版本属于白名单，返回原字符串。"""
+    if (
+        not isinstance(version, str)
+        or version not in EVALUATION_CONTRACT_VERSIONS
+    ):
+        raise EvidenceIntegrityError(
+            f"{field} 的评分合同版本不支持：{version!r}；"
+            f"可用版本：{list(EVALUATION_CONTRACT_VERSIONS)}"
+        )
+    return version
+
+
+def _evaluation_contract_version_from_evaluation(
+    evaluation: Mapping[str, Any] | None,
+) -> str | None:
+    """从已存 evaluation 字典读回评分合同版本（旧结果无该键→None）。"""
+    if not isinstance(evaluation, Mapping):
+        return None
+    version = evaluation.get("evaluation_contract_version")
+    if version is None:
+        return None
+    return _normalize_contract_version(version, field="已存 evaluation")
+
+
+def _completion_recorded_contract_version(
+    completion: AttemptResult, attempt_dir: Path
+) -> str | None:
+    """从 completion 已记录内容读回评分合同版本。
+
+    读取顺序：completion 声明的 ``evaluation.json`` → ``completion.metrics``
+    → ``completion.execution_metadata``；旧 v2/legacy completion 这些位置都
+    没有版本字段，返回 ``None``，由调用方按 legacy 处理。
+    """
+    recorded_evaluation = _read_completion_evaluation_artifact(
+        completion, attempt_dir
+    )
+    version = _evaluation_contract_version_from_evaluation(recorded_evaluation)
+    if version is not None:
+        return version
+    metrics = completion.metrics
+    if isinstance(metrics, Mapping):
+        version = metrics.get("evaluation_contract_version")
+        if version is not None:
+            return _normalize_contract_version(
+                version, field="completion.metrics"
+            )
+    metadata = completion.execution_metadata
+    if isinstance(metadata, Mapping):
+        version = metadata.get("evaluation_contract_version")
+        if version is not None:
+            return _normalize_contract_version(
+                version, field="completion.execution_metadata"
+            )
+    return None
+
+
+def _resolve_rescore_contract_version(
+    task: TaskSpec,
+    *,
+    explicit: str | None = None,
+    recorded_evaluation: Mapping[str, Any] | None = None,
+) -> str:
+    """解析重评分使用的评分合同版本。
+
+    解析顺序：显式参数 > 已完成记录（completion/evaluation 已存）> 任务
+    ``evaluation_contract_version``（v3）> ``legacy_v1``。显式版本与已存
+    记录冲突时报错，禁止用不同合同版本重评分已完成的回合（旧 v2 结果必须
+    显式传 v2，不能因默认 v3 推断而改变语义）。
+
+    Args:
+        task: 被校验任务。
+        explicit: 调用方显式指定版本（可空）。
+        recorded_evaluation: completion 记录的 evaluation.json（可空）。
+
+    Returns:
+        白名单内的生效版本字符串。
+
+    Raises:
+        EvidenceIntegrityError: 版本不在白名单，或显式版本与已存记录冲突。
+    """
+    version: str | None = None
+    if explicit is not None:
+        version = _normalize_contract_version(
+            explicit, field="evaluation_contract_version 显式参数"
+        )
+    recorded = _evaluation_contract_version_from_evaluation(recorded_evaluation)
+    if recorded is not None:
+        if version is not None and version != recorded:
+            raise EvidenceIntegrityError(
+                "显式评分合同版本与已完成记录的版本不一致："
+                f"{version!r} != {recorded!r}"
+            )
+        version = recorded
+    if version is not None:
+        return version
+    task_version = task.evaluation_contract_version
+    if task_version is not None:
+        return _normalize_contract_version(
+            task_version, field="task.evaluation_contract_version"
+        )
+    return EVALUATION_CONTRACT_VERSION_LEGACY
+
+
+def _require_verifiable_task(task: TaskSpec) -> TaskSpec:
+    """要求任务为可执行且有科学载荷摘要的 v2/v3 任务（v1 旧任务只读）。"""
+    if task.schema_version not in (
+        TASK_SCHEMA_VERSION_V2,
+        TASK_SCHEMA_VERSION_V3,
+    ):
+        raise ValueError(
+            "v1 任务不可执行：证据校验要求 "
+            f"{TASK_SCHEMA_VERSION_V2} 或 {TASK_SCHEMA_VERSION_V3}"
+            f"（当前 {task.schema_version!r}），请重新物化任务"
+        )
+    if task.task_payload_sha256 is None:
+        raise ValueError(
+            "任务缺少 task_payload_sha256 科学载荷摘要，不能进行证据校验"
+        )
+    if not task.is_executable:
+        raise ValueError(
+            f"任务不可执行：task_id={task.task_id} schema={task.schema_version!r}"
+        )
+    return task
+
+
 def _check_completion_metrics(
     completion: AttemptResult, rescored: Mapping[str, Any]
 ) -> None:
@@ -313,8 +482,243 @@ def _check_completion_metrics(
             )
 
 
+@lru_cache(maxsize=1)
+def _effective_physics_identity_version() -> str:
+    """返回有效物理身份版本常量（延迟导入，保持证据模块 import 轻量）。
+
+    ``src.sim.episode.physics`` 顶层会间接加载 MuJoCo；证据校验模块在
+    import 期不得加载模型，因此这里在首次真正核对物理身份时才导入，保持
+    与 ``src.sim.episode.physics.EFFECTIVE_PHYSICS_IDENTITY_VERSION``
+    的单一事实来源，不在本模块复制字符串常量。
+    """
+    from src.sim.episode.physics import (
+        EFFECTIVE_PHYSICS_IDENTITY_VERSION,
+    )
+
+    return EFFECTIVE_PHYSICS_IDENTITY_VERSION
+
+
+def _physics_identity_fields(
+    identity: Any, *, source: str
+) -> tuple[str, str]:
+    """提取并校验物理身份映射的版本与 hash（非法即证据冲突）。
+
+    Args:
+        identity: 待校验的身份值（应为映射）。
+        source: 错误消息中的来源描述（completion 字段或 v12 产物）。
+
+    Returns:
+        ``(version, hash)``；hash 保持原大小写，由调用方按小写比较。
+
+    Raises:
+        EvidenceIntegrityError: 非映射、版本不受支持、hash 缺失或非法。
+    """
+    if not isinstance(identity, Mapping):
+        raise EvidenceIntegrityError(
+            f"{source} 必须是映射，实际为 {type(identity).__name__}"
+        )
+    expected_version = _effective_physics_identity_version()
+    version = identity.get("version")
+    if version != expected_version:
+        raise EvidenceIntegrityError(
+            f"{source} version 不受支持：{version!r}"
+            f" != {expected_version!r}"
+        )
+    raw_hash = identity.get("hash")
+    if not isinstance(raw_hash, str) or not raw_hash:
+        raise EvidenceIntegrityError(f"{source} hash 缺失或非法：{raw_hash!r}")
+    return str(version), raw_hash
+
+
+class _V12ArtifactIdentity(NamedTuple):
+    """v12 产物物理身份的三态结果（R3-02）。
+
+    ``declared`` 表示 completion 是否声明了已通过摘要核验的 v12 产物；
+    ``identity`` 是产物顶层的 ``physics_identity`` 映射。两者组合区分：
+
+    * ``declared=False, identity=None``：未声明产物（既有兼容边界）；
+    * ``declared=True, identity=None``：已声明产物但身份缺失/显式 ``null``
+      （v3 正常终态必须阻断，未形成模型的异常终态仍允许）；
+    * ``declared=True, identity=<映射>``：已记录身份，走既有版本/hash 核对。
+    """
+
+    declared: bool
+    identity: Mapping[str, Any] | None
+
+
+def _v12_artifact_physics_identity(
+    verified: Mapping[str, Path],
+) -> _V12ArtifactIdentity:
+    """读取已核验 v12 回合产物顶层的 ``physics_identity``（三态，R3-02）。
+
+    只在 completion 确实声明且已通过摘要校验时读取；缺失 v12 产物不是
+    R2-03 的强制项（不可达事件/非有限内容会跳过产物写入），因此“未声明
+    产物”与“已声明产物顶层未记录身份”必须使用不同状态表达，由
+    :func:`_require_physics_identity_binding` 按有效终态决定后者是否强制。
+    产物存在但身份字段不是映射时抛完整性错误，不得静默忽略。
+
+    Args:
+        verified: ``_verify_artifact_entries`` 返回的 artifact 名 → 绝对路径。
+
+    Returns:
+        三态结果；未声明产物为 ``declared=False``，已声明但缺失/``null``
+        为 ``declared=True`` 且 ``identity=None``。
+
+    Raises:
+        EvidenceIntegrityError: 产物 JSON 无法读取，或 ``physics_identity``
+            不是映射。
+    """
+    path = verified.get(_V12_EPISODE_ARTIFACT)
+    if path is None:
+        return _V12ArtifactIdentity(declared=False, identity=None)
+    payload = _read_json_file(path, what=f"v12 产物 {_V12_EPISODE_ARTIFACT}")
+    if not isinstance(payload, Mapping):
+        raise EvidenceIntegrityError(f"v12 产物顶层必须是映射：{path}")
+    identity = payload.get("physics_identity")
+    if identity is None:
+        # 已声明产物但缺失/显式 null：保留“产物存在”事实，是否强制由绑定
+        # 函数按有效终态决定（正常终态必须阻断，异常终态不得伪造身份）。
+        return _V12ArtifactIdentity(declared=True, identity=None)
+    if not isinstance(identity, Mapping):
+        raise EvidenceIntegrityError(
+            "v12 产物 physics_identity 必须是映射，实际为 "
+            f"{type(identity).__name__}"
+        )
+    return _V12ArtifactIdentity(declared=True, identity=identity)
+
+
+def _require_physics_identity_binding(
+    task: TaskSpec,
+    completion: AttemptResult,
+    *,
+    effective_status: str,
+    artifact: _V12ArtifactIdentity | None = None,
+) -> Mapping[str, Any] | None:
+    """绑定任务期望与 completion/v12 产物记录的实际生效物理身份（R2-03）。
+
+    worker 在正常成功路径把 ``effective_physics_identity`` 写入
+    ``completion.execution_metadata``；v12 回合产物顶层也可能持久化同一
+    ``physics_identity``。离线 verify/rescore 必须与 worker 使用同一语义，
+    否则同一合法 v3 任务会出现 worker 拒绝、verify 仍 validated 的矛盾。
+
+    规则：
+
+    * v3 且任务携带 ``effective_physics_hash`` 时，``ok``/``failed`` 正常
+      终态必须存在实际身份，且版本、hash 均与任务期望一致；
+    * 未声明 v12 产物保持既有兼容边界；已声明且摘要核验通过的产物顶层
+      ``physics_identity`` 缺失/``null`` 与“completion 缺少身份”同义，
+      正常终态必须拒绝（R3-02），不得因另一个身份入口存在而跳过；
+    * ``timeout``/``error``/``interrupted``/``unknown`` 允许缺失（失败/超时
+      尚未形成模型身份，不得伪造），但一旦 completion 或产物记录身份就必须
+      核对；
+    * v2 legacy 缺字段保持兼容（不新增强制）；completion 与产物同时记录身份
+      时必须同源一致，避免两个入口对同一事实给出不同判断。
+
+    Args:
+        task: v2/v3 可执行任务（调用方已完成 ``_require_verifiable_task``）。
+        completion: 已解析的 ``completion.json`` 记录。
+        effective_status: 运行判定给出的有效终态。
+        artifact: v12 产物身份三态（未声明/缺失/已记录）；``None`` 等价于
+            未声明产物。
+
+    Returns:
+        经核对的实际物理身份映射；任意入口都未记录时为 ``None``。
+
+    Raises:
+        EvidenceIntegrityError: 正常终态缺失身份（completion 或已声明 v12
+            产物）、版本/hash 冲突，或 completion 与产物身份不一致。
+    """
+    expected_hash = task.effective_physics_hash
+    require_task_binding = (
+        task.schema_version == TASK_SCHEMA_VERSION_V3
+        and isinstance(expected_hash, str)
+        and bool(expected_hash)
+    )
+    metadata = completion.execution_metadata
+    recorded: Any = None
+    if isinstance(metadata, Mapping):
+        recorded = metadata.get(_EFFECTIVE_PHYSICS_IDENTITY_FIELD)
+    recorded_version = ""
+    recorded_hash = ""
+    requires_record = require_task_binding and effective_status in (
+        "ok",
+        "failed",
+    )
+    if recorded is None:
+        if requires_record:
+            raise EvidenceIntegrityError(
+                "v3 任务正常终态（ok/failed）缺少 "
+                "completion.execution_metadata."
+                f"{_EFFECTIVE_PHYSICS_IDENTITY_FIELD}，无法证明实际生效"
+                "物理身份与 task.effective_physics_hash 一致"
+            )
+    else:
+        recorded_version, recorded_hash = _physics_identity_fields(
+            recorded,
+            source=(
+                "completion.execution_metadata."
+                f"{_EFFECTIVE_PHYSICS_IDENTITY_FIELD}"
+            ),
+        )
+    artifact_fields: tuple[str, str] | None = None
+    if artifact is not None and artifact.declared:
+        if artifact.identity is None:
+            # R3-02：已声明且摘要核验通过的产物缺身份，与 completion 缺身份
+            # 同义；正常终态不得因另一入口存在而跳过该必需事实。
+            if requires_record:
+                raise EvidenceIntegrityError(
+                    "v3 任务正常终态（ok/failed）已声明 v12 产物 "
+                    f"{_V12_EPISODE_ARTIFACT} 但缺少 physics_identity，"
+                    "无法证明产物实际生效物理身份与 "
+                    "task.effective_physics_hash 一致"
+                )
+        else:
+            artifact_fields = _physics_identity_fields(
+                artifact.identity, source="v12 产物 physics_identity"
+            )
+    if require_task_binding:
+        expected = str(expected_hash).lower()
+        if recorded_hash and recorded_hash.lower() != expected:
+            raise EvidenceIntegrityError(
+                "completion.execution_metadata."
+                f"{_EFFECTIVE_PHYSICS_IDENTITY_FIELD}.hash 与 "
+                f"task.effective_physics_hash 冲突："
+                f"{recorded_hash} != {expected_hash}"
+            )
+        if (
+            artifact_fields is not None
+            and artifact_fields[1].lower() != expected
+        ):
+            raise EvidenceIntegrityError(
+                "v12 产物 physics_identity.hash 与 "
+                f"task.effective_physics_hash 冲突："
+                f"{artifact_fields[1]} != {expected_hash}"
+            )
+    if (
+        recorded is not None
+        and artifact_fields is not None
+        and (recorded_version, recorded_hash.lower())
+        != (artifact_fields[0], artifact_fields[1].lower())
+    ):
+        raise EvidenceIntegrityError(
+            "completion.execution_metadata."
+            f"{_EFFECTIVE_PHYSICS_IDENTITY_FIELD} 与 v12 产物 "
+            "physics_identity 不一致："
+            f"{recorded_hash}/{recorded_version} != "
+            f"{artifact_fields[1]}/{artifact_fields[0]}"
+        )
+    if recorded is not None:
+        return dict(recorded)
+    if artifact is not None and artifact.identity is not None:
+        return dict(artifact.identity)
+    return None
+
+
 def verify_attempt_evidence(
-    task: TaskSpec, completion_path: Path
+    task: TaskSpec,
+    completion_path: Path,
+    *,
+    evaluation_contract_version: str | None = None,
 ) -> dict[str, Any]:
     """校验一次 attempt 的完整证据链，返回 S3 唯一消费的规范行。
 
@@ -331,8 +735,11 @@ def verify_attempt_evidence(
     7. 不可达专门格式单独校验，成功必为 ``False``。
 
     Args:
-        task: v2 可执行任务。
+        task: v2/v3 可执行任务（v1 旧任务只读，拒绝校验）。
         completion_path: 真实 ``completion.json`` 路径（``attempt_dir`` 为其父目录）。
+        evaluation_contract_version: 显式重评分合同版本；``None`` 时按
+            completion/evaluation 已存版本 → 任务版本 → ``legacy_v1``
+            的顺序解析（见 ``_resolve_rescore_contract_version``）。
 
     Returns:
         规范行 dict（JSON 可序列化），键集合见模块文档与 S2 报告。
@@ -341,7 +748,7 @@ def verify_attempt_evidence(
         ValueError: v1 任务不可执行、身份冲突。
         EvidenceIntegrityError: 记录/证据/摘要损坏或内容冲突（阻断 phase）。
     """
-    task = _require_executable_task(task)
+    task = _require_verifiable_task(task)
     completion_path = Path(completion_path)
     attempt_dir = completion_path.parent
     attempt_id = _attempt_id_from_dir(attempt_dir)
@@ -408,8 +815,20 @@ def verify_attempt_evidence(
                 )
                 _set_completion_row_fields(row, completion)
                 declared_artifacts = _require_mapping_artifacts(completion)
+                verified_paths: dict[str, Path] = {}
                 if declared_artifacts:
-                    _verify_artifact_entries(attempt_dir, declared_artifacts)
+                    verified_paths = _verify_artifact_entries(
+                        attempt_dir, declared_artifacts
+                    )
+                # R2-03：中断允许缺失身份，但已记录身份必须与任务/产物核对。
+                _require_physics_identity_binding(
+                    task,
+                    completion,
+                    effective_status="interrupted",
+                    artifact=_v12_artifact_physics_identity(
+                        verified_paths
+                    ),
+                )
             return _finalize_row(
                 row,
                 effective_status="interrupted",
@@ -508,6 +927,7 @@ def verify_attempt_evidence(
                 protocol=protocol,
                 identity=identity,
                 effective_status=effective_status,
+                requested_contract_version=evaluation_contract_version,
             )
         if effective_status in ("timeout", "error"):
             if not completion_path.is_file():
@@ -532,6 +952,7 @@ def verify_attempt_evidence(
                 identity=identity,
                 effective_status=effective_status,
                 resolution_reason=reason,
+                requested_contract_version=evaluation_contract_version,
             )
         if effective_status == "unknown":
             _verify_declared_completion_artifacts(
@@ -566,8 +987,18 @@ def verify_attempt_evidence(
     if completion_path.is_file():
         completion = _load_completion(completion_path, task, attempt_id)
         declared_artifacts = _require_mapping_artifacts(completion)
+        verified_paths: dict[str, Path] = {}
         if declared_artifacts:
-            _verify_artifact_entries(attempt_dir, declared_artifacts)
+            verified_paths = _verify_artifact_entries(
+                attempt_dir, declared_artifacts
+            )
+        # R2-03：判定缺失同样不得掩盖已记录物理身份与任务/v12 产物冲突。
+        _require_physics_identity_binding(
+            task,
+            completion,
+            effective_status="unknown",
+            artifact=_v12_artifact_physics_identity(verified_paths),
+        )
     _set_row_artifact_digests(row, attempt_dir)
     return _finalize_row(
         row,
@@ -611,8 +1042,16 @@ def _verify_declared_completion_artifacts(
     completion = _load_completion(completion_path, task, attempt_id)
     _set_completion_row_fields(row, completion)
     declared_artifacts = _require_mapping_artifacts(completion)
+    verified_paths: dict[str, Path] = {}
     if declared_artifacts:
-        _verify_artifact_entries(attempt_dir, declared_artifacts)
+        verified_paths = _verify_artifact_entries(attempt_dir, declared_artifacts)
+    # R2-03：unknown 降级不允许掩盖已记录身份与任务/v12 产物的冲突。
+    _require_physics_identity_binding(
+        task,
+        completion,
+        effective_status="unknown",
+        artifact=_v12_artifact_physics_identity(verified_paths),
+    )
 
 
 def _check_resolution_binding(
@@ -664,6 +1103,7 @@ def _verify_normal_evaluation(
     protocol: EvaluationProtocol,
     identity: Mapping[str, str],
     effective_status: str,
+    requested_contract_version: str | None = None,
 ) -> dict[str, Any]:
     """校验 validated ok/failed：完整证据 + 重评分与记录逐字典相等。"""
     artifacts = _require_mapping_artifacts(completion)
@@ -675,13 +1115,32 @@ def _verify_normal_evaluation(
         attempt_dir, identity=identity, artifacts=artifacts
     )
     _require_digest_artifact(artifacts, EVIDENCE_JSON_ARTIFACT)
+    # R2-03：正常终态必须先把“任务期望的生效物理身份”与 completion/v12
+    # 产物记录的实际身份绑定，再做重评分；缺失/冲突不得作为 validated 通过。
+    _require_physics_identity_binding(
+        task,
+        completion,
+        effective_status=effective_status,
+        artifact=_v12_artifact_physics_identity(verified),
+    )
+    recorded = _read_completion_evaluation_artifact(completion, attempt_dir)
+    # 重评分版本在读取证据后、评分前解析：显式参数 > 已存记录 > 任务版本
+    # > legacy_v1；旧 v2 完成记录没有版本字段时按 legacy 处理，不得被默认
+    # v3 推断改变结果。
+    contract_version = _resolve_rescore_contract_version(
+        task,
+        explicit=requested_contract_version,
+        recorded_evaluation=recorded,
+    )
     kind = payload.get("kind")
     if kind == "unreachable":
         _require_digest_artifact(artifacts, EVIDENCE_JSON_ARTIFACT)
         unreachable = _build_unreachable_evaluation(
-            payload, protocol_read, verified
+            payload,
+            protocol_read,
+            verified,
+            evaluation_contract_version=contract_version,
         )
-        recorded = _read_completion_evaluation_artifact(completion, attempt_dir)
         if recorded is not None and recorded != unreachable:
             raise EvidenceIntegrityError(
                 "不可达证据与 completion 记录的 evaluation.json 不一致"
@@ -710,8 +1169,11 @@ def _verify_normal_evaluation(
         raise EvidenceIncompleteError(
             "ok/failed 终态证据不完整，不能支持重新评分"
         )
-    rescored = evaluate_evidence(evidence, protocol_read)
-    recorded = _read_completion_evaluation_artifact(completion, attempt_dir)
+    rescored = evaluate_evidence(
+        evidence,
+        protocol_read,
+        evaluation_contract_version=contract_version,
+    )
     if recorded is None:
         raise EvidenceIntegrityError(
             "ok/failed 终态缺少 completion 记录的 evaluation.json，"
@@ -762,12 +1224,21 @@ def _verify_degraded_diagnostics(
     identity: Mapping[str, str],
     effective_status: str,
     resolution_reason: str | None,
+    requested_contract_version: str | None = None,
 ) -> dict[str, Any]:
     """validated timeout/error：有完整证据则保留诊断，但主成功永远为 False。"""
     artifacts = _require_mapping_artifacts(completion)
     # R1-06：任何已声明的 artifact 摘要不符都必须阻断，不能静默降级 unknown。
+    verified_paths: dict[str, Path] = {}
     if artifacts:
-        _verify_artifact_entries(attempt_dir, artifacts)
+        verified_paths = _verify_artifact_entries(attempt_dir, artifacts)
+    # R2-03：timeout/error 允许缺失身份，但记录/产物一旦携带就必须核对。
+    _require_physics_identity_binding(
+        task,
+        completion,
+        effective_status=effective_status,
+        artifact=_v12_artifact_physics_identity(verified_paths),
+    )
     if EVIDENCE_JSON_ARTIFACT not in artifacts:
         return _finalize_row(
             row,
@@ -798,11 +1269,21 @@ def _verify_degraded_diagnostics(
             error_kind=row["error_kind"] or effective_status,
         )
     kind = payload.get("kind")
+    recorded = _read_completion_evaluation_artifact(completion, attempt_dir)
+    # 降级诊断同样按“显式 > 已存记录 > 任务版本 > legacy”解析版本后再评分；
+    # 旧 v2/legacy 完成记录无版本字段时按 legacy 处理。
+    contract_version = _resolve_rescore_contract_version(
+        task,
+        explicit=requested_contract_version,
+        recorded_evaluation=recorded,
+    )
     if kind == "unreachable":
         unreachable = _build_unreachable_evaluation(
-            payload, protocol_read, verified
+            payload,
+            protocol_read,
+            verified,
+            evaluation_contract_version=contract_version,
         )
-        recorded = _read_completion_evaluation_artifact(completion, attempt_dir)
         if recorded is not None and recorded != unreachable:
             raise EvidenceIntegrityError(
                 "不可达证据与 completion 记录的 evaluation.json 不一致"
@@ -847,8 +1328,11 @@ def _verify_degraded_diagnostics(
             failure_reason=resolution_reason or effective_status,
             error_kind=row["error_kind"] or effective_status,
         )
-    rescored = evaluate_evidence(evidence, protocol_read)
-    recorded = _read_completion_evaluation_artifact(completion, attempt_dir)
+    rescored = evaluate_evidence(
+        evidence,
+        protocol_read,
+        evaluation_contract_version=contract_version,
+    )
     if recorded is not None and recorded != rescored:
         raise EvidenceIntegrityError(
             "timeout/error 场景证据重评分与 completion 记录的 evaluation.json 不一致"

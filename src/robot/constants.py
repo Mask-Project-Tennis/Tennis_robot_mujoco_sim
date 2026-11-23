@@ -40,10 +40,27 @@ KP.flags.writeable = False
 KD = np.array([20.0, 20.0, 10.0, 5.0, 5.0, 2.0], dtype=np.float64)
 KD.flags.writeable = False
 
-# ── 球物理常量 ──
+# ── 球物理常量（标称值单一来源）──
+# 以下数值逐项迁移自原字面量副本（rm65_model.xml 球段与既有弹跳契约），
+# 不得随意改动；仿真临时值以 provisional 语义使用，不代表真机权威数值。
 # 弹跳恢复系数（真实网球硬地约 0.75），规划层与仿真物理共享同一值，
 # 消除 ball_predictor 与 env 的弹跳预测偏差。
 BOUNCE_RESTITUTION: float = 0.75
+# 球半径 m（rm65_model.xml 球 geom size="0.033"）
+BALL_RADIUS: float = 0.033
+# 球质量 kg（rm65_model.xml 球 geom mass="0.058"）
+BALL_MASS: float = 0.058
+# 球—地面切向摩擦系数（落地弹跳时水平速度的保留比例，0.95 = 保留 95%）
+BOUNCE_TANGENTIAL_FRICTION: float = 0.95
+
+# ── R1D 单侧 7 自由度关节动力学（estimated / provisional）──
+# 原为 src/sim/robot_adapters/r1d.py 内私有元组；此处作为单一标称来源，
+# 供 runtime 参数缺省回退、环境注入与门禁/调参复读。数值为估算值，
+# 非真机权威值，使用方必须保留 provisional 语义。
+R1D_ESTIMATED_DOF_DAMPING: tuple[float, ...] = (2.0, 2.0, 1.0, 0.5, 0.3, 0.2, 0.1)
+R1D_ESTIMATED_DOF_ARMATURE: tuple[float, ...] = (0.2, 0.2, 0.1, 0.05, 0.03, 0.02, 0.01)
+# R1D 球拍 body 名（模板中拍安装链的根 body，按名跳过其 geom 子树）
+R1D_RACKET_BODY: str = "r1d_racket"
 
 # NOTE: 以下为共享只读数组；不要重新绑定（如 init_q = init_q + offset），
 # 重新赋值会断开别名共享，使 .flags.writeable 保护失效。
@@ -57,4 +74,10 @@ __all__ = [
     "KP",
     "KD",
     "BOUNCE_RESTITUTION",
+    "BALL_RADIUS",
+    "BALL_MASS",
+    "BOUNCE_TANGENTIAL_FRICTION",
+    "R1D_ESTIMATED_DOF_DAMPING",
+    "R1D_ESTIMATED_DOF_ARMATURE",
+    "R1D_RACKET_BODY",
 ]

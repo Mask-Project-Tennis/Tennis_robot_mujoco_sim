@@ -78,10 +78,16 @@ _EVIDENCE_FIELDS = (
     "last_stop_reason",
     "recovery",
     "wall_time_s",
+    "safety_evidence",
+    "face_geom_name",
 )
 
-# 证据中禁止出现的上下文来源（plan：无 prep/assembly/env/model/runner/safety）。
-_FORBIDDEN_FIELD_PARTS = ("env", "prep", "assembly", "runner", "safety")
+# 证据中禁止出现的编排上下文来源（plan：无 prep/assembly/env/model/runner/mpc）。
+# B3/S8 合同更新：contracts S3/S8 允许且要求 ``safety_evidence`` 作为唯一新增的
+# 执行安全证据快照字段（见 ``src/sim/episode/assessment/records.py:187`` 附近，
+# 采集层从执行观察器取得、评分层据此推断评分版本）；该字段只携带 S3 的规范化
+# 安全证据，不是 prep/assembly/runner 等编排对象引用，因此不列入禁止来源。
+_FORBIDDEN_FIELD_PARTS = ("env", "prep", "assembly", "runner", "mpc")
 
 _NQ = 2
 _NU = 2
@@ -167,12 +173,18 @@ def test_evidence_has_only_scoring_data() -> None:
         lowered = field.name.lower()
         for part in _FORBIDDEN_FIELD_PARTS:
             assert part not in lowered, field.name
-    # 只有 wall_time_s 可缺省；其余必须显式给出（离线构造也不依赖回合对象）。
+    # 只有末尾的 wall_time_s/safety_evidence/face_geom_name 可缺省；其余必须
+    # 显式给出（离线构造也不依赖回合对象）。B3/S8 追加 safety_evidence、
+    # B5/S12 追加 face_geom_name，均默认 None，旧调用方按既有关键字构造不变。
     assert all(
-        field.default is dataclasses.MISSING for field in fields[:-1]
+        field.default is dataclasses.MISSING for field in fields[:-3]
     )
-    assert fields[-1].name == "wall_time_s"
-    assert fields[-1].default is None
+    assert [field.name for field in fields[-3:]] == [
+        "wall_time_s",
+        "safety_evidence",
+        "face_geom_name",
+    ]
+    assert all(field.default is None for field in fields[-3:])
     assert EvaluationEvidence.__dataclass_params__.frozen is True
 
     # 缺少必填字段时明确报错，不静默伪造默认证据。
@@ -187,6 +199,20 @@ def test_evidence_has_only_scoring_data() -> None:
     assert evidence.nu == _NU
     assert evidence.recovery == _recovery()
     assert evidence.wall_time_s is None
+    # B3/S8：旧调用方构造的证据默认不带安全快照（评分层回退 legacy_v1）。
+    assert evidence.safety_evidence is None
+    # B5/S12：权威拍面 geom 名默认缺失（v3 评分据 face_geometry_unresolved
+    # fail-closed，不得用几何名字子串猜测）。
+    assert evidence.face_geom_name is None
+
+
+def test_evidence_carries_authoritative_face_geom_name() -> None:
+    """EvaluationEvidence 末尾的 ``face_geom_name`` 透传权威拍面 geom 名。"""
+    evidence = _evidence(face_geom_name="r_racket_face")
+    assert evidence.face_geom_name == "r_racket_face"
+    # 空字符串也是显式值（评分层按“未解析”处理，但记录层不改写）。
+    empty = _evidence(face_geom_name="")
+    assert empty.face_geom_name == ""
 
 
 def test_evidence_borrows_histories_and_limits() -> None:

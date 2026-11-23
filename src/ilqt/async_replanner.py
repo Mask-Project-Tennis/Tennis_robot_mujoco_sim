@@ -61,6 +61,9 @@ class PlanRequest:
     d_hat: np.ndarray                           # 期望击球方向（来球反方向）
     is_first_plan: bool = False
     d_follow: np.ndarray | None = None          # 随挥方向；None 时回退为 d_hat
+    # 代际标记：AsyncReplanner.submit() 在锁内写入提交时刻的 epoch，
+    # 后台线程发布结果前校验是否仍属当前代际（迟到结果丢弃，B-001）。
+    generation: int = 0
 
 
 @dataclass
@@ -84,6 +87,17 @@ class PlanResult:
     hitting_tube_data: object = None
     # 控制维数（R1D=7 与 RM65=6 共用本结构；空控制序列形状按 NU 归一化）
     nu: int = 6
+    # ---- 计划结果分级（B4 design.md §1.1 合同）----
+    # outcome 取值：ok | degraded | unreachable | error。
+    #   ok          正常规划结果；
+    #   degraded    solver 未收敛但走既有 JT fallback（非终止）；
+    #   unreachable 球不可达（终止，ball_unreachable=True）；
+    #   error       规划线程异常（终止）。
+    outcome: str = "ok"
+    failure_reason: str | None = None
+    error: str | None = None
+    # 结果所属代际（AsyncReplanner 发布时回填 request.generation）
+    generation: int = 0
 
     def __post_init__(self) -> None:
         """按 ``nu`` 归一化三条控制序列的形状。
@@ -205,6 +219,17 @@ class AsyncReplanner:
         self._request_event = threading.Event()
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
+        # 代际计数：start() 成功启动新一代时递增；submit() 把当前代际写入
+        # 请求，后台线程发布前校验 request.generation == self._epoch，
+        # 非当代的迟到结果直接丢弃（B-001）。
+        self._epoch: int = 0
+        # stop() 等待超时后置 True：保留线程引用（不得置 None）并拒绝 start()，
+        # 直到线程真正退出后由下一次 stop()/start() 回收（B-009）。
+        self._stop_timed_out: bool = False
+        # stop() 等待后台线程退出的超时秒数（测试可注入更短值）
+        self._stop_join_timeout_s: float = 5.0
+        # 迟到的非当代结果丢弃计数（诊断用）
+        self._dropped_stale_count: int = 0
 
         # 请求/结果
         self._request: PlanRequest | None = None
@@ -232,37 +257,82 @@ class AsyncReplanner:
         # 回退：使用已知路径
         return Path("src/robot/rm65_model.xml")
 
+    @property
+    def generation(self) -> int:
+        """当前规划代际（每次成功 start() 启动新线程时递增）。"""
+        return self._epoch
+
+    @property
+    def is_running(self) -> bool:
+        """后台规划线程是否仍在运行（线程引用存在且存活）。"""
+        thread = self._thread
+        return thread is not None and thread.is_alive()
+
+    @property
+    def stop_timed_out(self) -> bool:
+        """上一次 stop() 是否等待超时（线程可能仍在规划，禁止重启）。"""
+        return self._stop_timed_out
+
     def start(self) -> None:
-        """启动后台规划线程（重复调用幂等）。"""
-        if self._thread is not None and self._thread.is_alive():
-            return
+        """启动后台规划线程（同一实例同一时刻至多一个后台 worker）。
+
+        与旧实现不同，若上一代线程仍存活则**拒绝**启动（B-009）：stop()
+        等待超时后线程引用被保留，此时若置 None 并启动会制造两个后台
+        worker，共享同一规划状态。调用方需先等待线程退出。
+
+        Raises:
+            RuntimeError: 上一代规划线程尚未退出，拒绝启动新代。
+        """
+        thread = self._thread
+        if thread is not None and thread.is_alive():
+            raise RuntimeError("上一代规划线程尚未退出，拒绝启动新代")
+        if thread is not None:
+            # 已退出的旧线程：回收引用与超时标记（join 对已退出线程立即返回）
+            thread.join(timeout=0.0)
+            self._thread = None
+            self._stop_timed_out = False
         self._stop_event.clear()
-        # 清理上一回合残留的请求/结果标志，保证重复回合互不污染
+        # 清理上一回合残留的请求/结果标志，保证重复回合互不污染；
+        # epoch 递增使旧代际的迟到结果在发布前被丢弃。
         with self._lock:
+            self._epoch += 1
             self._request = None
             self._result = None
             self._has_new_plan = False
             self._is_planning = False
         self._thread = threading.Thread(target=self._planner_loop, daemon=True)
         self._thread.start()
-        logger.info("AsyncReplanner: 后台规划线程已启动")
+        logger.info("AsyncReplanner: 后台规划线程已启动（generation=%d）", self._epoch)
 
     def stop(self) -> None:
-        """停止后台规划线程（幂等：重复调用/未启动均安全）。"""
+        """停止后台规划线程（幂等：重复调用/未启动均安全）。
+
+        注意（B-009）：join 超时后**保留** ``self._thread`` 引用并置
+        ``_stop_timed_out=True``，不置 None；否则 ``start()`` 会误判为
+        可安全启动新代，产生两个后台 worker。线程真正退出后才清空引用。
+        """
         self._stop_event.set()
         self._request_event.set()  # 唤醒等待中的线程
         thread = self._thread
+        timed_out = False
         if thread is not None:
-            thread.join(timeout=5.0)
+            thread.join(timeout=self._stop_join_timeout_s)
             if thread.is_alive():
-                logger.warning(
-                    "AsyncReplanner: 后台线程在 5s 内未退出（可能仍在规划）"
+                timed_out = True
+                self._stop_timed_out = True
+                logger.error(
+                    "AsyncReplanner: 后台线程在 %.1fs 内未退出（可能仍在规划），"
+                    "保留线程引用并拒绝 restart",
+                    self._stop_join_timeout_s,
                 )
-            self._thread = None
+            else:
+                self._thread = None
+                self._stop_timed_out = False
         with self._lock:
             self._request = None
             self._is_planning = False
-        logger.info("AsyncReplanner: 后台规划线程已停止")
+        if not timed_out:
+            logger.info("AsyncReplanner: 后台规划线程已停止")
 
     def close(self) -> None:
         """释放后台线程资源（等价 ``stop()``，便于上下文管理器/收尾调用）。"""
@@ -271,18 +341,31 @@ class AsyncReplanner:
     def submit(self, request: PlanRequest) -> bool:
         """非阻塞提交规划请求。
 
-        如果后台线程正在规划，则跳过（避免堆积请求）。
+        如果后台线程未运行或正在规划，则跳过（避免堆积请求）。
+
+        Args:
+            request: 规划请求快照；提交时会写入当前代际（在深拷贝上）。
 
         Returns:
-            True 表示请求已提交，False 表示后台忙（已跳过）。
+            True 表示请求已提交，False 表示后台未运行或忙（已跳过）。
         """
+        thread = self._thread
+        if thread is None or not thread.is_alive():
+            logger.warning(
+                "AsyncReplanner: 后台线程未运行，拒绝提交步 %d 的规划请求",
+                request.step,
+            )
+            return False
         with self._lock:
             if self._is_planning:
                 logger.debug(f"步 {request.step}: 后台正在规划，跳过本次请求")
                 return False
             # 深拷贝请求：主线程提交后可能立即复用/改写数组（如 ball_pos
             # 缓冲），后台线程必须持有提交时刻的不可变快照（T4 §5 要求）。
-            self._request = copy.deepcopy(request)
+            submitted = copy.deepcopy(request)
+            # 锁内写入代际：与 _planner_loop 的发布校验使用同一 epoch
+            submitted.generation = self._epoch
+            self._request = submitted
             self._is_planning = True
             self.submit_count += 1
         self._request_event.set()
@@ -389,6 +472,9 @@ class AsyncReplanner:
 
             t_start = time.perf_counter()
             result: PlanResult | None = None
+            # 请求代际快照：submit() 在锁内写入，发布前用同一 epoch 校验，
+            # 若期间 start() 开启了新一代，本条结果作废（迟到结果丢弃）。
+            request_generation = request.generation
 
             try:
                 result = self._replan_fn(
@@ -397,9 +483,16 @@ class AsyncReplanner:
                 )
             except Exception as e:
                 logger.error(f"AsyncReplanner: 规划异常: {e}", exc_info=True)
-                # 异常结果按实际 NU 构造（R1D=7），主线程可安全判废
+                # 异常结果按实际 NU 构造（R1D=7），并带真实请求步与代际，
+                # 主线程可安全判废（B-001）。
                 result = PlanResult(
-                    nu=self._NU, solver_ok=False, ball_unreachable=False,
+                    nu=self._NU,
+                    solver_ok=False,
+                    outcome="error",
+                    failure_reason="planner_exception",
+                    error=f"{type(e).__name__}: {e}",
+                    request_step=request.step,
+                    generation=request_generation,
                 )
             finally:
                 t_dur = (time.perf_counter() - t_start) * 1000
@@ -408,8 +501,21 @@ class AsyncReplanner:
 
             assert result is not None  # 正常/异常路径均已赋值
 
-            # 写入结果，通知主线程
+            # 发布前回填代际与真实请求步（生产函数未填 request_step 时补齐）
+            result.generation = request_generation
+            if result.request_step < 0:
+                result.request_step = request.step
+
+            # 写入结果，通知主线程；非当代结果直接丢弃，不置 _has_new_plan
             with self._lock:
+                if request_generation != self._epoch:
+                    self._dropped_stale_count += 1
+                    self._is_planning = False
+                    logger.info(
+                        "ASYNC_DISCARD generation=%d epoch=%d step=%d",
+                        request_generation, self._epoch, request.step,
+                    )
+                    continue
                 self._result = result
                 self._has_new_plan = True
                 self._is_planning = False

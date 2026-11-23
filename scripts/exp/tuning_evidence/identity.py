@@ -11,8 +11,11 @@ from pathlib import Path
 from typing import Any
 
 from scripts.exp.r1d_tuning_schema import (
+    SCORING_CONTRACT_VERSION,
     TASK_SCHEMA_VERSION_V2,
+    TASK_SCHEMA_VERSION_V3,
     TaskSpec,
+    _require_sha256_hex,
     assert_task_executable,
 )
 from scripts.exp.tuning_evidence.constants import IDENTITY_KEYS
@@ -153,18 +156,62 @@ def _task_identity(task: TaskSpec, attempt_id: str) -> dict[str, str]:
     }
 
 
+def _require_v3_identity(task: TaskSpec) -> None:
+    """校验 v3 任务的评分合同、有效物理摘要与协议摘要一致（不放松）。
+
+    v3 任务新增 ``evaluation_contract_version`` 与 ``effective_physics_hash``
+    两个身份字段：前者必须等于当前评分合同，后者必须是 64 位小写十六进制
+    摘要；同时协议摘要必须与协议内容一致，避免摘要与内容脱钩后仍被写证据。
+
+    Args:
+        task: 待校验的 v3 任务。
+
+    Raises:
+        ValueError: 评分合同版本不匹配、有效物理摘要非法或协议摘要不一致。
+    """
+    if task.evaluation_contract_version != SCORING_CONTRACT_VERSION:
+        raise ValueError(
+            "v3 任务的 evaluation_contract_version 必须是当前评分合同："
+            f"期望 {SCORING_CONTRACT_VERSION!r}，"
+            f"实际 {task.evaluation_contract_version!r}；"
+            "请使用当前评分合同重新物化任务（不自动改写旧任务）"
+        )
+    _require_sha256_hex("effective_physics_hash", task.effective_physics_hash)
+    # 复用既有协议恢复逻辑：协议内容与 task.evaluation_protocol_hash 必须一致。
+    _protocol_from_task(task)
+
+
 def _require_executable_task(task: TaskSpec) -> TaskSpec:
-    """v1 任务不可执行；v2 任务必须能通过 ``assert_task_executable``。"""
+    """校验任务可生成证据身份。
+
+    v1 旧任务只读、不可执行；v2 保持 B5 之前的 legacy 可执行边界（仅要求
+    载荷摘要非空且 ``assert_task_executable`` 通过）；v3 是当前默认 schema，
+    额外要求评分合同版本、有效物理摘要与协议摘要严格自洽。不自动升级旧
+    campaign 的任务 schema。
+
+    Args:
+        task: 待校验任务。
+
+    Returns:
+        校验通过的任务本身。
+
+    Raises:
+        TypeError: task 不是 TaskSpec。
+        ValueError: schema 版本不可执行、载荷摘要缺失或身份字段不自洽。
+    """
     if not isinstance(task, TaskSpec):
         raise TypeError(f"task 必须是 TaskSpec：{type(task).__name__}")
-    if task.schema_version != TASK_SCHEMA_VERSION_V2:
+    if task.schema_version == TASK_SCHEMA_VERSION_V3:
+        _require_v3_identity(task)
+    elif task.schema_version != TASK_SCHEMA_VERSION_V2:
         raise ValueError(
-            "v1 任务不可执行：证据校验要求 r1d_tuning_task_v2"
-            f"（当前 {task.schema_version!r}），请重新物化任务"
+            "v1 任务不可执行：证据校验要求 r1d_tuning_task_v2 或 "
+            f"r1d_tuning_task_v3（当前 {task.schema_version!r}），"
+            "请重新物化任务（不自动改写旧文件）"
         )
     if task.task_payload_sha256 is None:
         raise ValueError(
-            "task.task_payload_sha256 缺失：v1 任务不可执行，请重新物化 v2 任务"
+            "task.task_payload_sha256 缺失：不可执行任务，请重新物化 v2/v3 任务"
         )
     assert_task_executable(task)
     return task

@@ -1,5 +1,9 @@
 # Skill: 实验设计与数据管理（experiment_design）
 
+> 术语注意：本 Skill 中出现的“实时/realtime”是**历史脚本命名**（旧 `run_exp11_*`、
+> `*_realtime.py` 等），**不代表当前实时能力**。本项目仿真规划/回合耗时是离线量级，
+> 不得据脚本名宣称实时性能。
+
 ## 目的
 围绕 MPC+iLQR+Tube 网球击打框架，系统化设计、执行和管理论文实验数据。
 调用时机：运行批量实验、收集论文数据、分析实验结果、创建新实验时。
@@ -97,10 +101,10 @@ np.savez_compressed(
 |------|---------|
 | Wrapper（V12 + monkey-patch） | `scripts/exp/_run_exp10_pd_scan.py` |
 | Batch 运行器（多进程并行） | `scripts/exp/run_exp10_batch.py` |
-| 实时批量（有 `__RESULT__`） | `scripts/exp/run_exp11_batch.py` |
+| 历史“实时”批量（脚本命名，有 `__RESULT__`） | `scripts/exp/run_exp11_batch.py` |
 | 独立 Runner（subprocess + CSV） | `scripts/exp/run_exp14_v12_pd.py` |
 | 提取脚本（离线） | `scripts/extract/extract_exp2_v3_results.py` |
-| 提取脚本（实时 V12） | `scripts/extract/extract_exp11_results.py` |
+| 提取脚本（历史“实时”V12 脚本） | `scripts/extract/extract_exp11_results.py` |
 | 归档旧实现（豁免/严格约束） | `scripts/archive/exp/_run_exp1_v3_exempt.py`、`_run_exp2_v3_strict.py`、`run_exp1_v3_batch.py`、`run_exp2_v3_batch.py` |
 | 默认约束参数 | `configs/default.yaml` |
 
@@ -248,11 +252,11 @@ total_runs: <计算值>
 | 3 | 并行 worker >4 导致 segfault | 默认 4 worker，`--no-plot` 关闭渲染 |
 | 4 | 日志编码乱码 | `PYTHONUTF8=1` + `encoding="utf-8"` |
 | 5 | 单次超时 | `timeout=180`，超时记为失败 |
-| 6 | 实时脚本无 `__RESULT__` | 用实时专用提取脚本（匹配 `__RESULT__` JSON 行） |
+| 6 | 历史“实时”脚本无 `__RESULT__` | 用历史“实时”专用提取脚本（匹配 `__RESULT__` JSON 行；脚本名不代表实时能力） |
 | 7 | conda activate 失败 | 直接用 `python`，不 activate |
 | 8 | tmux session 重名 | 先 `tmux kill-session -t <ID> 2>/dev/null` |
 | 9 | 日志 UTF-16LE，regex 匹配不到中文 | 旧 PowerShell `Tee-Object` 编码所致；已迁 Python `subprocess` + `encoding="utf-8"`（V11 batch 脚本），不要回退到 PowerShell tee |
-| 10 | 离线脚本无 `__RESULT__`，提取报 KeyError | 离线脚本只输出 step log；用离线专用提取脚本解析「球拍击球!」行，不要套用实时提取器 |
+| 10 | 离线脚本无 `__RESULT__`，提取报 KeyError | 离线脚本只输出 step log；用离线专用提取脚本解析「球拍击球!」行，不要套用历史“实时”提取器 |
 
 ## 数据完整性检查
 

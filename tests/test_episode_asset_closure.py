@@ -130,6 +130,19 @@ def _write_manifest(output_dir: Path, manifest: dict[str, Any]) -> None:
         encoding="utf-8",
     )
 
+def _strip_new_protocol_signals(output_dir: Path) -> None:
+    """把新协议产物目录降级为旧格式（T5 显式 legacy 夹具）。
+
+    删除提交清单与发布中断标记，并从 payload 移除新协议信号字段；旧格式兼容
+    语义必须建立在确实没有新协议信号的目录上。
+    """
+    (output_dir / artifacts.ARTIFACT_COMMIT_NAME).unlink(missing_ok=True)
+    (output_dir / artifacts.INCOMPLETE_MARKER_NAME).unlink(missing_ok=True)
+    payload = _load_payload(output_dir)
+    payload.pop("artifact_commit_version", None)
+    payload.pop("generation_id", None)
+    _write_payload(output_dir, payload)
+
 
 def _supported_kwargs(**kwargs: Any) -> dict[str, Any]:
     """按当前 V12EpisodeResult 字段表过滤关键字（兼容并行改动）。"""
@@ -422,6 +435,7 @@ def _dependency_entry(
 def test_replay_uses_repo_mesh_when_recorded_source_deleted(tmp_path: Path) -> None:
     """正确仓库网格 + 记录来源（旧检出）被删除：回放仍用已验证字节。"""
     output_dir, _model_path = _write_rm65_episode(tmp_path)
+    _strip_new_protocol_signals(output_dir)
     old_root = tmp_path / "old_checkout"
     _retarget_recorded_sources(output_dir, old_root)
     assert not (old_root / _UNDERPAN_RELATIVE).exists()
@@ -444,6 +458,7 @@ def test_replay_uses_repo_mesh_when_recorded_source_deleted(tmp_path: Path) -> N
 def test_replay_rejects_scaled_recorded_source_mesh(tmp_path: Path) -> None:
     """旧来源 STL 被合法放大 1.25 倍：回放仍只用哈希匹配的仓库字节。"""
     output_dir, _model_path = _write_rm65_episode(tmp_path)
+    _strip_new_protocol_signals(output_dir)
     old_root = tmp_path / "old_checkout"
     _retarget_recorded_sources(output_dir, old_root)
     payload = _load_payload(output_dir)
@@ -623,8 +638,10 @@ def test_tampered_after_verification_is_rejected_with_asset_id(
     )
     original = artifacts.resolve_verified_assets
 
-    def sneaky(snapshot: dict[str, Any], project_root: Path) -> dict[str, Path]:
-        resolved = original(snapshot, project_root)
+    def sneaky(
+        snapshot: dict[str, Any], project_root: Path, **kwargs: Any
+    ) -> dict[str, Path]:
+        resolved = original(snapshot, project_root, **kwargs)
         fragment_copy.write_text(
             fragment_copy.read_text(encoding="utf-8") + "\n<!-- tampered -->\n",
             encoding="utf-8",
@@ -786,6 +803,7 @@ def test_legacy_artifact_without_dependency_manifest_warns_and_replays(
 ) -> None:
     """旧 artifact 无依赖清单：显式 legacy 分支 + 警告，不假装已验证闭包。"""
     output_dir, _model_path = _write_rm65_episode(tmp_path)
+    _strip_new_protocol_signals(output_dir)
     payload = _load_payload(output_dir)
     manifest = _load_manifest(output_dir)
     for key in ("dependency_manifest_version", "dependency_manifest_source", "dependencies"):
@@ -807,6 +825,7 @@ def test_legacy_manifest_is_not_silently_treated_as_verified(
 ) -> None:
     """旧 artifact 的 assets 段仍受哈希约束：缺失即拒绝（不因 legacy 放松）。"""
     output_dir, _model_path = _write_rm65_episode(tmp_path)
+    _strip_new_protocol_signals(output_dir)
     payload = _load_payload(output_dir)
     manifest = _load_manifest(output_dir)
     for key in ("dependency_manifest_version", "dependency_manifest_source", "dependencies"):

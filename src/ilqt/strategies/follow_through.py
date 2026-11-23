@@ -82,7 +82,7 @@ class FollowThroughPolicy(Protocol):
             step_in_follow: 随挥内步数（0=触发当步）。
 
         Returns:
-            控制指令 (6,)（力矩或 q_desired）。
+            控制指令 (nu,)（nu 为控制维度：RM65 为 6，R1D 为 7）。
         """
         ...
 
@@ -213,7 +213,7 @@ class PlannedFollowThrough:
             step_in_follow: 随挥内步数（0=触发当步）。
 
         Returns:
-            控制指令 (6,)。
+            控制指令 (nu,)（nu 为控制维度：RM65 为 6，R1D 为 7）。
         """
         assert self._p_ee_at_hit is not None, "随挥未初始化 p_ee_at_hit"
 

@@ -24,7 +24,7 @@ import re
 import shutil
 import sys
 from dataclasses import fields
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Mapping, Sequence
 
 from src.sim.artifacts.types import (
@@ -248,6 +248,50 @@ def _snapshot_root_for(path: Path | None) -> Path | None:
         ):
             return parent
     return None
+def _snapshot_file_candidate(
+    snapshot_root: Path,
+    relative: str,
+) -> tuple[Path | None, str]:
+    """严格解析快照内的相对文件路径（T4：新协议只认本代快照字节）。
+
+    只接受「普通文件、非符号链接、``resolve()`` 后仍位于快照根目录内」的
+    候选。绝对路径、含 ``..`` 的路径、符号链接（文件或祖先目录）以及越界
+    路径都返回失败原因，绝不回退仓库相对路径或记录的外部来源。
+
+    Args:
+        snapshot_root: 快照根目录（``<产物目录>/snapshot``）。
+        relative: 清单登记的 POSIX 相对路径（如 ``files/assets/mesh-xxx``）。
+
+    Returns:
+        ``(path, reason)``：通过时 ``path`` 为解析后的绝对路径、``reason``
+        为空串；失败时 ``path`` 为 None，``reason`` 描述原因。
+    """
+    text = str(relative or "").strip()
+    if not text:
+        return None, "快照相对路径为空"
+    if "\\" in text:
+        return None, f"快照相对路径含反斜杠，拒绝解析：{text!r}"
+    posix = PurePosixPath(text)
+    if posix.is_absolute():
+        return None, f"快照相对路径不得为绝对路径：{text!r}"
+    if any(part in {"", ".."} for part in posix.parts):
+        return None, f"快照相对路径不得包含 .. 或空段：{text!r}"
+    root = Path(snapshot_root).resolve()
+    if not root.is_dir():
+        return None, f"快照根目录不存在：{root}"
+    current = root
+    for part in posix.parts:
+        current = current / part
+        if current.is_symlink():
+            return None, f"快照路径含符号链接，拒绝消费：{text!r}"
+    if not current.is_file():
+        return None, f"快照文件缺失或不是普通文件：{text!r}"
+    resolved = current.resolve()
+    if not resolved.is_relative_to(root):
+        return None, f"快照路径逃逸出快照目录：{text!r}"
+    return resolved, ""
+
+
 def _dependency_section(payload: Mapping[str, Any]) -> dict[str, Any] | None:
     """读取 payload 的 ``dependencies`` 段（新 artifact），否则 None。"""
     section = payload.get("dependencies")
@@ -502,12 +546,24 @@ def _write_dependency_copies(
     output_dir: Path,
     entries: Sequence[dict[str, Any]],
     role_entries: Mapping[str, Mapping[str, Any]],
+    *,
+    copy_all: bool = False,
 ) -> None:
     """把需要自包含的依赖复制进快照，并写入 ``snapshot_path``。
 
-    XML 片段（模型/include/兄弟片段）体积小且是装配输入，全部复制；仓库外
-    资产复制（外部目录被移动/删除后仍可回放）；仓库内网格只记相对路径与
-    哈希（体积大，不重复存储）。
+    默认（``copy_all=False``，legacy 行为）：XML 片段（模型/include/兄弟
+    片段）体积小且是装配输入，全部复制；仓库外资产复制（外部目录被移动/
+    删除后仍可回放）；仓库内网格只记相对路径与哈希（体积大，不重复存储）。
+
+    ``copy_all=True``（新协议，T4/T1）：复制**全部**依赖条目，包括仓库内
+    mesh/texture，使快照自包含；读取端新协议只认快照副本，源文件缺失/
+    漂移也不回退仓库路径修补。
+
+    Args:
+        output_dir: 暂存/输出目录（快照目录在其下）。
+        entries: 依赖条目（会就地写入 ``snapshot_path``）。
+        role_entries: 快照角色条目表（model 角色可复用已复制文件）。
+        copy_all: 是否复制全部资产实现快照自包含（新协议必须为 True）。
 
     Raises:
         ValueError: 复制后哈希不一致（源文件在写入过程中被改动）。
@@ -524,7 +580,11 @@ def _write_dependency_copies(
             ):
                 entry["snapshot_path"] = str(role_entry["relative_path"])
                 continue
-        need_copy = role in DEPENDENCY_XML_ROLES or relative.startswith("external/")
+        need_copy = (
+            copy_all
+            or role in DEPENDENCY_XML_ROLES
+            or relative.startswith("external/")
+        )
         if not need_copy:
             continue
         source = Path(str(entry["source"]))
@@ -537,6 +597,8 @@ def _write_dependency_copies(
 def _collect_verified_assets(
     snapshot: Mapping[str, Any],
     project_root: Path,
+    *,
+    snapshot_only: bool = False,
 ) -> tuple[dict[str, Path], list[str]]:
     """把依赖条目解析为 ``asset_id -> 已验证路径``，并收集问题（不抛异常）。
 
@@ -544,10 +606,16 @@ def _collect_verified_assets(
     绝对来源。只有 SHA256 与条目一致的文件才会被选中；因此"旧检出的同名
     文件"即使被替换/放大也会被拒绝，而不会被误当成已验证资产。
 
+    ``snapshot_only=True``（新协议/T4）时只允许快照内副本：条目必须带
+    ``snapshot_path``，且文件必须是普通文件、非符号链接、``resolve()`` 后
+    仍在快照根目录内、哈希与条目一致；任何一项不满足都记为问题，绝不
+    回退仓库相对路径或记录来源。
+
     Args:
         snapshot: 依赖视图（含 ``dependencies.files`` 或 legacy ``assets``
             条目；可带 ``snapshot_dir`` 指向快照根目录）。
         project_root: 仓库根目录（解析仓库内相对路径）。
+        snapshot_only: 是否只允许快照内副本（新协议严格模式）。
 
     Returns:
         ``(resolved, problems)``：``resolved`` 为 ``asset_id -> 绝对路径``；
@@ -558,6 +626,8 @@ def _collect_verified_assets(
     snapshot_dir = Path(str(snapshot_dir_value)) if snapshot_dir_value else None
     resolved: dict[str, Path] = {}
     problems: list[str] = []
+    if snapshot_only and entries and snapshot_dir is None:
+        problems.append("依赖解析缺少 snapshot_dir，新协议不得回退仓库/记录来源")
     for entry in entries:
         role = str(entry.get("role") or DEPENDENCY_ROLE_MESH)
         digest = str(entry.get("sha256") or "")
@@ -568,10 +638,41 @@ def _collect_verified_assets(
         if not digest:
             problems.append(f"{asset_id}（role={role}）缺少 sha256，无法校验")
             continue
+        if snapshot_only:
+            snapshot_path = str(entry.get("snapshot_path") or "")
+            if not snapshot_path:
+                problems.append(
+                    f"{asset_id}（role={role}，relative_path={relative or '<空>'}）"
+                    "缺少 snapshot_path，新协议不得回退仓库/记录来源"
+                )
+                continue
+            assert snapshot_dir is not None  # 上面已对缺失快照根目录报问题
+            candidate, reason = _snapshot_file_candidate(snapshot_dir, snapshot_path)
+            if candidate is None:
+                problems.append(
+                    f"{asset_id}（role={role}，snapshot_path={snapshot_path}）：{reason}"
+                )
+                continue
+            try:
+                actual = _sha256_file(candidate)
+            except OSError as exc:  # pragma: no cover - 权限/临时消失
+                problems.append(
+                    f"{asset_id}（role={role}，snapshot_path={snapshot_path}）"
+                    f"快照副本不可读：{exc}"
+                )
+                continue
+            if actual != digest:
+                problems.append(
+                    f"{asset_id}（role={role}，snapshot_path={snapshot_path}）"
+                    "快照副本哈希与清单不一致"
+                )
+                continue
+            resolved[asset_id] = candidate
+            continue
         candidates: list[Path] = []
-        snapshot_path = entry.get("snapshot_path")
-        if snapshot_path and snapshot_dir is not None:
-            candidates.append(snapshot_dir / str(snapshot_path))
+        snapshot_path_value = entry.get("snapshot_path")
+        if snapshot_path_value and snapshot_dir is not None:
+            candidates.append(snapshot_dir / str(snapshot_path_value))
         if relative and not relative.startswith("external/"):
             candidates.append(Path(project_root) / relative)
         if source:
@@ -595,13 +696,16 @@ def _collect_verified_assets(
 def resolve_verified_assets(
     snapshot: Mapping[str, Any],
     project_root: Path,
+    *,
+    snapshot_only: bool = False,
 ) -> dict[str, Path]:
     """把快照依赖清单解析为 ``稳定逻辑 asset_id -> 已验证文件路径``（冻结接口）。
 
     这是 F02 的修复核心：**校验与消费共用同一份映射**。每个条目按
     "快照副本 → 仓库相对路径 → 记录来源"的顺序找**哈希匹配**的文件，
     返回的路径就是回放必须加载的文件；不再有任何"按记录来源重新挑选"
-    的第二套逻辑。
+    的第二套逻辑。``snapshot_only=True``（T4 新协议）只接受快照内副本，
+    缺失/签出不一致即整体拒绝，绝不外部回退。
 
     Args:
         snapshot: 依赖视图。可以是快照 ``manifest.json``（可带
@@ -609,6 +713,7 @@ def resolve_verified_assets(
             旧 artifact 没有 ``dependencies`` 段时按 ``assets.files``
             合成条目。
         project_root: 仓库根目录（仓库内 ``relative_path`` 的解析基准）。
+        snapshot_only: 是否只允许快照内副本（新协议严格模式）。
 
     Returns:
         ``asset_id -> 绝对路径``（只含哈希匹配的文件）。
@@ -617,7 +722,9 @@ def resolve_verified_assets(
         ValueError: 任一依赖缺失/哈希不一致；错误信息按逻辑 asset_id 列出
             全部问题（便于定位到具体依赖，而非某次绝对路径）。
     """
-    resolved, problems = _collect_verified_assets(snapshot, Path(project_root))
+    resolved, problems = _collect_verified_assets(
+        snapshot, Path(project_root), snapshot_only=snapshot_only
+    )
     if problems:
         raise ValueError(
             "装配依赖资产未通过哈希校验（拒绝回放）：" + "；".join(problems)

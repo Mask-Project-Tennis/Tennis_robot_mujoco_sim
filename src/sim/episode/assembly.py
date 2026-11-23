@@ -38,11 +38,11 @@ from src.ilqt.mpc_controller import MPCConfig, MPCController
 from src.ilqt.tube_types import TubeConfig
 from src.sim.collision_checks import ForbiddenContactChecker
 from src.sim.configuration.types import ResolvedV12Config
+from src.sim.contact_observation import build_contact_observer
 from src.sim.episode.hooks import _seed_ball_history, build_post_exec_hooks
 from src.sim.episode.preparation import (
     EpisodePreparation,
     _effective_backend,
-    _mpc_workspace_center_pos,
 )
 
 # ---------------------------------------------------------------------------
@@ -55,6 +55,7 @@ def _build_mpc_config(
     *,
     near_threshold: int,
     shoulder_pos: np.ndarray,
+    workspace_center: np.ndarray | None,
     workspace_radius: float,
     tube_cfg: TubeConfig,
     async_mode: bool,
@@ -65,7 +66,9 @@ def _build_mpc_config(
 
     * ``mpc`` 段按键覆盖 ``MPCConfig`` 字段（未知键在此前解析阶段已失败）；
     * ``near_threshold`` 由候选击打步派生（旧脚本 L764）；
-    * ``shoulder_pos`` / ``workspace_radius`` / ``tube_cfg`` 显式注入；
+    * ``shoulder_pos`` / ``workspace_center`` / ``workspace_radius`` /
+      ``tube_cfg`` 显式注入（B-005：工作空间中心走独立字段，None 时 MPC
+      层回退 shoulder_pos，RM65 行为逐位不变）；
     * ``solver_config``：RM65 保持 ``MPCConfig`` 缺省（旧脚本未透传
       ``configs/default.yaml`` 的 ilqt 节，透传会改变 T0 行为）；R1D 必须
       透传解析后的 iLQT 配置（legacy R1D task solver_config 语义）。
@@ -85,6 +88,11 @@ def _build_mpc_config(
     values.update(
         near_threshold=int(near_threshold),
         shoulder_pos=np.asarray(shoulder_pos, dtype=np.float64).copy(),
+        workspace_center=(
+            None
+            if workspace_center is None
+            else np.asarray(workspace_center, dtype=np.float64).copy()
+        ),
         workspace_radius=float(workspace_radius),
         tube_cfg=tube_cfg,
         async_mode=bool(async_mode),
@@ -175,6 +183,36 @@ def _resolve_geom_pairs(
     return tuple(resolved)
 
 
+def build_episode_contact_observer(prep: EpisodePreparation) -> Any:
+    """按准备阶段事实构建本回合的禁止接触观察器。
+
+    R1D 执行环境使用配置中真实的 ``protected_contacts`` 解析 geom ID 对
+    后构建观察器；RM65 本批不启用观察器（保留 legacy 安全口径），返回
+    ``None`` 表示不适用。构造过程只读模型/配置，不推进物理。
+
+    Args:
+        prep: 准备阶段结果（``robot_id``/``bundle``/``execution``）。
+
+    Returns:
+        观察器实例（R1D）或 ``None``（RM65 / 缺准备事实的测试替身）。
+
+    Raises:
+        ValueError: R1D 保护对为空或含未知 geom 名。
+    """
+    # 测试替身可能只提供最小字段：缺 robot_id 视为 RM65 不适用路径，
+    # 避免对 SimpleNamespace 假对象产生不必要依赖。
+    if getattr(prep, "robot_id", "rm65") == "rm65":
+        return None
+    bundle = getattr(prep, "bundle", None)
+    execution = getattr(prep, "execution", None)
+    if bundle is None or execution is None:
+        return None
+    pairs = _resolve_geom_pairs(
+        execution.model, tuple(getattr(bundle, "protected_contacts", ())),
+    )
+    return build_contact_observer(execution.model, pairs)
+
+
 # ---------------------------------------------------------------------------
 # 组装阶段结果
 # ---------------------------------------------------------------------------
@@ -201,6 +239,10 @@ class EpisodeAssembly:
         contact_ball_geom_id: R1D 显式球 geom ID（RM65 为 ``None``）。
         contact_racket_geom_ids: R1D 显式球拍 geom ID 元组（RM65 为 ``None``）。
         obs_gate: 观测门控或 ``None``（保留引用便于诊断/测试）。
+        contact_observer: 禁止接触观察器（R1D）或 ``None``（RM65/未启用）。
+        contact_face_geom_name: 权威拍面 geom 名（B5/S12，R1D 来自
+            ``bundle.geometry.racket_face_geom`` 单源；RM65 为 ``None``）。末尾
+            默认值字段，评分证据透传用，旧构造/测试替身不传保持兼容。
     """
 
     mpc: Any
@@ -219,6 +261,11 @@ class EpisodeAssembly:
     contact_ball_geom_id: int | None
     contact_racket_geom_ids: tuple[int, ...] | None
     obs_gate: Any
+    # 末尾默认值字段：保持既有关键字构造兼容（RM65/旧测试替身不传）。
+    contact_observer: Any = None
+    # B5/S12：权威拍面 geom 名（D-006 单源），随评价证据透传到 v3 评分；
+    # None 表示该装配没有 R1D 拍面几何事实（RM65 路径），v3 评分据此 fail-closed。
+    contact_face_geom_name: str | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -264,7 +311,9 @@ def assemble_episode(
     mpc_config = _build_mpc_config(
         config,
         near_threshold=int(prep.near_threshold),
-        shoulder_pos=_mpc_workspace_center_pos(config, prep.shoulder_pos),
+        # B-005：肩点与工作空间中心分离（RM65 workspace_center=None 回退旧语义）
+        shoulder_pos=np.asarray(prep.shoulder_pos, dtype=np.float64).copy(),
+        workspace_center=prep.workspace_center,
         workspace_radius=prep.workspace_radius,
         tube_cfg=prep.tube_cfg,
         async_mode=bool(prep.mpc_cfg.get("async_mode", False)),
@@ -289,6 +338,11 @@ def assemble_episode(
     perception = SimPerception(execution, obs_gate=obs_gate)
 
     hard_x_body_ids: list[int] = []
+    # C-003/C-008：执行层 X 墙参数只对 RM65 注入（R1D 不传 → 缺省无墙，
+    # 完全保持旧行为；R1D 的机身保护由禁止接触检查器承担）。
+    x_wall_kwargs: dict[str, Any] = {}
+    # 禁止接触观察器只在 R1D 分支构建；RM65 保持 None（legacy 兼容）。
+    contact_observer: Any = None
     if robot_id == "rm65":
         # 旧 RM65 路径：默认滤波参数构造（与 T0 逐位一致）
         safety = PredictiveSafetyFilter(
@@ -297,13 +351,19 @@ def assemble_episode(
         hard_x_body_ids = _resolve_body_ids(
             execution.model, tuple(bundle.x_wall.body_names),
         )
+        # X 墙阈值/开关取 bundle 单一事实来源；执行层用相同阈值锁存
+        # ``x_wall_violation``（C-003：不再使用硬编码 -0.1 的 PD 推回）。
+        x_wall_kwargs = {
+            "x_wall_limit": float(bundle.x_wall.limit),
+            "x_wall_enabled": bool(bundle.x_wall.enabled),
+        }
     else:
-        checker = ForbiddenContactChecker.from_env(
-            execution,
-            _resolve_geom_pairs(
-                execution.model, tuple(bundle.protected_contacts),
-            ),
+        # 保护对解析一次，同时供安全滤波 checker 与接触观察器使用，
+        # 保证两条安全路径看到完全相同的 geom ID 对（单一事实来源）。
+        pairs = _resolve_geom_pairs(
+            execution.model, tuple(bundle.protected_contacts),
         )
+        checker = ForbiddenContactChecker.from_env(execution, pairs)
         safety = PredictiveSafetyFilter(
             execution,
             limits,
@@ -313,6 +373,13 @@ def assemble_episode(
             contact_checker=checker,
             x_wall_body_names=tuple(bundle.x_wall.body_names),
             x_wall_limit=float(bundle.x_wall.limit),
+        )
+        # S2/S4：观察器挂到执行环境上，由真实物理步驱动；初始位形在这里
+        # 立即检查，initial 违例时 runner 不会执行第一步。
+        contact_observer = build_contact_observer(execution.model, pairs)
+        execution.set_contact_observer(contact_observer)
+        contact_observer.check_initial(
+            np.array(execution.data.qpos, copy=True),
         )
 
     ball_radius = float(scene_cfg.get("ball_radius", DEFAULT_BALL_RADIUS))
@@ -325,11 +392,15 @@ def assemble_episode(
         racket_radius = DEFAULT_RACKET_RADIUS
         contact_ball_geom_id: int | None = None
         contact_racket_geom_ids: tuple[int, ...] | None = None
+        contact_face_geom_name: str | None = None
     else:
         contact_ball_geom_id = int(bundle.geometry.ball_geom_id)
         contact_racket_geom_ids = _resolve_geom_ids(
             execution.model, bundle.geometry.racket_geom_names,
         )
+        # D-006：拍面身份只取自 bundle 的几何事实（单源），供 v3 评分判定
+        # 真实拍面接触；不得在此用名字子串或 hit_type 等旧标签推测。
+        contact_face_geom_name = str(bundle.geometry.racket_face_geom)
     sim_component = sim_component_cls(
         execution,
         mpc,
@@ -349,6 +420,8 @@ def assemble_episode(
         # PT-R1-01：主动关节 dof 地址由绑定事实显式注入（R1D 球 dof 0..5
         # 在前、主动关节 dof 6..12），执行层不得用 `[:nu]` 前缀取广义力。
         active_dof_indices=bundle.active_dof_indices,
+        # C-003/C-008：RM65 执行层 X 墙锁存参数（R1D 空 dict → 缺省无墙）。
+        **x_wall_kwargs,
     )
     sim_component.X_history = [prep.x0.copy()]
     sim_component.history_includes_initial_state = True
@@ -390,4 +463,6 @@ def assemble_episode(
         contact_ball_geom_id=contact_ball_geom_id,
         contact_racket_geom_ids=contact_racket_geom_ids,
         obs_gate=obs_gate,
+        contact_observer=contact_observer,
+        contact_face_geom_name=contact_face_geom_name,
     )

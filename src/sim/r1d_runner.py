@@ -558,12 +558,13 @@ def write_v12_r1d_artifacts(
     result: "V12EpisodeResult",
     output_dir: Path,
 ) -> dict[str, Any]:
-    """把 V12 共享管线结果写成 v2 产物 + 旧 ``r1d_sim_episode_v1`` 兼容产物。
+    """把 V12 共享管线结果写成 v2 产物 + 旧 ``r1d_sim_episode_v1`` 兼容投影。
 
-    T6：先调用 :func:`src.sim.episode_artifacts.write_episode_artifacts`
-    写出统一的 ``v12_episode_v2`` JSON/NPZ 与快照；随后继续按旧 schema
-    写 ``r1d_episode.json`` / ``r1d_episode.npz``（字段名/键义/数组键
-    ``t`` 逐字保持），保证旧 R1D 消费方与 T5 回归测试不受影响。
+    T1/T2：v2 JSON/NPZ/snapshot 与 ``r1d_episode.json`` / ``r1d_episode.npz``
+    兼容投影在**同一个**工件事务里暂存、校验并一次发布；兼容投影由 writer
+    序列化并登记进 ``artifact_commit.json``（``kind=compat_json/compat_npz``），
+    不再先发布 v2 再单独写 v1。投影字段名/键义/数组键 ``t`` 逐字保持，
+    旧 R1D 消费方与 T5 回归测试不受影响。
 
     Args:
         result: :class:`src.sim.v12_episode.V12EpisodeResult` 实例。
@@ -573,7 +574,9 @@ def write_v12_r1d_artifacts(
         旧 schema 的 JSON payload（可直接 ``json.dumps``）。
 
     Raises:
-        ValueError: 结果不含 R1D 元数据（非 R1D 回合）。
+        ValueError: 结果不含 R1D 元数据（非 R1D 回合），或投影内容无法物化。
+        ArtifactBusyError: 目标目录已被其它受控操作占用。
+        IncompleteArtifactError: 目标目录存在发布中断标记。
     """
     artifact = result.metrics.get("r1d_artifact")
     if artifact is None:
@@ -581,32 +584,36 @@ def write_v12_r1d_artifacts(
             "write_v12_r1d_artifacts 只接受 R1D 回合结果"
             "（metrics['r1d_artifact'] 缺失）"
         )
-    # T6：统一 v2 产物（含快照/hit 新旧口径），失败回合同样落盘
-    from src.sim.episode_artifacts import write_episode_artifacts
+    # T1：兼容投影只构造内容，序列化/登记/发布由工件事务统一完成。
+    from src.sim.artifacts.snapshot import write_episode_artifacts_with_projection
+    from src.sim.artifacts.types import CompatProjection
 
     output_dir = Path(output_dir)
-    write_episode_artifacts(result, output_dir)
-
-    payload = json.loads(json.dumps(artifact, ensure_ascii=False))
-    output_dir.mkdir(parents=True, exist_ok=True)
-    (output_dir / _JSON_NAME).write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
-    np.savez(
-        output_dir / _NPZ_NAME,
-        X=np.asarray(result.X, dtype=np.float64),
-        U=np.asarray(result.U, dtype=np.float64).reshape(-1, result.U.shape[-1]),
-        ball_pos=np.asarray(result.ball_pos, dtype=np.float64),
-        ball_vel=np.asarray(result.ball_vel, dtype=np.float64),
-        t=np.asarray(result.time, dtype=np.float64),
-        simulation_only=np.array(True),
-        schema=np.array(_OUTPUT_SCHEMA),
+    compat_payload = json.loads(json.dumps(artifact, ensure_ascii=False))
+    compat_arrays = {
+        "X": np.asarray(result.X, dtype=np.float64),
+        "U": np.asarray(result.U, dtype=np.float64).reshape(-1, result.U.shape[-1]),
+        "ball_pos": np.asarray(result.ball_pos, dtype=np.float64),
+        "ball_vel": np.asarray(result.ball_vel, dtype=np.float64),
+        "t": np.asarray(result.time, dtype=np.float64),
+        "simulation_only": np.array(True),
+        "schema": np.array(_OUTPUT_SCHEMA),
+    }
+    write_episode_artifacts_with_projection(
+        result,
+        output_dir,
+        compat_projection=CompatProjection(
+            json_name=_JSON_NAME,
+            npz_name=_NPZ_NAME,
+            payload=compat_payload,
+            arrays=compat_arrays,
+        ),
     )
     logger.info(
-        "R1D 共享管线产物写出: %s（X %s, U %s）",
+        "R1D 共享管线产物写出: %s（X %s, U %s；含 r1d_episode.* 兼容投影）",
         output_dir / _NPZ_NAME, result.X.shape, result.U.shape,
     )
-    return payload
+    return compat_payload
 
 
 def _replay_r1d_episode(

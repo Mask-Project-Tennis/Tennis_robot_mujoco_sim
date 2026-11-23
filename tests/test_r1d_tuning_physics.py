@@ -759,7 +759,9 @@ def test_nominal_multiplier_repairs_stale_constants() -> None:
     assert stale_delta > 1e-2, "stale 证据不显著，无法验证 nominal 1.0 的刷新"
 
     execution, restitution_calls = _execution_env(exec_model)
-    planning = _planning_env(_compile(_model_xml()))
+    # A-102：有效物理身份要求规划/执行参数同构，因此 planning 也编译成
+    # 与执行模型相同的 stale armature（两者只差派生常量刷新状态）。
+    planning = _planning_env(_compile(_model_xml(armature=stale_armature)))
     planning_before = _model_snapshot(planning.model)
     bundle = _bundle_for(execution, planning)
 

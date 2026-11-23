@@ -2,7 +2,7 @@
 
 > **日期**: 2026-07-09
 > **编号**: exp16
-> **数据目录**: [experiment_data/exp16_v12_limits_comparison/](../../experiment_data/exp16_v12_limits_comparison/)
+> **数据目录**: [experiment_data/exp16_limits_v2/](../../../experiment_data/exp16_limits_v2/)
 > **状态**: ✅ 完成
 
 ## 目的

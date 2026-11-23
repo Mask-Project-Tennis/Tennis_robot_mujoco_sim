@@ -89,6 +89,7 @@ docs/experiments/
 | ext-rm65-joint-tracking（历史 exp17） | RM65 单关节跟踪带宽工具 | [历史设计与结果](design/exp17_joint_bandwidth.md) | — | J1 预检与 J2a v2 指标/运行产物已实现（2026-11-22 本地修复批次：STEP 边界舍入口径、指标语义单一来源、汇总图来源标注、取消/中断收尾；未合并、未真机验收）；遗留产物隔离/保存开关/实验配置债务 |
 | ext-r1d-v12-tuning | R1D×V12 多 worker 调参与完整安全恢复 | [设计](design/r1d_v12_parallel_tuning.md)；[前置修复计划](../r1d_v12_parallel_repair_plan.md) | — | 设计存档，未实施 / 未运行 |
 | ext-r1d-v12 | R1D×V12 parity（T0–T9） | [设计/验收矩阵](design/r1d_v12_parity_matrix.md)；[使用与限制](../r1d_v12_usage.md) | [2026-11-18](reports/2026-11-18-r1d-v12-parity.md) | ✅ 固定案例两模式 active；留出集泛化限制如实报告；论文仍 RM-65B |
+| ext-r1d-sim-integrity | R1D 仿真可信度整改（S0–S16，47 条发现） | — | [2026-11-24](reports/2026-11-24-r1d-sim-integrity.md) | ✅ 离线集成验证；三轮工程审查及定点验证完成（Codex 第三轮五项定点验收全部通过）；待用户验收；未合并、未推送、未真机验收 |
 
 ## 文档类型说明
 
