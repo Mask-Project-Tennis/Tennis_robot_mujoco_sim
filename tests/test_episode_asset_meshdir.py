@@ -32,6 +32,7 @@ import re
 import shutil
 import struct
 import sys
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -90,12 +91,46 @@ class _MeshdirCase:
     output_dir: Path
 
 
+#: 本模块共享的 ASCII 资产镜像根（由 autouse 模块级 fixture 注入）。
+_MIRROR_ROOT: Path | None = None
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _meshdir_asset_mirror(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> Iterator[None]:
+    """为本模块所有用例准备 ASCII 资产镜像（由 pytest 临时目录管理）。
+
+    原先 ``_mirrored_model_text`` 复用 ``test_episode_asset_closure`` 的
+    ``_mirror_prefix()``；资产闭包测试改为自管理镜像后不再提供无参入口，
+    这里同样只在 pytest 临时目录下复制模型 XML 真正引用的资产子树，
+    不触碰 loader 的全局临时副本缓存。
+
+    Args:
+        tmp_path_factory: pytest 模块级临时目录工厂。
+
+    Yields:
+        None：镜像根通过模块级 ``_MIRROR_ROOT`` 暴露给本文件内部辅助函数。
+    """
+    global _MIRROR_ROOT
+    _MIRROR_ROOT = closure._make_asset_mirror(
+        tmp_path_factory.mktemp("meshdir_asset_mirror")
+    )
+    try:
+        yield
+    finally:
+        _MIRROR_ROOT = None
+
+
 def _mirrored_model_text() -> str:
     """真实 RM65 模型文本，绝对资产改指 ASCII 镜像（Windows 平台限制）。"""
+    assert _MIRROR_ROOT is not None, (
+        "资产镜像未初始化：_meshdir_asset_mirror fixture 未生效"
+    )
     text = closure._rm65_model_text()
     return text.replace(
         f'file="{(ROOT / "assets").as_posix()}/',
-        f'file="{closure._mirror_prefix()}',
+        f'file="{closure._mirror_prefix(_MIRROR_ROOT)}',
     )
 
 

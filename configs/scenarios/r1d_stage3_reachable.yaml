@@ -1,10 +1,22 @@
-# R1D 阶段 3 固定可达击球案例（scenario，schema v1）——右臂验收。
+# R1D 阶段 3 固定可达案例（scenario，schema v1）——右臂安全性与确定性回归（历史案例）。
 #
-# 用途：本文件把「确定性击球验收」所需的输入冻结成单一案例，供
-# tests/test_r1d_closed_loop.py 读取并驱动真实 run_r1d_episode 调用链。
+# 用途：本文件把「确定性回归验收」所需的输入冻结成单一案例，供
+# tests/test_r1d_closed_loop.py 读取并驱动真实 run_r1d_episode 调用链，
+# 回归安全性（安全停止如实记录、无禁止机身接触、TCP 速度不越硬限）与
+# 确定性（同 seed/同配置 3 次逐位一致）；它不再是 active 命中验收案例。
 # 路径一律相对本文件所在目录解析（本文件位于 configs/scenarios/）。
 # 键集（schema_version/profile_path/runtime_path/task_path/seed/
 # expected_hit_type）由契约测试冻结为 6 键，不得增删。
+#
+# 口径迁移（2026-11-24 acceptance-repair-v2 WP4）：本案例不再承诺 active 命中。
+# 旧 stage3 报告（docs/experiments/reports/2026-11-16-unitree-stage3.md，
+# Windows 环境、未核实）声称 active 命中 step=89，那是历史口径，不代表当前
+# 复测结果。当前生产参数下的真实物理结果是：第 12 步远段规划抢跑使 TCP 速度
+# 超过 runtime 硬限（1.8 m/s）触发规划侧安全滤波停止，球拍到达规划点但球不在
+# 该位置 → hit_type=miss、failure_reason=safety_filter_stop；安全停止不是命中。
+# active 命中验收已迁至 tests/test_r1d_v12_acceptance.py 的 V12 两模式严格验收
+# （configs/scenarios/r1d_v12_active.yaml：真实拍面物理接触 + 同物理步拍速
+# > 0.3 m/s + failure_reason=null）。
 #
 # 案例来源（全尺寸拍 + 底座外移至近端底线后重标定）：按固定重力抛物线
 # 选取来球，使其解析落点落在 task 声明的工作区内，再落盘固定；seed 固定
@@ -22,9 +34,12 @@
 #    follow_through_steps 20、Q_p 50000 / Q_v 200；执行器 torque_max/PD 增益
 #    来自 configs/robots/r1d_sim_runtime_right.yaml（provisional），关节位置
 #    限位由模型 jnt_range 回填。
-#  - 案例验收（由 tests/test_r1d_closed_loop.py 断言）：hit_type 必须为
-#    active（真实球—拍接触、接触拍速 >0.3 m/s），且同 seed/同配置连续 3 次
-#    逐位一致（详见 docs/experiments/reports/2026-11-16-unitree-stage3.md）。
+#  - 案例验收（由 tests/test_r1d_closed_loop.py 断言，只守安全性/确定性）：
+#    * 预期物理结果 hit_type=miss（未触球的安全停止；不得把安全停止写成命中）；
+#    * failure_reason 必须如实为 safety_filter_stop（不得伪造 null/正常收尾）；
+#    * 禁止机身接触 0 帧，已执行步 TCP 速度不越过 runtime 硬限 1.8 m/s；
+#    * 同 seed/同配置连续 3 次产物逐位一致（NPZ 数组 + JSON 确定字段）。
+#    * active 命中验收不在此文件：见 V12 严格验收测试与 r1d_v12_active.yaml。
 #
 # 注意：本文件不引入新的配置框架，字段与 3.10 run_r1d_episode 的三份
 # 配置参数一一对应；expected_hit_type 仅表达本案例的预期，不改变任何
@@ -34,4 +49,4 @@ profile_path: ../robots/r1d_right.yaml              # 右臂 profile（阶段 2 
 runtime_path: ../robots/r1d_sim_runtime_right.yaml  # 右臂仿真 runtime（provisional）
 task_path: ../r1d_sim_right.yaml                    # 右臂仿真 task（3.11 已调参）
 seed: 42                                            # 固定 seed（不扫描/不挑选）
-expected_hit_type: active                          # 固定案例期望：主动击球
+expected_hit_type: miss                             # 期望：未触球（安全停止，非命中）

@@ -10,7 +10,7 @@
 
 * ``mpc`` / ``perception`` / ``safety`` / ``sim_component`` / ``runner``
   均由本阶段创建，并交给 :class:`EpisodeAssembly` 唯一持有；
-* ``recorder`` 由 ``hooks.build_post_exec_hooks`` 创建后放入 assembly，
+* ``recorder`` 由 ``hooks.build_execution_hooks`` 创建后放入 assembly，
   由执行编排层在击打后阶段与落盘阶段使用；
 * 本模块不调用 ``runner.run``，也不释放任何对象（环境生命周期由调用方
   的 bundle 持有）。
@@ -39,7 +39,7 @@ from src.ilqt.tube_types import TubeConfig
 from src.sim.collision_checks import ForbiddenContactChecker
 from src.sim.configuration.types import ResolvedV12Config
 from src.sim.contact_observation import build_contact_observer
-from src.sim.episode.hooks import _seed_ball_history, build_post_exec_hooks
+from src.sim.episode.hooks import _seed_ball_history, build_execution_hooks
 from src.sim.episode.preparation import (
     EpisodePreparation,
     _effective_backend,
@@ -230,7 +230,10 @@ class EpisodeAssembly:
         sim_component: 执行 + 诊断组件（history 宿主）。
         runner: ``EpisodeRunner`` 实例（尚未运行）。
         recorder: 轨迹记录器或 ``None``（仅 ``dump_trajectory`` 非空时）。
-        hooks: 合并后的 post_exec hook 列表（含 recorder hook）。
+        hooks: 合并后的 post_exec hook 列表（调用方外部诊断回调，不含
+            recorder hook；旧字段名保留以兼容既有诊断）。
+        on_executed_hooks: 执行确认记录类 hook 列表（含 recorder hook），
+            在 execute 完整返回后立即调用（MC-10）。
         backend: 以 MPC 实例为准的 ``{"requested", "effective"}``。
         hard_x_body_ids: X 墙硬约束 body ID 列表（RM65 解析，R1D 为空）。
         ball_radius: 接触门控球半径。
@@ -253,6 +256,7 @@ class EpisodeAssembly:
     runner: EpisodeRunner
     recorder: Any
     hooks: list[Callable[[object], None]]
+    on_executed_hooks: list[Callable[[object], None]]
     backend: dict[str, str]
     hard_x_body_ids: list[int]
     ball_radius: float
@@ -294,7 +298,8 @@ def assemble_episode(
             使 monkeypatch 生效。
         sim_component_cls: 执行组件类；同样由 facade 在调用时注入。
         dump_trajectory: 轨迹 npz 落盘路径；决定是否构造 recorder。
-        post_exec_hooks: 调用方额外 hook，追加在记录 hook 之后。
+        post_exec_hooks: 调用方额外 hook（外部诊断/副作用回调），保持旧
+            post_exec 语义；不与记录类 on_executed hook 同槽。
 
     Returns:
         :class:`EpisodeAssembly`。
@@ -432,7 +437,7 @@ def assemble_episode(
         sim_component, ball_pos=prep.p0_real, ball_vel=prep.v0_real,
     )
 
-    recorder, hooks = build_post_exec_hooks(
+    recorder, on_executed_hooks, post_exec_hook_list = build_execution_hooks(
         prep,
         dump_trajectory=dump_trajectory,
         post_exec_hooks=post_exec_hooks,
@@ -443,7 +448,8 @@ def assemble_episode(
         perception=perception,
         safety=safety,
         executor=sim_component,
-        post_exec_hooks=list(hooks),
+        on_executed_hooks=list(on_executed_hooks),
+        post_exec_hooks=list(post_exec_hook_list),
     )
 
     return EpisodeAssembly(
@@ -454,7 +460,8 @@ def assemble_episode(
         sim_component=sim_component,
         runner=runner,
         recorder=recorder,
-        hooks=hooks,
+        hooks=post_exec_hook_list,
+        on_executed_hooks=on_executed_hooks,
         backend=backend,
         hard_x_body_ids=hard_x_body_ids,
         ball_radius=float(ball_radius),

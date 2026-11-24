@@ -123,7 +123,7 @@ assets/rm_65/
 | `configs/r1d_sim_left.yaml`、`r1d_sim_right.yaml` | R1D 仿真任务配置（来球/工作区/MPC/代价） |
 | `configs/r1d_v12.yaml` | R1D×V12 任务覆盖（相对 V12 的稀疏差异）；含 `physics` 球物理与 `metadata.target` 来源标记 |
 | `configs/rackets/rm65_legacy.yaml`、`blade100_v9_reference.yaml` | 球拍档案（旧拍 XML 导出 / Wilson Blade 100 V9 参考） |
-| `configs/scenarios/r1d_stage3_reachable.yaml` | 阶段 3 固定可达案例（右臂三路径、seed 42、`expected_hit_type: active`） |
+| `configs/scenarios/r1d_stage3_reachable.yaml` | 阶段 3 固定可达案例（右臂三路径、seed 42；2026-11-24 起期望 `expected_hit_type: miss`（远段 JT 抢跑→规划侧安全停止、未触球；安全停止不得写成命中），active 命中验收见 `tests/test_r1d_v12_acceptance.py` 的 V12 两模式） |
 | `configs/scenarios/r1d_v12_active.yaml` | R1D×V12 两模式固定案例冻结覆盖与复现命令 |
 | `configs/experiments/`、`configs/real_robot_test.yaml` | 实验 manifest 与真机测试辅助配置 |
 | `configs/mpc.yaml`、`v4_follow_through.yaml`、`v5_active_hit.yaml`、`real_robot.yaml` | MPC 参数、随挥/主动击球策略、真机标定配置 |
@@ -162,7 +162,7 @@ assets/rm_65/
 - 仿真任务 `configs/r1d_sim_{left,right}.yaml`（来球/工作区/MPC/代价）。
 - R1D×V12 任务覆盖 `configs/r1d_v12.yaml`（`physics` 球物理单源、`metadata.target` 来源标记；`target.*` 数值 provisional）。
 - R1D×V12 运行参数 `configs/robots/r1d_v12_runtime_right.yaml`（provisional；`joint_dynamics` 为阻尼/armature 估计值单一来源）。
-- 固定可达案例 `configs/scenarios/r1d_stage3_reachable.yaml`（右臂三路径、seed 42、`expected_hit_type: active`）。
+- 固定可达案例 `configs/scenarios/r1d_stage3_reachable.yaml`（右臂三路径、seed 42；2026-11-24 起期望 `expected_hit_type: miss`（远段 JT 抢跑→规划侧安全停止、未触球；安全停止不得写成命中），active 命中验收见 `tests/test_r1d_v12_acceptance.py` 的 V12 两模式）。
 
 ## R1D 模型与维度
 

@@ -14,17 +14,39 @@ from src.sim.rm65_env import RM65Env
 from src.ilqt.utils import forward_pass_single as py_forward_pass_single
 from src.ilqt.robot_limits import RobotLimits, build_qdot_history, compute_qddot_filtered
 
-# 尝试加载 C++ 模块
+# 尝试加载 C++ 模块。本文件全部用例都在验证 C++ kernel 语义，未编译时必须
+# 显式失败并给出构建命令：整文件 skip 会把“未编译”伪装成通过，属静默全绿。
+_CPP_IMPORT_ERROR: BaseException | None = None
 try:
     from src.cpp.iLQR_Core import (
         sim_step as cpp_sim_step_raw,
     )
-    _CPP_AVAILABLE = True
-except (ImportError, ModuleNotFoundError):
-    _CPP_AVAILABLE = False
+except (ImportError, ModuleNotFoundError) as _exc:  # pragma: no cover - 环境相关
+    cpp_sim_step_raw = None  # type: ignore[assignment]
+    _CPP_IMPORT_ERROR = _exc
 
-# C++ 模块不可用时跳过所有测试
-pytestmark = pytest.mark.skipif(not _CPP_AVAILABLE, reason="C++ 模块未编译")
+
+def _build_hint(binding: str, error: BaseException | None) -> str:
+    """生成 C++ 扩展不可用时的明确失败信息（含构建命令）。
+
+    Args:
+        binding: 缺失的 pybind11 绑定名。
+        error: 导入失败原因。
+
+    Returns:
+        面向开发者、可直接照做的失败说明。
+    """
+    return (
+        f"需要已编译的 C++ 扩展 src.cpp.iLQR_Core（{binding} 不可用：{error}）。"
+        "请先在本工作树运行 `python setup.py build_ext --inplace` 后重跑测试。"
+    )
+
+
+@pytest.fixture(autouse=True)
+def _require_cpp_sim_step() -> None:
+    """C++ 扩展整体不可用时让每个用例以明确信息失败（不 skip）。"""
+    if _CPP_IMPORT_ERROR is not None:
+        pytest.fail(_build_hint("sim_step", _CPP_IMPORT_ERROR), pytrace=False)
 
 
 def _make_env() -> RM65Env:
@@ -139,12 +161,23 @@ class TestSimStepTorqueMode:
 # Phase B: forward_pass / rollout 等效性
 # ============================================================================
 
-# 尝试加载 forward_pass C++ 绑定
+# 尝试加载 forward_pass C++ 绑定。旧版 .so 可能缺失该绑定（构建产物过期），
+# 此时同样必须显式报错并提示重新构建，而不是 skip。
+_FP_IMPORT_ERROR: BaseException | None = None
 try:
     from src.cpp.iLQR_Core import forward_pass_single as cpp_fp_single_raw
-    _FP_CPP_AVAILABLE = True
-except (ImportError, AttributeError):
-    _FP_CPP_AVAILABLE = False
+except (ImportError, AttributeError, ModuleNotFoundError) as _exc:
+    cpp_fp_single_raw = None  # type: ignore[assignment]
+    _FP_IMPORT_ERROR = _exc
+
+
+@pytest.fixture
+def _require_cpp_forward_pass() -> None:
+    """forward_pass_single 绑定缺失时显式失败并提示重新构建。"""
+    if _FP_IMPORT_ERROR is not None:
+        pytest.fail(
+            _build_hint("forward_pass_single", _FP_IMPORT_ERROR), pytrace=False
+        )
 
 
 def _make_simple_trajectory(env: RM65Env, N: int = 20):
@@ -190,7 +223,7 @@ def _call_cpp_forward_pass(env, X, U, Ks, ks, alpha=0.5):
     return X_new, U_new, ok, reason
 
 
-@pytest.mark.skipif(not _FP_CPP_AVAILABLE, reason="C++ forward_pass 未更新")
+@pytest.mark.usefixtures("_require_cpp_forward_pass")
 class TestForwardPassEquivalence:
     """B1-B3: C++ forward_pass 与 Python forward_pass_single 等价。"""
 
@@ -214,11 +247,20 @@ class TestForwardPassEquivalence:
 # Phase C: check_step 约束检查
 # ============================================================================
 
+# 尝试加载 check_step C++ 绑定（缺失同样按“需重新构建”显式报错）。
+_CHECK_IMPORT_ERROR: BaseException | None = None
 try:
     from src.cpp.iLQR_Core import check_step as cpp_check_step_raw
-    _CHECK_CPP_AVAILABLE = True
-except (ImportError, AttributeError):
-    _CHECK_CPP_AVAILABLE = False
+except (ImportError, AttributeError, ModuleNotFoundError) as _exc:
+    cpp_check_step_raw = None  # type: ignore[assignment]
+    _CHECK_IMPORT_ERROR = _exc
+
+
+@pytest.fixture
+def _require_cpp_check_step() -> None:
+    """check_step 绑定缺失时显式失败并提示重新构建。"""
+    if _CHECK_IMPORT_ERROR is not None:
+        pytest.fail(_build_hint("check_step", _CHECK_IMPORT_ERROR), pytrace=False)
 
 
 def _make_check_params(
@@ -245,7 +287,7 @@ def _make_check_params(
     }
 
 
-@pytest.mark.skipif(not _CHECK_CPP_AVAILABLE, reason="C++ check_step 未编译")
+@pytest.mark.usefixtures("_require_cpp_check_step")
 class TestCheckStep:
     """C1-C4: C++ check_step 约束检查。"""
 
@@ -332,7 +374,7 @@ class TestCheckStep:
 # Phase D: forward_pass + limits 集成
 # ============================================================================
 
-@pytest.mark.skipif(not _FP_CPP_AVAILABLE, reason="C++ forward_pass 未更新")
+@pytest.mark.usefixtures("_require_cpp_forward_pass")
 class TestForwardPassWithLimits:
     """D1-D2: C++ forward_pass + limits 检查集成。"""
 

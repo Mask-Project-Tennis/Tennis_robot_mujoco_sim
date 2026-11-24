@@ -249,17 +249,23 @@ def test_cancel_in_safety_filter_skips_execute(clock: _Clock) -> None:
 
 
 def test_cancel_during_execute_keeps_completed_step(clock: _Clock) -> None:
-    """execute 内取消：当步已真实执行，保留计数与轨迹；不运行 post_exec。"""
+    """execute 内取消：当步已真实执行，保留计数与轨迹；不运行 post_exec。
+
+    MC-10：记录类 on_executed hook 在 execute 完整返回后、取消判定前运行，
+    因此取消步也要有 1 帧记录；post_exec 旧语义保持不运行。
+    """
     token = CancelToken()
     mpc = _ScriptedMPC()
     executor = _CancellingExecutor(clock, token)
     post_exec_calls: list[int] = []
+    on_executed_calls: list[int] = []
     on_done_calls: list[int] = []
     runner, _, _ = _runner(
         mpc,
         clock=clock,
         executor=executor,
         post_exec_hooks=[lambda ctx: post_exec_calls.append(ctx.step_count)],
+        on_executed_hooks=[lambda ctx: on_executed_calls.append(ctx.step_count)],
         on_done_hooks=[lambda ctx: on_done_calls.append(1)],
     )
 
@@ -267,6 +273,7 @@ def test_cancel_during_execute_keeps_completed_step(clock: _Clock) -> None:
 
     _assert_cancelled(metrics, mpc)
     assert len(executor.executed) == 1
+    assert on_executed_calls == [0], "取消前已完整执行的步必须被记录类 hook 看到"
     assert post_exec_calls == []
     assert mpc.step_calls == 1  # 取消后不再进入下一轮规划
     assert metrics["total_steps"] == 1

@@ -158,6 +158,17 @@ MPC 外循环（每 `replan_interval` 步重规划，far/mid/near 三阶段）+ 
 
 ### 测试与验证入口
 
+测试前置（本机已核实的口径，Windows 除外）：
+
+- C++ 扩展必须在**当前工作树**真实构建：`python setup.py build_ext --inplace`；
+  禁止跨工作树共享/链接 `.so`。未构建时，`tests/test_cpp_*` 只对“确有 C++ 语义”的用例
+  明确报错（不静默跳过），纯 Python 回退用例照常运行。
+- 评价等价性/安全证据用例需要指向历史 checkout：
+  `EPISODE_ASSESSMENT_LEGACY_BASE=/path/to/legacy/worktree python -m pytest tests/`；
+  未设置时这些用例直接 fail 并给出修法，不 skip、不 xfail。
+- Linux 需先设置 MuJoCo 动态库路径：
+  `export LD_LIBRARY_PATH="$(python -c 'import mujoco, os; print(os.path.dirname(mujoco.__file__))'):$LD_LIBRARY_PATH"`。
+
 - 运行测试: `pytest tests/`
 - 类型检查: `mypy src/`
 - 代码检查: `ruff check src/ tests/ scripts/`
@@ -217,7 +228,7 @@ R1D×V12 使用/复现/限制见 [docs/r1d_v12_usage.md](docs/r1d_v12_usage.md)�
 - 文件路径使用 `pathlib.Path`，不要拼接字符串
 - **中文路径问题**：Windows 上 MuJoCo C 层 (`mj_loadXML`) 无法打开含非 ASCII 字符的路径。
   所有 `mujoco.MjModel.from_xml_path()` 调用必须替换为 `load_mujoco_model()`（位于 `src/utils/mujoco_loader.py`），
-  该函数在 Win32 + 非 ASCII 路径下自动复制模型到临时 ASCII 目录加载，Linux 上直接加载零开销。
+  该函数在 Win32 + 非 ASCII 路径下自动复制模型到临时 ASCII 目录加载；Linux 直接加载，但所有 `from_xml_path` 分支在加载前都会清空 MuJoCo 资产缓存（3.9 缓存按路径+mtime 整秒命中，满容量后新资产被拒且不淘汰；2026-11-24 本机实测冷加载比命中路径 RM65 多约 2–10 ms、R1D 右臂多约 49–85 ms，**不是零开销**）。
 
 ## MuJoCo 关键注意事项
 
@@ -236,7 +247,7 @@ R1D×V12 使用/复现/限制见 [docs/r1d_v12_usage.md](docs/r1d_v12_usage.md)�
   111 控制步、`mpc_done=true`、禁止机身接触 0 帧），同配置同 seed 连跑 3 次逐位一致；左臂仅作渲染/短回合验证
   （允许未命中）；`--viewer` 真实窗口标题 `MuJoCo : r1d_right_tennis_scene` 已验证；离屏渲染见历史本地产物
   `results/r1d_episode_right/scene.png`（本地输出，不随仓库分发）；
-  `tests/test_r1d_closed_loop.py` 4 passed；全量 `pytest tests/` 1271 passed/0 skipped（148.67 s，2026-11-18）；
+  `tests/test_r1d_closed_loop.py` 4 passed；全量 `pytest tests/` 1271 passed/0 skipped（148.67 s，2026-11-18）；**2026-11-24 口径迁移**：该旧案例期望改为 `expected_hit_type: miss`（远段 JT 抢跑→规划侧安全停止、未触球；安全停止不得写成命中），active 命中验收迁至 `tests/test_r1d_v12_acceptance.py` 的 V12 两模式，旧案例保留安全性/确定性回归；上列 2026-11-18 active 数值为历史未核实记录，不代表当前复测；
   首 plan ≈6.5–8 s、整回合 ≈8–10 s（离线量级，**不得称实时**）。可核实基线来源：
   `git show 35565a37af8d1351eb08a813f024930885df25b8:AGENTS.md`（539–540 行）与
   `docs/experiments/reports/2026-11-16-unitree-stage3.md`（左侧案例）。

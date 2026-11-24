@@ -1,8 +1,9 @@
 """V12 回合的 hook / 轨迹记录装配辅助。
 
-本模块只做两件事：按需构造 :class:`TrajectoryRecorder` 并生成其 post_exec
-hook；把调用方额外传入的 hook 与记录 hook 合并成 ``EpisodeRunner`` 需要的
-列表。另外保留 R07 要求的球 history 首帧播种函数（``_seed_ball_history``）。
+本模块只做两件事：按需构造 :class:`TrajectoryRecorder` 并生成其
+``on_executed`` hook；把记录 hook 与调用方额外传入的 ``post_exec`` hook
+分槽返回（两者语义不同，见 :func:`build_execution_hooks`）。另外保留 R07
+要求的球 history 首帧播种函数（``_seed_ball_history``）。
 
 状态所有权：``recorder`` 由本模块创建后交给 ``EpisodeAssembly``，之后只由
 ``execution.run_v12_episode_impl`` 在击打后阶段/落盘阶段使用；本模块不缓存
@@ -53,30 +54,42 @@ def _seed_ball_history(
     ]
 
 
-def build_post_exec_hooks(
+def build_execution_hooks(
     prep: EpisodePreparation,
     *,
     dump_trajectory: Path | None,
     post_exec_hooks: tuple[Callable[[object], None], ...],
-) -> tuple[Any, list[Callable[[object], None]]]:
-    """构造轨迹记录器并合并 post_exec hook 列表。
+) -> tuple[
+    Any,
+    list[Callable[[object], None]],
+    list[Callable[[object], None]],
+]:
+    """构造轨迹记录器并分槽返回执行边界 hook。
 
     仅当 ``dump_trajectory`` 非 ``None`` 时创建 :class:`TrajectoryRecorder`
     （与旧实现一致：不落盘就不记录）。记录器 metadata 的键集合逐字保持
     ``p0``/``v0``/``ball_speed``/``is_position_mode``，避免改变 T0 逐位
     基线产物。
 
+    职责分槽（MC-10）：
+
+    * ``on_executed_hooks``：记录类职责，在 ``execute`` 确认完整返回后立即
+      调用（执行侧停止/取消/超时判定之前）；每个真实物理步恰好一帧，停止
+      步也不漏帧。
+    * ``post_exec_hooks``：调用方传入的外部诊断回调，保持旧语义（仅在既非
+      执行侧停止、也未命中 execute 后取消/超时的步运行）。
+
     Args:
         prep: 准备阶段结果（提供执行环境/初始关节角/初态/机器人事实）。
         dump_trajectory: 轨迹 npz 落盘路径；``None`` 表示不记录。
-        post_exec_hooks: 调用方额外 hook，追加在记录 hook 之后。
+        post_exec_hooks: 调用方额外 hook，原样作为 post_exec 槽返回。
 
     Returns:
-        ``(recorder_or_none, hooks)``；``hooks`` 为可直接传入
-        ``EpisodeRunner(post_exec_hooks=...)`` 的列表。
+        ``(recorder_or_none, on_executed_hooks, post_exec_hooks)``；两个 hook
+        列表分别可直接传入 ``EpisodeRunner`` 的对应参数。
     """
     recorder: Any = None
-    hooks: list[Callable[[object], None]] = []
+    executed_hooks: list[Callable[[object], None]] = []
     if dump_trajectory is not None:
         from src.real.trajectory_recorder import TrajectoryRecorder
 
@@ -96,6 +109,5 @@ def build_post_exec_hooks(
             },
             is_position_mode=prep.is_position_mode,
         )
-        hooks.append(recorder.make_hook())
-    hooks.extend(post_exec_hooks)
-    return recorder, hooks
+        executed_hooks.append(recorder.make_hook())
+    return recorder, executed_hooks, list(post_exec_hooks)

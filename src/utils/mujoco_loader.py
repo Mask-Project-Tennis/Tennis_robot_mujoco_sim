@@ -5,6 +5,25 @@ MuJoCo 底层 C 函数 mj_loadXML 在 Windows 上不支持路径中包含非 ASC
 - Windows + 非 ASCII 路径 → 复制到临时 ASCII 目录后加载
 - 其他情况 → 直接加载
 
+两条路径在真正调用 ``mujoco.MjModel.from_xml_path``（C 层 ``mj_loadXML``）
+前都清空 MuJoCo 进程级资产缓存（``mj_clearCache``）：MuJoCo 3.9 的缓存键
+只包含「资源路径 + mtime 整秒」，且缓存装满时 ``Insert`` 直接拒绝新资产、
+不做淘汰，导致同一秒内改写的内容读到旧资产，且结果依赖此前加载过哪些
+模型（全量测试套件的顺序效应）。旧版本 MuJoCo 缺少该 API 时静默跳过
+（debug 日志），加载语义不变。
+
+缓存 API 存在但清理失败时**必须中止加载**并抛出明确的 ``RuntimeError``
+（保留原始异常为 cause）：继续加载可能命中旧资产，违背本模块「加载结果
+只取决于磁盘当前内容」的保证。
+
+代价：清空会丢掉缓存命中、使每次加载退化为冷加载；2026-11-24 本机
+Linux / mujoco 3.9.0 实测 RM65 模型较缓存命中路径多约 2–10 ms、
+R1D 右臂模型多约 49–85 ms（随资产规模与机器负载变化），清空操作本身
+的耗时未单独测量；全量测试套件的增加量随加载次数增长（估计值，需按套件
+实测）。该缓存与下方 Task 2.4 的「内容摘要副本缓存」是两层独立机制，
+互不影响；``mj_clearCache`` 作用于进程级全局状态，多线程并行加载需外部
+串行化。
+
 同时处理 XML 文件中引用的相对路径资源（mesh、texture 等）。
 
 Task 2.4 扩展：
@@ -97,8 +116,9 @@ def _setup_temp_copy(project_root: Path) -> Path:
     缓存键 = (resolved project_root, 资源内容摘要)：项目根不同或任一受控
     资源内容变化都会重新复制；键失效时顺带清理被替换的旧副本目录。
     每进程生成独立目录（PID 前缀 + mkdtemp 随机串）避免并发进程竞态；
-    启动时清理超过 _STALE_AGE_S 的旧崩溃残留目录；atexit 正常退出时
-    清理本进程目录。
+    启动时清理超过 _STALE_AGE_S 的旧崩溃残留目录；每个新建副本目录都
+    单独注册 atexit 清理（不依赖模块级 ``_cached_tmp_dir`` 是否仍指向它），
+    ``_cleanup_temp`` 仍是进程内主动清理入口。
     """
     global _cached_tmp_dir, _cached_src_hash, _cached_project_root
 
@@ -133,6 +153,11 @@ def _setup_temp_copy(project_root: Path) -> Path:
 
     # 每进程唯一目录：mkdtemp 自带随机串，PID 前缀便于人工识别/清理
     tmp = Path(tempfile.mkdtemp(prefix=f"mj_model_{os.getpid()}_"))
+    # 每个副本目录创建后立即单独注册 atexit 清理：即使外部（测试夹具、
+    # 异常路径）把模块级 _cached_tmp_dir 置空导致 _cleanup_temp 找不到
+    # 它，进程退出时仍会按目录回收，避免跨测试文件遗留孤儿目录。
+    # 每个 mkdtemp 只创建一次目录，因此每个目录只注册一次（幂等）。
+    atexit.register(shutil.rmtree, tmp, ignore_errors=True)
     logger.info("复制模型文件到临时目录: %s", tmp)
 
     robot_dst = tmp / "src" / "robot"
@@ -188,6 +213,53 @@ def _cleanup_temp() -> None:
     _cached_project_root = None
 
 
+def _clear_mujoco_asset_cache() -> None:
+    """尽力清空 MuJoCo 进程级资产缓存（MuJoCo 3.9+ 的 ``mj_clearCache``）。
+
+    MuJoCo 3.9 的资产缓存键只包含「资源文件路径 + mtime **整秒**」，容量
+    默认 500 MiB，满后 ``Insert`` 直接拒绝新资产、不做淘汰。若不清空，
+    同一秒内改写且大小不变的网格/嵌套 XML 会命中旧资产，加载结果还会
+    依赖此前加载过哪些模型（全量测试套件的顺序效应）。因此每次真正调用
+    ``MjModel.from_xml_path`` 之前都清空缓存，使加载结果只取决于磁盘
+    当前内容。
+
+    3.9.0 的签名是 ``mj_clearCache(cache: CapsuleType)``，cache 由
+    ``mj_getCache()`` 取；无参调用会抛 ``TypeError``。这里用 ``getattr``
+    探测而不是比较版本号：requirements 只要求 ``mujoco>=3.0.0``，只有
+    旧版本确实没有该 API 时才静默跳过（debug 日志，加载语义不变）。
+
+    仅当 API 确实不存在时保留兼容跳过；API 存在但调用失败（``TypeError``
+    / ``ValueError`` / ``RuntimeError``）时必须抛出不吞异常的
+    ``RuntimeError``，且不得继续调用 ``MjModel.from_xml_path``——否则本次
+    「先清缓存再加载」的内容新鲜性保证失效，可能读到缓存里的旧网格/XML。
+
+    Raises:
+        RuntimeError: 资产缓存 API 存在但清理失败；原始异常保留为 cause。
+
+    注意:
+        清空会让本次加载退化为冷加载（2026-11-24 实测 RM65 约多 2–10 ms、
+        R1D 约多 49–85 ms，随资产规模与机器负载变化）；清空操作本身的
+        耗时未单独测量。该缓存是进程级全局状态，多线程并行加载需外部
+        串行化，且与 :func:`_setup_temp_copy` 的内容摘要副本缓存互不影响。
+    """
+    clear = getattr(mujoco, "mj_clearCache", None)
+    if clear is None:
+        logger.debug("当前 MuJoCo 版本无 mj_clearCache，跳过资产缓存清理")
+        return
+    get_cache = getattr(mujoco, "mj_getCache", None)
+    try:
+        if get_cache is None:  # 防御式兜底：异形绑定可能不接受 cache 参数
+            clear()
+        else:
+            clear(get_cache())
+    except (TypeError, ValueError, RuntimeError) as exc:
+        # 清理失败不能静默继续：继续加载可能命中旧资产，必须中止本次加载
+        raise RuntimeError(
+            "MuJoCo 资产缓存 API 存在但清理失败；为避免读取旧资产，"
+            "拒绝继续加载模型"
+        ) from exc
+
+
 # 模块导入时注册一次（而非每次 _setup_temp_copy 注册），避免长生命周期进程
 # 中签名变化导致多次注册。_cleanup_temp 在 _cached_tmp_dir=None 时安全 no-op。
 atexit.register(_cleanup_temp)
@@ -213,6 +285,12 @@ def load_mujoco_model(model_path: Path, *, xml_text: str | None = None) -> mujoc
 
     Returns:
         加载完成的 MjModel 对象（每次调用均为新实例）。
+
+    注意:
+        真正加载前会清空 MuJoCo 资产缓存（见 :func:`_clear_mujoco_asset_cache`），
+        因此每次调用都会退化为冷加载（2026-11-24 实测 RM65 约多 2–10 ms、
+        R1D 约多 49–85 ms）；这是让加载结果与缓存历史解耦、避免「路径 +
+        mtime 整秒」命中旧资产的必要代价。
     """
     path = Path(model_path).resolve()
 
@@ -243,6 +321,8 @@ def load_mujoco_model(model_path: Path, *, xml_text: str | None = None) -> mujoc
         logger.info("从临时路径加载模型: %s (原路径: %s)", base_xml, model_path)
 
     if xml_text is None:
+        # 清空 MuJoCo 资产缓存，避免命中「路径 + mtime 整秒」旧资产
+        _clear_mujoco_asset_cache()
         return mujoco.MjModel.from_xml_path(str(base_xml))
     return _compile_xml_text_in_place(base_xml, xml_text)
 
@@ -283,6 +363,8 @@ def _compile_xml_text_in_place(
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
             f.write(xml_text)
         logger.debug("从参数化临时 XML 编译模型: %s (基准模板: %s)", tmp_xml, base_xml)
+        # 清空 MuJoCo 资产缓存，避免命中「路径 + mtime 整秒」旧资产
+        _clear_mujoco_asset_cache()
         return mujoco.MjModel.from_xml_path(str(tmp_xml))
     finally:
         try:
@@ -316,6 +398,8 @@ def _compile_xml_text_via_temp_copy(
         else:  # 已在临时副本中仍不可写：无可再降级，抛原始错误
             raise cause
 
+    # 本函数不直接调用 from_xml_path：最终编译由 _compile_xml_text_in_place
+    # 完成，其加载前的资产缓存清理由该函数统一负责。
     project_root = _infer_project_root(base_xml)
     tmp = _setup_temp_copy(project_root)
     try:

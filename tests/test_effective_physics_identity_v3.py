@@ -53,11 +53,20 @@ from src.sim.episode.physics import (
 from src.sim.robot_adapters.factory import build_v12_robot
 
 _TUNING_YAML = ROOT / "configs" / "experiments" / "r1d_v12_tuning.yaml"
-#: worker 校验使用的最小回合结果替身（metrics 来自真实构建身份）。
-_RESULT_ATTEMPT = ROOT / "results" / "_r1_physics_identity_v3" / "attempt-0001"
 
 
 # ---------------------------------------------------------------- 夹具/辅助
+
+
+@pytest.fixture(scope="module")
+def attempt_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """模块级临时 attempt 目录（等价 worker 的 ``attempt-0001`` 输出路径）。
+
+    原先使用仓库 ``results/_r1_physics_identity_v3/attempt-0001`` 仅作为
+    ``_build_namespace`` 的 output 字符串；改为 pytest 临时目录后不写仓库，
+    同时保留“attempt-0001”命名以维持 worker 物化语义不变。
+    """
+    return tmp_path_factory.mktemp("physics_identity_v3") / "attempt-0001"
 
 
 def _load_campaign() -> schema.CampaignConfig:
@@ -95,13 +104,19 @@ def _baseline_candidates(campaign: schema.CampaignConfig) -> dict[str, list[str]
     return {mode: list(ids) for mode, ids in plan["candidates"].items()}
 
 
-def _rebuild_snapshot(task: schema.TaskSpec) -> tuple[Any, dict[str, Any], Any]:
+def _rebuild_snapshot(
+    task: schema.TaskSpec, attempt_dir: Path
+) -> tuple[Any, dict[str, Any], Any]:
     """按 worker 同一入口独立重建任务配置与覆盖快照。
+
+    Args:
+        task: 待重建的 v3 任务。
+        attempt_dir: worker 物化输出目录（测试用临时目录，不写仓库）。
 
     Returns:
         ``(config, snapshot, bundle)``：解析后的配置、覆盖快照、构建 bundle。
     """
-    namespace = worker._build_namespace(task, _RESULT_ATTEMPT)
+    namespace = worker._build_namespace(task, attempt_dir)
     config = worker.resolve_v12_config(
         namespace, list(worker._RESOLVE_EXPLICIT_KEYS)
     )
@@ -136,7 +151,7 @@ def _task_like(
 
 
 def test_v3_materialization_derives_per_task_identity(
-    campaign_v3: schema.CampaignConfig,
+    campaign_v3: schema.CampaignConfig, attempt_dir: Path
 ) -> None:
     """v3 P0 物化：逐任务派生真实身份，不再复制 campaign 文件摘要。"""
     tasks = cases.build_tasks(campaign_v3, "P0")
@@ -177,7 +192,7 @@ def test_v3_materialization_derives_per_task_identity(
     for task in tasks:
         if task.mode in checked:
             continue
-        config, snapshot, bundle = _rebuild_snapshot(task)
+        config, snapshot, bundle = _rebuild_snapshot(task, attempt_dir)
         assert cases.export_effective_config(config) == task.effective_config
         identity = snapshot["physics_identity"]
         assert identity["hash"].lower() == task.effective_physics_hash
@@ -195,7 +210,7 @@ def test_v3_materialization_derives_per_task_identity(
 
 
 def test_v3_multi_condition_identity_and_tamper_rejection(
-    campaign_v3: schema.CampaignConfig,
+    campaign_v3: schema.CampaignConfig, attempt_dir: Path
 ) -> None:
     """多物理条件派生不同身份；篡改 hash/模型数组必须 mismatch 拒绝。"""
     conditions = _conditions(campaign_v3)
@@ -227,7 +242,7 @@ def test_v3_multi_condition_identity_and_tamper_rejection(
 
     # 独立重建每个组合的真实身份并过 worker 校验。
     for key, task in by_pairs.items():
-        _, snapshot, _ = _rebuild_snapshot(task)
+        _, snapshot, _ = _rebuild_snapshot(task, attempt_dir)
         identity = snapshot["physics_identity"]
         assert identity["hash"].lower() == task.effective_physics_hash, key
         reason, _ = worker._check_effective_physics_identity(
@@ -238,7 +253,7 @@ def test_v3_multi_condition_identity_and_tamper_rejection(
     # 篡改 task 声明的 hash（"0"*64）→ mismatch。
     tampered_task = _task_like(effective_physics_hash="0" * 64)
     nominal_task = by_pairs[("torque", "nominal")]
-    _, snapshot, _ = _rebuild_snapshot(nominal_task)
+    _, snapshot, _ = _rebuild_snapshot(nominal_task, attempt_dir)
     real_identity = snapshot["physics_identity"]
     reason, _ = worker._check_effective_physics_identity(
         tampered_task, _result_with_identity(real_identity)
@@ -246,7 +261,9 @@ def test_v3_multi_condition_identity_and_tamper_rejection(
     assert reason == "effective_physics_mismatch"
 
     # 篡改执行模型物理数组（球 geom 尺寸）→ 重算身份后 mismatch。
-    _, _tampered_snapshot, tampered_bundle = _rebuild_snapshot(nominal_task)
+    _, _tampered_snapshot, tampered_bundle = _rebuild_snapshot(
+        nominal_task, attempt_dir
+    )
     execution = tampered_bundle.execution
     ball_geom_id = int(
         mujoco.mj_name2id(

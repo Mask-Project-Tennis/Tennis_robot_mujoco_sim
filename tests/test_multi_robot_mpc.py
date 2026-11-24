@@ -7,9 +7,11 @@
    warm-start 明确拒绝）、R 退火均匀（无关节 1 特殊衰减）；
    RM65（PlanningEnv，无 binding）同接口保持原行为（回归锁定）；
 3. 工作空间中心/半径显式来自当前侧配置（task YAML）并对模型校验
-   （中心 IK 可达 + 限位内），不能读 RM65 SHOULDER_POS；task 中心本身为
-   provisional（左臂 [0.25, 0.25, 1.35] 的 IK 解超 wrist_pitch 限位），
-   可达性夹具统一由 _reachable_workspace_center 用实际 FK + 限位验证生成；
+   （中心 IK 可达 + 限位内），不能读 RM65 SHOULDER_POS；生产数值以
+   configs/r1d_sim_left.yaml 为单源（本测试不复制具体数值；旧中心
+   [0.25, 0.25, 1.35] 属底座 z=1.0/球拍偏置 0.25m 时代，其 IK 解曾超
+   wrist_pitch 限位），可达性夹具统一由 _reachable_workspace_center
+   用实际 FK + 限位验证生成；
 4. IK 结果检查：solve_ik_checked 校验误差与限位，失败报告（ValueError）
    而不是带坏初值继续；随挥位置模式 IK 失败回退 hold 并告警；
 5. 同步七维短规划：有限解、成本不发散；滚动轨迹移位（buffer 消费 +
@@ -177,11 +179,12 @@ def _first_plan_request(env: ProfilePlanningEnv) -> PlanRequest:
 
 # ---------- 可达工作空间中心夹具（B-003） ----------
 #
-# configs/r1d_sim_left.yaml 的 workspace_center（[0.25, 0.25, 1.35]，provisional）
-# 对当前模型几何上可达，但 IK 解需要 wrist_pitch（joint 5）约 -1.05 rad，超出
-# 模型限位 ±0.5236 rad，故不能作为“模型校验通过”的夹具目标。这里在测试侧用
-# 模型自身 FK 生成目标点，并用 solve_ik_checked + RobotLimits 复核其 IK 可达且
-# 限位内；不修改任何生产配置/限位来迁就测试。
+# configs/r1d_sim_left.yaml 的 workspace_center 以该生产配置为单源（本测试不复制
+# 具体数值）。旧中心 [0.25, 0.25, 1.35]（底座 z=1.0/球拍偏置 0.25m 时代）的 IK 解
+# 需要 wrist_pitch（joint 5）约 -1.05 rad，超出模型限位 ±0.5236 rad，故不能作为
+# “模型校验通过”的夹具目标。这里在测试侧用模型自身 FK 生成目标点，并用
+# solve_ik_checked + RobotLimits 复核其 IK 可达且限位内；不修改任何生产配置/限位
+# 来迁就测试。
 
 # 可达目标关节偏移：肩 pitch +0.35 rad、肘 +0.45 rad（均在 jnt_range 内）
 _REACHABLE_Q_OFFSET = np.array([0.35, 0.0, 0.0, 0.45, 0.0, 0.0, 0.0], dtype=np.float64)
@@ -462,9 +465,10 @@ class TestWorkspaceValidation:
     def test_valid_side_config_passes(self) -> None:
         """模型 FK/限位验证的可达中心通过工作空间校验（B-003 夹具整改）。
 
-        task YAML 的 workspace_center（[0.25, 0.25, 1.35]，provisional）对模型
-        几何可达，但 IK 解超 wrist_pitch 限位，不能作为“校验通过”的夹具目标；
-        此处改用 _reachable_workspace_center 生成并经实际 IK + 限位复核的目标，
+        生产 task YAML 的 workspace_center 以 configs/r1d_sim_left.yaml 为单源
+        （本测试不复制具体数值）；旧中心 [0.25, 0.25, 1.35] 的 IK 解曾超
+        wrist_pitch 限位，不能作为“校验通过”的夹具目标，故此处改用
+        _reachable_workspace_center 生成并经实际 IK + 限位复核的目标，
         保留“合法中心通过模型校验”的原意。不可达中心负例见下一个测试。
         """
         env = _planning_env()
@@ -640,7 +644,7 @@ class TestMPCControllerR1D:
         env = _planning_env()
         limits = _make_limits(env)
         # B-003：工作空间中心须为模型 FK/限位验证的可达目标
-        # （task YAML 中心 [0.25,0.25,1.35] 的 IK 解超 wrist_pitch 限位）
+        # （生产中心数值以 configs/r1d_sim_left.yaml 为单源；此处用实际 FK 生成）
         config = _make_config(shoulder_pos=_reachable_workspace_center(env))
         mpc = MPCController(env, config, robot_limits=limits)
 

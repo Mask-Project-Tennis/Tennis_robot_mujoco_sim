@@ -79,7 +79,9 @@ MPCController.step(ball_pos, ball_vel, arm_state)  # 重规划 + 控制指令
 post_plan_hooks
 PredictiveSafetyFilter.filter(...)         # beta 递降安全滤波
 SimComponent.execute(u)                    # MuJoCo step / 接触事件
-post_exec_hooks                            # 记录/诊断/产物
+on_executed_hooks                          # 记录/球速历史：execute 完整返回即调用
+[执行侧停止 / 取消 / 超时判定]              # 命中即结束回合（记录不丢帧）
+post_exec_hooks                            # 诊断/外部副作用：仅判定通过的步
 ```
 
 结束条件：`mpc_done / max_steps / no_ball / unsafe`。失败回合同样落盘（v2 产物）。

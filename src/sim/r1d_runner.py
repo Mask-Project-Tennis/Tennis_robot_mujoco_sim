@@ -176,7 +176,11 @@ def run_r1d_episode(
     ball_vel_history: list[np.ndarray] = []
 
     def _record_ball_vel(ctx: object) -> None:
-        """post_exec hook：逐步记录物理球速度（与 U 序列对齐）。"""
+        """on_executed hook：逐步记录物理球速度（与已执行步对齐）。
+
+        MC-10：记录类职责放在 execute 完整返回后立即运行的槽位，保证执行侧
+        停止步也有对应球速帧，不再依赖 post_exec 的停止判定后语义。
+        """
         ball_vel_history.append(execution.get_ball_vel().copy())
 
     sim_component = SimComponent(
@@ -208,7 +212,7 @@ def run_r1d_episode(
         perception=perception,
         safety=safety,
         executor=sim_component,
-        post_exec_hooks=[_record_ball_vel],
+        on_executed_hooks=[_record_ball_vel],
         on_unsafe_hooks=[_mark_unsafe],
     )
 

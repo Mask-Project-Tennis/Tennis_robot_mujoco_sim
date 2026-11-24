@@ -9,7 +9,7 @@ L703-1480）。B2 把它拆成下列阶段模块；旧路径只保留 facade：
 |------|------|----------|
 | `preparation.py` | 运行时覆盖解析、`build_v12_robot`、限位应用、机器人/场景事实、发球（RNG 唯一创建/消费）、击打点 + IK 余量过滤、候选窗口/Tube、球速扰动、环境重置与球初态 | `prepare_episode(config, *, 9 个覆盖参数, robot_builder=...)` → `EpisodePreparation` |
 | `assembly.py` | MPCConfig/MPCController、感知/安全/执行组件、`EpisodeRunner`、轨迹记录 hook 组装；RM65/R1D 分支差异 | `assemble_episode(prep, *, mpc_controller_cls, sim_component_cls, dump_trajectory, post_exec_hooks)` → `EpisodeAssembly` |
-| `hooks.py` | `TrajectoryRecorder` 构造与 `post_exec_hooks` 合并、球初态 history 播种 | `build_post_exec_hooks(...)`、`_seed_ball_history(...)` |
+| `hooks.py` | `TrajectoryRecorder` 构造、`on_executed_hooks`（记录类）与 `post_exec_hooks`（诊断类）分槽、球初态 history 播种 | `build_execution_hooks(...)`、`_seed_ball_history(...)` |
 | `post_hit.py` | 击打后 20 步保持（stop_reason 门控 + 逐帧 append） | `run_post_hit(prep=, assembly=, run_metrics=)`、`_apply_post_hit_phase`、`_run_post_hit_hold` |
 | `results.py` | 指标汇总、R1D 产物元数据、`V12EpisodeResult` 构造、dump_trajectory；透传 `evaluation` / `physics_snapshot` / `evaluation_evidence`；失败生命周期终态与 attempt 记录 | `build_result(...)`、`build_unreachable_result(prep, ...)`、`finalize_execution_status(...)`、`build_attempt_record(...)`、`write_attempt_record(...)` |
 | `execution.py` | 编排：prepare → assemble → run → post_hit（legacy）/评价分支（恢复→**采集一次证据→同一对象评分**） → result | `run_v12_episode_impl(...)` |
@@ -391,7 +391,7 @@ B5/S12 起 R1D 评价分支的默认评分合同是 `r1d_protocol_scoring_v3`；
 | RNG（`np.random.default_rng`） | `EpisodePreparation` | **只创建一次**；准备阶段消费次数/顺序与旧实现一致，后续阶段不得新增采样 |
 | `x0` / `p0_real` / `v0_real` | `EpisodePreparation` | 组装阶段写入 SimComponent histories 时使用副本 |
 | `mpc` / `perception` / `safety` / `sim_component` / `runner` | `EpisodeAssembly` | `runner.run` 由编排层调用，阶段内不重复创建 |
-| `TrajectoryRecorder` | `EpisodeAssembly.recorder` | 由 `hooks.build_post_exec_hooks` 创建 |
+| `TrajectoryRecorder` | `EpisodeAssembly.recorder` | 由 `hooks.build_execution_hooks` 创建，hook 放 `on_executed_hooks` 槽 |
 | `SimComponent.X_history` / `ball_*_history` | `post_hit` 阶段追加 | `assembly` 只做初始播种；`build_result` 只读并拷贝成数组 |
 | 指标 dict 与最终结果 | `results.build_result` | 其余阶段不构造 `V12EpisodeResult` |
 

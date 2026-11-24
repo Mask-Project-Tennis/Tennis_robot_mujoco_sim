@@ -19,9 +19,10 @@
 #   0.759/0.370/0.107/0.109 kg）与臂段长（肩→腕约 0.35m、肘→腕约 0.2m）
 #   估算 I≈0.01~0.11 kg·m²，kp=ω²·I、kd=2·sqrt(kp·I) 取整。
 #   dt=0.005 下 ω·dt≈0.3，implicitfast 可稳定。provisional。
-# - max_tcp_speed：1.2 m/s。R1D 拍面末段由腕部 10 N·m 驱动，取低于
-#   RM65 仿真上限 1.8 m/s 的保守试验值（真机 TCP 1.0 m/s 的先例之上）。
-#   provisional。
+# - max_tcp_speed：1.8 m/s（全尺寸拍重标定后的仿真默认值，与 RM65 仿真上限
+#   一致）。此前注释写的 1.2 m/s 与 YAML 实际值不符，已作废。真机部署按
+#   configs/real_robot.yaml 的 safety.max_tcp_speed=1.0 m/s（0.5→1.0 逐步提高），
+#   本文件只用于仿真。provisional。
 # - q_lower/q_upper 保持 null：模型 jnt_range 是位置限位唯一权威，
 #   由 model_factory.load_robot_model 绑定后回填（不入 provisional_fields）。
 # - dt/init_q/scene：沿阶段 2 r1d_runtime_right.yaml 逐值复制（本身 provisional）。

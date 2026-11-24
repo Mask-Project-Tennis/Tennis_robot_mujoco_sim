@@ -363,3 +363,51 @@ def test_runner_stops_after_single_wall_violation_execute() -> None:
     assert metrics["unsafe"] is False
     assert metrics["mpc_done"] is False
     assert metrics["total_mpc_steps"] == 1
+
+
+def test_runner_stop_step_records_one_recorder_frame() -> None:
+    """MC-10：真实 SimComponent 的停止步也要落一条 recorder 帧（不追加物理步）。
+
+    复现调查探针的最短形态：真实 ``EpisodeRunner`` + 真实 ``SimComponent`` +
+    真实 ``TrajectoryRecorder``，X 墙在第 1 个 execute 后锁存停止；记录 hook
+    走 ``on_executed_hooks`` 槽位，故 recorder 帧数 = 真实执行步数 = 1。
+    """
+    from src.real.trajectory_recorder import TrajectoryRecorder
+
+    env = _WallEnv(x_body_x=-0.05)
+    mpc = _RunnerMPC()
+    component = SimComponent(
+        env=env,
+        mpc=mpc,
+        robot_limits=SimpleNamespace(qdot_max=np.full(_NU, 10.0)),
+        init_q=np.zeros(_NQ, dtype=np.float64),
+        is_position_mode=False,
+        hard_x_body_ids=[_X_BODY_ID],
+        initial_hitting_tube=None,
+        tube_cfg=TubeConfig(),
+        dt=env.dt,
+        x_wall_limit=_DEFAULT_X_LIMIT,
+        x_wall_enabled=True,
+    )
+    recorder = TrajectoryRecorder(
+        env=env,
+        init_q=np.zeros(_NU, dtype=np.float64),
+        init_q_left=np.zeros(0, dtype=np.float64),
+        dt=env.dt,
+        metadata={"p0": [0.3, 0.0, 1.0], "v0": [0.0, 0.0, 0.0]},
+    )
+    runner = EpisodeRunner(
+        mpc=mpc,
+        perception=_RunnerPerception(),
+        safety=_RunnerSafety(),
+        executor=component,
+        on_executed_hooks=[recorder.make_hook()],
+    )
+
+    metrics = runner.run(max_steps=10)
+
+    assert env.step_full_calls == 1, "不得执行第二个物理步"
+    traj = recorder.to_trajectory()
+    assert traj.q_actual.shape[0] == 1, "停止步必须有且只有一条 recorder 帧"
+    assert traj.q_actual.shape[0] == metrics["total_steps"] == 1
+    np.testing.assert_allclose(traj.timestamps, [0.0])

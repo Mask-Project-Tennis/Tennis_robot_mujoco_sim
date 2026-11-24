@@ -135,7 +135,7 @@ python scripts/rm65_mpc_v12.py \
 - 模型为“单侧主动臂 + 对侧静态渲染臂”：右臂模板中左臂无关节/无执行器，只作为视觉挂件；`nq/nv/nu=7` 不变。两侧模板都带 RM65 checker 球场/白线与落地支撑柱。
 - 产物：`--output` 目录下 `r1d_episode.json`（schema `r1d_sim_episode_v1`：输入 SHA256、固定场景参数、hit/碰撞/耗时/指标）+ `r1d_episode.npz`（`X`(N+1,14)/`U`(N,7)/`ball_pos`/`ball_vel`(N+1,3)/`t`）。
 - 可视化：加 `--viewer` 会在产物写完后用 MuJoCo 被动查看器循环回放（0.2× 慢放；窗口关闭后进程退出）。无图形环境时只记警告，不影响产物。
-- 固定可达案例（阶段 3 验收）：`configs/scenarios/r1d_stage3_reachable.yaml`（右臂三路径、`seed 42`、`expected_hit_type: active`；路径相对 scenario 文件解析）。
+- 固定可达案例（阶段 3 验收）：`configs/scenarios/r1d_stage3_reachable.yaml`（右臂三路径、`seed 42`；2026-11-24 起期望 `expected_hit_type: miss`（远段 JT 抢跑→规划侧安全停止、未触球；安全停止不得写成命中），active 命中验收见 `tests/test_r1d_v12_acceptance.py` 的 V12 两模式；路径相对 scenario 文件解析）。
 - 离线仿真口径：单回合首 plan 约 6–14 s、整回合 8–14 s（Python 有限差分后端），非实时。
 - 左侧命令仍可运行（`--robot-config ... r1d_left.yaml` 等三份 left 配置），但左侧现在是渲染/短回合验证，不再承担固定案例验收。
 

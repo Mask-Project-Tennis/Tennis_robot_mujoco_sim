@@ -12,15 +12,26 @@
 #   URDF mesh geom 名 *_visual）+ 球拍 geom，各与简化机身 torso_box（L121）
 #   组成禁止接触对（3.2 计划"臂—简化机身、球拍—机身必要禁止对显式配置"）。
 #   非相邻臂段间保护由 3.2 的排除表负责，不在此堆列。
-# - workspace_center/radius：FK 实测依据 — 左肩世界位置 [0.059, 0.086, 1.358]，
-#   init_q 拍面 [0.169, 0.106, 1.502]，肘伸直位拍面 [0.393, 0.141, 1.332]
-#   （阶段 2 模板 mj_forward 实测）；取肩前外方 0.25m 为击球区中心，
-#   半径 0.45 = 臂+拍可达半径（肩球约 0.35）+ 拍面半径 0.12 的量级。
-#   provisional。
-# - initial_ball_position/velocity：来球距离 2.5m、球速 5 m/s（低于 RM65
-#   仿真 7-9 m/s 的首轮保守值）、自 2.8m 高度下落弧线；抛物线验算
-#   t≈0.44s 到达击球高度 1.40m、落点 [0.30, 0.32, 1.41]（工作区球内）。
-#   provisional。
+# - workspace_center/radius：真实模型 FK 重标定依据（本机 Linux x86_64，
+#   runtime 底座 z=0.155、全尺寸球拍偏置 0.54m，见
+#   configs/robots/r1d_sim_runtime_left.yaml）— 左肩世界位置
+#   [0.059, 0.086, 1.357]；旧中心 [0.25, 0.25, 1.35] 是底座 z=1.0、球拍偏置
+#   0.25m 时代的产物（20397eb 底座下移 + 全尺寸球拍重标定后未同步），在真实
+#   模型上 IK 解 wrist_pitch=-1.055rad 超下界 -0.524rad（超限约 0.531rad/
+#   30.4°）。按真实模型重新 FK 取中心 [0.55, 0.25, 1.35]（距左肩 0.518m）：
+#   IK 解 q=[0.352, 0.129, 0.019, 0.475, -0.146, -0.055, 0.012]，wrist_pitch
+#   -0.055rad 在 [-0.524, 0.524] 内，全部关节落在 jnt_range 内。半径 0.45
+#   保持为肩→拍面可达量级（肩→腕约 0.35m + 球拍偏置 0.54m 的空间）内的保守
+#   值，不随中心平移调整。仅是 provisional 仿真任务配置，不代表真机击球区
+#   标定；真机击球区待 G4/G5 现场冻结。
+# - initial_ball_position/velocity：来球自 [2.75, 0.40, 2.75] 以 [-5, -0.3,
+#   -1] m/s 下落（球速 5 m/s 为低于 RM65 仿真 7-9 m/s 的首轮保守值）；
+#   抛物线验算（g=9.81）t≈0.442s（88.4 步 @ dt=0.005）到达击球高度
+#   z=1.35m，此时球位 [0.540, 0.267, 1.350]，与新中心相距约 0.020m
+#   （工作区球内，k_hit≈88 与 3.11 调参记录 k_hit≈90 同量级）。水平来球
+#   距离由 2.5m 增至 2.75m、初始高度由 2.8m 降至 2.75m，两者对到达时间
+#   近似抵消（z 向 t 从 0.452s 变为 0.442s），故 max_steps=600 的 3.0s
+#   覆盖仍成立。provisional。
 # - max_steps：600 步 = 3.0s（dt=0.005），覆盖 0.44s 来球 + 挥拍 + 随挥
 #   与收尾上限。provisional。
 # - actuator_mode：torque（力矩模式；位置模式为仿真 PD，需 runtime kp/kd）。
@@ -71,9 +82,9 @@ protected_geom_pairs:               # 禁止接触对（3.2 解析为 geom id �
   - [left_wrist_pitch_link_visual, torso_box]
   - [left_wrist_yaw_link_visual, torso_box]
   - [racket_face, torso_box]
-workspace_center: [0.25, 0.25, 1.35]   # 世界系击球区中心（FK 实测依据，provisional）
+workspace_center: [0.55, 0.25, 1.35]   # 世界系击球区中心（真实模型 FK 重标定，provisional，见文件头）
 workspace_radius: 0.45                  # m，臂+拍可达半径量级（provisional）
-initial_ball_position: [2.5, 0.45, 2.8]  # 世界系来球初位置（provisional）
+initial_ball_position: [2.75, 0.40, 2.75]  # 世界系来球初位置（抛物线对中心验算，provisional，见文件头）
 initial_ball_velocity: [-5.0, -0.3, -1.0]  # m/s，朝左侧击球区下落（provisional）
 max_steps: 600          # 3.0s @ dt=0.005（provisional）
 actuator_mode: torque   # 力矩模式默认；position 为仿真 PD（需 kp/kd）

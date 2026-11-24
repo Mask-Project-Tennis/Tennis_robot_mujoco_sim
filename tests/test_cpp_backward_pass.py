@@ -13,7 +13,27 @@ from src.sim.rm65_env import RM65Env
 from src.ilqt.cost import CompositeCost
 from src.ilqt.cost_terms import ControlEffortTerm, SmoothnessTerm, TerminalHitTerm
 from src.cpp.solver_cpp import ILQTSolver, _backward_pass_numpy
-from src.cpp.iLQR_Core import backward_pass as cpp_backward_pass
+
+# 本文件全部用例都在验证 C++ backward_pass 的语义。C++ 扩展未构建时必须显式
+# 失败并给出构建命令：整文件 skip 会把“未编译”伪装成通过，属静默全绿。
+_CPP_IMPORT_ERROR: BaseException | None = None
+try:
+    from src.cpp.iLQR_Core import backward_pass as cpp_backward_pass
+except (ImportError, ModuleNotFoundError) as _exc:  # pragma: no cover - 环境相关
+    cpp_backward_pass = None  # type: ignore[assignment]
+    _CPP_IMPORT_ERROR = _exc
+
+
+@pytest.fixture(autouse=True)
+def _require_cpp_backward() -> None:
+    """C++ 扩展不可用时让每个用例以明确信息失败（不 skip、不静默通过）。"""
+    if _CPP_IMPORT_ERROR is not None:
+        pytest.fail(
+            "需要已编译的 C++ 扩展 src.cpp.iLQR_Core（backward_pass 导入失败："
+            f"{_CPP_IMPORT_ERROR}）。请先在本工作树运行 "
+            "`python setup.py build_ext --inplace` 后重跑测试。",
+            pytrace=False,
+        )
 
 
 def _make_env() -> RM65Env:

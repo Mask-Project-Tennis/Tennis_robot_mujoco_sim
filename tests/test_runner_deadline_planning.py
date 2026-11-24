@@ -224,6 +224,7 @@ def _runner(
     pre_plan_hooks: list | None = None,
     post_plan_hooks: list | None = None,
     post_exec_hooks: list | None = None,
+    on_executed_hooks: list | None = None,
     on_done_hooks: list | None = None,
 ) -> tuple[EpisodeRunner, _Executor, _Safety]:
     """构造真实 runner + 记录型组件替身。"""
@@ -238,6 +239,7 @@ def _runner(
         pre_plan_hooks=pre_plan_hooks,
         post_plan_hooks=post_plan_hooks,
         post_exec_hooks=post_exec_hooks,
+        on_executed_hooks=on_executed_hooks,
         on_done_hooks=on_done_hooks,
     )
     return runner, effective_executor, effective_safety
@@ -669,23 +671,27 @@ def test_execute_return_after_deadline_keeps_step_counts(clock: _Clock) -> None:
     """execute 返回后到期：该步计数保留（total/safe 各 1）并立即 timeout。
 
     这是“已完成 execute 保留真实轨迹/计数”的合同点：不得因到期丢弃该步，
-    也不得把 stop 推迟到下一轮循环顶；post_exec hook 不再运行。
+    也不得把 stop 推迟到下一轮循环顶。MC-10：记录类 on_executed hook 必须在
+    execute 完整返回后立即运行（超时步也要落 1 帧）；post_exec hook 不再运行。
     """
     mpc = _ScriptedMPC()
     executor = _ClockAdvancingExecutor(clock, advance_to=2.0)
     post_exec_calls: list[int] = []
+    on_executed_calls: list[int] = []
     on_done_calls: list[int] = []
     runner, _, safety = _runner(
         mpc,
         clock=clock,
         executor=executor,
         post_exec_hooks=[lambda ctx: post_exec_calls.append(ctx.step_count)],
+        on_executed_hooks=[lambda ctx: on_executed_calls.append(ctx.step_count)],
         on_done_hooks=[lambda ctx: on_done_calls.append(1)],
     )
 
     metrics = runner.run(max_steps=5, deadline_monotonic=1.0)
 
     assert len(executor.executed) == 1
+    assert on_executed_calls == [0], "超时前已完整执行的步必须被记录类 hook 看到"
     assert post_exec_calls == []
     assert metrics["total_steps"] == 1
     assert metrics["safe_steps"] == 1

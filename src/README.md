@@ -215,7 +215,7 @@ from src.real.r1d_factory import build_r1d_arm              # R1D 单臂驱动�
 
 ### utils/ — 工具
 
-- `mujoco_loader.py`：跨平台安全模型加载（Windows 中文路径自动复制到临时 ASCII 目录）
+- `mujoco_loader.py`：跨平台安全模型加载（Windows 中文路径自动复制到临时 ASCII 目录）；每次 `MjModel.from_xml_path` 前清空 MuJoCo 资产缓存，避免满容量缓存下 stale 命中（开销口径见 AGENTS.md 跨平台注意事项）
 - `mujoco_model_state.py`：MuJoCo 派生常量刷新唯一入口——`refresh_model_constants(model)` 用 scratch `MjData` 调 `mj_setConst`，重算 `dof_M0`/`dof_invweight0`/`body_subtreemass`/`body_invweight0` 等派生量；只改 model 派生字段，不重建模型、不推进物理步、不读改写 live `MjData`，幂等且 import 零副作用
 - `noise.py`：噪声注入（观测/力矩/初始关节，per-axis std + Z clamp）
 - `math_utils.py`：通用数学工具

@@ -1689,8 +1689,8 @@ class TestCLIIntegration:
             cwd=str(Path(__file__).resolve().parent.parent),
         )
 
-    def test_cli_fake_sine_runs(self):
-        """fake + sine 短时长运行 → 退出码 0。"""
+    def test_cli_fake_sine_runs(self, tmp_path: Path):
+        """fake + sine 短时长运行 → 退出码 0（产物写入 pytest 临时目录）。"""
         result = self._run_cli(
             "--backend", "fake",
             "--waveform", "sine",
@@ -1700,7 +1700,7 @@ class TestCLIIntegration:
             "--duration", "0.5",
             "--no-plot",
             "--no-metrics",
-            "--output-dir", "results/test_cli_fake",
+            "--output-dir", str(tmp_path / "results" / "test_cli_fake"),
         )
         assert result.returncode == 0, f"stderr: {result.stderr}"
 
@@ -1747,8 +1747,11 @@ class TestCLIIntegration:
 
     # ── argparse BooleanOptionalAction（I2, 2 tests）──
 
-    def test_cli_no_save_npz_flag_accepted(self):
-        """--no-save-npz 应被接受（BooleanOptionalAction 修复 I2）。"""
+    def test_cli_no_save_npz_flag_accepted(self, tmp_path: Path):
+        """--no-save-npz 应被接受（BooleanOptionalAction 修复 I2）。
+
+        产物写入 pytest 临时目录，避免测试污染仓库 ``results/``。
+        """
         result = self._run_cli(
             "--backend", "fake",
             "--waveform", "sine",
@@ -1760,13 +1763,13 @@ class TestCLIIntegration:
             "--no-metrics",
             "--no-save-npz",
             "--no-save-png",
-            "--output-dir", "results/test_cli_no_npz",
+            "--output-dir", str(tmp_path / "results" / "test_cli_no_npz"),
         )
         assert result.returncode == 0, f"stderr: {result.stderr}"
         # --no-save-npz 不应在 stderr 中产生 unrecognized arguments 错误
         assert "unrecognized arguments" not in result.stderr
 
-    def test_cli_save_npz_default_true(self):
+    def test_cli_save_npz_default_true(self, tmp_path: Path):
         """--save-npz 默认 True（BooleanOptionalAction 保持默认值）。"""
         result = self._run_cli(
             "--backend", "fake",
@@ -1776,6 +1779,6 @@ class TestCLIIntegration:
             "--no-plot",
             "--no-metrics",
             "--no-save-png",  # 关闭 PNG，但保留默认 NPZ
-            "--output-dir", "results/test_cli_save_npz_default",
+            "--output-dir", str(tmp_path / "results" / "test_cli_save_npz_default"),
         )
         assert result.returncode == 0, f"stderr: {result.stderr}"

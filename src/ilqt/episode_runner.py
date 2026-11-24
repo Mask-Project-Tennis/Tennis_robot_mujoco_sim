@@ -72,7 +72,7 @@ def _advance_ball_with_deadline(
 
 
 class EpisodeRunner:
-    """通用管线编排器 — 组合 4 个组件 + 5 个可选 hook。
+    """通用管线编排器 — 组合 4 个组件 + 6 个可选 hook。
 
     管线流程（每步）:
         1. perception.get_ball_state() → (ball_pos, ball_vel)
@@ -82,8 +82,10 @@ class EpisodeRunner:
         → [post_plan_hooks]        ← 可修改 u_cmd / 插入外部扰动
         4. safety.filter(u_cmd, arm_state) → (safe_u, is_safe)
         → if not is_safe: [on_unsafe_hooks]; break
-        5. executor.execute(safe_u)
-        → [post_exec_hooks]        ← 可插入自定义诊断/数据收集
+        5. executor.execute(safe_u) 完整返回后立即:
+        → [on_executed_hooks]      ← 记录类职责（轨迹/球速），先于停止判定
+        6. 判定执行侧停止 / execute 后取消 / execute 后超时
+        → [post_exec_hooks]        ← 仅“完整通过上述判定”的步，保持旧语义
 
     每个可协作返回的边界还会检查协作式取消（优先）/绝对软 deadline，
     命中即锁存终止事实并停止新增普通步（见 :meth:`EpisodeRunner.run`）。
@@ -103,8 +105,9 @@ class EpisodeRunner:
         post_exec_hooks: list[Callable] | None = None,
         on_unsafe_hooks: list[Callable] | None = None,
         on_done_hooks: list[Callable] | None = None,
+        on_executed_hooks: list[Callable] | None = None,
     ) -> None:
-        """注入 4 个组件 + 5 个可选 hook 列表。
+        """注入 4 个组件 + 6 个可选 hook 列表。
 
         Args:
             mpc: MPC 规划控制器。
@@ -113,9 +116,15 @@ class EpisodeRunner:
             executor: 执行组件（含指标汇总）。
             pre_plan_hooks: 规划前调用（感知后），可读取/修改臂状态和球状态。
             post_plan_hooks: 规划后调用（安全前），可修改 u_cmd。
-            post_exec_hooks: 执行后调用，可追加自定义指标到 ctx.metrics。
+            post_exec_hooks: 执行后调用，可追加自定义指标到 ctx.metrics；
+                仅在既非执行侧停止、也未命中 execute 后取消/超时的步运行
+                （旧语义逐字保留）。
             on_unsafe_hooks: 安全检查失败时调用。
             on_done_hooks: episode 结束时调用。
+            on_executed_hooks: ``execute`` 确认完整返回后立即调用（执行侧
+                停止/取消/超时判定之前）。用于“每个真实物理步恰好一条记录”
+                的记录类职责（轨迹 recorder、球速 history），保证停止步也
+                落帧；hook 不得追加物理步，也不得改变停止原因优先级。
         """
         self._mpc = mpc
         self._perception = perception
@@ -126,6 +135,7 @@ class EpisodeRunner:
         self._post_exec_hooks = post_exec_hooks or []
         self._on_unsafe_hooks = on_unsafe_hooks or []
         self._on_done_hooks = on_done_hooks or []
+        self._on_executed_hooks = on_executed_hooks or []
         # S11/C-002：协作式 soft deadline 命中标志；每次 run 开始时复位。
         self._timed_out = False
         # R2-05：协作式取消命中标志（与超时互斥、取消优先）；每次 run 复位。
@@ -558,6 +568,14 @@ class EpisodeRunner:
                 self._executor.execute(safe_u)
                 # 仅记录“确认完整返回”的 execute 次数；异常 execute 不在此列
                 completed_execute_calls += 1
+
+                # MC-10：execute 确认完整返回后立即运行记录类 hook（轨迹
+                # recorder、球速 history）。该槽位先于执行侧停止/取消/超时
+                # 判定：每个真实执行的物理步都有且只有一条记录，停止步也不
+                # 漏帧；hook 不追加物理步，也不改变终止原因优先级。这里的
+                # 记录职责与 post_exec_hooks 的外部副作用回调分离。
+                for hook in self._on_executed_hooks:
+                    hook(ctx)
 
                 # R3-04：先读执行侧观测停止，再判定协作终态。该步已真实执行
                 # 且真实 X/U/球状态已记录，故 step_count 计入该步；但它不是

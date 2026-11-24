@@ -197,7 +197,7 @@ python scripts/rm65_mpc_v12.py \
 - 配置分层：`configs/robots/r1d_{left,right}.yaml`、
   `configs/robots/r1d_sim_runtime_{left,right}.yaml`（全部 provisional）、
   `configs/r1d_sim_{left,right}.yaml`、`configs/scenarios/r1d_stage3_reachable.yaml`
-  （右臂三路径、seed 42、`expected_hit_type: active`）。
+  （右臂三路径、seed 42；2026-11-24 起期望 `expected_hit_type: miss`（远段 JT 抢跑→规划侧安全停止、未触球；安全停止不得写成命中），active 命中验收见 `tests/test_r1d_v12_acceptance.py` 的 V12 两模式）。
 - 历史证据：2026-11-16 阶段 3 初版以左侧固定案例通过，见
   [2026-11-16 unitree stage3 报告](experiments/reports/2026-11-16-unitree-stage3.md)
   （含 `pytest tests/test_r1d_closed_loop.py` 4 passed 与规划耗时）。

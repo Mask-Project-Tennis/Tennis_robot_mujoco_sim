@@ -1,0 +1,126 @@
+{
+  "schema": "t0_baselines_fixture_manifest_v1",
+  "description": "T0 逐位基线 NPZ 的原字节副本（fixture 入库）。baseline 由 C++ 后端生成；仅用于 linux-x86_64 同平台逐位对照。",
+  "copied_at": "2026-11-24T19:19:18+08:00",
+  "copy_method": "cp -p 逐字节复制（保留 mtime），复制后 cmp 比较源/目标一致；重算 sha256 与字节数并与基线 manifest 记录核对。",
+  "total_bytes": 241088,
+  "source": {
+    "baseline_root_absolute": "/data/fxy/research/Tennis_robot_mujoco_sim/results/r1d_v12_parity/baseline",
+    "platform_dir_absolute": "/data/fxy/research/Tennis_robot_mujoco_sim/results/r1d_v12_parity/baseline/platforms/linux-x86_64",
+    "source_manifest_absolute": "/data/fxy/research/Tennis_robot_mujoco_sim/results/r1d_v12_parity/baseline/manifest.json",
+    "source_manifest_schema": "r1d_v12_parity_t0_baseline_v2",
+    "source_manifest_generated_at": "2026-11-20T23:05:38.996096+08:00",
+    "source_manifest_primary_platform": "linux-x86_64",
+    "git": {
+      "branch": "main",
+      "head": "52b39887f762852d59af0b3fd6b7cf782ea15e06",
+      "head_commit": "52b39887f762852d59af0b3fd6b7cf782ea15e06 fix(sim): 输入配置哈希按 LF 归一化，消除换行尾误红"
+    },
+    "recorded_at": "2026-11-20T22:43:10.207157+08:00",
+    "environment": {
+      "python": "3.11.16",
+      "mujoco": "3.9.0",
+      "numpy": "2.4.6",
+      "scipy": "1.17.1",
+      "pytest": "9.1.1"
+    },
+    "cpp_backend": {
+      "module": "src/cpp/iLQR_Core.cpython-311-x86_64-linux-gnu.so",
+      "direct_import": "ok (from src/cpp: import iLQR_Core)",
+      "exports": [
+        "backward_pass",
+        "check_step",
+        "forward_pass_linesearch",
+        "forward_pass_single",
+        "linearize_analytical_batch",
+        "sim_step"
+      ],
+      "missing_exports": []
+    },
+    "commands": {
+      "torque": "python scripts/rm65_mpc_v12.py --serve-box --ball-speed 7 --seed 42 --no-plot --dump-trajectory results/r1d_v12_parity/baseline/platforms/<platform_tag>/rm65_torque_{a,b}.npz",
+      "position": "python scripts/rm65_mpc_v12.py --serve-box --ball-speed 7 --seed 42 --no-plot --position-mode --dump-trajectory results/r1d_v12_parity/baseline/platforms/<platform_tag>/rm65_position_{a,b}.npz",
+      "note": "逐位一致只要求同平台内；跨平台浮点末位差见 cross_platform_*.json。--output 仅 R1D 路径使用，RM65 基线不传。"
+    }
+  },
+  "regeneration_policy": {
+    "regenerate_with_current_code": "forbidden",
+    "reason": "T0 基线是 2026-11-20 在 C++ 后端（src.cpp.iLQR_Core 可用）下生成的冻结参照；用当前代码\"重造基线再对照\"会使逐位测试退化成语义自洽的空测试。若确需更新基线，必须在独立验收中说明理由、重新记录 manifest/cross-platform 证据，不能以\"让测试变绿\"为动机。"
+  },
+  "fixture_precedent": "tests/fixtures/ 已入库存放测试用样例（如 tests/fixtures/r1d_review_contract/），NPZ 亦有入库先例（experiment_data/、paper/video/assets/seed47_full.npz）。本 fixture 为测试参照数据，不是运行产物；不入 .gitignore。",
+  "platforms": {
+    "linux-x86_64": {
+      "fixture_dir": "linux-x86_64",
+      "source_dir_absolute": "/data/fxy/research/Tennis_robot_mujoco_sim/results/r1d_v12_parity/baseline/platforms/linux-x86_64",
+      "recorded_at": "2026-11-20T22:43:10.207157+08:00",
+      "backend": "cpp",
+      "npz_keys": [
+        "q_desired",
+        "u",
+        "q_actual",
+        "timestamps",
+        "tcp_pos",
+        "ball_pos",
+        "init_q",
+        "init_q_left",
+        "dt",
+        "hit_step",
+        "metadata"
+      ],
+      "determinism": {
+        "torque": {
+          "a": "rm65_torque_a.npz",
+          "b": "rm65_torque_b.npz",
+          "a_sha256": "6f559444fce40139e303a47ac466ac6548c80881cc7da26e833db974e77e3826",
+          "b_sha256": "6f559444fce40139e303a47ac466ac6548c80881cc7da26e833db974e77e3826",
+          "byte_identical": true,
+          "all_equal": true,
+          "keys_equal": true,
+          "max_abs_diff": 0.0,
+          "evidence": ".workflow/acceptance-repair-v2/evidence/wp5-determinism.log"
+        },
+        "position": {
+          "a": "rm65_position_a.npz",
+          "b": "rm65_position_b.npz",
+          "a_sha256": "9c92ef64de1d291740e7c0a09af9c9247be1b2725f84ac2a4704fadbc0d91f9e",
+          "b_sha256": "9c92ef64de1d291740e7c0a09af9c9247be1b2725f84ac2a4704fadbc0d91f9e",
+          "byte_identical": true,
+          "all_equal": true,
+          "keys_equal": true,
+          "max_abs_diff": 0.0,
+          "evidence": ".workflow/acceptance-repair-v2/evidence/wp5-determinism.log"
+        }
+      },
+      "files": {
+        "rm65_torque_a.npz": {
+          "role": "torque a 次运行",
+          "determinism_pair": "torque",
+          "bytes": 52594,
+          "sha256": "6f559444fce40139e303a47ac466ac6548c80881cc7da26e833db974e77e3826",
+          "source_absolute_path": "/data/fxy/research/Tennis_robot_mujoco_sim/results/r1d_v12_parity/baseline/platforms/linux-x86_64/rm65_torque_a.npz"
+        },
+        "rm65_torque_b.npz": {
+          "role": "torque b 次运行",
+          "determinism_pair": "torque",
+          "bytes": 52594,
+          "sha256": "6f559444fce40139e303a47ac466ac6548c80881cc7da26e833db974e77e3826",
+          "source_absolute_path": "/data/fxy/research/Tennis_robot_mujoco_sim/results/r1d_v12_parity/baseline/platforms/linux-x86_64/rm65_torque_b.npz"
+        },
+        "rm65_position_a.npz": {
+          "role": "position a 次运行",
+          "determinism_pair": "position",
+          "bytes": 67950,
+          "sha256": "9c92ef64de1d291740e7c0a09af9c9247be1b2725f84ac2a4704fadbc0d91f9e",
+          "source_absolute_path": "/data/fxy/research/Tennis_robot_mujoco_sim/results/r1d_v12_parity/baseline/platforms/linux-x86_64/rm65_position_a.npz"
+        },
+        "rm65_position_b.npz": {
+          "role": "position b 次运行",
+          "determinism_pair": "position",
+          "bytes": 67950,
+          "sha256": "9c92ef64de1d291740e7c0a09af9c9247be1b2725f84ac2a4704fadbc0d91f9e",
+          "source_absolute_path": "/data/fxy/research/Tennis_robot_mujoco_sim/results/r1d_v12_parity/baseline/platforms/linux-x86_64/rm65_position_b.npz"
+        }
+      }
+    }
+  }
+}

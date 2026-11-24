@@ -974,15 +974,17 @@ class TestV11Integration:
         )
         return result.returncode, result.stdout, result.stderr
 
-    def test_v11_position_mode_no_crash(self) -> None:
+    def test_v11_position_mode_no_crash(self, tmp_path: Path) -> None:
         """位置模式 V11 运行不崩溃，无 NaN。
 
         注：EMERGENCY_STOP 是正常安全机制（低 Kp 下 TCP 速度更高，
         在 terminal_exempt 窗口外可能触发限速），不算崩溃。
+        产物显式写入 pytest 临时目录，避免测试污染仓库 ``results/``。
         """
         rc, stdout, stderr = self._run_v11(
             ["--position-mode", "--no-plot", "--seed", "42",
-             "--ball-speed", "7", "--serve-box", "--replan-interval", "20"],
+             "--ball-speed", "7", "--serve-box", "--replan-interval", "20",
+             "--output", str(tmp_path / "results")],
             timeout=120,
         )
 
@@ -992,11 +994,15 @@ class TestV11Integration:
         assert "NaN" not in combined, \
             "位置模式输出含 NaN"
 
-    def test_v11_position_mode_config_applied(self) -> None:
-        """位置模式 V11 薄壳正确委托到 V12 并运行。"""
+    def test_v11_position_mode_config_applied(self, tmp_path: Path) -> None:
+        """位置模式 V11 薄壳正确委托到 V12 并运行。
+
+        产物显式写入 pytest 临时目录，避免测试污染仓库 ``results/``。
+        """
         rc, stdout, stderr = self._run_v11(
             ["--position-mode", "--no-plot", "--seed", "42",
-             "--ball-speed", "7", "--serve-box", "--replan-interval", "20"],
+             "--ball-speed", "7", "--serve-box", "--replan-interval", "20",
+             "--output", str(tmp_path / "results")],
             timeout=120,
         )
 

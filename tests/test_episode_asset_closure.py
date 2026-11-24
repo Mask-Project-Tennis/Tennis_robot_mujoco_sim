@@ -51,7 +51,7 @@ from src.sim.v12_robot_adapter import build_v12_robot  # noqa: E402
 from src.robot.model_factory import collect_model_dependencies  # noqa: E402
 from src.robot.robot_profile import load_robot_profile  # noqa: E402
 from src.robot.runtime_parameters import load_runtime_parameters  # noqa: E402
-from src.utils.mujoco_loader import _setup_temp_copy, load_mujoco_model  # noqa: E402
+from src.utils.mujoco_loader import load_mujoco_model  # noqa: E402
 
 # 与 test_episode_artifacts.py / test_episode_replay_sources.py 一致的短回合参数
 _RM65_SHORT_ARGV = [
@@ -298,9 +298,51 @@ def _rm65_model_text(site_pos: str = "0 0 0.25") -> str:
     return text
 
 
-def _mirror_prefix() -> str:
+#: 本文件只镜像模型 XML 真正引用的资产子树（RM65 与 R1D 网格），
+#: 不复制整个 assets/，也不经过 loader 的全局临时副本缓存。
+_MIRRORED_ASSET_SUBTREES = (
+    "assets/rm_65/urdf/meshes",
+    "assets/unitree_r1d/meshes",
+)
+
+
+def _make_asset_mirror(destination: Path) -> Path:
+    """把模型 XML 真正引用的资产子树复制到 ``destination`` 下的 ``assets/``。
+
+    原先 ``_mirror_prefix``/``_build_custom_r1d_fixture`` 直接调用 loader 的
+    ``_setup_temp_copy(ROOT)``，把副本登记进 loader 全局缓存；一旦后续测试
+    重置 ``_cached_tmp_dir``（atexit 清理随之失效），``/tmp`` 就会遗留数百 MB
+    的 ``mj_model_*`` 孤儿目录。这里只复制本文件引用的资产子树到调用方指定
+    的目录（通常是 pytest 临时目录），不修改也不依赖 loader 的全局状态。
+
+    Args:
+        destination: 镜像根目录（其下按项目根结构创建 ``assets/...``）。
+
+    Returns:
+        传入的 ``destination``，便于直接作为镜像根使用。
+    """
+    for relative in _MIRRORED_ASSET_SUBTREES:
+        source = ROOT / relative
+        assert source.is_dir(), f"镜像源目录不存在：{source}"
+        shutil.copytree(source, destination / relative)
+    return destination
+
+
+@pytest.fixture(scope="module")
+def asset_mirror(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """模块级 ASCII 资产镜像根（由 pytest 临时目录管理生命周期）。
+
+    Args:
+        tmp_path_factory: pytest 模块级临时目录工厂。
+
+    Returns:
+        镜像根目录（其下为 ``assets/...``，结构与项目根一致）。
+    """
+    return _make_asset_mirror(tmp_path_factory.mktemp("asset_mirror"))
+
+
+def _mirror_prefix(mirror: Path) -> str:
     """ASCII 镜像目录下 assets 的绝对 POSIX 前缀。"""
-    mirror = Path(_setup_temp_copy(ROOT))
     return f"{(mirror / 'assets').as_posix()}/"
 
 
@@ -432,7 +474,9 @@ def _dependency_entry(
 # ── F02：验证与加载同源 ───────────────────────────────────────────────
 
 
-def test_replay_uses_repo_mesh_when_recorded_source_deleted(tmp_path: Path) -> None:
+def test_replay_uses_repo_mesh_when_recorded_source_deleted(
+    tmp_path: Path, asset_mirror: Path
+) -> None:
     """正确仓库网格 + 记录来源（旧检出）被删除：回放仍用已验证字节。"""
     output_dir, _model_path = _write_rm65_episode(tmp_path)
     _strip_new_protocol_signals(output_dir)
@@ -447,7 +491,7 @@ def test_replay_uses_repo_mesh_when_recorded_source_deleted(tmp_path: Path) -> N
     reference = load_mujoco_model(
         tmp_path / "reference.xml",
         xml_text=_rm65_model_text().replace(
-            f'file="{(ROOT / "assets").as_posix()}/', f'file="{_mirror_prefix()}'
+            f'file="{(ROOT / "assets").as_posix()}/', f'file="{_mirror_prefix(asset_mirror)}'
         ),
     )
     np.testing.assert_array_equal(_mesh_vertex(bundle.execution.model), _mesh_vertex(reference))
@@ -455,7 +499,9 @@ def test_replay_uses_repo_mesh_when_recorded_source_deleted(tmp_path: Path) -> N
     assert bundle.execution.model.nmesh == 22
 
 
-def test_replay_rejects_scaled_recorded_source_mesh(tmp_path: Path) -> None:
+def test_replay_rejects_scaled_recorded_source_mesh(
+    tmp_path: Path, asset_mirror: Path
+) -> None:
     """旧来源 STL 被合法放大 1.25 倍：回放仍只用哈希匹配的仓库字节。"""
     output_dir, _model_path = _write_rm65_episode(tmp_path)
     _strip_new_protocol_signals(output_dir)
@@ -477,17 +523,17 @@ def test_replay_rejects_scaled_recorded_source_mesh(tmp_path: Path) -> None:
     reference = load_mujoco_model(
         tmp_path / "reference.xml",
         xml_text=_rm65_model_text().replace(
-            f'file="{(ROOT / "assets").as_posix()}/', f'file="{_mirror_prefix()}'
+            f'file="{(ROOT / "assets").as_posix()}/', f'file="{_mirror_prefix(asset_mirror)}'
         ),
     )
     np.testing.assert_array_equal(_mesh_vertex(bundle.execution.model), _mesh_vertex(reference))
 
     # 反证：如果真按旧来源加载，几何会明显不同（F02 的 0.0857 量级）
     tampered_text = _rm65_model_text().replace(
-        f'file="{(ROOT / "assets").as_posix()}/', f'file="{_mirror_prefix()}'
+        f'file="{(ROOT / "assets").as_posix()}/', f'file="{_mirror_prefix(asset_mirror)}'
     )
     tampered_text = tampered_text.replace(
-        f'file="{_mirror_prefix()}rm_65/urdf/meshes/base_link_underpan.STL"',
+        f'file="{_mirror_prefix(asset_mirror)}rm_65/urdf/meshes/base_link_underpan.STL"',
         f'file="{old_stl.as_posix()}"',
     )
     tampered = load_mujoco_model(tmp_path / "tampered.xml", xml_text=tampered_text)
@@ -523,14 +569,17 @@ def test_dependency_manifest_records_stable_ids_and_verified_paths(tmp_path: Pat
 
 
 def _build_custom_r1d_fixture(
-    tmp_path: Path,
+    tmp_path: Path, mirror: Path
 ) -> tuple[Path, Path, dict[str, Any]]:
     """构造"外部模型目录 + 自定义对侧片段 + 非空固定关节姿态"的产物。
+
+    Args:
+        tmp_path: 单个用例的临时目录。
+        mirror: 模块级 ASCII 资产镜像根（见 ``asset_mirror`` 夹具）。
 
     Returns:
         ``(产物目录, 外部模型目录, 依赖清单)``。
     """
-    mirror = Path(_setup_temp_copy(ROOT))
     fixture_dir = tmp_path / "r1d_external"
     fixture_dir.mkdir(parents=True, exist_ok=True)
 
@@ -603,9 +652,11 @@ def _build_custom_r1d_fixture(
     return output_dir, fixture_dir, _load_payload(output_dir)
 
 
-def test_custom_arm_fragment_survives_external_dir_move(tmp_path: Path) -> None:
+def test_custom_arm_fragment_survives_external_dir_move(
+    tmp_path: Path, asset_mirror: Path
+) -> None:
     """外部目录整体移走后，回放仍使用快照里的自定义对侧片段（X=0.2）。"""
-    output_dir, fixture_dir, payload = _build_custom_r1d_fixture(tmp_path)
+    output_dir, fixture_dir, payload = _build_custom_r1d_fixture(tmp_path, asset_mirror)
     assert payload["dependency_manifest_version"] == 1
     roles = {str(entry["role"]) for entry in payload["dependencies"]["files"]}
     assert "arm_fragment" in roles
@@ -629,10 +680,10 @@ def test_custom_arm_fragment_survives_external_dir_move(tmp_path: Path) -> None:
 
 
 def test_tampered_after_verification_is_rejected_with_asset_id(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, asset_mirror: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """已验证文件在复制前被篡改：物化拒绝，错误带逻辑 asset_id。"""
-    output_dir, _fixture_dir, _payload = _build_custom_r1d_fixture(tmp_path)
+    output_dir, _fixture_dir, _payload = _build_custom_r1d_fixture(tmp_path, asset_mirror)
     _entry, fragment_copy = _dependency_entry(
         output_dir, role="arm_fragment", name="r1d_arm_left.xml"
     )
@@ -653,9 +704,11 @@ def test_tampered_after_verification_is_rejected_with_asset_id(
         artifacts.build_replay_bundle(output_dir)
 
 
-def test_missing_dependency_reports_asset_id(tmp_path: Path) -> None:
+def test_missing_dependency_reports_asset_id(
+    tmp_path: Path, asset_mirror: Path
+) -> None:
     """快照副本与外部来源都缺失：拒绝回放并按逻辑 asset_id 报错。"""
-    output_dir, fixture_dir, _payload = _build_custom_r1d_fixture(tmp_path)
+    output_dir, fixture_dir, _payload = _build_custom_r1d_fixture(tmp_path, asset_mirror)
     _entry, fragment_copy = _dependency_entry(
         output_dir, role="arm_fragment", name="r1d_arm_left.xml"
     )
@@ -670,9 +723,13 @@ def test_missing_dependency_reports_asset_id(tmp_path: Path) -> None:
 
 
 def _write_nested_include_episode(
-    tmp_path: Path,
+    tmp_path: Path, mirror: Path
 ) -> tuple[Path, Path, Path]:
     """构造中文目录 + 嵌套 include + 跨根 STL 的 RM65 产物。
+
+    Args:
+        tmp_path: 单个用例的临时目录。
+        mirror: 模块级 ASCII 资产镜像根（见 ``asset_mirror`` 夹具）。
 
     Returns:
         ``(产物目录, 模型目录, 跨根资产目录)``。
@@ -681,7 +738,7 @@ def _write_nested_include_episode(
     model_dir.mkdir(parents=True, exist_ok=True)
     shared_dir = tmp_path / "跨根资产"
     shared_dir.mkdir(parents=True, exist_ok=True)
-    mirror_prefix = _mirror_prefix()
+    mirror_prefix = _mirror_prefix(mirror)
 
     text = _rm65_model_text().replace(
         f'file="{(ROOT / "assets").as_posix()}/', f'file="{mirror_prefix}'
@@ -741,9 +798,13 @@ def _write_nested_include_episode(
     return output_dir, model_dir, shared_dir
 
 
-def test_nested_include_and_cross_root_asset_survive_source_loss(tmp_path: Path) -> None:
+def test_nested_include_and_cross_root_asset_survive_source_loss(
+    tmp_path: Path, asset_mirror: Path
+) -> None:
     """中文路径 + 跨根资产 + 嵌套 include：删除来源后回放仍完整。"""
-    output_dir, model_dir, shared_dir = _write_nested_include_episode(tmp_path)
+    output_dir, model_dir, shared_dir = _write_nested_include_episode(
+        tmp_path, asset_mirror
+    )
     payload = _load_payload(output_dir)
     entries = payload["dependencies"]["files"]
     by_role: dict[str, list[dict[str, Any]]] = {}
@@ -840,9 +901,11 @@ def test_legacy_manifest_is_not_silently_treated_as_verified(
         artifacts.build_replay_bundle(output_dir)
 
 
-def test_derive_dependency_entries_matches_assembly_manifest(tmp_path: Path) -> None:
+def test_derive_dependency_entries_matches_assembly_manifest(
+    tmp_path: Path, asset_mirror: Path
+) -> None:
     """R1D 推导路径与真实装配清单口径一致（角色/条目数/哈希）。"""
-    output_dir, _fixture_dir, payload = _build_custom_r1d_fixture(tmp_path)
+    output_dir, _fixture_dir, payload = _build_custom_r1d_fixture(tmp_path, asset_mirror)
     assert collect_model_dependencies is not None
     derived = payload["dependencies"]["files"]
     roles = sorted({str(entry["role"]) for entry in derived})

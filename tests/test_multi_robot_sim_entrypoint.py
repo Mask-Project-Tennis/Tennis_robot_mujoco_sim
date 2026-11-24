@@ -16,8 +16,11 @@ Task 3.10 TDD（先 RED 后 GREEN）。覆盖：
    无 SDK 机器可运行。
 
 短回合 YAML 副本：测试基于仓库真实 ``configs/r1d_sim_{left,right}.yaml``
-生成 tmp 缩减副本（episode 步数/迭代预算削减、保留来球到达所需规划视野、
-字段结构不变），不改生产 configs/（r1d_sim_*.yaml 为 3.1 建、3.11 调参独占）。
+生成 tmp 缩减副本（episode 步数/迭代预算削减、按侧保留来球到达所需规划
+视野、字段结构不变），不改生产 configs/。生产配置是配置契约的单源：本文件
+断言直接与 ``configs/r1d_sim_{left,right}.yaml`` 和
+``configs/robots/r1d_sim_runtime_{left,right}.yaml`` 比对（工作中心、来球
+初态、场景几何），不在测试里硬编码旧数值。
 """
 
 from __future__ import annotations
@@ -54,14 +57,18 @@ REQUIRED_JSON_KEYS = {
 }
 
 
-# 短回合副本保留的规划视野（步）。生产 task 的来球约 t≈0.44s≈88 步到达
-# 击球高度（configs/r1d_sim_{left,right}.yaml 文件头抛物线验算），
-# find_hitting_point_physics 只在 remaining_horizon=total_horizon-step 内
-# 搜可达点：若把 total_horizon 压到 episode 步数以下，第 0 步即判
+# 短回合副本保留的规划视野（步），按侧分别取值：
+# - 左：生产 task 的来球约 t≈0.442s≈88 步到达击球高度（见
+#   configs/r1d_sim_left.yaml 文件头抛物线验算），120 步（0.6s）覆盖到达。
+# - 右：生产 task 的来球是上抛弧线（v_z=+4.25 m/s），约 t≈1.05s≈210 步才
+#   到达工作中心高度（生产 total_horizon=320 步），短回合取 240 步（1.2s）
+#   覆盖到达并留余量。
+# find_hitting_point_physics 只在 remaining_horizon=total_horizon-step 内搜
+# 可达点：若把 total_horizon 压到来球到达步数以下，第 0 步即判
 # ball_unreachable、回合 0 步结束（2026-11-16 起点实测：total_steps=0、
-# X 仅 1 行）。取 120 步（0.6s）覆盖来球到达并留余量；episode 步数
-# 另行削减以控制测试耗时。
+# X 仅 1 行）。episode 步数另行削减以控制测试耗时。
 _SHORT_HORIZON = 120
+_RIGHT_SHORT_HORIZON = 240
 
 
 def _short_task_copy(
@@ -69,6 +76,7 @@ def _short_task_copy(
     source: Path,
     *,
     max_steps: int = 60,
+    total_horizon: int = _SHORT_HORIZON,
     workspace_center: list[float] | None = None,
     workspace_radius: float | None = None,
 ) -> Path:
@@ -78,12 +86,14 @@ def _short_task_copy(
         tmp_path: 目标目录。
         source: 仓库真实 task YAML（configs/r1d_sim_{left,right}.yaml）。
         max_steps: 缩减后的 episode 步数上限。
-        workspace_center: 可选工作空间中心覆盖（世界系 (3,)）。仅供右臂
-            tmp 副本使用：生产 r1d_sim_right.yaml 的中心过不了
-            validate_workspace_against_model（3.8 局部 IK 解超限位，
-            见 test_side_right_resolved 的实测依据；3.11 调参范围）。
-        workspace_radius: 可选工作空间半径覆盖（m）；与中心一起用于构造
-            模型可达的临时工作区（不改生产 YAML）。
+        total_horizon: 规划视野步数；默认 ``_SHORT_HORIZON``（左），右侧
+            lob 来球需传 ``_RIGHT_SHORT_HORIZON`` 以覆盖来球到达。
+        workspace_center: 可选工作空间中心覆盖（世界系 (3,)）。生产
+            configs 的中心本身可过 ``validate_workspace_against_model``；
+            该参数仅供需要构造临时可验证工作区的测试使用（如旧 schema
+            冒烟用初始拍心位置），不用于修正生产配置。
+        workspace_radius: 可选工作空间半径覆盖（m）；与中心一起构造临时
+            工作区（不改生产 YAML）。
 
     Returns:
         写出的 tmp YAML 路径（provisional 数值原样保留，缩减项仅限
@@ -97,8 +107,8 @@ def _short_task_copy(
         data["workspace_radius"] = float(workspace_radius)
     mpc = data["mpc_config"]
     mpc.update(
-        total_horizon=_SHORT_HORIZON,  # 保留来球到达视野（见上方常量注释）
-        fixed_horizon=40,              # 单次 iLQR 优化视野上限（测试耗时控制）
+        total_horizon=total_horizon,  # 按侧保留来球到达视野（见上方常量注释）
+        fixed_horizon=40,             # 单次 iLQR 优化视野上限（测试耗时控制）
         replan_interval=25,
         max_iter_per_plan=2,
         first_plan_iters=2,
@@ -414,9 +424,14 @@ class TestV12SideMismatchExitsBeforeRunner:
     """profile 侧别错配在构造 runner（环境/求解器）前退出非零。"""
 
     def test_left_profile_right_task_exits_2_before_env(
-        self, monkeypatch: pytest.MonkeyPatch
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
-        """left profile 配 right task → 退出码 2，且环境工厂未被调用。"""
+        """left profile 配 right task → 退出码 2，且环境工厂未被调用。
+
+        失败路径会尽力写 ``execution_failure.json``（生产行为）；这里显式
+        传 ``--output`` 到 ``tmp_path``，避免测试把审计记录写进仓库
+        ``results/r1d_sim``。
+        """
         import rm65_mpc_v12 as v12
         import src.sim.r1d_runner as r1d_runner_mod
 
@@ -433,13 +448,18 @@ class TestV12SideMismatchExitsBeforeRunner:
         argv = [
             "--robot-config", str(PROFILE_LEFT),
             "--runtime-config", str(RUNTIME_LEFT),
-            "--sim-task-config", str(TASK_RIGHT)
+            "--sim-task-config", str(TASK_RIGHT),
+            "--output", str(tmp_path / "side_mismatch_out"),
         ]
         args = parser.parse_args(argv)
         with pytest.raises(SystemExit) as exc:
             v12._dispatch_robot_selection(parser, args, argv)
         assert int(exc.value.code) == 2
         assert builds["n"] == 0
+        # 失败审计记录必须落在显式 --output 下，而不是仓库 results/
+        assert (
+            tmp_path / "side_mismatch_out" / "execution_failure.json"
+        ).is_file()
 
 
 # ============================================================================
@@ -659,10 +679,36 @@ class TestRunR1dEpisodeOutputs:
             )
             int(digest, 16)  # 非法十六进制在此抛 ValueError
         assert "dt" in payload["provisional_fields"]
-        # 固定高度/球拍参数（scene 几何）
+        # 工作区/来球初态：直接与生产 task 单源比对（不在测试里硬编码旧值）
+        task_yaml = yaml.safe_load(TASK_LEFT.read_text(encoding="utf-8"))
+        assert payload["workspace"]["center"] == pytest.approx(
+            task_yaml["workspace_center"]
+        )
+        assert payload["workspace"]["radius"] == pytest.approx(
+            task_yaml["workspace_radius"]
+        )
+        assert payload["ball_initial"]["position"] == pytest.approx(
+            task_yaml["initial_ball_position"]
+        )
+        assert payload["ball_initial"]["velocity"] == pytest.approx(
+            task_yaml["initial_ball_velocity"]
+        )
+        # 固定场景几何：直接与生产 runtime 单源比对。底座 z 在 20397eb
+        # 由 1.0 下移到 0.155（本任务核心更正），故不能再硬编码 1.0。
+        runtime_yaml = yaml.safe_load(
+            RUNTIME_LEFT.read_text(encoding="utf-8")
+        )
+        runtime_scene = runtime_yaml["scene"]
         scene = payload["fixed_scene_params"]
-        assert scene["base_position"][2] == pytest.approx(1.0)
-        assert scene["racket_radius"] == pytest.approx(0.12)
+        assert scene["base_position"] == pytest.approx(
+            runtime_scene["base_position"]
+        )
+        assert scene["racket_radius"] == pytest.approx(
+            runtime_scene["racket_radius"]
+        )
+        assert scene["torso_half_size"] == pytest.approx(
+            runtime_scene["torso_half_size"]
+        )
         # 接触类型/时刻/速度 + 规划耗时 + 失败原因字段（brief 输出清单逐项）
         assert {"type", "step", "time_s", "racket_face_speed"} <= set(
             payload["hit"]
@@ -712,37 +758,44 @@ class TestRunR1dEpisodeOutputs:
         assert "unitree_r1d" in text
 
     def test_side_right_resolved(self, tmp_path: Path) -> None:
-        """右侧配置运行 → side == "right"（由 joint_names 前缀校验）。
+        """右侧生产配置运行 → side == "right"（由 joint_names 前缀校验）。
 
-        工作空间中心覆盖依据（实测 IK，不改生产 YAML）：生产
-        r1d_sim_right.yaml 的中心 [0.25,-0.25,1.35] 过不了
-        validate_workspace_against_model —— 右肩侧摆（joint 1）限位为
-        [-142.007°, +12.995°]（r1d_model_right.xml L77，URDF 非对称限位
-        → 上界 +0.2268 rad），自规划初值 [0,0.2,0,-0.6,0,0,0] 的局部 IK
-        收敛到 q[1]=0.3289 rad 超上界（2026-11-16 起点实测原话：
-        工作空间中心/半径对模型校验失败）。**注意**：换 IK 初值
-        （如 q[1]=-0.6）存在限位内分支 q[1]=-0.3779、末端误差 0.9mm，
-        故这不是"物理绝对不可达"，而是 3.8 校验用单初值局部 IK 的
-        分支选择问题——属 3.11 调参/上游校验范围，3.10 不修改生产 YAML
-        与上游实现。
-        tmp 副本改用生产初值即可通过校验的实测点 [0.25,-0.10,1.35]：
-        BoundRobotEnv.solve_ik（规划初值、max_iter=100、eps=5e-3）解
-        q=[0.3952,0.0717,0.0619,-0.1524,-0.1892,-0.2833,0.0419]，
-        末端误差 4.6mm < 50mm，全关节在限位内（最小裕度 8.9°@joint1），
-        validate_workspace_against_model 通过；来球轨迹在该中心
-        0.45m 可达半径内（t≈0.44s 球位 [0.30,-0.32,1.41]，距中心 0.23m）。
+        配置单源：直接使用生产 ``configs/r1d_sim_right.yaml`` +
+        ``r1d_sim_runtime_right.yaml``，不覆盖工作中心。右臂底座在世界系
+        x=-12.5，生产中心 [-11.75, -0.9, 1.25]（基座前 0.75m、全尺寸球拍）
+        同侧；该中心/半径 0.8m 在真实模型上可通过
+        ``validate_workspace_against_model`` 与 ``MPCController`` 构造校验
+        （实测：肩世界 [-12.441, -0.886, 1.357]，中心距肩 0.699m，IK 解全部
+        落在 jnt_range 内）。旧测试里的左臂坐标系中心 [0.25, -0.10, 1.35]
+        是过期夹具，已删除。
+
+        规划视野按实际合同取 240 步（``_RIGHT_SHORT_HORIZON``）：右侧来球
+        是上抛弧线（v_z=+4.25 m/s，自 z=2.2m），约 t≈1.05s≈210 步才降到
+        中心高度 1.25m（生产 total_horizon=320）；短回合若沿用左侧 120 步
+        视野，第 0 步即判 ball_unreachable、回合 0 步结束，测不到真实执行链。
         """
         from src.sim.r1d_runner import run_r1d_episode
 
         task = _short_task_copy(
             tmp_path, TASK_RIGHT, max_steps=30,
-            workspace_center=[0.25, -0.10, 1.35],
+            total_horizon=_RIGHT_SHORT_HORIZON,
         )
         result = run_r1d_episode(
             PROFILE_RIGHT, RUNTIME_RIGHT, task, tmp_path / "out_r"
         )
         assert result["side"] == "right"
         assert result["joint_names"][0] == "right_shoulder_pitch_joint"
+        # 产物工作区/来球字段回显生产配置（单源，不在测试里另写一份数值）
+        task_yaml = yaml.safe_load(TASK_RIGHT.read_text(encoding="utf-8"))
+        assert result["workspace"]["center"] == pytest.approx(
+            task_yaml["workspace_center"]
+        )
+        assert result["workspace"]["radius"] == pytest.approx(
+            task_yaml["workspace_radius"]
+        )
+        assert result["ball_initial"]["position"] == pytest.approx(
+            task_yaml["initial_ball_position"]
+        )
 
     def test_two_identical_runs_reproducible_bitwise(
         self, tmp_path: Path
@@ -995,11 +1048,12 @@ class TestV12FixedTaskRejectsNewSharedFlags:
     def test_no_extra_flags_runs_old_schema(self, tmp_path: Path) -> None:
         """无额外参数仍返回 0，并产出旧 ``r1d_sim_episode_v1`` schema。
 
-        生产左右 task 的 workspace 中心在 T0 基线上过不了
-        ``validate_workspace_against_model``（既有 3F+3E，见
-        ``docs/experiments/reports/2026-11-18-r1d-v12-parity.md``），与本任务
-        R15 无关。为真正走完旧 runner，这里用初始 TCP 位置作为可达中心
-        （半径 0.2 m）构造 tmp 副本：仅改测试输入，不改生产 configs。
+        生产左右 task 的 workspace 中心已在 WP3 按真实模型重新标定并通过
+        ``validate_workspace_against_model``（见
+        ``tests/test_production_sim_config_guard.py``）；但旧 runner 冒烟若
+        直接用生产中心，会依赖调参后的击球窗口合同且视野/来球时序更重，
+        与本 R15 兼容分支无关。这里仍用初始 TCP 位置作为可达中心（半径
+        0.2m）构造 tmp 副本：仅改测试输入，不改生产 configs。
         """
         import json
 
