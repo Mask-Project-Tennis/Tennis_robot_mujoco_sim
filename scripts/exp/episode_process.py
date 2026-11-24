@@ -172,6 +172,35 @@ class ProcessRegistry:
             return
         entry.job = job
 
+    def retain_job(
+        self, process: subprocess.Popen[bytes], job: _WindowsJob
+    ) -> None:
+        """把 Job 句柄交给 registry **持久持有**（登记失败时的兜底所有者）。
+
+        ``attach_job`` 这种登记动作本身也可能抛错（注册表被并发改动、内存
+        错误等）；若此时让异常直接逃逸，``run_episode_subprocess`` 局部变量里
+        的 Job 句柄会随栈帧销毁而没人持有，既无法在清理未确认时支持
+        ``terminate_all`` 重试，也无法保证只关闭一次（MC-25）。
+
+        因此失败路径统一调用本方法：条目已存在则直接写入 ``entry.job``
+        （幂等，重复调用不重复登记）；条目意外缺失时补一条注册记录，避免
+        句柄再次无主。本方法只转移所有权，不关闭句柄。
+
+        Args:
+            process: 本次子进程（注册表键）。
+            job: 需要持久持有的 Windows Job Object 句柄。
+        """
+        entry = self._processes.get(process)
+        if entry is None:
+            entry = _RegisteredProcess()
+            self._processes[process] = entry
+            _LOGGER.warning(
+                "注册表缺少该子进程，已补充登记以持久持有 Windows Job "
+                "Object（pid=%s）",
+                process.pid,
+            )
+        entry.job = job
+
     def terminate_all(self) -> None:
         """终止本协调器拥有的全部子进程树（不触碰其他 python 进程）。
 
@@ -1206,6 +1235,39 @@ def _close_windows_job(job: Any | None) -> None:
         _LOGGER.warning("关闭 Windows Job Object 失败", exc_info=True)
 
 
+def _attach_windows_job_to_registry(
+    registry: ProcessRegistry,
+    process: subprocess.Popen[bytes],
+    job: _WindowsJob,
+) -> None:
+    """把 Job 所有权登记到 registry，登记失败时转交持久持有后再重抛。
+
+    MC-25：``registry.attach_job`` 自身可能抛错。若直接让异常逃逸，
+    ``run_episode_subprocess`` 里的局部 ``job`` 变量会随栈帧销毁，清理未确认
+    时就再没人持有该句柄（既不能 ``terminate_all`` 重试，也无法保证只关闭
+    一次）。因此失败路径先把句柄交给 ``registry.retain_job`` 这一明确持久
+    所有者，再保留**首个异常**重抛，绝不吞掉它。
+
+    Args:
+        registry: 持久持有 Job 所有权的注册表。
+        process: 已登记的子进程。
+        job: 已成功创建并绑定本次进程的 Job Object。
+
+    Raises:
+        BaseException: 原样重抛 ``registry.attach_job`` 的首个异常。
+    """
+    try:
+        registry.attach_job(process, job)
+    except BaseException:
+        try:
+            registry.retain_job(process, job)
+        except BaseException:
+            _LOGGER.warning(
+                "转交 Windows Job Object 所有权失败", exc_info=True
+            )
+        raise
+
+
 #: F-R2-SP03：Windows 启动闸门源码（用 ``sys.executable -I -S -c`` 内嵌执行）。
 #:
 #: 设计动机：Windows 上必须先 ``CreateProcess`` 才能拿到 pid 去绑定 Job，
@@ -1222,7 +1284,17 @@ def _close_windows_job(job: Any | None) -> None:
 #:
 #: 使用 ``-I -S`` 隔离：不读取 PYTHONPATH/USER_SITE/用户 ``site`` 代码，
 #: 闸门只依赖标准库 ``sys``/``subprocess``，避免宿主环境影响清理语义。
-_WINDOWS_LAUNCH_GATE_SOURCE = r'''
+#:
+#: MC-26b：源码是**模板**，协议常量（放行字节/125/127）由
+#: :func:`_windows_launch_gate_source` 从父模块常量注入，闸门内不再手写副本：
+#: 单一事实来源避免 127 等常量漂移，协议被改动会被契约测试检出。
+#:
+#: GLM-R1-01：模板内除 3 个占位符外不得出现字面花括号；若确实需要字面
+#: ``{``/``}``，必须按 :meth:`str.format` 规则转义为 ``{{``/``}}``，否则
+#: 生成时会立刻抛 ``KeyError``/``ValueError``（响亮失败，测试先于运行期
+#: 暴露）。当前仅有 ``{go_byte!r}``/``{no_go_exit_code!r}``/
+#: ``{spawn_failed_exit_code!r}`` 三个占位符。
+_WINDOWS_LAUNCH_GATE_SOURCE_TEMPLATE = r'''
 """Windows 启动闸门：等待父进程放行后才启动真实 worker 命令。
 
 用法：``python -I -S -c <本源码> <真实命令...>``。
@@ -1231,14 +1303,14 @@ _WINDOWS_LAUNCH_GATE_SOURCE = r'''
 import subprocess
 import sys
 
-#: 父进程约定的放行字节（与 episode_process._WINDOWS_LAUNCH_GATE_GO 一致）。
-_GO_BYTE: bytes = b"G"
+#: 父进程约定的放行字节（由 episode_process._WINDOWS_LAUNCH_GATE_GO 注入）。
+_GO_BYTE: bytes = {go_byte!r}
 
 #: 未收到放行字节（EOF/父进程死亡）时的退出码。
-_NO_GO_EXIT_CODE: int = 125
+_NO_GO_EXIT_CODE: int = {no_go_exit_code!r}
 
 #: 收到放行字节但无法启动真实命令时的退出码。
-_SPAWN_FAILED_EXIT_CODE: int = 127
+_SPAWN_FAILED_EXIT_CODE: int = {spawn_failed_exit_code!r}
 
 
 def _wait_for_go() -> bool:
@@ -1281,19 +1353,60 @@ def _spawn_and_wait(command: list[str]) -> int:
     return worker.wait()
 
 
+def _to_signed_int32(code: int) -> int:
+    """把 Windows 32 位无符号退出码转为有符号 int 再交给 ``sys.exit``。
+
+    Windows 上 ``Popen.returncode`` 是 0..0xFFFFFFFF 的无符号 DWORD，而
+    CPython 3.12 及更早版本 ``sys.exit`` 用 ``PyLong_AsLong`` 转换：超过
+    ``0x7FFFFFFF`` 会溢出并被静默折叠为 ``0xFFFFFFFF``，导致崩溃码
+    （如 ``0xC0000005``）无法原样透传给协调器。这里先按 32 位有符号解释，
+    ``ExitProcess`` 再取低 32 位，从而保持位模式不变。
+
+    Args:
+        code: Windows 退出码（无符号 32 位视角）。
+
+    Returns:
+        等价的 32 位有符号整数。
+    """
+    unsigned = code & 0xFFFFFFFF
+    if unsigned > 0x7FFFFFFF:
+        return unsigned - 0x100000000
+    return unsigned
+
+
 def main() -> int:
     """闸门主流程：先等放行，再启动真实命令。
 
     Returns:
-        闸门进程退出码：未放行 125；启动失败 127；否则为真实命令退出码。
+        闸门进程退出码：未放行 125；启动失败 127；否则为真实命令退出码
+        （经 32 位有符号转换，避免 CPython ≤3.12 折叠高位退出码）。
     """
     if not _wait_for_go():
         return _NO_GO_EXIT_CODE
     return _spawn_and_wait(list(sys.argv[1:]))
 
 
-sys.exit(main())
+# CPython ≤3.12 的 sys.exit 会把 >0x7FFFFFFF 的值溢出折叠为 0xFFFFFFFF；
+# 先转有符号 int32，ExitProcess 再按低 32 位还原，保持原退出码位模式。
+sys.exit(_to_signed_int32(main()))
 '''
+
+
+def _windows_launch_gate_source() -> str:
+    """按父模块协议常量生成 Windows 启动闸门源码（单一事实来源）。
+
+    闸门以 ``python -I -S -c <源码>`` 启动，**不能** import 本项目模块，因此
+    协议常量只能以字面量形式写进源码；本函数用 ``str.format`` 把父模块常量
+    的 ``repr`` 注入模板，保证放行字节/未放行码/启动失败码在两边完全一致。
+
+    Returns:
+        可直接传给 ``-c`` 的完整闸门源码（Python 语法，末尾即执行）。
+    """
+    return _WINDOWS_LAUNCH_GATE_SOURCE_TEMPLATE.format(
+        go_byte=_WINDOWS_LAUNCH_GATE_GO,
+        no_go_exit_code=_WINDOWS_LAUNCH_GATE_NO_GO_EXIT_CODE,
+        spawn_failed_exit_code=_WINDOWS_LAUNCH_GATE_SPAWN_FAILED_EXIT_CODE,
+    )
 
 
 def _windows_launch_gate_command(
@@ -1323,7 +1436,7 @@ def _windows_launch_gate_command(
         "-I",
         "-S",
         "-c",
-        _WINDOWS_LAUNCH_GATE_SOURCE,
+        _windows_launch_gate_source(),
         *[str(item) for item in command],
     ]
 
@@ -1589,8 +1702,11 @@ def run_episode_subprocess(
                     if job is not None and registry is not None:
                         # F-R2-SP02/ST01：绑定成功后先把 Job 所有权登记到
                         # registry，再由 registry 持有唯一可重试句柄，最后
-                        # 才放行真实 worker。
-                        registry.attach_job(process, job)
+                        # 才放行真实 worker。MC-25：登记动作本身失败时也必须
+                        # 先把句柄转交 registry 持久持有，再保留首异常重抛。
+                        _attach_windows_job_to_registry(
+                            registry, process, job
+                        )
                     if windows_platform:
                         if job is None:  # pragma: no cover - Windows 分支必有 Job
                             raise OSError("Windows 分支未创建 Job Object")
@@ -1793,10 +1909,12 @@ def run_episode_subprocess(
         if cleanup_confirmed:
             _close_windows_job(job)
         elif job is not None:
-            # 未确认清理时 Job 所有权留给 registry（若已登记），供后续
-            # terminate_all/下一轮重试；绝不在此关闭唯一可重试的句柄。
+            # MC-25：未确认清理时 Job 所有权已由 registry 持久持有（登记成功
+            # 或登记失败后转交），供后续 terminate_all/下一轮重试；绝不在此
+            # 关闭唯一可重试的句柄，也绝不重复关闭。
             _LOGGER.warning(
-                "进程树清理未确认，保留 Windows Job Object 句柄以便重试（pid=%s）",
+                "进程树清理未确认，Windows Job Object 句柄交由 registry "
+                "持有以便重试（pid=%s）",
                 process.pid if process is not None else None,
             )
     wall = time.monotonic() - started

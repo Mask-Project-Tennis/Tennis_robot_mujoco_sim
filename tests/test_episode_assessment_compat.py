@@ -154,8 +154,6 @@ _PARENT_SIGNATURES: dict[str, dict[str, Any]] = {
     "evaluate_episode": {
         "pos": [],
         "defaults": [],
-        # B3/S8：在父快照末尾新增可选 keyword ``safety_evidence``（单源
-        # 执行安全证据透传；不新增必需位置参数，旧调用方契约保持不变）。
         "kwonly": [
             "prep",
             "assembly",
@@ -163,9 +161,8 @@ _PARENT_SIGNATURES: dict[str, dict[str, Any]] = {
             "protocol",
             "recovery",
             "wall_time_s",
-            "safety_evidence",
         ],
-        "kw_defaults": [None, None, None, None, None, "None", "None"],
+        "kw_defaults": [None, None, None, None, None, "None"],
         "vararg": None,
         "kwarg": None,
     },
@@ -179,12 +176,15 @@ _PARENT_SIGNATURES: dict[str, dict[str, Any]] = {
     },
 }
 
-# B5/S12 在父快照之后追加的 keyword-only 可选参数（additive 演进）：
+# 父快照之后追加的 keyword-only 可选参数（additive 演进）：
 # 不新增必需位置参数、默认 None，旧调用方零改动。父快照保持历史原样，测试
 # 比较时先从实际契约剥离这些尾部字段再严格对账，同时单独断言它们确实是
 # keyword-only 且默认 None——防止把“新增可选参数”误当成放宽父契约。
+# evaluate_episode 的两个追加项按真实签名顺序登记：B3/S8 先追加
+# ``safety_evidence``（单源执行安全证据透传），B5/S12 再追加
+# ``face_geom_name``（权威拍面 geom 名）。
 _ADDITIVE_KEYWORD_ONLY_EVOLUTIONS: dict[str, tuple[str, ...]] = {
-    "evaluate_episode": ("face_geom_name",),
+    "evaluate_episode": ("safety_evidence", "face_geom_name"),
     "evaluate_unreachable": ("evaluation_contract_version",),
     # R1-08：恢复保持段增加可选绝对软 deadline 与可注入单调时钟（分别默认
     # None），在物理步/滤波前检查到期；R2-05 再追加协作取消令牌（默认 None）。

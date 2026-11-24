@@ -22,7 +22,7 @@
 | `_run_r1d_tuning_episode.py` | T7 调参 T1：单 task/attempt 子进程入口（输入校验 + 评价证据 + v2 产物 + 产物） |
 | `run_r1d_tuning.py` | T7 调参 T2：有界多 worker 调度、协调器锁、resume、journal/CSV/catalog、不可变 run 记录 |
 | `tuning_replay.py` | T7 调参 T3：只读离线回放（`--attempt-dir`），消费 attempt 内 v2 产物从保存配置/模型闭包重建，不重跑回合、不写 attempt |
-| `episode_process.py` | T7 调参 T2：子进程组/Job Object、超时、process.json、统一 attempt resolution |
+| `episode_process.py` | T7 调参 T2：子进程组/Windows Job Object 与启动闸门、超时、process.json、统一 attempt resolution；Windows 合同见下文 §T2 子进程监督 |
 | `batch_runner.py` | 通用批量运行器（子进程、UTF-8 日志、断点） |
 | `run_catalog.py` | 实验/运行目录登记（主代理维护） |
 | `run_rm65_joint_bandwidth.py` | RM65 单关节带宽批量实验正式入口（J2b）：一份 `mode="batch"` 的 `RunContext`、运行目录/清单、`results.csv` 与汇总图 |
@@ -150,7 +150,7 @@ python scripts/extract/extract_r1d_tuning_results.py \
 | `v12_episode/` | 同一回合的 v2 产物（`v12_episode.json` / `v12_episode.npz` / `snapshot/manifest.json` 等）：保存解析后配置、输入文件/资产快照与模型依赖闭包，是 `tuning_replay.py` 的唯一重建来源；缺失时回放显式拒绝，不静默回退读原输入。 |
 | `completion.json` | attempt 终态（`r1d_tuning_attempt_v1`），artifacts 为上述文件的 `path/sha256/size`。 |
 | `attempt_resolution.json` | 调度器写一次不可变的运行判定（schema `r1d_tuning_attempt_resolution_v1`）：input_validation/completion 摘要、exit_code、timed_out、interrupted、effective_status、validation_status、error_kind、reason、record_sha256。CSV/首态/resume 只消费它。 |
-| `process.json` | 子进程存活标记（`r1d_tuning_process_v1`）：pid/state/起止时间；协调器崩溃恢复据此拒绝并发。 |
+| `process.json` | 子进程存活标记（`r1d_tuning_process_v1`）：pid/state/起止时间；pid 是**监督进程 pid**（Windows 上为启动闸门 pid，不是真实 worker 子进程 pid），Job 绑定与整树终止都作用于闸门及其后代；协调器崩溃恢复据此拒绝并发。 |
 | `scheduler_error.json` | 调度器侧隔离/审计记录（不冒充成功）。 |
 
 `results.csv` 在旧 16 列后追加：`validation_status`、`error_kind`、`diagnostic_status`、
@@ -274,6 +274,68 @@ B5/S12 起新物化的 T7 任务默认使用 `r1d_tuning_task_v3`；
 - **测试**：`tests/test_r1d_tuning_worker_artifact_errors.py`、
   `tests/test_r1d_tuning_scheduler.py`、`tests/test_cli_failure_lifecycle.py`
   覆盖 timeout/interrupted 写盘、严格退出与摘要字段。
+
+### T2 子进程监督：Windows 启动闸门、退出码与 pid 语义
+
+> 合同来源：`scripts/exp/episode_process.py` 的既有实现与测试。本仓库 CI 是 POSIX；
+> Windows 分支只通过注入 `_is_windows` + 假 kernel32/假 Job + 真实轻量 Python 启动闸门
+> 做 mock 验证，**不构成原生 Windows 验收**（边界见本节末）。
+
+- **Windows 必须传 registry**：Windows 上 `registry=None` 时，`run_episode_subprocess`
+  在创建任何文件/目录/子进程/Job 之前直接抛 `ValueError`（副作用前失败）；POSIX 仍允许
+  `registry=None`（父进程死亡语义由轻量 supervisor 承担）。原因：Job Object 句柄必须由
+  持久 registry 持有，清理未确认时才能保留唯一可重试句柄。
+- **启动闸门固定顺序**：Windows 上 Popen 的是 `python -I -S -c <闸门源码>` 启动闸门，它只
+  阻塞读 stdin、没有任何后代；父进程完成下列顺序后才写 GO 字节放行，目标才真正启动：
+
+  1. `registry.register`；
+  2. 写 `process.json`（state=running）；
+  3. `_assign_windows_job`（创建 Job 并绑定闸门 pid）；
+  4. `registry.attach_job`（Job 所有权登记到 registry）；
+  5. 取消检查；
+  6. 写 GO 字节放行；
+  7. 闸门进程内 `Popen` 目标命令。
+
+  因此“GO 前无目标执行”是**合同**，不是时序巧合：目标及其后代从第一条指令起就在 Job 内，
+  关闭“启动→绑定”窗口的后代逃逸。
+- **退出码约定**：
+
+  | 退出码 | 含义 |
+  |---|---|
+  | 125 | 闸门未收到 GO 就退出（父进程取消/EOF/父进程死亡/放弃放行）；真实目标从未启动 |
+  | 127 | 闸门已收到 GO，但目标命令 `Popen` 启动失败（OSError） |
+  | 其它 | 目标正常/异常退出码原样透传（Windows ≥2^31 高码见下一条有符号 int32 转换） |
+
+- **高退出码（Windows）**：Windows 上 `Popen.returncode` 是 0..0xFFFFFFFF 的无符号 DWORD，
+  而 CPython 3.12 及更早版本的 `sys.exit` 用 `PyLong_AsLong` 转换，超过 `0x7FFFFFFF` 的
+  值会溢出并被静默折叠为 `0xFFFFFFFF`（bpo-24045 / gh-68233）。闸门因此在出口处先做
+  32 位有符号转换（`_to_signed_int32`），`ExitProcess` 再取低 32 位，使 0 / 7 / 127 /
+  崩溃码（如 `0xC0000005`）的位模式保持不变；转换函数有本机（Linux）可验证的单元测试。
+  **原生 Windows 端到端退出码矩阵仍未验收**（pending-native，见本节末）。
+- **pid 语义**：`process.json`/运行记录中的 pid 是**闸门进程 pid**，不是目标子进程 pid；
+  Job 绑定与整树终止/确认都作用于闸门及其后代。POSIX 下同一字段是 supervisor/进程组
+  leader 的 pid（Job 相关行为不适用）。
+- **前提（失败关闭）**：闸门命令固定为
+  `[sys.executable, "-I", "-S", "-c", <闸门源码>, *目标命令]`；闸门只使用标准库
+  `sys`/`subprocess`，不 import 项目模块。`sys.executable` 缺失/为空时直接抛 `OSError`，
+  拒绝退化为直接启动（否则无法关闭“启动→绑定”窗口）。
+- **取消时序**：GO 之前取消（调用前、Job 绑定或 registry 登记期间）→ 不写 GO、真实目标不
+  启动，走“未放行闸门回收”（关闭 stdin 制造 EOF，只要求闸门 leader 回收），函数以
+  `interrupted=True` 返回主动取消终态，闸门以 125 退出（`process.json` 的 exit_code 即
+  125）；已放行后取消/超时 → 按 Job/进程组整树终止并确认。旧实现“无条件先放行、之后才在
+  等待循环检查取消”的行为已由 D3 取消时序修复移除，不属当前合同。生产调用方
+  `scripts/exp/run_r1d_tuning.py` 会把协调器主动取消归一为 `exit_code=0` 的 interrupted
+  结果，取消不计科学失败。
+- **清理窗口**：未放行闸门回收确认窗口 5 s，超时兜底 `kill` 后再等 1 s 强制终止宽限；确认
+  整树退出后才注销 registry 条目并关闭 Job，未确认则保留 registry 条目与 Job 句柄供
+  `terminate_all`/下一轮重试，绝不以 leader 退出冒充已清理。
+- **未验证边界（本批不验收）**：原生 Windows 命令行引用往返、原生 Windows 端到端退出码
+  矩阵（含 ≥2^31 高码在经闸门往返后的实际值）、`KILL_ON_JOB_CLOSE` 的原生语义、`-I` 下
+  stderr 编码、venv launcher 风险均未在原生 Windows 验证，不得据此宣称已支持或已规避。
+  高退出码的 32 位有符号转换虽已按 CPython ≤3.12 语义实现并有本机单元测试，仍**不等于**
+  原生 Windows 验收。其中 venv launcher（`sys.executable` 指向 venv 启动器而非真实解释器）
+  仅为观察到的风险点，**未证实**，不得写成事实。
+- **本批范围**：Windows 7 与嵌套 Job（nested job）不在本批范围，本节不对其行为作断言。
 
 ## 允许依赖
 

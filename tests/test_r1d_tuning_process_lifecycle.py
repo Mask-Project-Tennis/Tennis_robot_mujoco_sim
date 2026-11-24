@@ -4,8 +4,10 @@ POSIX 上 ``run_episode_subprocess`` 通过父存活管道 + 轻量 supervisor �
 协调器死亡 → 管道 EOF → supervisor 终止 worker 进程组（含全部后代）。
 RV1-SP01 追加：后代**忽略 SIGTERM** 时 supervisor 必须升级到 SIGKILL 并
 确认整组退出，而不是 worker/leader 一退出就返回。
-本测试用真实协调器子进程/真实 worker/真实孙进程验证，Windows Job Object
-分支未在 Windows 原生环境实测。
+本测试用真实协调器子进程/真实 worker/真实孙进程验证。平台标注（MC-23）：
+``@_POSIX_ONLY`` 覆盖真正依赖 POSIX supervisor/进程组语义的用例；握手文件
+原子发布用例不依赖信号语义，保持跨平台运行。Windows 原生 Job Object 分支
+未在本环境实测，原生 Windows 验收属独立未完成项。
 """
 
 from __future__ import annotations
@@ -26,8 +28,10 @@ if str(REPO_ROOT) not in sys.path:
 
 from scripts.exp import episode_process
 
-pytestmark = pytest.mark.skipif(
-    os.name != "posix", reason="父死亡检测的 POSIX supervisor 依赖进程组语义"
+#: 仅 POSIX 可跑：父死亡检测依赖 POSIX supervisor/进程组语义。
+_POSIX_ONLY = pytest.mark.skipif(
+    os.name != "posix",
+    reason="父死亡检测的 POSIX supervisor 依赖进程组语义",
 )
 
 # 握手文件原子发布助手：先写同目录唯一临时文件，写完整关闭后再 os.replace。
@@ -232,6 +236,7 @@ def _find_residual_processes(marker: str) -> list[int]:
     return found
 
 
+@_POSIX_ONLY
 def test_sigkill_coordinator_terminates_worker_tree(tmp_path: Path) -> None:
     """PT-R4-02：SIGKILL 协调器后 worker+后代退出、无残留、旧 pid 记录不阻塞恢复。"""
     worker = tmp_path / "worker.py"
@@ -299,6 +304,7 @@ def test_sigkill_coordinator_terminates_worker_tree(tmp_path: Path) -> None:
         _force_cleanup(known)
 
 
+@_POSIX_ONLY
 def test_sigkill_coordinator_terminates_term_resistant_tree(tmp_path: Path) -> None:
     """RV1-SP01：SIGKILL 协调器后，忽略 SIGTERM 的孙进程也必须退出。
 
