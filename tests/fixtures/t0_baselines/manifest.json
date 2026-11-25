@@ -40,8 +40,9 @@
     "commands": {
       "torque": "python scripts/rm65_mpc_v12.py --serve-box --ball-speed 7 --seed 42 --no-plot --dump-trajectory results/r1d_v12_parity/baseline/platforms/<platform_tag>/rm65_torque_{a,b}.npz",
       "position": "python scripts/rm65_mpc_v12.py --serve-box --ball-speed 7 --seed 42 --no-plot --position-mode --dump-trajectory results/r1d_v12_parity/baseline/platforms/<platform_tag>/rm65_position_{a,b}.npz",
-      "note": "逐位一致只要求同平台内；跨平台浮点末位差见 cross_platform_*.json。--output 仅 R1D 路径使用，RM65 基线不传。"
-    }
+      "note": "历史生成命令（2026-11-20，C++ 后端，来源 manifest 原样）。来源侧 RM65 基线不传 --output；本 fixture 的回归复跑命令见 platforms.linux-x86_64.replay（T0 测试会追加 --output 指向临时目录，只改产物目录、不影响数值）。逐位一致只要求同平台内；跨平台浮点末位差见 cross_platform_*.json。"
+    },
+    "note": "以下 *_absolute 字段是 2026-11-24 复制时本机（主工作区）的历史来源路径；results/ 被 .gitignore 忽略，不随仓库分发，**复现与完整性校验都不需要这些路径**——测试只读本 fixture 目录与 manifest 的字节数/sha256。"
   },
   "regeneration_policy": {
     "regenerate_with_current_code": "forbidden",
@@ -77,7 +78,8 @@
           "all_equal": true,
           "keys_equal": true,
           "max_abs_diff": 0.0,
-          "evidence": ".workflow/acceptance-repair-v2/evidence/wp5-determinism.log"
+          "evidence": ".workflow/acceptance-repair-v2/evidence/wp5-determinism.log",
+          "evidence_note": "本地过程资料，不随仓库分发；不是复现前提，仅记录当日确定性证据位置。"
         },
         "position": {
           "a": "rm65_position_a.npz",
@@ -88,7 +90,8 @@
           "all_equal": true,
           "keys_equal": true,
           "max_abs_diff": 0.0,
-          "evidence": ".workflow/acceptance-repair-v2/evidence/wp5-determinism.log"
+          "evidence": ".workflow/acceptance-repair-v2/evidence/wp5-determinism.log",
+          "evidence_note": "本地过程资料，不随仓库分发；不是复现前提，仅记录当日确定性证据位置。"
         }
       },
       "files": {
@@ -120,6 +123,33 @@
           "sha256": "9c92ef64de1d291740e7c0a09af9c9247be1b2725f84ac2a4704fadbc0d91f9e",
           "source_absolute_path": "/data/fxy/research/Tennis_robot_mujoco_sim/results/r1d_v12_parity/baseline/platforms/linux-x86_64/rm65_position_b.npz"
         }
+      },
+      "replay": {
+        "verified_at": "2026-11-25T22:30:00+08:00",
+        "verified_by": "B2 合并预检 / S7 文档切片（tests/test_v12_shared_pipeline.py 两条 T0 node）",
+        "platform": "linux-x86_64（Linux 6.8.0-138-generic x86_64 / glibc 2.35）",
+        "environment": {
+          "python": "3.11.16",
+          "mujoco": "3.9.0",
+          "numpy": "2.4.6",
+          "scipy": "1.17.1",
+          "pytest": "9.1.1"
+        },
+        "backend": "cpp（当前工作树已执行 python setup.py build_ext --inplace）",
+        "commands": {
+          "torque": "python -m pytest -q \"tests/test_v12_shared_pipeline.py::test_rm65_torque_matches_t0_baseline\"",
+          "position": "python -m pytest -q \"tests/test_v12_shared_pipeline.py::test_rm65_position_matches_t0_baseline\"",
+          "direct_cli_equivalent": "python scripts/rm65_mpc_v12.py --serve-box --ball-speed 7 --seed 42 --no-plot --output <tmp_dir>/rm65_torque_out --dump-trajectory <tmp_dir>/rm65_torque_new.npz（position 模式追加 --position-mode）"
+        },
+        "result": "2 passed（2.50 s，exit 0）；两测试逐键 np.array_equal 通过",
+        "sha256_before_after": {
+          "rm65_torque_a.npz": "6f559444fce40139e303a47ac466ac6548c80881cc7da26e833db974e77e3826",
+          "rm65_torque_b.npz": "6f559444fce40139e303a47ac466ac6548c80881cc7da26e833db974e77e3826",
+          "rm65_position_a.npz": "9c92ef64de1d291740e7c0a09af9c9247be1b2725f84ac2a4704fadbc0d91f9e",
+          "rm65_position_b.npz": "9c92ef64de1d291740e7c0a09af9c9247be1b2725f84ac2a4704fadbc0d91f9e",
+          "note": "与入库/复制时（2026-11-24）sha256 完全一致，四份 NPZ 未被修改"
+        },
+        "evidence": ".workflow/merge-precheck-final-v1/evidence/S7-docs/t0-nodes.log 与 t0-sha256.log（本地过程资料，不随仓库分发）"
       }
     }
   }

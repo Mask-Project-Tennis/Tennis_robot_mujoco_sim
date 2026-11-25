@@ -61,11 +61,15 @@ def fake_clock(monkeypatch: Any) -> _Clock:
 
 
 class _CountingMPC(_RunnerMPC):
-    """最小 MPC 替身 + stop 调用计数。"""
+    """最小 MPC 替身 + start/stop 调用计数（MC-12 预取消零规划用）。"""
 
     def __init__(self) -> None:
         super().__init__()
+        self.start_calls = 0
         self.stop_calls = 0
+
+    def start(self, ball_pos: Any, ball_vel: Any, arm_state: Any) -> None:
+        self.start_calls += 1
 
     def stop(self) -> None:
         self.stop_calls += 1
@@ -437,3 +441,133 @@ def test_post_hit_mid_loop_observation_stop_writes_execution_stop() -> None:
     assert result.metrics["execution_outcome"] == "failed"
     assert result.metrics["status"] == "error"
     assert result.metrics["failure_reason"] == "safety_evidence_incomplete"
+
+
+# ──────────────────────────────────────────────────────────────────────
+# MC-12：mpc.start 之前的预取消 / 预到期不得产生任何规划与物理步
+# ──────────────────────────────────────────────────────────────────────
+def test_pre_cancel_before_mpc_start_skips_planning_and_steps(
+    fake_clock: _Clock,
+) -> None:
+    """预取消：不调用 mpc.start（零规划）、零物理步，清理与计数准确。"""
+    token = CancelToken()
+    token.cancel()
+    executor = _SilentExecutor()
+    runner, mpc = _make_runner(component=executor)
+
+    metrics = runner.run(max_steps=5, cancellation=token)
+
+    assert mpc.start_calls == 0, "预取消不得启动首次规划"
+    assert mpc.step_calls == 0, "预取消不得进入普通规划步"
+    assert executor.executed == [], "预取消不得执行任何物理步"
+    assert metrics["total_steps"] == 0
+    assert metrics["safe_steps"] == 0
+    assert metrics["stop_reason"] == "cancelled"
+    assert metrics["cancelled"] is True
+    assert "timed_out" not in metrics
+    # 未发生首次规划，规划耗时事实如实为 0，不伪造。
+    assert metrics["first_plan_ms"] == 0.0
+    assert mpc.stop_calls == 1, "MPC 清理仍恰好一次"
+
+    result = _build_episode_result(metrics)
+    assert result.metrics["execution_outcome"] == "cancelled"
+    assert result.metrics["failure_reason"] == "cancelled"
+
+
+def test_pre_expired_deadline_before_mpc_start_skips_planning(
+    fake_clock: _Clock,
+) -> None:
+    """预到期：deadline 在 start 前已过，零规划零物理步，记为超时。"""
+    fake_clock.value = 5.0
+    executor = _SilentExecutor()
+    runner, mpc = _make_runner(component=executor)
+
+    metrics = runner.run(max_steps=5, deadline_monotonic=1.0)
+
+    assert mpc.start_calls == 0
+    assert mpc.step_calls == 0
+    assert executor.executed == []
+    assert metrics["total_steps"] == 0
+    assert metrics["stop_reason"] == "timeout"
+    assert metrics["timed_out"] is True
+    assert "cancelled" not in metrics
+    assert metrics["first_plan_ms"] == 0.0
+    assert mpc.stop_calls == 1
+
+
+def test_pre_cancel_keeps_latched_safety_fact(fake_clock: _Clock) -> None:
+    """预取消 + 执行侧已锁存安全停止：安全原因优先，取消事实并存。"""
+    token = CancelToken()
+    token.cancel()
+    executor = _SilentExecutor()
+    executor.execution_stop_reason = "observed_forbidden_contact"
+    runner, mpc = _make_runner(component=executor)
+
+    metrics = runner.run(max_steps=5, cancellation=token)
+
+    assert mpc.start_calls == 0
+    assert executor.executed == []
+    assert metrics["total_steps"] == 0
+    assert metrics["stop_reason"] == "execution_stop"
+    assert metrics["execution_stop_reason"] == "observed_forbidden_contact"
+    assert metrics["safety_stop_count"] == 1
+    assert metrics["cancelled"] is True, "协作终态事实与安全事实并存"
+    assert mpc.stop_calls == 1
+
+    result = _build_episode_result(metrics)
+    assert result.metrics["execution_outcome"] == "failed"
+    assert result.metrics["status"] == "error"
+
+
+# ──────────────────────────────────────────────────────────────────────
+# MC-06/11：打后保持段的直接物理步进也走同一 X 墙判定，停止步恰记一次
+# ──────────────────────────────────────────────────────────────────────
+def test_post_hit_mid_loop_x_wall_stop_records_stop_step_once() -> None:
+    """打后保持循环内真实 X 墙锁存：停止步记录/计数恰一次且不补步。"""
+    env = _WallEnv(x_body_x=0.5)
+    component = _component(env, x_wall_limit=0.1, x_wall_enabled=True)
+    assert component.execution_stop_reason is None
+    prep, assembly = _post_hit_fixtures(component, env)
+    # 预置 1 只是为了让“不重复累加”可观察（单回合最多 1 次安全停止）。
+    run_metrics: dict[str, Any] = {
+        "stop_reason": "mpc_done", "safety_stop_count": 1,
+    }
+
+    steps, skipped_reason = run_post_hit(
+        prep=prep, assembly=assembly, run_metrics=run_metrics
+    )
+
+    assert steps == 1, "锁存发生在第 1 个物理步之后"
+    assert skipped_reason == "execution_stop"
+    assert env.step_full_calls == 1, "不得推回、不得补步"
+    assert component.execution_stop_reason == "x_wall_violation"
+    # 停止步的 history 记录恰一次（post_hit 无装配初始帧）。
+    assert len(component.X_history) == 1
+    assert len(component.U_history) == 1
+    assert run_metrics["execution_stop_reason"] == "x_wall_violation"
+    assert run_metrics["safety_stop_count"] == 1, "安全停止计数不得重复累加"
+
+    result = _build_episode_result(run_metrics)
+    assert result.metrics["execution_outcome"] == "failed"
+    assert result.metrics["status"] == "error"
+    assert "x_wall_violation" in str(result.metrics["failure_reason"])
+
+
+def test_post_hit_without_x_wall_params_not_triggers() -> None:
+    """R1D 未启用 X 墙：即使 body 世界坐标很大也不得锁存（行为不变）。"""
+    from src.sim.episode import post_hit as post_hit_module
+
+    env = _WallEnv(x_body_x=0.5)
+    component = _component(env)  # 未传 x_wall_limit/x_wall_enabled
+    prep, assembly = _post_hit_fixtures(component, env)
+    run_metrics: dict[str, Any] = {"stop_reason": "mpc_done"}
+
+    steps, skipped_reason = run_post_hit(
+        prep=prep, assembly=assembly, run_metrics=run_metrics
+    )
+
+    assert steps == post_hit_module._POST_HIT_STEPS
+    assert skipped_reason is None
+    assert component.execution_stop_reason is None
+    assert "execution_stop_reason" not in run_metrics
+    assert env.step_full_calls == post_hit_module._POST_HIT_STEPS

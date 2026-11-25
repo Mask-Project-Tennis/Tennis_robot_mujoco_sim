@@ -27,6 +27,13 @@
 # - max_steps/solver_config/mpc_config/cost_config：与左侧同值（双侧同构，
 #   见左侧文件头逐项理由，含 3.11 的 total_horizon 200 / follow_through 20 /
 #   Q_p 50000 / Q_v 200 调参记录）。provisional。
+# - S5 标定（2026-11-25，B2/WP4）：为让 stage3 右固定案例（current geometry）
+#   真实主动命中，仅在本任务配置内对齐 V12 T7 已验证的 mpc 参数：
+#   racket_speed/target_speed=3.0、normal_weight=0、total_horizon=270、
+#   no_follow_through=true；其余键（来球/workspace/max_steps/cost/tube/solver/
+#   actuator_mode、fixed_horizon 260、replan_interval 20、near_threshold 80）
+#   均不变。以上全部为 provisional 仿真标定值，不冒充真机权威参数；本次
+#   数值/注释改动会使产物 input_sha256.task_yaml 变化（属预期，非冻结破坏）。
 schema_version: 1
 robot_id: unitree_r1d
 joint_names: [right_shoulder_pitch_joint, right_shoulder_roll_joint,
@@ -66,7 +73,7 @@ solver_config:
   lin_eps: 1.0e-6       # FD 扰动步长（rad，provisional）
 mpc_config:
   dt: 0.005
-  total_horizon: 320    # 1.6s：网→底线约 12m，8m/s 最低速需 1.5s
+  total_horizon: 270    # S5 标定：1.35s（原 320）；命中 k=209 在视野内，provisional
   fixed_horizon: 260    # 1.3s 固定段
   replan_interval: 20   # 100ms 重规划节奏（沿既有节奏）
   max_iter_per_plan: 10
@@ -78,9 +85,10 @@ mpc_config:
   Q_p_scale_near: 8.0
   Q_v_scale_near: 120.0
   R: 1.0e-4
-  normal_weight: 2.0e5
-  racket_speed: 1.2     # 与 max_tcp_speed 一致
-  target_speed: 1.2
+  normal_weight: 0.0    # S5 标定：0（原 2e5，对齐 V12 T7），provisional
+  racket_speed: 3.0     # S5 标定：3.0（原 1.2，对齐 V12 T7），provisional
+  target_speed: 3.0     # S5 标定：3.0（原 1.2，对齐 V12 T7），provisional
+  no_follow_through: true  # S5 标定：命中后不驱动随挥（新增；runner 已允许该键）
   Q_tcp_soft: 0.0       # 软惩罚默认关闭
   Q_qdot_limit: 0.0
   tcp_soft_ratio: 0.8

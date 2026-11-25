@@ -440,14 +440,68 @@ class MPCController:
         )
 
         # ── 重规划模式（A3 提取：同步/异步统一）──
-        if config.async_mode:
-            self._replan_mode: ReplanMode = AsyncReplanMode(self._replanner)
-        else:
-            self._replan_mode = SyncReplanMode(self._sync_replan_fn)
+        self._replan_mode: ReplanMode = self._make_replan_mode()
 
     # ──────────────────────────────────────────────────────────────────
     # 公有接口
     # ──────────────────────────────────────────────────────────────────
+
+    def _make_replan_mode(self) -> ReplanMode:
+        """按 ``MPCConfig.async_mode`` 构建重规划模式对象。
+
+        MC-04：重启回合时用新实例丢弃上一回合的 ``_result``/``_submitted``
+        标志（策略类不由本切片维护，故以重新构造代替跨对象改私有字段）。
+
+        Returns:
+            ``AsyncReplanMode``（异步）或 ``SyncReplanMode``（同步）。
+        """
+        if self._config.async_mode:
+            return AsyncReplanMode(self._replanner)
+        return SyncReplanMode(self._sync_replan_fn)
+
+    def _reset_episode_state(self) -> None:
+        """重置全部回合级状态（MC-04：同一实例 start→stop→再 start）。
+
+        构造级状态（env/config/solver/limits/策略参数）保持不动；本方法只清
+        上一回合留下的控制缓冲、规划字段、终止事实、异步应用标志，以及策略
+        对象内部的回合级状态（随挥起始/记录位置、refine hysteresis）。由
+        :meth:`start` 在新回合被接受之后调用，避免被拒绝的重复 start 破坏
+        正在运行的回合。
+        """
+        self._step_count = 0
+        self._U_buffer = np.zeros((0, self._NU))
+        self._buffer_idx = 0
+        self._k_hit = 0
+        self._p_hit = np.zeros(3)
+        self._v_ball_hit = np.zeros(3)
+        self._n_des = np.zeros(3)
+        self._d_hat = np.zeros(3)
+        self._v_hit_desired = np.zeros(3)
+        self._d_follow = np.zeros(3)
+        self._U_prev = np.zeros((0, self._NU))
+        self._x_current = np.zeros(self._env.NX)
+        # 随挥状态（V11 行 1054-1061）
+        self._ball_was_hit = False
+        # 结束标志
+        self._ball_unreachable = False
+        self._done = False
+        # 异步状态
+        self._mpc_horizon = self._config.total_horizon
+        # 规划生命周期/异步应用状态（B4 S10-S12）：上一回合失败事实不得泄漏
+        self._planning_failed = False
+        self._planning_error = None
+        self._last_plan_outcome = "ok"
+        self._async_prefix_len = 0
+        self._async_short_prefix = False
+        self._last_applied_generation = 0
+        self._refine_suggestion = None
+        # 重规划上下文（start() 重新构建，此处先清空以防被拒绝路径误用）
+        self._replan_state = None
+        # 策略对象内部回合级状态（随挥起始/记录位置、refine hysteresis）
+        self._follow_through.reset()
+        self._refiner.reset()
+        # 重规划模式的请求/结果标志
+        self._replan_mode = self._make_replan_mode()
 
     def _sync_replan_fn(self, request: PlanRequest) -> Any:
         """同步重规划闭包 — 供 SyncReplanMode 调用。
@@ -481,7 +535,19 @@ class MPCController:
             ball_pos: 球当前位置 (3,)。
             ball_vel: 球当前速度 (3,)。
             arm_state: 臂状态 [q(NQ), qdot(NV)]，形状 (NQ+NV,)；NQ/NV 由环境决定（R1D 7、RM65 6）。
+
+        Raises:
+            RuntimeError: 上一代后台规划线程仍在运行（重复 start 被拒，
+                沿用 ``AsyncReplanner.start()`` 既有合同）。拒绝发生在任何
+                回合级状态改写之前，正在运行的回合保持原样。
         """
+        # MC-04(a)：重复 start 必须被拒绝（沿用 AsyncReplanner 既有合同），
+        # 且拒绝发生在任何回合级状态被改写之前——不得破坏正在运行的回合。
+        if self._replanner is not None and self._replanner.is_running:
+            raise RuntimeError("上一代规划线程尚未退出，拒绝启动新代")
+        # MC-04(b)：新 start 被接受后才重置上一回合的回合级状态。
+        self._reset_episode_state()
+
         self._x_current = arm_state.copy()
 
         # 1. 计算击球方向（V11 行 819-838）→ DirectionPolicy

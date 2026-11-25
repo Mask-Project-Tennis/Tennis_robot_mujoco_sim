@@ -37,9 +37,14 @@ NPZ 亦有入库先例（`experiment_data/`、`paper/video/assets/seed47_full.np
 
 ## 来源与生成环境
 
-- 原始目录（主工作区，复制时仍存在）：
+> 口径（2026-11-25 B2 合并预检 MC-37）：下面两条是**历史来源路径**，位于本机主工作区的
+> 被忽略目录 `results/`（不随仓库分发）。它们只用于追溯基线出处，**不是复现或校验的前提**：
+> 测试只读本 fixture 目录与 `manifest.json` 里记录的字节数/sha256，命令见下节“本机复跑”。
+> 干净 clone / 纯 worktree 没有这些路径也能完整运行两条 T0 测试。
+
+- 原始目录（主工作区，复制时仍存在；历史来源，不随仓库分发）：
   `/data/fxy/research/Tennis_robot_mujoco_sim/results/r1d_v12_parity/baseline/platforms/linux-x86_64/`
-- 来源 manifest：
+- 来源 manifest（历史来源，不随仓库分发）：
   `/data/fxy/research/Tennis_robot_mujoco_sim/results/r1d_v12_parity/baseline/manifest.json`
   （schema `r1d_v12_parity_t0_baseline_v2`）
 - 生成时间：`2026-11-20T22:43:10.207157+08:00`；git head
@@ -50,9 +55,9 @@ NPZ 亦有入库先例（`experiment_data/`、`paper/video/assets/seed47_full.np
   exports 含 `backward_pass/check_step/forward_pass_linesearch/forward_pass_single/
   linearize_analytical_batch/sim_step`，`missing_exports=[]`）。RM65 后端选择为
   `--solver-backend auto` → 兼容环境走 `src.cpp.solver_cpp.ILQTSolver`。
-  因此这些基线**只对 C++ 后端有意义**：C++ 扩展不可用时测试必须显式 skip
-  （reason 写明“T0 基线由 C++ 后端生成，当前 C++ 扩展不可用”），
-  不能用 Python 后端结果与 C++ 基线对照。
+  因此这些基线**只对 C++ 后端有意义**：C++ 扩展不可用时两条 T0 测试**明确失败**
+  （`pytest.fail`，提示先在当前工作树 `python setup.py build_ext --inplace`；2026-11-25 起
+  不再静默 skip，属明确的环境前置失败），不能用 Python 后端结果与 C++ 基线对照。
 - 生成命令（来源 manifest `commands`，两次运行 a/b）：
 
   ```bash
@@ -67,13 +72,35 @@ NPZ 亦有入库先例（`experiment_data/`、`paper/video/assets/seed47_full.np
   T0 测试运行时为了**不污染 `results/`**，会显式追加
   `--output <tmp_path>/...`（只改产物目录，不影响数值）。
 
+## 本机复跑（回归命令，2026-11-25 B2 合并预检实测）
+
+两条 T0 测试在本机（Linux x86_64 / glibc 2.35；python 3.11.16 / mujoco 3.9.0 /
+numpy 2.4.6 / scipy 1.17.1 / pytest 9.1.1；当前工作树已构建 C++ 扩展）实测 **2 passed（2.50 s，exit 0）**：
+
+```bash
+python -m pytest -q "tests/test_v12_shared_pipeline.py::test_rm65_torque_matches_t0_baseline"
+python -m pytest -q "tests/test_v12_shared_pipeline.py::test_rm65_position_matches_t0_baseline"
+```
+
+测试内部实际执行的 CLI（与上面“生成命令”的差异只有 `--output` 指向临时目录，只改产物位置、
+不影响数值；测试断言 NPZ 逐键 `np.array_equal`）：
+
+```bash
+python scripts/rm65_mpc_v12.py --serve-box --ball-speed 7 --seed 42 --no-plot \
+    --output <tmp_dir>/rm65_torque_out --dump-trajectory <tmp_dir>/rm65_torque_new.npz
+# position：同一命令追加 --position-mode，输出名换 rm65_position_*
+```
+
+`manifest.json` 的 `platforms["linux-x86_64"]["replay"]` 记录本次复跑的平台、环境、后端、
+命令与结果。复跑前后四份 NPZ 的 sha256 与入库值完全一致（未被修改），见上表。
+
 ## 确定性与逐位相等
 
 - `determinism_{torque,position}.json`（来源侧）与 fixture 内 a/b 对照均为
   `keys_equal=true`、`all_equal=true`、`max_abs_diff=0.0`；两次运行文件
   sha256 完全相同。逐键明细见证据日志
-  `.workflow/acceptance-repair-v2/evidence/wp5-determinism.log`（本文档所在 worktree 的上级
-  `.workflow/` 目录）。
+  `.workflow/acceptance-repair-v2/evidence/wp5-determinism.log`（本地过程资料，不随仓库分发；
+  记录的是 2026-11-24 复制时的确定性证据，不是复现前提）。
 - 因此本 fixture 的判定语义是：同平台、C++ 后端、同命令/seed 下，新管线输出应与基线
   **逐字节/逐键完全一致**（不是容差比较）。
 
@@ -100,5 +127,5 @@ linux 与 windows 基线不是逐位一致（例如 torque 的 `u` 最大绝对�
 1. 定位 fixture 目录 `tests/fixtures/t0_baselines/<platform_tag()>/`（`ROOT` 定位）；
 2. 读取 `manifest.json`，校验当前平台每个文件的**存在性、字节数、sha256**，
    与 manifest 不一致 → 直接 fail（明确信息，不 skip）；
-3. 校验 `src.cpp.is_available()`（C++ 扩展可用）；不可用 → 显式 skip
-   （环境前置缺失，不是测试失败，也不是断言通过）。
+3. 校验 `src.cpp.is_available()`（C++ 扩展可用）；不可用 → `pytest.fail` 并给出
+   `python setup.py build_ext --inplace` 构建提示（明确的环境前置失败，不静默 skip）。

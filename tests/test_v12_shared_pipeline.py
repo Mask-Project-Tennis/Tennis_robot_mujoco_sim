@@ -398,15 +398,17 @@ def _require_t0_baseline(fixture_path: Path) -> Path:
 
 
 def _require_t0_cpp_backend() -> None:
-    """确认 C++ 后端可用；T0 基线由 C++ 后端生成，缺失时显式 skip。
+    """确认 C++ 后端可用；缺失时显式失败而非静默 skip。
 
-    该 skip 是环境前置缺失（未在当前工作树构建 C++ 扩展），不是断言通过；
-    不能用 Python 后端结果与 C++ 基线做逐位比较。
+    T0 基线由 C++ 后端生成，本用例是 C++ 专项语义用例：当前工作树未构建
+    扩展时属“明确的环境前置失败”，必须报错并给出构建提示（AGENTS.md 与
+    MC-30/32 合同），不得用 skip 掩盖；纯 Python 回退用例不受影响。
+    也不能用 Python 后端结果与 C++ 基线做逐位比较。
     """
     from src import cpp
 
     if not cpp.is_available():
-        pytest.skip(
+        pytest.fail(
             "T0 基线由 C++ 后端生成，当前 C++ 扩展不可用"
             "（src.cpp.iLQR_Core 导入失败；请先在当前工作树执行 "
             "`python setup.py build_ext --inplace`）"
@@ -416,10 +418,22 @@ def _require_t0_cpp_backend() -> None:
             ILQTSolver as _CppILQTSolver,  # noqa: F401
         )
     except ImportError as exc:  # pragma: no cover - 依赖构建环境
-        pytest.skip(
+        pytest.fail(
             "T0 基线由 C++ 后端生成，当前 C++ 扩展不可用"
-            f"（src.cpp.solver_cpp 导入失败: {exc}）"
+            f"（src.cpp.solver_cpp 导入失败: {exc}；请先在当前工作树执行 "
+            "`python setup.py build_ext --inplace`）"
         )
+
+
+def test_require_t0_cpp_backend_fails_instead_of_skipping(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """C++ 专项前置缺失必须显式失败：禁止 skip 冒充“未运行即通过”。"""
+    from src import cpp
+
+    monkeypatch.setattr(cpp, "is_available", lambda: False)
+    with pytest.raises(pytest.fail.Exception, match="build_ext"):
+        _require_t0_cpp_backend()
 
 
 def test_rm65_torque_matches_t0_baseline(tmp_path: Path) -> None:

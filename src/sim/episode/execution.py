@@ -54,6 +54,7 @@ from src.sim.episode.physics import PhysicsOverride
 from src.sim.episode.post_hit import run_post_hit
 from src.sim.episode.preparation import prepare_episode
 from src.sim.episode.results import (
+    _aggregate_safety_stop_count,
     build_early_stop_result,
     build_result,
     build_unreachable_result,
@@ -206,6 +207,15 @@ def _finalize_phase_safety(
         recovery,
         emergency_stop_count=emergency_stop_count,
     )
+    # MC-11：把同源安全停止次数聚合回 run_metrics（运行指标与观察器证据是
+    # 同一事实的两个来源别名，取「存在即 1 / max」，不累加、不伪造 0），
+    # 由结果层投影到 V12EpisodeResult.metrics 顶层供产物/worker 消费。
+    if isinstance(run_metrics, dict):
+        safety_stop_count = _aggregate_safety_stop_count(
+            run_metrics, safety_evidence
+        )
+        if safety_stop_count is not None:
+            run_metrics["safety_stop_count"] = safety_stop_count
     return emergency_stop_count, safety_evidence
 
 
@@ -222,9 +232,11 @@ def _resolve_deadline_monotonic(
 ) -> float | None:
     """把软 deadline 秒数折算为绝对 monotonic 截止时刻（None 表示不设期限）。
 
-    显式 ``soft_deadline_s`` 优先；facade 旧签名被冻结测试锁死、不允许新增
-    参数，因此 worker 通过环境变量 ``R1D_SOFT_DEADLINE_S``（秒）注入协作式
-    软截止时间。环境变量缺失或空串保持 None；非正数、NaN/inf 或非法文本抛
+    显式 ``soft_deadline_s`` 优先；facade ``run_v12_episode`` 的冻结签名里
+    ``soft_deadline_s`` 仍不是公开参数（只追加了 ``ball_initial_state``/
+    ``evaluation_protocol``/``physics_override``/``cancellation`` 四个可选参数），
+    因此调参 worker 通过环境变量 ``R1D_SOFT_DEADLINE_S``（秒）注入协作式软
+    截止时间（调度器按 ``max(1.0, 0.9 × timeout)`` 写入子进程环境）。环境变量缺失或空串保持 None；非正数、NaN/inf 或非法文本抛
     ``ValueError``（不静默忽略，避免误以为已启用超时）。
 
     Args:
@@ -425,6 +437,18 @@ def _run_after_main_phase(
                 and run_metrics.get("execution_stop_reason") is None
             ):
                 run_metrics["execution_stop_reason"] = str(recovery_stop)
+            # C2-01：恢复段的安全失败（滤波拒绝/执行侧安全停止）可以与同一
+            # 边界发生的取消/超时并存。recovery 已把独立终态事实锁存到既有
+            # run_metrics 通道（安全原因仍由 failure_reason/execution_stop_reason
+            # 保留）；编排层必须读取这些事实并以 cancelled/timed_out 跳过恢复后
+            # 评价，而不是只看 recovery.failure_reason 的固定终态字符串。
+            if bool(getattr(recovery, "failed", False)) and isinstance(
+                run_metrics, Mapping
+            ):
+                if bool(run_metrics.get("cancelled", False)):
+                    cancelled = True
+                if bool(run_metrics.get("timed_out", False)):
+                    timed_out = True
         # R1-06：恢复保持段完成后，从同一 assembly.safety 读取终值并固化
         # 安全证据（恢复期间 safety.filter 可能新增紧急制动；未知保持 None）。
         _, safety_evidence = _finalize_phase_safety(

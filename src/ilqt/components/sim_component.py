@@ -569,6 +569,35 @@ class SimComponent:
                 return observed
         return self._execution_stop_reason
 
+    def check_x_wall_stop(self) -> str | None:
+        """POST-step 补查 X 平面墙并锁存执行层停止原因（C-003/C-008）。
+
+        本方法是 X 墙判定的**唯一实现**：``execute`` 的前向物理步进后与
+        打后保持（``post_hit``）的直接步进路径在每次 ``step_full`` 返回后
+        都调用它，保证两条实际步进路径使用同一规则，不复制墙参数/比较式。
+        重复调用幂等——已锁存时不再比较、不重复累加任何计数；关闭 X 墙
+        （R1D 缺省）或未解析硬约束 body 时直接返回。
+
+        Returns:
+            本次检查后的执行层锁存原因（仅 ``"x_wall_violation"`` 或
+            ``None``；观测器原因由 ``execution_stop_reason`` 属性合并）。
+        """
+        env = self._env
+        # 墙判定读的是最新几何位置，必须先把运动学刷新到本步末状态。
+        env.update_kinematics()
+        if (
+            self._x_wall_enabled
+            and self._hard_x_body_ids
+            and self._execution_stop_reason is None
+        ):
+            x_wall_limit = self._x_wall_limit
+            if x_wall_limit is not None and any(
+                env.data.xpos[bid, 0] > x_wall_limit
+                for bid in self._hard_x_body_ids
+            ):
+                self._execution_stop_reason = "x_wall_violation"
+        return self._execution_stop_reason
+
     def execute(self, u_cmd: np.ndarray) -> None:
         """执行控制指令 — 封装 V11 逐步仿真逻辑。
 
@@ -659,18 +688,8 @@ class SimComponent:
         # 一个 dt，因此本步真实 X/U/history/接触证据不被隐藏的补步覆盖。
         # runner 的 S4 通道读到该原因后一步即停（不计 safe_steps）。
         # R1D（无 x_wall 参数）或墙关闭时完全跳过，行为与旧实现一致。
-        env.update_kinematics()
-        if (
-            self._x_wall_enabled
-            and self._hard_x_body_ids
-            and self._execution_stop_reason is None
-        ):
-            x_wall_limit = self._x_wall_limit
-            if x_wall_limit is not None and any(
-                env.data.xpos[bid, 0] > x_wall_limit
-                for bid in self._hard_x_body_ids
-            ):
-                self._execution_stop_reason = "x_wall_violation"
+        # 判定规则集中在 check_x_wall_stop（post_hit 直接步进路径共用）。
+        self.check_x_wall_stop()
 
         # ---- 接触检测（V11 2036-2062；R1D 按解析 geom ID + 真实接触过滤）----
         ball_racket_hit = False

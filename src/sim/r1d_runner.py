@@ -19,7 +19,8 @@
 - 3.9 ``SimComponent``（按解析 geom ID 判定接触）+ ``SimPerception`` +
   ``classify_hit_result(robot_name="R1-A7-D")``
 
-复用 ``EpisodeRunner``（4 组件 + 5 hook），不复制 V12 主循环。
+复用 ``EpisodeRunner``（4 个组件 + 6 个可选 hook 槽：pre_plan/post_plan/
+post_exec/on_unsafe/on_done/on_executed），不复制 V12 主循环。
 """
 
 from __future__ import annotations
@@ -424,17 +425,35 @@ def _summarize(
     hit_type = "active" if active else ("passive" if passive else "miss")
 
     # 失败原因（从可观察信号推断；正常走完为 None）
+    # 判定顺序即优先级（安全事实优先，任何安全停止不得被其它信号覆盖）：
+    # ① 运行期异常原样上报；② 规划侧安全滤波拒绝/停止；
+    # ③ 球状态不可得（safe_steps 未走满）；④ 控制器可见规划失败（不得被
+    # “曾 active 命中 + mpc_done”掩盖）；⑤ 已真实 active 命中且控制器正常
+    # 结束时为正常收尾；⑥ 其余不可达 latch；⑦ 步数上限内正常走完。
     total_steps = int(metrics.get("total_steps", 0))
     safe_steps = int(metrics.get("safe_steps", 0))
     mpc_done = bool(metrics.get("mpc_done", False))
     if metrics.get("error") is not None:
         failure_reason = str(metrics["error"])
-    elif bool(getattr(mpc, "ball_unreachable", False)):
-        failure_reason = "ball_unreachable"
     elif unsafe_stopped:
+        # 安全优先：安全滤波停止必须如实上报，不得被 ball_unreachable 等覆盖
         failure_reason = "safety_filter_stop"
     elif safe_steps < total_steps:
         failure_reason = "ball_state_unavailable"
+    elif bool(getattr(mpc, "planning_failed", False)):
+        # 规划异常终止（控制器 outcome=error 时自行置 done=True，不抛出）：
+        # 必须如实上报，不能被“曾 active 命中 + mpc_done”误判为正常收尾。
+        # 安全停止/运行期异常仍在更早分支优先，不被本分支覆盖。
+        failure_reason = "planner_error"
+    elif active and mpc_done:
+        # 已发生真实 active 触球且控制器正常结束：命中后球飞离工作区会让异步
+        # 重规划 latch mpc.ball_unreachable，这只是正常收尾语义，不得改写为
+        # 失败（否则会把真实命中误报为 ball_unreachable）。安全边界不受影响：
+        # 安全停止已在②优先上报，异常已在①上报，此处只处理「命中已发生 +
+        # 控制器自认完成」的收尾；未命中/未完成的不可达仍在⑤如实上报。
+        failure_reason = None
+    elif bool(getattr(mpc, "ball_unreachable", False)):
+        failure_reason = "ball_unreachable"
     elif not mpc_done and total_steps >= int(task.max_steps):
         failure_reason = None  # 步数上限内正常走完（未触发随挥结束）
     else:

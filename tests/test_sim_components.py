@@ -200,7 +200,7 @@ def test_effort_excludes_ball_and_inactive_dofs() -> None:
     主体 fake 与等价覆盖见 tests/test_active_dof_addressing.py（PT-R1-01）；
     本 node 名与计划验收（tuning:T01）一致。
     """
-    from test_active_dof_addressing import (
+    from tests.test_active_dof_addressing import (
         _ACTIVE_DOF_INDICES,
         _NU,
         _FakeR1DExecutionEnv,

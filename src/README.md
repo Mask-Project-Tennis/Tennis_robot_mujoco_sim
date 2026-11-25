@@ -144,8 +144,8 @@ from src.real.r1d_factory import build_r1d_arm              # R1D 单臂驱动�
 - `replan_core.py`：`do_replan` 完整重规划编排（含 Tube 构建 + iLQR 求解 + warm-start；类型化签名 `do_replan(request, env_plan, state, config, robot_limits, solver)`）
 - `ball_predictor.py`：`BallPredictor` 解析抛物线预测（无 MuJoCo 依赖）
 - `mpc_controller.py`：★ `MPCController` 可组合规划模块（封装完整规划生命周期，含策略注入）+ `MPCConfig` + `MPCStepResult`
-- `episode_runner.py`：★ `EpisodeRunner` 通用管线编排器（4 组件：mpc/perception/safety/executor + 5 hook 插入点，仿真/真机共用）
-- `step_context.py`：`StepContext` 步骤上下文（pre_plan/post_plan/post_exec/on_unsafe/on_done hook 间数据传递容器）
+- `episode_runner.py`：★ `EpisodeRunner` 通用管线编排器（4 组件：mpc/perception/safety/executor + 6 个可选 hook 槽，仿真/真机共用；`on_executed_hooks` 在 execute 完整返回后、执行侧停止/取消/超时判定之前运行，只做“每物理步一条记录”，`post_exec_hooks` 仅对完整通过判定的步运行）
+- `step_context.py`：`StepContext` 步骤上下文（pre_plan/post_plan/post_exec/on_unsafe/on_done/on_executed hook 间数据传递容器）
 - `strategy_config.py`：`StrategyConfig` 策略注入容器（聚合 follow_through/hit_refiner/phase_schedule/direction，None → 默认实现）
 - `strategies/`：★ 可插拔策略模块
   - `follow_through.py`：`PlannedFollowThrough`（随挥策略，kp/kd 可通过 MPCConfig 配置）
@@ -215,7 +215,7 @@ from src.real.r1d_factory import build_r1d_arm              # R1D 单臂驱动�
 
 ### utils/ — 工具
 
-- `mujoco_loader.py`：跨平台安全模型加载（Windows 中文路径自动复制到临时 ASCII 目录）；每次 `MjModel.from_xml_path` 前清空 MuJoCo 资产缓存，避免满容量缓存下 stale 命中（开销口径见 AGENTS.md 跨平台注意事项）
+- `mujoco_loader.py`：跨平台安全模型加载（Windows 中文路径自动复制到临时 ASCII 目录）；每次 `MjModel.from_xml_path` 前清空 MuJoCo 资产缓存，避免满容量缓存下 stale 命中；清缓存 API 存在但调用失败时抛 `RuntimeError` 拒绝本次加载（不静默继续、不回退旧资产，仅旧版 MuJoCo 无该 API 时 debug 跳过）；仅 `mujoco.FatalError`（MuJoCo C 层加载失败）被链式包装为 `RuntimeError`（保留 `__cause__`），其它加载异常按原类型传播（如文件缺失仍为 `ValueError`）。开销口径见 AGENTS.md 跨平台注意事项
 - `mujoco_model_state.py`：MuJoCo 派生常量刷新唯一入口——`refresh_model_constants(model)` 用 scratch `MjData` 调 `mj_setConst`，重算 `dof_M0`/`dof_invweight0`/`body_subtreemass`/`body_invweight0` 等派生量；只改 model 派生字段，不重建模型、不推进物理步、不读改写 live `MjData`，幂等且 import 零副作用
 - `noise.py`：噪声注入（观测/力矩/初始关节，per-axis std + Z clamp）
 - `math_utils.py`：通用数学工具

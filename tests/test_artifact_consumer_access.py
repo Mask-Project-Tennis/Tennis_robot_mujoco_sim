@@ -485,3 +485,30 @@ def test_paper_smoke_metrics_legacy(
     assert metrics["physical_hit"] is True
     assert metrics["v_racket_at_hit"] == pytest.approx(1.2)
     assert metrics["ball_out_speed"] == pytest.approx(5.0)
+
+
+def test_writer_persists_safety_stop_count_and_evaluation_skipped_reason(
+    tmp_path: Path, resolved_config: Any
+) -> None:
+    """真实 writer 落盘：安全停止次数与评价跳过原因可从产物独立核验。
+
+    B2/S9（用户协调事项①）：这两项此前只存在于 metrics（及 safety_evidence
+    内层），不随 v2 payload 落盘；补透传后必须能从磁盘产物直接读回，且与
+    metrics 单源一致（缺失不写、不伪造）。
+    """
+    result = _fabricated_result(resolved_config)
+    result.metrics.update(
+        {
+            "safety_stop_count": 1,
+            "evaluation_skipped_reason": "wall_timeout",
+        }
+    )
+    out = tmp_path / "episode"
+    payload = write_episode_artifacts(result, out)
+    assert payload["safety_stop_count"] == 1
+    assert payload["evaluation_skipped_reason"] == "wall_timeout"
+
+    on_disk = json.loads((out / ARTIFACT_JSON_NAME).read_text(encoding="utf-8"))
+    assert on_disk["schema"] == "v12_episode_v2"
+    assert on_disk["safety_stop_count"] == 1
+    assert on_disk["evaluation_skipped_reason"] == "wall_timeout"

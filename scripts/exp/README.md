@@ -277,9 +277,11 @@ B5/S12 起新物化的 T7 任务默认使用 `r1d_tuning_task_v3`；
 
 ### T2 子进程监督：Windows 启动闸门、退出码与 pid 语义
 
-> 合同来源：`scripts/exp/episode_process.py` 的既有实现与测试。本仓库 CI 是 POSIX；
-> Windows 分支只通过注入 `_is_windows` + 假 kernel32/假 Job + 真实轻量 Python 启动闸门
-> 做 mock 验证，**不构成原生 Windows 验收**（边界见本节末）。
+> 合同来源：本节描述 `scripts/exp/episode_process.py` 的**当前实现**与其测试
+> （`retain_job` 等为 a53150e 新增，不是更早版本的既有合同）。本仓库 CI 是 POSIX；
+> Windows 分支通过注入 `_is_windows` + 假 kernel32/假 Job + 真实轻量 Python 启动闸门
+> 做“注入 + 真实启动闸门”验证（不是纯 mock），**不构成原生 Windows 验收**
+> （边界见本节末）。
 
 - **Windows 必须传 registry**：Windows 上 `registry=None` 时，`run_episode_subprocess`
   在创建任何文件/目录/子进程/Job 之前直接抛 `ValueError`（副作用前失败）；POSIX 仍允许
@@ -291,18 +293,22 @@ B5/S12 起新物化的 T7 任务默认使用 `r1d_tuning_task_v3`；
   1. `registry.register`；
   2. 写 `process.json`（state=running）；
   3. `_assign_windows_job`（创建 Job 并绑定闸门 pid）；
-  4. `registry.attach_job`（Job 所有权登记到 registry）；
+  4. `registry.attach_job`（Job 所有权登记到 registry；`attach_job` 抛错时先把句柄
+     转交 `registry.retain_job` 持久持有，再重抛首个异常。`attach_job` 因 registry
+     条目缺失而静默跳过、或 `retain_job` 自身失败时，句柄**没有持久所有者**——这是
+     已知缺口，见本节末“未验证边界”）；
   5. 取消检查；
   6. 写 GO 字节放行；
   7. 闸门进程内 `Popen` 目标命令。
 
-  因此“GO 前无目标执行”是**合同**，不是时序巧合：目标及其后代从第一条指令起就在 Job 内，
-  关闭“启动→绑定”窗口的后代逃逸。
+  因此“GO 前无目标执行”是**设计意图与可验证合同**（Linux 上用注入 + 真实闸门路径的
+  行为用例覆盖）；“目标及其后代从第一条指令起就在 Job 内、关闭启动→绑定窗口的后代
+  逃逸”依赖 Windows Job 继承语义，属**原生 Windows 未验证**项（见本节末）。
 - **退出码约定**：
 
   | 退出码 | 含义 |
   |---|---|
-  | 125 | 闸门未收到 GO 就退出（父进程取消/EOF/父进程死亡/放弃放行）；真实目标从未启动 |
+  | 125 | 闸门未收到 GO 就退出；真实目标从未启动。四种条件：① stdin EOF（父进程取消/死亡/未放行即关 stdin）；② 读到非 GO 字节；③ 读 stdin 抛 OSError；④ 解释器无 stdin buffer（如 pythonw） |
   | 127 | 闸门已收到 GO，但目标命令 `Popen` 启动失败（OSError） |
   | 其它 | 目标正常/异常退出码原样透传（Windows ≥2^31 高码见下一条有符号 int32 转换） |
 
@@ -310,15 +316,20 @@ B5/S12 起新物化的 T7 任务默认使用 `r1d_tuning_task_v3`；
   而 CPython 3.12 及更早版本的 `sys.exit` 用 `PyLong_AsLong` 转换，超过 `0x7FFFFFFF` 的
   值会溢出并被静默折叠为 `0xFFFFFFFF`（bpo-24045 / gh-68233）。闸门因此在出口处先做
   32 位有符号转换（`_to_signed_int32`），`ExitProcess` 再取低 32 位，使 0 / 7 / 127 /
-  崩溃码（如 `0xC0000005`）的位模式保持不变；转换函数有本机（Linux）可验证的单元测试。
-  **原生 Windows 端到端退出码矩阵仍未验收**（pending-native，见本节末）。
+  崩溃码（如 `0xC0000005`）的位模式保持不变。该转换是**按 CPython ≤3.12 在 Windows
+  上的行为（读 CPython 源码 `Python/pythonrun.c` 与议题 gh-68233 得出，未在本机复现）
+  做的防御性转换**；Linux 上仅验证转换函数语义，**原生 Windows 端到端未验证**
+  （pending-native，见本节末）。
 - **pid 语义**：`process.json`/运行记录中的 pid 是**闸门进程 pid**，不是目标子进程 pid；
   Job 绑定与整树终止/确认都作用于闸门及其后代。POSIX 下同一字段是 supervisor/进程组
   leader 的 pid（Job 相关行为不适用）。
 - **前提（失败关闭）**：闸门命令固定为
   `[sys.executable, "-I", "-S", "-c", <闸门源码>, *目标命令]`；闸门只使用标准库
-  `sys`/`subprocess`，不 import 项目模块。`sys.executable` 缺失/为空时直接抛 `OSError`，
-  拒绝退化为直接启动（否则无法关闭“启动→绑定”窗口）。
+  `sys`/`subprocess`，不 import 项目模块。`sys.executable` 缺失/为空时
+  `_windows_launch_gate_command` 抛 `OSError`；`run_episode_subprocess` 把它转成
+  `ProcessOutcome.error`（`exit_code=None`，非 timeout/interrupted），发生在打开
+  stdout/stderr 之后、`Popen` 之前——**没有启动任何子进程**，也不重试或退化为直接
+  启动（否则会重新打开“启动→绑定”窗口）。
 - **取消时序**：GO 之前取消（调用前、Job 绑定或 registry 登记期间）→ 不写 GO、真实目标不
   启动，走“未放行闸门回收”（关闭 stdin 制造 EOF，只要求闸门 leader 回收），函数以
   `interrupted=True` 返回主动取消终态，闸门以 125 退出（`process.json` 的 exit_code 即
@@ -326,15 +337,26 @@ B5/S12 起新物化的 T7 任务默认使用 `r1d_tuning_task_v3`；
   等待循环检查取消”的行为已由 D3 取消时序修复移除，不属当前合同。生产调用方
   `scripts/exp/run_r1d_tuning.py` 会把协调器主动取消归一为 `exit_code=0` 的 interrupted
   结果，取消不计科学失败。
-- **清理窗口**：未放行闸门回收确认窗口 5 s，超时兜底 `kill` 后再等 1 s 强制终止宽限；确认
-  整树退出后才注销 registry 条目并关闭 Job，未确认则保留 registry 条目与 Job 句柄供
-  `terminate_all`/下一轮重试，绝不以 leader 退出冒充已清理。
+- **清理窗口**：未放行闸门回收确认窗口默认 5 s（`_WINDOWS_LAUNCH_GATE_CONFIRM_TIMEOUT_S`，
+  由契约用例守护），超时兜底 `kill` 后再等 1 s 强制终止宽限；确认整树退出后才注销 registry
+  条目并关闭 Job，未确认则保留 registry 条目与 Job 句柄供 `terminate_all`/下一轮重试，
+  绝不以 leader 退出冒充已清理。
+- **两类清理语义必须分开记录，不得混称“已验收”**：① **协调器存活时**的清理/重试——
+  `terminate_all` 对注册表内未确认条目重新 terminate + 确认，有仓库行为测试覆盖；
+  ② **协调器自身死亡**——依赖 Windows Job 的 `KILL_ON_JOB_CLOSE`：句柄随进程死亡被内核
+  关闭时终止整树。这一路**仓库内没有可复现测试（Linux 无该语义），只能原生 Windows
+  验收**，属未完成项。
 - **未验证边界（本批不验收）**：原生 Windows 命令行引用往返、原生 Windows 端到端退出码
   矩阵（含 ≥2^31 高码在经闸门往返后的实际值）、`KILL_ON_JOB_CLOSE` 的原生语义、`-I` 下
   stderr 编码、venv launcher 风险均未在原生 Windows 验证，不得据此宣称已支持或已规避。
   高退出码的 32 位有符号转换虽已按 CPython ≤3.12 语义实现并有本机单元测试，仍**不等于**
-  原生 Windows 验收。其中 venv launcher（`sys.executable` 指向 venv 启动器而非真实解释器）
-  仅为观察到的风险点，**未证实**，不得写成事实。
+  原生 Windows 验收。此外：① `attach_job` 条目缺失静默跳过 / `retain_job` 自身失败时
+  Job 句柄没有持久所有者（已知缺口，尚未闭合）；② 两份进程测试文件中的跨平台用例与
+  Windows 专用用例**均未在原生 Windows 机器运行过**（本仓库 CI 是 POSIX，Linux 上
+  platform 标记者直接 skip）；原生 Windows 待验用例清单由 S8 验收时按任务记录逐条
+  执行（任务记录不入库，故此处不引用仓库内路径）。
+  其中 venv launcher（`sys.executable` 指向 venv 启动器而非真实解释器）仅为观察到的
+  风险点，**未证实**，不得写成事实。
 - **本批范围**：Windows 7 与嵌套 Job（nested job）不在本批范围，本节不对其行为作断言。
 
 ## 允许依赖

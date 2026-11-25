@@ -24,8 +24,23 @@
 #   provisional。
 # - q_lower/q_upper 保持 null：模型 jnt_range 是位置限位唯一权威，
 #   由 model_factory.load_robot_model 绑定后回填（不入 provisional_fields）。
-# - dt/init_q/scene：沿阶段 2 r1d_runtime_left.yaml 逐值复制（本身 provisional）。
+# - dt/init_q/scene：dt 与 scene 沿阶段 2 r1d_runtime_left.yaml 逐值复制
+#   （本身 provisional）；init_q 由 2026-11-25 B2/WP5 S6 重新标定（见下节）。
 # 关节顺序与 r1d_left.yaml active_joint_names 同序（URDF 原名）。
+#
+# S6 左臂标定（2026-11-25，B2/WP5，左臂 current-geometry active 固定案例）：
+# - 旧 init_q [0.0, 0.2, 0.0, -0.6, 0.0, 0.0, 0.0]（阶段 2 复制值）下初始拍心
+#   位于 [0.006, 0.059, 1.737] m，与解析击球点 [0.540, 0.267, 1.350] m 相距
+#   0.692 m；按 t_hit=0.442 s 平均需 1.57 m/s > max_tcp_speed 1.2 m/s，物理上
+#   不可能按时到达，远段重规划（k_hit>far_threshold）由 JT 位置伺服抢跑，第
+#   22 步 TCP 1.31 m/s 被安全滤波紧急停止。
+# - 新 init_q = 解析击球点沿来球方向后撤 0.30 m 的准备点的位置 IK 解（数值
+#   求解，非实测）：关节限位最小裕度 21.25°、IK 残差 9.9e-5 m、初始位形无
+#   禁止对接触；初始拍心 [0.335, 0.255, 1.131] 距工作区中心 0.307 m（保留
+#   “准备姿态离目标足够远”的几何前提，供共享 JT 单元测试的距离假设成立）。
+#   它是本机 Python FD 下真实 active 命中的准备姿态，属仿真建模试验值，
+#   provisional，不冒充真机姿态。
+# - max_tcp_speed 1.2 m/s 硬限未改动；来球/工作区/球物理未改动。
 schema_version: 1
 robot_id: unitree_r1d
 joint_names: [left_shoulder_pitch_joint, left_shoulder_roll_joint,
@@ -33,7 +48,9 @@ joint_names: [left_shoulder_pitch_joint, left_shoulder_roll_joint,
               left_wrist_roll_joint, left_wrist_pitch_joint,
               left_wrist_yaw_joint]
 dt: 0.005                    # 仿真计算步长，与阶段 2 一致（provisional）
-init_q: [0.0, 0.2, 0.0, -0.6, 0.0, 0.0, 0.0]  # 阶段 2 准备姿态逐值复制（provisional）
+init_q: [1.6265297794832498, 0.16532674205653303, 1.1305694681841376,
+         -0.15900801598257056, 0.4384717053481972, -0.152696643088371,
+         0.47111006923636617]  # S6 标定准备姿态：击球点沿来球方向后撤 0.30m 的 IK 解（provisional，见文件头）
 held_q: []                   # held_joint_names=[]，保持关节无角度
 kp: [400.0, 400.0, 250.0, 120.0, 60.0, 40.0, 40.0]   # 仿真 PD 位置增益（provisional，见文件头）
 kd: [12.0, 12.0, 8.0, 5.0, 2.5, 1.5, 1.5]            # 仿真 PD 阻尼增益（provisional）

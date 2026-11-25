@@ -27,13 +27,13 @@ import numpy as np
 import pytest
 
 from src.ilqt.run_control import CancelToken
+from src.sim.configuration import resolve_v12_config
 from src.sim.episode import execution as execution_module
 from src.sim.episode.preparation import prepare_episode
 from src.sim.episode.results import (
     build_early_stop_result,
     build_unreachable_result,
 )
-from src.sim.v12_config import resolve_v12_config
 
 # 保持真实的 perf_counter（只有 monotonic deadline 需要可控），与既有
 # test_runner_deadline_planning / test_runner_cancellation 的假时钟模式一致。

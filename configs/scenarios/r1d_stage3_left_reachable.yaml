@@ -1,0 +1,43 @@
+# R1D 阶段 3 固定可达案例（scenario，schema v1）——左臂 current-geometry
+# active 命中硬验收 + 确定性回归。
+#
+# 用途：把「左臂 active 命中硬验收 + 确定性回归」的输入冻结成单一案例，供
+# tests/test_r1d_closed_loop.py 读取并驱动真实 run_r1d_episode 调用链：
+# 真实拍面物理接触（active）、正常收尾（failure_reason=null、mpc_done=true）、
+# 无禁止机身接触、已执行 TCP 速度不越左臂 runtime 硬限 1.2 m/s、同 seed/同
+# 配置连续 3 次逐位一致。路径一律相对本文件所在目录解析。
+# 键集（schema_version/profile_path/runtime_path/task_path/seed/
+# expected_hit_type）由契约测试冻结为 6 键，不得增删。
+#
+# 标定来源（2026-11-25 B2/WP5 S6，左臂 current geometry）：
+#  - 2026-11-24 acceptance-repair-v2 起左臂任务配置沿用 current geometry 的
+#    provisional 工作区/来球（center [0.55, 0.25, 1.35] m、radius 0.45 m；
+#    来球 p0 [2.75, 0.40, 2.75] m、v0 [-5.0, -0.3, -1.0] m/s），但运行时
+#    init_q 仍是阶段 3 早期姿态：初始拍心 [0.006, 0.059, 1.737] m 到解析击球点
+#    [0.540, 0.267, 1.350] m 的距离 0.692 m，按 t_hit=0.442 s 平均需 1.57 m/s，
+#    超过左臂 runtime 硬限 1.2 m/s → 第 20 步远段重规划触发 k_hit>far_threshold
+#    的 JT 位置伺服（gain=60），第 22 步 TCP 速度 1.31 m/s 被安全滤波拒绝并
+#    紧急停止（failure_reason=safety_filter_stop、hit_type=miss）。
+#  - S6 重新定值（不改任何硬安全限、不关安全滤波、不动 V12 冻结值、不改来球/
+#    工作区/球物理）：准备姿态改为击球点沿来球方向后撤 0.30 m 的可达 IK 解
+#    （关节限位最小裕度 21.25°、初始无禁止对接触、初始拍心距工作区中心
+#    0.307 m），mpc 权重/阈值改为 normal_weight=0、target_speed=racket_speed=0.7、
+#    far_threshold=300、no_follow_through=true（终端速度目标降为 0.7 m/s，
+#    远段不再用 JT 抢跑；左臂硬限 1.2 m/s 保持不变）。本机 Linux x86_64 /
+#    Python FD 实测真实 active 命中：step 93、拍面接触速度 0.69019 m/s、
+#    max TCP 0.95499 m/s、总步数 101、失败原因 null。冻结数值见
+#    tests/test_r1d_closed_loop.py 的 _FROZEN_LEFT_* 常量；平台条件
+#    Linux x86_64，其它平台不得代填。
+#  - 来球/工作区未改：解析击球点（t=0.442 s）距中心 0.020 m，在声明工作区内；
+#    S6 诊断确认该击球点位置 IK 可达（最小限位裕度 22.82°），瓶颈不在来球
+#    几何而在准备姿态与终端权重。
+#
+# 注意：本文件不引入新的配置框架，字段与 run_r1d_episode 的三份配置参数
+# 一一对应；expected_hit_type 仅表达本案例预期，不改变任何判定逻辑
+# （判定仍由物理接触检测给出）。
+schema_version: 1
+profile_path: ../robots/r1d_left.yaml               # 左臂 profile
+runtime_path: ../robots/r1d_sim_runtime_left.yaml   # 左臂仿真 runtime（provisional）
+task_path: ../r1d_sim_left.yaml                     # 左臂仿真 task（S6 已标定）
+seed: 42                                            # 固定 seed（不扫描/不挑选）
+expected_hit_type: active                           # 期望：真实 active 物理命中（current geometry）

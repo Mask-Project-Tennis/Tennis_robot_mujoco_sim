@@ -28,10 +28,12 @@
 #   -1] m/s 下落（球速 5 m/s 为低于 RM65 仿真 7-9 m/s 的首轮保守值）；
 #   抛物线验算（g=9.81）t≈0.442s（88.4 步 @ dt=0.005）到达击球高度
 #   z=1.35m，此时球位 [0.540, 0.267, 1.350]，与新中心相距约 0.020m
-#   （工作区球内，k_hit≈88 与 3.11 调参记录 k_hit≈90 同量级）。水平来球
-#   距离由 2.5m 增至 2.75m、初始高度由 2.8m 降至 2.75m，两者对到达时间
-#   近似抵消（z 向 t 从 0.452s 变为 0.442s），故 max_steps=600 的 3.0s
-#   覆盖仍成立。provisional。
+#   （工作区球内，k_hit≈88 与 3.11 调参记录 k_hit≈90 同量级）。到达击球
+#   高度的时间只由 z 向运动决定（v_z 与初始高度），水平来球距离不影响该
+#   到达时间；水平距离由 2.5m 增至 2.75m 只改变到达时的水平位置（使其
+#   落在新中心附近），而初始高度由 2.8m 降至 2.75m 使 z 向到达时间由
+#   0.451s 变为 0.442s（MC-35 勘误：旧注释写作 0.452s 且称“两者近似
+#   抵消”，均不准确）。max_steps=600 的 3.0s 覆盖仍成立。provisional。
 # - max_steps：600 步 = 3.0s（dt=0.005），覆盖 0.44s 来球 + 挥拍 + 随挥
 #   与收尾上限。provisional。
 # - actuator_mode：torque（力矩模式；位置模式为仿真 PD，需 runtime kp/kd）。
@@ -44,8 +46,33 @@
 #   200（1.0s）/fixed_horizon 160（0.8s）按 1.0s 有效击球窗口设定；
 #   replan_interval 20（100ms）沿既有节奏；Q_p/Q_v scale 为 far/near
 #   相对权重调度（与机器人无关的比例）；R=1e-4 控制代价；normal_weight
-#   2e5 法向对齐；racket_speed/target_speed=1.2 与 max_tcp_speed 一致；
-#   软惩罚（Q_tcp_soft/Q_qdot_limit）默认关闭。全部 provisional。
+#   与 racket_speed/target_speed 由 S6 重新定值（见下条）；软惩罚
+#   （Q_tcp_soft/Q_qdot_limit）默认关闭。全部 provisional。
+# - S6 左臂重标定（2026-11-25，B2/WP5，current-geometry active 固定案例）：
+#   旧配置（normal_weight=2e5、racket_speed=target_speed=1.2、无
+#   far_threshold 键即默认 50、随挥开启）在旧准备姿态下第 20 步远段重规划
+#   k_hit≈68>50 触发 JT 位置伺服（gain=60），第 22 步 TCP 1.31 m/s 越过
+#   runtime 硬限 1.2 被安全滤波紧急停止（hit=miss、safety_filter_stop）。
+#   S6 按同一方法论（S5 右臂）重新定值，不改任何硬安全限、不关安全滤波、
+#   不动 V12 冻结值、不改来球/工作区/球物理：
+#   * normal_weight 2.0e5→0.0：法向对齐权重在受限时域下把规划压成“原地
+#     等球”（多候选 passive，face≈0.1-0.15），改为只靠终端位置/速度与
+#     Tube 代价驱动挥拍；
+#   * racket_speed/target_speed 1.2→0.7：终端期望速度降到 0.7 m/s，给
+#     加速行程留出速度余量（硬门只看拍面接触速度>0.3 m/s，硬限仍 1.2）；
+#   * far_threshold 50→300：让远段不再走 JT 抢跑分支，全程由 iLQR 规划；
+#   * no_follow_through true：接触后不再 planned 随挥，避免接触步激进
+#     重规划（follow_through_steps 键保留 20 但被 no_follow_through 覆盖）。
+#   * 准备姿态（runtime init_q）改为解析击球点沿来球方向后撤 0.30 m 的
+#     位置 IK 解（旧三零姿态拍心距击球点 0.692 m，0.442 s 平均需 1.57 m/s
+#     > 硬限 1.2，物理上不可能按时到达；细节见
+#     configs/robots/r1d_sim_runtime_left.yaml 文件头）。
+#   冻结实测（seed 42，Linux x86_64 / Python FD，真实 run_r1d_episode）：
+#   hit_type=active、step 93、拍面接触速度 0.69019 m/s、max TCP 0.95499 m/s、
+#   总步数 101、failure_reason=null、mpc_done=true、safe_steps=101、禁止机身
+#   接触 0 帧；三次同配置逐位一致。冻结数值见 tests/test_r1d_closed_loop.py
+#   的 _FROZEN_LEFT_* 常量。provisional（仿真任务配置，不代表真机击球参数）。
+# - cost_config：Q_p=50000/Q_v=200（3.11 调参
 # - 3.11 调参记录（左固定案例、seed 42、同 seed/同配置连跑 3 次逐位一致）：
 #   * total_horizon 400→200：上游 replan_core.do_replan 的节流 guard
 #     （k_hit_candidate < max(10, k_hit_new//4) 且 k_hit_new>30 时改写为
@@ -113,15 +140,17 @@ mpc_config:
   Q_p_scale_near: 8.0
   Q_v_scale_near: 120.0
   R: 1.0e-4
-  normal_weight: 2.0e5
-  racket_speed: 1.2     # 与 max_tcp_speed 一致
-  target_speed: 1.2
+  normal_weight: 0.0    # S6：2e5→0（法向对齐权重会把规划压成原地等球，见文件头）
+  racket_speed: 0.7     # S6：1.2→0.7（终端期望速度；硬限 max_tcp_speed=1.2 不变）
+  target_speed: 0.7     # S6：1.2→0.7
+  far_threshold: 300    # S6 新增：k_hit>该值且非首次规划时走远段 JT（跳过 iLQR；默认 50 会抢跑超速）；本案例击球步 <300 故不触发
+  no_follow_through: true   # S6 新增：接触后不做 planned 随挥
   Q_tcp_soft: 0.0       # 软惩罚默认关闭
   Q_qdot_limit: 0.0
   tcp_soft_ratio: 0.8
   qdot_limit_ratio: 0.8
   softmin_beta: 5.0
-  follow_through_steps: 20   # planned 随挥步数（3.11：0→20，见文件头调参记录）
+  follow_through_steps: 20   # planned 随挥步数（3.11：0→20；S6 由 no_follow_through 覆盖）
 cost_config:
   Q_p: 50000.0          # 终端位置权重基准（3.11：2000→50000，对齐 RM65 L25）
   Q_v: 200.0            # 终端速度权重基准（3.11：100→200，对齐 RM65 L26）

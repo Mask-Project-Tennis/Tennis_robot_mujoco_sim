@@ -659,3 +659,277 @@ class TestSchedulerManifestSummary:
         assert "summary" not in manifest
         on_disk = json.loads((tmp_path / "manifest.json").read_text(encoding="utf-8"))
         assert "summary" not in on_disk
+
+
+# ══════════════════════════════════════════════════════════════════════
+# S3 切片（MC-16/17/19）：未完整回合保留执行状态、prepare 早退结构化失败
+# ══════════════════════════════════════════════════════════════════════
+import dataclasses  # （S3 追加：构造带球初态的可执行任务替身）
+
+_SAFETY_EVIDENCE_FIXTURE: dict[str, Any] = {
+    "schema": "episode_safety_evidence_v1",
+    "applicability": "applicable",
+    "safety_stop_count": 1,
+    "emergency_stop_count": 0,
+    "initial_forbidden_contact": False,
+    "observed_forbidden_contact_steps": 1,
+    "sampling_complete": True,
+    "observation_error": None,
+    "incomplete_reasons": [],
+}
+
+
+def _early_stop_metrics(
+    outcome: str,
+    *,
+    safety_evidence: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """构造 prepare 早退回合的 metrics（零物理步、主阶段被取消/超时跳过）。"""
+    timed_out = outcome == "timed_out"
+    metrics: dict[str, Any] = {
+        "total_steps": 0,
+        "safe_steps": 0,
+        "n_mpc_steps": 0,
+        "post_hit_steps": 0,
+        "timed_out": timed_out,
+        "cancelled": outcome == "cancelled",
+        "status": "error",
+        "execution_outcome": outcome,
+        "execution_stop_reason": "wall_timeout" if timed_out else "cancelled",
+        "failure_reason": "wall_timeout" if timed_out else "cancelled",
+        "stop_reason": "timeout" if timed_out else "cancelled",
+        "post_hit_skipped_reason": "timeout" if timed_out else "cancelled",
+        "evaluation_skipped_reason": "wall_timeout" if timed_out else "cancelled",
+    }
+    if safety_evidence is not None:
+        # 注入执行状态后：安全事实优先，execution_outcome 提升为 failed，
+        # 但 timed_out 事实与 post_hit_skipped_reason=timeout 必须同时保留。
+        metrics["execution_outcome"] = "failed"
+        metrics["execution_stop_reason"] = "observed_forbidden_contact"
+        metrics["failure_reason"] = "observed_forbidden_contact"
+        metrics["safety_evidence"] = dict(safety_evidence)
+        metrics["safety_stop_count"] = 1
+        metrics["emergency_stop_count"] = 0
+    return metrics
+
+
+def _partial_timeout_metrics() -> dict[str, Any]:
+    """构造已跑部分物理步后软超时的 metrics（合法部分轨迹，沿既有 timeout）。"""
+    return {
+        "timed_out": True,
+        "total_steps": 7,
+        "safe_steps": 4,
+        "execution_outcome": "failed",
+        "status": "error",
+        "execution_stop_reason": "observed_forbidden_contact",
+        "failure_reason": "observed_forbidden_contact",
+        "safety_evidence": dict(_SAFETY_EVIDENCE_FIXTURE),
+        "safety_stop_count": 1,
+        "emergency_stop_count": 0,
+        "evaluation_skipped_reason": "wall_timeout",
+    }
+
+
+def _run_worker_main(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    *,
+    result: Any,
+) -> tuple[int, Path]:
+    """以真实 worker ``main`` 跑一次受控假回合，返回退出码与 attempt 目录。"""
+    task = dataclasses.replace(
+        _make_task(),
+        ball_initial_state={"p0": [0.0, 0.0, 0.0], "v0": [0.0, -5.0, 0.0]},
+    )
+    attempt_dir = tmp_path / "attempt-0001"
+    attempt_dir.mkdir()
+    prepared: dict[str, Any] = {
+        "protocol": SimpleNamespace(),
+        "validation_source": "unit-test",
+        "input_validation_sha256": "0" * 64,
+        "config": SimpleNamespace(output_dir=str(attempt_dir)),
+        "physics_override": None,
+    }
+    monkeypatch.setattr(worker_module, "load_task", lambda *a, **k: task)
+    monkeypatch.setattr(worker_module, "assert_task_executable", lambda task: None)
+    monkeypatch.setattr(worker_module, "_validate_and_prepare", lambda *a, **k: prepared)
+    monkeypatch.setattr(worker_module, "run_v12_episode", lambda *a, **k: result)
+    returncode = worker_module.main(
+        [
+            "--tasks",
+            str(tmp_path / "tasks.json"),
+            "--task-id",
+            task.task_id,
+            "--attempt-dir",
+            str(attempt_dir),
+        ]
+    )
+    return returncode, attempt_dir
+
+
+class TestWorkerTimeoutDiagnostics:
+    """MC-16/17：软超时 completion 不得丢失执行/安全事实。"""
+
+    def test_timeout_completion_preserves_execution_state(self, tmp_path: Path) -> None:
+        """partial 软超时：status 仍 timeout，但安全原因与证据全部保留。"""
+        attempt_dir = tmp_path / "attempt-0001"
+        attempt_dir.mkdir()
+
+        worker_module._write_timeout_completion(
+            task=_make_task(),
+            attempt_dir=attempt_dir,
+            result=SimpleNamespace(metrics=_partial_timeout_metrics()),
+            started_utc="2026-01-01T00:00:00+00:00",
+            started_perf=time.perf_counter(),
+        )
+
+        payload = _read_completion(attempt_dir)
+        # 调度层 timeout 分类必须保持：status 仍为 "timeout"。
+        assert payload["status"] == "timeout"
+        # 禁止接触 + 超时同现时不能只剩 timeout 诊断。
+        assert payload["failure_reason"] == "observed_forbidden_contact"
+        metrics = payload["metrics"]
+        assert metrics["timed_out"] is True
+        assert metrics["execution_outcome"] == "failed"
+        assert metrics["execution_stop_reason"] == "observed_forbidden_contact"
+        assert metrics["safety_stop_count"] == 1
+        assert metrics["emergency_stop_count"] == 0
+        assert metrics["evaluation_skipped_reason"] == "wall_timeout"
+        assert metrics["safety_evidence"]["applicability"] == "applicable"
+        # 不提交任何完整产物。
+        assert payload["artifacts"] == {}
+        assert not (attempt_dir / "trajectory.npz").exists()
+        assert not (attempt_dir / "v12_episode").exists()
+
+    def test_partial_timeout_main_keeps_timeout_exit_zero(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """已有部分物理步的软超时：main 仍返回 0（调度层 timeout 分类兼容）。"""
+        result = SimpleNamespace(
+            metrics=_partial_timeout_metrics(),
+            evaluation=None,
+        )
+
+        returncode, attempt_dir = _run_worker_main(
+            monkeypatch, tmp_path, result=result
+        )
+
+        assert returncode == 0
+        payload = _read_completion(attempt_dir)
+        assert payload["status"] == "timeout"
+        assert payload["failure_reason"] == "observed_forbidden_contact"
+        assert payload["metrics"]["execution_stop_reason"] == "observed_forbidden_contact"
+        assert payload["artifacts"] == {}
+
+
+class TestWorkerPrepareEarlyStop:
+    """MC-19：prepare 取消/超时且未形成合法轨迹 → 结构化失败 + 非零退出。"""
+
+    def test_cancelled_prepare_early_stop_returns_nonzero(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """取消早退：status=failed、保留取消事实、无任何完整产物、退出码 1。"""
+        result = SimpleNamespace(metrics=_early_stop_metrics("cancelled"))
+
+        returncode, attempt_dir = _run_worker_main(
+            monkeypatch, tmp_path, result=result
+        )
+
+        assert returncode == 1
+        payload = _read_completion(attempt_dir)
+        assert payload["status"] == "failed"
+        assert payload["failure_reason"] == "cancelled"
+        assert payload["metrics"]["execution_outcome"] == "cancelled"
+        assert payload["metrics"]["execution_stop_reason"] == "cancelled"
+        assert payload["metrics"]["cancelled"] is True
+        assert payload["metrics"]["safe_complete_success"] is False
+        assert payload["execution_metadata"]["v2_artifacts"] == {
+            "written": False,
+            "reason": "prepare_early_stop",
+        }
+        assert payload["execution_metadata"]["error_kind"] == "execution_error"
+        assert payload["execution_metadata"]["error_stage"] == "prepare_early_stop"
+        assert payload["artifacts"] == {}
+        for name in (
+            "trajectory.npz",
+            "v12_episode",
+            "evaluation.json",
+            "physics_snapshot.json",
+            "evidence.json",
+        ):
+            assert not (attempt_dir / name).exists(), f"早退不得写 {name}"
+
+    def test_timeout_with_forbidden_contact_keeps_safety_and_timeout(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """禁止接触 × prepare 超时：超时分类独立成立，安全原因与证据不丢。"""
+        result = SimpleNamespace(
+            metrics=_early_stop_metrics(
+                "timed_out", safety_evidence=_SAFETY_EVIDENCE_FIXTURE
+            )
+        )
+
+        returncode, attempt_dir = _run_worker_main(
+            monkeypatch, tmp_path, result=result
+        )
+
+        assert returncode == 1
+        payload = _read_completion(attempt_dir)
+        # 超时事实独立于 execution_outcome：安全失败（execution_outcome=failed）
+        # 不能把 completion.status 拖成 failed，否则调度层会把超时误判成 error。
+        assert payload["status"] == "timeout"
+        assert payload["failure_reason"] == "observed_forbidden_contact"
+        metrics = payload["metrics"]
+        assert metrics["timed_out"] is True
+        assert metrics["execution_outcome"] == "failed"
+        assert metrics["execution_stop_reason"] == "observed_forbidden_contact"
+        assert metrics["evaluation_skipped_reason"] == "wall_timeout"
+        assert metrics["safety_stop_count"] == 1
+        assert metrics["safety_evidence"]["safety_stop_count"] == 1
+        assert metrics["safe_complete_success"] is False
+        assert payload["execution_metadata"]["v2_artifacts"] == {
+            "written": False,
+            "reason": "prepare_early_stop",
+        }
+        assert payload["execution_metadata"]["error_kind"] == "execution_error"
+        assert payload["execution_metadata"]["error_stage"] == "prepare_early_stop"
+        assert payload["artifacts"] == {}
+
+    def test_plain_timeout_prepare_early_stop_returns_nonzero(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """无安全事实的 prepare 超时：status=timeout 保留超时事实但退出码 1。"""
+        result = SimpleNamespace(metrics=_early_stop_metrics("timed_out"))
+
+        returncode, attempt_dir = _run_worker_main(
+            monkeypatch, tmp_path, result=result
+        )
+
+        assert returncode == 1
+        payload = _read_completion(attempt_dir)
+        assert payload["status"] == "timeout"
+        assert payload["failure_reason"] == "wall_timeout"
+        assert payload["metrics"]["timed_out"] is True
+        assert payload["metrics"]["execution_outcome"] == "timed_out"
+        assert payload["metrics"]["execution_stop_reason"] == "wall_timeout"
+        assert payload["metrics"]["evaluation_skipped_reason"] == "wall_timeout"
+        assert payload["execution_metadata"]["v2_artifacts"] == {
+            "written": False,
+            "reason": "prepare_early_stop",
+        }
+        assert payload["artifacts"] == {}
+        assert not (attempt_dir / "trajectory.npz").exists()
+        assert not (attempt_dir / "v12_episode").exists()
+
+
+def test_batch_parser_missing_result_line_is_error_not_miss() -> None:
+    """MC-19：早退失败不打印占位结果行 → batch parser 记 no_result，不当 miss。"""
+    from scripts.exp import batch_runner
+
+    fields = batch_runner.parse_result_line(
+        "prepare 早退未形成合法轨迹 task=t1 outcome=timed_out\n"
+    )
+
+    assert fields == {"error": "no_result"}
+    assert "hit_type" not in fields
+    assert "hit" not in fields

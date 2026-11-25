@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import logging
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 import numpy as np
@@ -57,6 +58,31 @@ _DEFAULT_BALL_POS = np.array([0.0, -1.5, 1.8], dtype=np.float64)
 _BALL_VEL_DIR = np.array([0.0, 2.0, 1.0], dtype=np.float64)
 _BALL_VEL_DIR /= float(np.linalg.norm(_BALL_VEL_DIR))
 _DEFAULT_CONFIG_PATH = Path(__file__).resolve().parent.parent / "configs" / "real_robot.yaml"
+
+
+def _cleanup_preserving_error(
+    cleanup: Callable[[], None], error: BaseException, what: str
+) -> None:
+    """异常路径资源清理：清理必须恰一次，且不得掩盖原始异常。
+
+    清理本身正常时直接返回，由调用方继续 ``raise`` 原始异常；清理抛错时
+    把清理异常挂为 ``__cause__`` 后重新抛出原始异常，使两者都可见
+    （MC-03：原始异常继续抛出，清理异常链式保留）。
+
+    Args:
+        cleanup: 幂等清理动作（例如 ``sensor.stop`` / ``runner.stop``）。
+        error: 触发清理的原始异常（调用方在清理成功后继续抛出它）。
+        what: 清理对象名称（用于日志定位）。
+
+    Raises:
+        BaseException: 仅当清理本身失败：抛出 ``error`` 并将清理异常
+            作为 ``__cause__``（``raise error from cleanup_exc``）。
+    """
+    try:
+        cleanup()
+    except BaseException as cleanup_exc:
+        logger.exception("%s 清理失败（原始异常继续抛出）", what)
+        raise error from cleanup_exc
 
 
 def _resolve_profile(profile: RobotProfile | None) -> tuple[RobotProfile, ModelBinding]:
@@ -137,61 +163,67 @@ def create_runner(
     sensor.start()
 
     # 4. 球感知器（bootstrap：推两次观测 + 两次 update，使有限差分速度可用）
-    perceiver = BallPerceiver(sensor, estimator_config=None, dt=config.dt)
-    sensor.push(ball_pos, 0.0)
-    perceiver.update()
-    t_obs = 0.02
-    p_obs = ball_pos + ball_vel * t_obs
-    sensor.push(p_obs, t_obs)
-    perceiver.update()
+    #    MC-03：传感器已启动，从这一步起任何构造失败都必须释放它，
+    #    且不掩盖原始异常（清理异常作为 __cause__ 链式保留）。
+    try:
+        perceiver = BallPerceiver(sensor, estimator_config=None, dt=config.dt)
+        sensor.push(ball_pos, 0.0)
+        perceiver.update()
+        t_obs = 0.02
+        p_obs = ball_pos + ball_vel * t_obs
+        sensor.push(p_obs, t_obs)
+        perceiver.update()
 
-    # 5. 安全监控 — 直接用 config（config 即真相源）
-    robot_limits = build_robot_limits(env, config)
-    safety = SafetyMonitor(config, robot=robot)
+        # 5. 安全监控 — 直接用 config（config 即真相源）
+        robot_limits = build_robot_limits(env, config)
+        safety = SafetyMonitor(config, robot=robot)
 
-    # 6. 规划方向（来球反方向，用于 replan_state.current_n_des）
-    ball_vel_norm = float(np.linalg.norm(ball_vel))
-    if ball_vel_norm > 1e-6:
-        d_hat = -ball_vel / ball_vel_norm
-    else:
-        d_hat = np.array([0.0, 1.0, 0.0])
+        # 6. 规划方向（来球反方向，用于 replan_state.current_n_des）
+        ball_vel_norm = float(np.linalg.norm(ball_vel))
+        if ball_vel_norm > 1e-6:
+            d_hat = -ball_vel / ball_vel_norm
+        else:
+            d_hat = np.array([0.0, 1.0, 0.0])
 
-    # 7. 规划配置：构建 MPCConfig + 直接传给 RealRunner（无翻译层）
-    solver = build_solver()
-    mpc_config = build_real_robot_mpc_config(config)
+        # 7. 规划配置：构建 MPCConfig + 直接传给 RealRunner（无翻译层）
+        solver = build_solver()
+        mpc_config = build_real_robot_mpc_config(config)
 
-    # 8. 重规划状态
-    replan_state = ReplanState(
-        k_hit_new=mpc_config.total_horizon,
-        p_hit_new=ball_pos.copy(),
-        v_ball_hit_new=ball_vel.copy(),
-        current_n_des=d_hat.copy(),
-        U_prev=np.zeros((0, env.NU)),
-        is_first_plan=True,
-    )
+        # 8. 重规划状态
+        replan_state = ReplanState(
+            k_hit_new=mpc_config.total_horizon,
+            p_hit_new=ball_pos.copy(),
+            v_ball_hit_new=ball_vel.copy(),
+            current_n_des=d_hat.copy(),
+            U_prev=np.zeros((0, env.NU)),
+            is_first_plan=True,
+        )
 
-    # 9. 异步重规划器（静态注入 config/robot_limits/solver；
-    #    与环境引用同一已校验 profile.model_path）
-    replanner = AsyncReplanner(
-        env, do_replan, mpc_config, robot_limits, solver,
-        state=replan_state, model_path=profile.model_path,
-    )
+        # 9. 异步重规划器（静态注入 config/robot_limits/solver；
+        #    与环境引用同一已校验 profile.model_path）
+        replanner = AsyncReplanner(
+            env, do_replan, mpc_config, robot_limits, solver,
+            state=replan_state, model_path=profile.model_path,
+        )
 
-    # 10. 自适应定时器（100Hz 目标频率，匹配 SDK 实测吞吐上限）
-    timer = AdaptiveTimer(target_hz=100.0)
+        # 10. 自适应定时器（100Hz 目标频率，匹配 SDK 实测吞吐上限）
+        timer = AdaptiveTimer(target_hz=100.0)
 
-    return RealRunner(
-        env=env,
-        robot=robot,
-        ball_perceiver=perceiver,
-        safety=safety,
-        replanner=replanner,
-        config=mpc_config,
-        robot_limits=robot_limits,
-        solver=solver,
-        timer=timer,
-        replan_state=replan_state,
-    )
+        return RealRunner(
+            env=env,
+            robot=robot,
+            ball_perceiver=perceiver,
+            safety=safety,
+            replanner=replanner,
+            config=mpc_config,
+            robot_limits=robot_limits,
+            solver=solver,
+            timer=timer,
+            replan_state=replan_state,
+        )
+    except BaseException as exc:
+        _cleanup_preserving_error(sensor.stop, exc, "球传感器")
+        raise
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -285,19 +317,26 @@ def main() -> None:
     )
 
     # 主循环（max_steps 独立于规划时长 total_horizon，仅控制 episode 实际运行步数）
-    runner.start()
-    if runner.ball_unreachable:
-        logger.warning("首次规划判定球不可达，episode 提前结束")
-    else:
-        step_count = 0
-        while not runner.done and step_count < args.max_steps:
-            info = runner.step()
-            step_count += 1
-            if not info.get("safe", True):
-                logger.warning("步 %d 安全检查失败，退出主循环", info.get("step", -1))
-                break
+    # MC-03：start/step 任一阶段抛异常都必须恰一次释放已获取资源
+    # （重规划线程/球传感器/机器人连接），且原始异常继续抛出
+    # （清理异常作为 __cause__ 链式保留）。
+    try:
+        runner.start()
+        if runner.ball_unreachable:
+            logger.warning("首次规划判定球不可达，episode 提前结束")
+        else:
+            step_count = 0
+            while not runner.done and step_count < args.max_steps:
+                info = runner.step()
+                step_count += 1
+                if not info.get("safe", True):
+                    logger.warning("步 %d 安全检查失败，退出主循环", info.get("step", -1))
+                    break
+    except BaseException as exc:
+        _cleanup_preserving_error(runner.stop, exc, "RealRunner")
+        raise
 
-    # 清理 + 指标
+    # 清理 + 指标（正常路径）
     metrics = runner.stop()
 
     # 结果打印（允许使用 print，便于终端直接查看）

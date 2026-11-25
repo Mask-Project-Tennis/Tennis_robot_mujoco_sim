@@ -33,7 +33,7 @@ import pytest
 
 from src.ilqt.mpc_helpers import validate_workspace_against_model
 from src.ilqt.robot_limits import RobotLimits
-from src.robot.model_factory import load_robot_model
+from src.robot.model_building.loading import load_robot_model
 from src.robot.robot_profile import RobotProfile, load_robot_profile
 from src.robot.runtime_parameters import (
     RobotRuntimeParameters,
@@ -256,7 +256,10 @@ def test_real_model_fk_and_joint_limit_constraints(side: str) -> None:
     assert np.all(init_q >= lower - 1e-12), (
         f"{side} init_q={init_q.tolist()} 低于关节下界 {lower.tolist()}"
     )
-    assert np.all(init_q <= upper - 1e-12), (
+    # 上界容差方向必须与下界一致（MC-40）：init_q 允许等于上界，
+    # 因此用 upper + 1e-12（不是 upper - 1e-12，后者会把恰好等于
+    # 上界的合法初值误判为越界）。
+    assert np.all(init_q <= upper + 1e-12), (
         f"{side} init_q={init_q.tolist()} 高于关节上界 {upper.tolist()}"
     )
 

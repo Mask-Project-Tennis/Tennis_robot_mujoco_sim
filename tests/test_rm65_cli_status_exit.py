@@ -475,3 +475,192 @@ def test_r1d_legacy_records_cancelled_attempt_on_keyboard_interrupt(
 
 if __name__ == "__main__":  # pragma: no cover - 便于本地直接运行
     raise SystemExit(pytest.main([__file__]))
+
+
+# ══════════════════════════════════════════════════════════════════════
+# S3 切片 MC-19：prepare 取消/超时且未形成合法轨迹 → 结构化失败 + 非零退出
+# ══════════════════════════════════════════════════════════════════════
+def _prepare_early_stop_metrics(
+    outcome: str,
+    *,
+    safety_evidence: dict[str, Any] | None = None,
+    unreachable: bool = False,
+) -> dict[str, Any]:
+    """构造「零物理步 + 主阶段被取消/超时跳过」的 prepare 早退 metrics。"""
+    timed_out = outcome == "timed_out"
+    metrics: dict[str, Any] = {
+        "execution_outcome": outcome,
+        "status": "error",
+        "execution_stop_reason": "wall_timeout" if timed_out else "cancelled",
+        "failure_reason": "wall_timeout" if timed_out else "cancelled",
+        "post_hit_skipped_reason": "timeout" if timed_out else "cancelled",
+        "stop_reason": "timeout" if timed_out else "cancelled",
+        "total_steps": 0,
+        "safe_steps": 0,
+        "timed_out": timed_out,
+        "cancelled": outcome == "cancelled",
+        "evaluation_skipped_reason": "wall_timeout" if timed_out else "cancelled",
+        "unreachable": unreachable,
+    }
+    if safety_evidence is not None:
+        metrics["execution_outcome"] = "failed"
+        metrics["execution_stop_reason"] = "observed_forbidden_contact"
+        metrics["failure_reason"] = "observed_forbidden_contact"
+        metrics["safety_evidence"] = dict(safety_evidence)
+        metrics["safety_stop_count"] = 1
+        metrics["emergency_stop_count"] = 0
+    return metrics
+
+
+_SAFETY_EVIDENCE_FIXTURE: dict[str, Any] = {
+    "schema": "episode_safety_evidence_v1",
+    "applicability": "applicable",
+    "safety_stop_count": 1,
+    "emergency_stop_count": 0,
+    "initial_forbidden_contact": False,
+    "observed_forbidden_contact_steps": 1,
+    "sampling_complete": True,
+    "observation_error": None,
+    "incomplete_reasons": [],
+}
+
+
+@pytest.mark.parametrize("outcome", ["cancelled", "timed_out"])
+def test_rm65_prepare_early_stop_skips_v2_writer_and_result_line(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    outcome: str,
+) -> None:
+    """RM65：早退不退化为 v2 产物/占位结果行，只写结构化 attempt 失败记录。"""
+    result = _rm65_result(tmp_path, _prepare_early_stop_metrics(outcome))
+    written = _patch_rm65_main(monkeypatch, tmp_path, result=result)
+    printed: list[str] = []
+    monkeypatch.setattr(
+        cli, "_print_rm65_summary", lambda *a, **k: printed.append("__RESULT__")
+    )
+
+    with pytest.raises(SystemExit) as exc_info:
+        cli.main()
+
+    assert exc_info.value.code == 1
+    assert written == [], "早退不得调用完整 v2 writer"
+    assert printed == [], "早退不得打印占位 __RESULT__ 行"
+    record = _read_attempt_record(tmp_path)
+    assert record["record_kind"] == "cli_prepare_early_stop"
+    assert record["robot_id"] == "rm65"
+    assert record["stage"] == "prepare_early_stop"
+    assert record["outcome"] == outcome
+    assert record["artifacts_available"] is False
+    assert record["artifact_committed"] is False
+    assert record["execution_outcome"] == outcome
+    assert record["execution_stop_reason"] == (
+        "wall_timeout" if outcome == "timed_out" else "cancelled"
+    )
+    # C1-01：独立协作终止事实必须随 CLI 失败记录落盘（存在才写、False 也保留）。
+    assert record["timed_out"] is (outcome == "timed_out")
+    assert record["cancelled"] is (outcome == "cancelled")
+    assert not (tmp_path / "v12_episode.json").exists()
+
+
+def test_rm65_prepare_early_stop_with_unreachable_still_skips_v2(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """早退 + 球不可达：仍按早退结构化失败处理，不得当成合法不可达 exit 0。"""
+    result = _rm65_result(
+        tmp_path,
+        _prepare_early_stop_metrics("timed_out", unreachable=True),
+    )
+    written = _patch_rm65_main(monkeypatch, tmp_path, result=result)
+
+    with pytest.raises(SystemExit) as exc_info:
+        cli.main()
+
+    assert exc_info.value.code == 1
+    assert written == []
+    assert _read_attempt_record(tmp_path)["record_kind"] == "cli_prepare_early_stop"
+
+
+def test_rm65_prepare_early_stop_keeps_forbidden_contact_over_timeout(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """禁止接触 × prepare 超时：结构化记录保留安全原因、超时事实与证据。"""
+    result = _rm65_result(
+        tmp_path,
+        _prepare_early_stop_metrics(
+            "timed_out", safety_evidence=_SAFETY_EVIDENCE_FIXTURE
+        ),
+    )
+    written = _patch_rm65_main(monkeypatch, tmp_path, result=result)
+
+    with pytest.raises(SystemExit) as exc_info:
+        cli.main()
+
+    assert exc_info.value.code == 1
+    assert written == []
+    record = _read_attempt_record(tmp_path)
+    assert record["outcome"] == "failed"
+    assert record["failure_reason"] == "observed_forbidden_contact"
+    assert record["execution_stop_reason"] == "observed_forbidden_contact"
+    assert record["safety_stop_count"] == 1
+    assert record["safety_evidence"]["applicability"] == "applicable"
+    # C1-01：安全原因优先时，独立超时事实仍必须保留在磁盘失败记录中。
+    assert record["timed_out"] is True
+    assert record["cancelled"] is False
+
+
+def test_rm65_legal_unreachable_keeps_writing_artifacts_and_exit_zero(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """合法不可达（已完成回合）：保留既有行为——写产物并正常返回。"""
+    result = _rm65_result(
+        tmp_path,
+        {
+            "execution_outcome": "completed",
+            "status": "ok",
+            "unreachable": True,
+            "total_steps": 0,
+            "safe_steps": 0,
+            "failure_reason": "ball_unreachable",
+            "post_hit_skipped_reason": "ball_unreachable",
+            "serve": {"p0": [1.0, 2.0, 3.0], "v0": [0.0, -5.0, 0.0]},
+        },
+    )
+    written = _patch_rm65_main(monkeypatch, tmp_path, result=result)
+
+    cli.main()  # 不抛 SystemExit 即保持成功退出
+
+    assert written == [result]
+
+
+@pytest.mark.parametrize("outcome", ["cancelled", "timed_out"])
+def test_r1d_overlay_prepare_early_stop_skips_v2_and_result_line(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    outcome: str,
+) -> None:
+    """R1D overlay：早退不写 overlay v2 产物、不打印 __R1D_RESULT__，返回 1。"""
+    result = SimpleNamespace(
+        metrics=_prepare_early_stop_metrics(outcome),
+        U=[],
+        config=SimpleNamespace(output_dir=str(tmp_path)),
+    )
+    written = _patch_overlay_dispatch(monkeypatch, tmp_path, result=result)
+    printed: list[str] = []
+    monkeypatch.setattr(
+        cli,
+        "_print_r1d_result",
+        lambda *a, **k: printed.append("__R1D_RESULT__"),
+    )
+    parser = cli._build_parser()
+    args = _overlay_args(tmp_path)
+
+    code = cli._dispatch_robot_selection(parser, args, [])
+
+    assert code == 1
+    assert written == []
+    assert printed == []
+    record = _read_attempt_record(tmp_path)
+    assert record["record_kind"] == "cli_prepare_early_stop"
+    assert record["robot_id"] == "unitree_r1d"
+    assert record["outcome"] == outcome
+    assert not (tmp_path / "v12_episode.json").exists()

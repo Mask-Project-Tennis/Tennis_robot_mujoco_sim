@@ -116,11 +116,16 @@ def _execution_stop_reason_of(sim_component: Any) -> str | None:
 
 
 def _latch_execution_stop_fact(run_metrics: Mapping[str, Any], reason: str) -> None:
-    """把执行侧安全停止原因写回 ``run_metrics["execution_stop_reason"]``。
+    """锁存执行侧安全停止事实（终止原因 + 安全停止计数）。
 
     结果层以 ``run_metrics["execution_stop_reason"]`` 作为 hard-safety 事实，
     因此即使同一步同时命中取消/超时，也必须先锁存安全原因，避免击打后阶段
     的观测停止被归一成 completed。``run_metrics`` 只读时仅记录警告。
+
+    ``safety_stop_count`` 与 ``execution.py`` 的安全证据同口径：每个回合最多
+    锁存 1 次安全停止，因此这里**赋值 1**而不是 ``+= 1``（主循环执行停止由
+    ``EpisodeRunner`` 写同一个键，两处互斥不叠加）。MC-11 要求该计数经
+    runner、击打后段、结果与 payload 保留。
 
     Args:
         run_metrics: 运行指标映射（可变时写入）。
@@ -133,6 +138,8 @@ def _latch_execution_stop_fact(run_metrics: Mapping[str, Any], reason: str) -> N
         )
         return
     run_metrics["execution_stop_reason"] = reason
+    # 单回合最多 1 次安全停止：覆盖写而非累加，避免与主循环产生侧重复计数。
+    run_metrics["safety_stop_count"] = 1
 
 
 def _terminal_fact(
@@ -464,6 +471,16 @@ def _run_post_hit_hold(
                 ball_pos=np.asarray(ball_pos_post, dtype=np.float64),
                 u=np.asarray(u_hold, dtype=np.float64).copy(),
             )
+        # MC-06/11：击打后保持段也是真实物理步进，在本步 history/recorder 记录
+        # 完成后运行与 SimComponent.execute 相同的 X 墙 POST-step 判定（同一
+        # 实现 ``check_x_wall_stop``，不复制墙参数/比较式）。判定必须放在记录
+        # 之后：其内部会刷新执行组件运动学，提前调用会把 recorder 写入的
+        # tcp_pos 由“陈旧一步”改为“新鲜”，破坏 T0 逐位不变（S4 定位的回归）。
+        # 锁存只写结构化停止原因，本步记录仍恰写一次，不推回、不补步；下方
+        # 统一停止检查在本步记录完成后退出。
+        check_x_wall_stop = getattr(sim_component, "check_x_wall_stop", None)
+        if callable(check_x_wall_stop):
+            check_x_wall_stop()
         # B3/S4：已完成步的 history/recorder 记录保留；观测器一旦锁存停止原因
         # 立即截断后续未滤波控制步进，并把实际完成步数返回给编排层。
         # R3-04：执行组件锁存的执行侧安全停止原因优先于 observor 检查：先记录

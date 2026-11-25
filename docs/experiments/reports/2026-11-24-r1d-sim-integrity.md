@@ -2,10 +2,23 @@
 
 - 日期：2026-11-24（Asia/Shanghai；实际整改结束日；任务起点为 2026-11-23）
 - 任务：r1d-sim-integrity-v1（仿真/产物/评分/安全证据/实验平台完整性整改，B1–B7 + 集中评审）
-- 基线：`e8416ef05e24a6757bbf778615ed07c17c79134f`（分支 `codex/r1d-sim-integrity-v1`）
+- 基线：`e8416ef05e24a6757bbf778615ed07c17c79134f`（分支 `r1d-sim-integrity-v1`；检查点分支 `r1d-sim-integrity-v1-review-checkpoint`。2026-11-25 勘误：原文写的 `codex/r1d-sim-integrity-v1` 在本地不存在，见下方勘误块）
 - 范围：47 条审计发现（K-001 + A/B/C/D/E/F 六组）+ 授权的文档治理迁移；不改真机、不跑长时间实验、不改用户数据
-- 状态：**离线集成验证完成；三轮工程审查及定点验证完成（Codex 第三轮五项定点验收全部通过）；待用户验收；未合并、未推送、未真机验收**
+- 状态：**离线集成验证完成；三轮工程审查及定点验证完成（Codex 第三轮五项定点验收全部通过）；待用户验收；本地已合入 main、未推送远端、未真机验收**（2026-11-25 勘误：原文“未合并”在快进合并后已过期，见下方勘误块）
 - 任务记录（不随仓库分发）：`/data/fxy/research/Tennis_robot_mujoco_sim/.workflow/r1d-sim-integrity-v1/`
+
+> **2026-11-25 合并预检勘误（MC-05；B2/S7 文档切片追加，不改写上文历史表述）**
+> 1. 正文（含 §10、§11）出现的分支名 `codex/r1d-sim-integrity-v1` 应为 `r1d-sim-integrity-v1`
+>    （本地没有 `codex/*` 分支；审查检查点分支为 `r1d-sim-integrity-v1-review-checkpoint`）。
+> 2. “未合并/未合并 main”已过期：该任务已**快进合入本地 main、未推送远端**、未真机验收；
+>    本报告记录的是合并前基点上的离线验证，合并后行为以 main 上测试为准。
+> 3. 正文与 §8.2 的 `WF/…` 是归档前位置；现任务记录归档在
+>    `.workflow/archive/2026-11-24-r1d-sim-integrity/r1d-sim-integrity-v1/`（`WF/` 前缀即指该目录，
+>    其下 `reports/`、`evidence/` 与原文一一对应）。归档根说明见 `.workflow/archive/README.md`。
+> 4. **提交说明数字口径（MC-36）**：历史提交说明里“清缓存只告警继续”**不是基点行为**（基点 loader 没有清缓存代码，
+>    清缓存是整改引入的）；“WP1 124/196”“WP6 子集 163”“R1–R3 定向 107”的集合未定义、无法复现，不得再引用为
+>    测试规模；“ruff 76 对 96”的绝对值双方独立复现都是 91 对 103/104。历史提交消息不改写，以后引用需写明集合与
+>    统计口径（如：文件集合、node 集合、ruff 版本/配置）。
 
 ## 1. 任务与范围
 
@@ -291,6 +304,13 @@ EPISODE_ASSESSMENT_LEGACY_BASE=/data/fxy/research/Tennis_robot_mujoco_sim/.workt
 - `stop()` 超时保留 worker 身份，退出前拒绝 restart；事件屏障验证无双 worker/跨代发布。
 - B-008：guard 改用请求的 `k_hit_current` 且首 plan 跳过（**有意行为变化**，测试覆盖 200/400 horizon 与临近击球边界）。
 - CLI：失败非零退出；`--fail-on-zero-success` 为 opt-in（默认退出行为兼容）；`timed_out` 走独立状态。
+- **B-007（refine 语义，2026-11-25 合并预检补列 MC-02）**：refine 结果不再覆写 `_p_hit`/`_k_hit`，
+  只写入 `_refine_suggestion`；命中时刻/参考量只由当次规划决定，refine 仅作建议保留。
+- **远段 JT 时域翻倍（2026-11-25 合并预检补列 MC-02）**：`replan_core.py` 的 `jt_horizon` 在远段由
+  `replan_interval` 改为 `2*replan_interval`，属 RM65 主路径执行语义变化。
+- **口径（MC-02）**：上面两条与其余 B4 变化都是整改前后语义差异，端到端证据是单元测试与 14 个未改动的
+  RM65 闭环测试文件（2ac4549 上 226 passed / 4 skipped，2026-11-24 报告期）；**RM65 历史命中率数字对应整改前
+  语义，不得当作当前能力或当前复测结果**（§7.1“未重跑 campaign”只说明实验规模，未点明这一点）。
 
 ### 5.4 B3：安全证据与执行状态（新增，不覆盖旧语义）
 
@@ -346,7 +366,7 @@ EPISODE_ASSESSMENT_LEGACY_BASE=/data/fxy/research/Tennis_robot_mujoco_sim/.workt
 - **C-004 派生指标**：评价分支与 post_hit 互斥，已确认对评价派生指标不可达；非评价路径新增内存 history 不落盘、无消费者。
 - **B2 R1D v1 兼容投影**：字段集有限（缺 metadata/tcp_pos/hit_step/dt），R1D 图资产消费者已优先规范 `v12_episode.npz`；
   兼容投影保留供旧目录回退与显式 legacy 读取。
-- 未合并 main、未推送、未改写原工作区用户改动。
+- 本地已合入 main、未推送远端、未改写原工作区用户改动（2026-11-25 勘误：原“未合并 main”已过期）。
 
 ### 7.2 已知既有失败/环境噪声
 
@@ -403,7 +423,7 @@ $PY -m mypy src/
 - 定点验收（2026-11-24）：Codex 第三轮（最后一轮）五项定点验收全部通过——主审 R3-01 关闭、standards R3-02 关闭、
   spec R3-03..05 关闭（fixed commit `29473271e6c2bbd655ea3b70da6ec87686836aa5`、tree `121711a76920a828b66cb5d4b6a05e4f03e1e2a2`；
   证据 `WF/evidence/review-3-verification/`；三轴矩阵分别独立执行、数量不可相加，详见 §13）。未启动第四轮审查。
-- 未合并主分支、未推送远端；成品按已批准流程整理为相对基点的单提交，整理完成后等待用户验收（本次文档终态与 EOF 格式收尾见 `WF/reports/delivery-preparation.md`）。本报告不代表真机验收。
+- 本地已合入 main、未推送远端（2026-11-25 勘误：原“未合并主分支”已过期）；成品按已批准流程整理为相对基点的单提交，整理完成后等待用户验收（本次文档终态与 EOF 格式收尾见 `WF/reports/delivery-preparation.md`）。本报告不代表真机验收。
 
 ## 10. 第一轮集中审查返修（R1，2026-11-24）
 

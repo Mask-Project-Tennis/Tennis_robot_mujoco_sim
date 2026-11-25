@@ -142,7 +142,11 @@ def _assert_cancelled(metrics: dict, mpc: _ScriptedMPC) -> None:
 
 
 def test_preexisting_cancellation_stops_before_first_step(clock: _Clock) -> None:
-    """运行前令牌已置位：不规划、不滤波、不执行，计数全 0。"""
+    """运行前令牌已置位：不启动规划器、不规划、不滤波、不执行，计数全 0。
+
+    MC-12 把取消/超时检查点 0 放在 ``mpc.start`` **之前**：预置取消时
+    不初始化规划器，因此 ``start_calls`` 为 0（不是旧口径的 1）。
+    """
     token = CancelToken()
     token.cancel()
     mpc = _ScriptedMPC()
@@ -154,7 +158,8 @@ def test_preexisting_cancellation_stops_before_first_step(clock: _Clock) -> None
     metrics = runner.run(max_steps=5, cancellation=token)
 
     _assert_cancelled(metrics, mpc)
-    assert mpc.start_calls == 1
+    # 检查点 0 在 mpc.start 之前：预置取消不初始化规划器（MC-12）。
+    assert mpc.start_calls == 0
     assert mpc.step_calls == 0
     assert safety.filter_calls == 0
     assert executor.executed == []

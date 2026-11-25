@@ -1268,6 +1268,228 @@ def test_resolve_timeout_and_nonzero_require_validated_input(tmp_path: Path) -> 
     assert nonzero.execution_metadata["validation_status"] == "unknown"
 
 
+def test_resolve_prepare_early_stop_timeout_exit_nonzero_is_timeout(
+    tmp_path: Path,
+) -> None:
+    """零步 prepare 软超时：worker 非零退出但调度层仍按 timeout 分类。
+
+    MC-16/19 原验收同时要求“未形成合法轨迹 → 非零失败退出”与“调度层超时
+    分类兼容”。worker 以 ``status="timeout"`` 写结构化 completion 后返回 1；
+    resolver 不得仅凭退出码非零降级为 ``error`` + ``execution_error``，否则
+    零步超时会被调度层误计为通用执行失败。
+    """
+    campaign = _materialize_worker_campaign(tmp_path)
+    task: TaskSpec = campaign.tasks[0]
+
+    def fake_run_v12_episode(
+        config: Any,
+        *,
+        ball_initial_state: tuple[np.ndarray, np.ndarray],
+        evaluation_protocol: Any,
+        physics_override: Any,
+    ) -> SimpleNamespace:
+        # 真实 prepare 早退形状：零物理步、评价被跳过、未形成合法轨迹。
+        return SimpleNamespace(
+            metrics={
+                "status": "error",
+                "total_steps": 0,
+                "safe_steps": 0,
+                "execution_outcome": "timed_out",
+                "execution_stop_reason": "wall_timeout",
+                "failure_reason": "wall_timeout",
+                "post_hit_skipped_reason": "timeout",
+                "timed_out": True,
+                "evaluation_skipped_reason": "wall_timeout",
+                "safety_stop_count": 0,
+            }
+        )
+
+    record = _run_worker(
+        campaign=campaign,
+        task=task,
+        fake_run_v12_episode=fake_run_v12_episode,
+    )
+    assert record.returncode == 1, "prepare 早退未形成合法轨迹必须非零退出"
+
+    completion = _strict_load(record.attempt_dir / "completion.json")
+    assert completion["status"] == "timeout"
+    assert completion["metrics"]["timed_out"] is True
+    assert completion["metrics"]["evaluation_skipped_reason"] == "wall_timeout"
+    assert completion["execution_metadata"]["error_stage"] == "prepare_early_stop"
+
+    resolved = resolve_attempt_outcome(
+        task, record.attempt_dir, _process_outcome(exit_code=1)
+    )
+    resolution = read_attempt_resolution(record.attempt_dir)
+    assert resolution is not None
+    assert resolution["effective_status"] == "timeout"
+    assert resolution["validation_status"] == "validated"
+    assert resolution["error_kind"] == "timeout"
+    # 非零退出码仍作为事实保留，不被分类改写。
+    assert resolution["exit_code"] == 1
+    assert resolution["timed_out"] is False
+    assert resolved.status == "timeout"
+
+
+def _real_prepare_early_stop_result(
+    cause: str, *, safety_evidence: Any = None
+) -> Any:
+    """用真实 ``build_early_stop_result`` 构造 prepare 早退回合结果。
+
+    与 ``worker-boundary-probe.py`` 一致：结果不是手写 metrics，而是由结果层
+    真实归一（``_inject_execution_status`` + ``_resolve_failure_reason``），
+    使「安全×超时」下 ``execution_outcome="failed"`` 与 ``timed_out=True`` 同现。
+    """
+    import test_results_status_propagation as result_helpers
+
+    from src.sim.episode.results import build_early_stop_result
+
+    prep = result_helpers._make_early_stop_prep()
+    return build_early_stop_result(
+        prep,
+        cause=cause,
+        safety_evidence=safety_evidence,
+        evaluation_skipped_reason=(
+            "wall_timeout" if cause == "timed_out" else "cancelled"
+        ),
+    )
+
+
+def _assert_no_complete_artifacts(attempt_dir: Path) -> None:
+    """prepare 早退 attempt 不得写任何可回放/可核验完整产物。"""
+    for name in (
+        "trajectory.npz",
+        "v12_episode",
+        "evaluation.json",
+        "physics_snapshot.json",
+        "evidence.json",
+    ):
+        assert not (attempt_dir / name).exists(), f"早退不得写 {name}"
+
+
+def _resolve_real_early_stop(
+    tmp_path: Path,
+    cause: str,
+    *,
+    safety_evidence: Any = None,
+) -> tuple[SimpleNamespace, dict[str, Any], dict[str, Any], Any]:
+    """跑真实 worker 早退链路并交由真实 resolver 判定，返回现场四元组。"""
+    campaign = _materialize_worker_campaign(tmp_path)
+    task: TaskSpec = campaign.tasks[0]
+    result = _real_prepare_early_stop_result(
+        cause, safety_evidence=safety_evidence
+    )
+    record = _run_worker(
+        campaign=campaign,
+        task=task,
+        fake_run_v12_episode=lambda *_args, **_kwargs: result,
+    )
+    completion = _strict_load(record.attempt_dir / "completion.json")
+    resolved = resolve_attempt_outcome(
+        task, record.attempt_dir, _process_outcome(exit_code=record.returncode)
+    )
+    resolution = read_attempt_resolution(record.attempt_dir)
+    assert resolution is not None
+    return record, completion, resolution, resolved
+
+
+def test_real_prepare_early_stop_timeout_resolves_timeout(tmp_path: Path) -> None:
+    """真实单超时早退：completion=timeout 且调度层仍判 timeout。"""
+    record, completion, resolution, resolved = _resolve_real_early_stop(
+        tmp_path, "timed_out"
+    )
+
+    assert record.returncode == 1, "prepare 早退未形成合法轨迹必须非零退出"
+    assert completion["status"] == "timeout"
+    assert completion["failure_reason"] == "wall_timeout"
+    assert completion["metrics"]["timed_out"] is True
+    assert completion["metrics"]["execution_outcome"] == "timed_out"
+    assert completion["execution_metadata"]["error_kind"] == "execution_error"
+    assert completion["execution_metadata"]["error_stage"] == "prepare_early_stop"
+    assert completion["artifacts"] == {}
+
+    assert resolution["effective_status"] == "timeout"
+    assert resolution["validation_status"] == "validated"
+    assert resolution["error_kind"] == "timeout"
+    assert resolution["reason"] == "wall_timeout"
+    assert resolution["exit_code"] == 1
+    assert resolved.status == "timeout"
+    _assert_no_complete_artifacts(record.attempt_dir)
+
+
+def test_real_prepare_early_stop_safety_and_timeout_keeps_both_facts(
+    tmp_path: Path,
+) -> None:
+    """真实安全×超时早退：超时分类成立，安全原因/证据与产物边界都不丢。
+
+    这是 C1-02 的核心回归：结果层在「初始即禁止接触」时把
+    ``execution_outcome`` 归一为 ``failed``（安全优先），但 worker 必须按
+    独立超时事实写 ``completion.status="timeout"``，否则非零退出后 resolver
+    会把该 attempt 误判成 ``error``/``execution_error``（探针
+    ``safety_and_timeout`` 的既有缺陷）。
+    """
+    import test_results_status_propagation as result_helpers
+
+    safety_evidence = result_helpers._applicable_safety_evidence(
+        observed_forbidden_contact_steps=0,
+        initial_forbidden_contact=True,
+        physical_step=0,
+    )
+    record, completion, resolution, resolved = _resolve_real_early_stop(
+        tmp_path, "timed_out", safety_evidence=safety_evidence
+    )
+
+    assert record.returncode == 1
+    assert completion["status"] == "timeout"
+    assert completion["failure_reason"] == "observed_forbidden_contact"
+    metrics = completion["metrics"]
+    assert metrics["timed_out"] is True
+    assert metrics["execution_outcome"] == "failed"
+    assert metrics["execution_stop_reason"] == "observed_forbidden_contact"
+    assert metrics["evaluation_skipped_reason"] == "wall_timeout"
+    assert metrics["safety_stop_count"] == 1
+    assert metrics["safety_evidence"]["safety_stop_count"] == 1
+    assert metrics["safe_complete_success"] is False
+    assert completion["artifacts"] == {}
+
+    assert resolution["effective_status"] == "timeout"
+    assert resolution["validation_status"] == "validated"
+    assert resolution["error_kind"] == "timeout"
+    assert resolution["reason"] == "observed_forbidden_contact"
+    assert resolution["exit_code"] == 1
+    assert resolved.status == "timeout"
+    # resolver 结果的 metrics 直接来自 completion，安全诊断事实不能丢。
+    assert resolved.metrics["safety_stop_count"] == 1
+    assert resolved.metrics["safety_evidence"]["safety_stop_count"] == 1
+    _assert_no_complete_artifacts(record.attempt_dir)
+
+
+def test_real_prepare_early_stop_cancelled_stays_error(tmp_path: Path) -> None:
+    """真实取消早退：status=failed，resolver 仍判 error/execution_error。
+
+    防止修复把「非超时失败」也一并改写成 timeout 分类。
+    """
+    record, completion, resolution, resolved = _resolve_real_early_stop(
+        tmp_path, "cancelled"
+    )
+
+    assert record.returncode == 1
+    assert completion["status"] == "failed"
+    assert completion["failure_reason"] == "cancelled"
+    assert completion["metrics"]["cancelled"] is True
+    assert completion["metrics"]["execution_outcome"] == "cancelled"
+    assert completion["metrics"].get("timed_out") is not True
+    assert completion["execution_metadata"]["error_kind"] == "execution_error"
+    assert completion["artifacts"] == {}
+
+    assert resolution["effective_status"] == "error"
+    assert resolution["validation_status"] == "validated"
+    assert resolution["error_kind"] == "execution_error"
+    assert resolution["reason"] == "子进程退出码 1"
+    assert resolved.status == "error"
+    _assert_no_complete_artifacts(record.attempt_dir)
+
+
 def test_worker_writer_failure_marks_artifact_integrity(tmp_path: Path) -> None:
     """fake 成功回合后 writer OSError → error completion + invalid/artifact_integrity。"""
     campaign = _materialize_worker_campaign(tmp_path)

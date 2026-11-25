@@ -26,6 +26,12 @@
 # - q_lower/q_upper 保持 null：模型 jnt_range 是位置限位唯一权威，
 #   由 model_factory.load_robot_model 绑定后回填（不入 provisional_fields）。
 # - dt/init_q/scene：沿阶段 2 r1d_runtime_right.yaml 逐值复制（本身 provisional）。
+# - S5 标定（2026-11-25，B2/WP4）：init_q 换为 V12 T7 冻结准备姿态，用途是
+#   stage3 右臂固定案例（current geometry）的准备姿态。来源：
+#   configs/robots/r1d_v12_runtime_right.yaml 的 T7 冻结准备姿态（position
+#   模式实际挥拍第 60 步；该文件注释已说明默认待机位在 torque 下 175 步会
+#   触发 forbidden contact）。provisional：仿真推定，不是真机标定值。
+#   其余键（scene/球拍几何/torque/qdot/qddot/kp/kd/max_tcp_speed=1.8）不变。
 # 关节顺序与 r1d_right.yaml active_joint_names 同序（URDF 原名）。
 schema_version: 1
 robot_id: unitree_r1d
@@ -34,7 +40,8 @@ joint_names: [right_shoulder_pitch_joint, right_shoulder_roll_joint,
               right_wrist_roll_joint, right_wrist_pitch_joint,
               right_wrist_yaw_joint]
 dt: 0.005                    # 仿真计算步长，与阶段 2 一致（provisional）
-init_q: [0.45, 0.15, -0.01, 0.20, -0.07, -0.46, 0.01]  # 全尺寸拍待机位（IK @ [0.30,-0.17,1.55]）
+# 准备姿态：V12 T7 冻结准备姿态（来源/用途见文件头 S5 标定说明；provisional 仿真推定）
+init_q: [0.091, 0.152, 0.021, 0.504, -0.218, 0.321, 0.019]
 held_q: []                   # held_joint_names=[]，保持关节无角度
 kp: [400.0, 400.0, 250.0, 120.0, 60.0, 40.0, 40.0]   # 仿真 PD 位置增益（provisional，见文件头）
 kd: [12.0, 12.0, 8.0, 5.0, 2.5, 1.5, 1.5]            # 仿真 PD 阻尼增益（provisional）

@@ -38,7 +38,7 @@ import numpy as np
 import pytest
 
 from src.ilqt.async_replanner import AsyncReplanner, PlanRequest
-from src.ilqt.cost import build_production_cost
+from src.ilqt.cost import CompositeCost, build_production_cost
 from src.ilqt.jt_init import (
     compute_jacobian_init_control_position,
     solve_ik_checked,
@@ -330,13 +330,15 @@ class TestSevenDimWarmStart:
         assert err_after < 0.5 * err_before
 
     def test_position_jt_short_budget_degrades(self) -> None:
-        """预算敏感性负例：短预算（20 步）不满足 40 步的严格收敛判据。
+        """预算敏感性负例：短预算（12 步）不满足 40 步的严格收敛判据。
 
-        同一 env/x0/目标下，20 步预算仍能降低误差，但受 max_tcp_speed=1.2 m/s
-        与目标距离（约 0.50 m）限制，误差比约 0.64，不满足
-        err_after < 0.5 * err_before；40 步预算比值约 0.23，满足严格判据。
-        注释说明：这是“预算不足会退化”的确定性证据，不是要求短预算本身失败；
-        断言分别覆盖“短预算仍改善”“合理预算严格更优”“短预算不满足严格判据”。
+        2026-11-25 S6 左臂准备姿态重定值后，初始拍心距目标约 0.306 m
+        （旧姿态约 0.50 m），同一距离下 20 步预算已能严格收敛（误差比约
+        0.32），故把短预算缩到 12 步（0.06 s）：误差比约 0.66，仍不满足
+        err_after < 0.5 * err_before；40 步（0.20 s）预算比值约 0.17，
+        满足严格判据。这是“预算不足会退化”的确定性证据，不是要求短预算
+        本身失败；断言分别覆盖“短预算仍改善”“合理预算严格更优”“短预算
+        不满足严格判据”。
         """
         env = _planning_env()
         params = env._parameters  # noqa: SLF001
@@ -363,11 +365,11 @@ class TestSevenDimWarmStart:
             env.set_arm_state(x)
             return float(np.linalg.norm(env.get_ee_pos() - p_hit))
 
-        err_short = rollout(20)
+        err_short = rollout(12)
         err_long = rollout(40)
 
-        assert err_short < err_before, "20 步短预算仍应改善误差"
-        assert err_long < err_short, "40 步预算应严格优于 20 步预算"
+        assert err_short < err_before, "12 步短预算仍应改善误差"
+        assert err_long < err_short, "40 步预算应严格优于 12 步预算"
         # 确定性负例：短预算不满足严格收敛判据，合理预算满足
         assert err_short >= 0.5 * err_before
         assert err_long < 0.5 * err_before
@@ -990,19 +992,30 @@ class TestFastLinFDFallback:
             u_min=-np.full(7, 1e6), u_max=np.full(7, 1e6),
         )
         cfg = MPCConfig(dt=0.005, R=1.0e-4)
-        cost = build_production_cost(
-            env, cfg, limits, p_hit=p_hit,
-            v_hit=np.array([1.0, 0.0, 0.0]), n_des=None,
-            Q_p_mat=np.eye(3) * 2000.0, Q_v_mat=np.eye(3) * 100.0,
-        )
+
+        def make_cost() -> CompositeCost:
+            """构造独立的 cost 实例。
+
+            注意：``solve_few_iters`` 内部的 ``_running_cost_derivatives`` 会
+            通过 ``set_u_prev(U[k-1])`` 修改 cost 对象状态（平滑项 Δu），若两次
+            solve 共享同一实例，第二次 solve 的初始 cost 会额外包含 Δu 项，
+            导致成本历史不可比（与本次求解路径无关）。因此 fast/full 各建一个
+            实例，保证比较的是求解路径本身。
+            """
+            return build_production_cost(
+                env, cfg, limits, p_hit=p_hit,
+                v_hit=np.array([1.0, 0.0, 0.0]), n_des=None,
+                Q_p_mat=np.eye(3) * 2000.0, Q_v_mat=np.eye(3) * 100.0,
+            )
+
         solver = build_solver(env=env, backend="python")
         assert solver.use_analytical is False
 
         X_fast, U_fast, c_fast, ok_fast = solver.solve_few_iters(
-            env, cost, x0, U_warm.copy(), max_iter=1, use_fast_lin=True,
+            env, make_cost(), x0, U_warm.copy(), max_iter=1, use_fast_lin=True,
         )
         X_full, U_full, c_full, ok_full = solver.solve_few_iters(
-            env, cost, x0, U_warm.copy(), max_iter=1, use_fast_lin=False,
+            env, make_cost(), x0, U_warm.copy(), max_iter=1, use_fast_lin=False,
         )
         assert ok_fast and ok_full
         assert np.allclose(X_fast, X_full, atol=1e-12)

@@ -10,7 +10,10 @@ V12 是组装器 + 球生成 + 评估。
   - 规划逻辑（~800 行 replan + buffer + follow-through）→ MPCController
   - 安全滤波（~130 行 X-wall + safety filter）→ PredictiveSafetyFilter
   - 主循环编排 → EpisodeRunner.run()
-  - 仿真专属（碰撞/接触/PD推回/诊断指标）→ SimComponent
+  - 仿真专属（碰撞/接触/X 墙锁存/诊断指标）→ SimComponent
+    （2026-11-25 合并预检 MC-09 勘误：旧写“PD推回”已过期——执行层越界只锁存
+    ``execution_stop_reason="x_wall_violation"`` 由 runner 下一步停止，不 PD 推回、不补步；
+    见 src/sim/README.md 与 src/sim/episode/README.md）
   - argparse / 配置 / 球生成 / 评估 → 保留在 V12
 
 用法（与 V11 一致）:
@@ -777,6 +780,19 @@ def _dispatch_robot_selection(
         )
         parser.error(str(exc))
         raise AssertionError("unreachable")  # pragma: no cover
+    # MC-19：overlay 路径同样先处理「prepare 取消/超时且未形成合法轨迹」，
+    # 只写结构化 attempt 失败记录并返回 1，不调用 v2 writer、不打印
+    # __R1D_RESULT__ 占位行。
+    if _is_unformed_prepare_early_stop(result):
+        _record_prepare_early_stop(result, robot_id="unitree_r1d")
+        logger.error(
+            "prepare_early_stop=true robot=unitree_r1d path=overlay "
+            "outcome=%s output=%s",
+            result.metrics.get("execution_outcome"),
+            config.output_dir,
+        )
+        return 1
+
     try:
         payload = write_v12_r1d_artifacts(result, Path(config.output_dir))
     except Exception as exc:
@@ -1055,6 +1071,105 @@ def _record_execution_failure(
         return None
 
 
+def _is_unformed_prepare_early_stop(result: V12EpisodeResult) -> bool:
+    """判定「prepare 取消/超时且未形成合法轨迹」的回合。
+
+    MC-19：只有同时满足以下条件才算未形成合法轨迹——执行终态是
+    ``cancelled``/``timed_out``/``failed``（``failed`` 覆盖
+    「禁止接触 + 取消/超时同现」时安全失败优先的情形）、``total_steps``
+    明确为 0（缺失不算 0）、打后段被跳过且原因是取消/超时。中途已有合法
+    部分轨迹的回合不满足此条件，继续沿既有合同写产物并按结构化终态退出。
+    合法不可达回合的 ``post_hit_skipped_reason`` 是 ``ball_unreachable``，
+    因此不会进入本分支，既有「写专用证据产物 + 成功退出」行为保持不变。
+    """
+    metrics = dict(getattr(result, "metrics", None) or {})
+    if str(metrics.get("execution_outcome") or "") not in {
+        "cancelled",
+        "timed_out",
+        "failed",
+    }:
+        return False
+    total_steps = metrics.get("total_steps")
+    if not isinstance(total_steps, int) or total_steps != 0:
+        return False
+    return metrics.get("post_hit_skipped_reason") in {"cancelled", "timeout"}
+
+
+def _record_prepare_early_stop(
+    result: V12EpisodeResult,
+    *,
+    robot_id: str,
+    stage: str = "prepare_early_stop",
+) -> Path | None:
+    """为未形成合法轨迹的 prepare 取消/超时写结构化 attempt 失败记录。
+
+    MC-19：只写旁路 ``<output>/execution_failure.json``（不属于 v2 受控产物
+    集合、``artifact_committed=false``），保留执行状态事实，绝不调用完整 v2
+    writer、也不打印占位 ``__RESULT__``。写盘失败只记日志，不改变调用方的
+    非零退出语义。
+
+    Args:
+        result: 未形成合法轨迹的回合结果。
+        robot_id: ``rm65`` 或 ``unitree_r1d``。
+        stage: 失败阶段标签，默认 ``prepare_early_stop``。
+
+    Returns:
+        写出的记录路径；未写成功时为 None。
+    """
+    from src.sim.episode.results import build_attempt_record, write_attempt_record
+
+    metrics = dict(getattr(result, "metrics", None) or {})
+    try:
+        output_dir = Path(result.config.output_dir)
+    except Exception:  # noqa: BLE001  # pragma: no cover - 配置缺失无法定位输出目录
+        logger.warning("无输出目录，跳过 prepare 早退失败记录")
+        return None
+    outcome = str(metrics.get("execution_outcome") or "failed")
+    failure_reason = metrics.get("failure_reason")
+    if not isinstance(failure_reason, str) or not failure_reason:
+        failure_reason = (
+            "wall_timeout" if outcome == "timed_out" else "cancelled"
+        )
+    try:
+        extra: dict[str, object] = {
+            "record_kind": "cli_prepare_early_stop",
+            "artifact_schema": "v12_execution_failure_v1",
+            "robot_id": robot_id,
+            "stage": stage,
+            "execution_outcome": metrics.get("execution_outcome"),
+            "execution_stop_reason": metrics.get("execution_stop_reason"),
+            "evaluation_skipped_reason": metrics.get(
+                "evaluation_skipped_reason"
+            ),
+            "safety_stop_count": metrics.get("safety_stop_count"),
+            "safety_evidence": metrics.get("safety_evidence"),
+            "output_dir": str(output_dir),
+        }
+        # C1-01（Codex 第 1 轮）：取消/超时是独立协作终止事实，安全原因优先时
+        # failure_reason 只保留安全归因；结构化 CLI 失败记录也必须保留这两个
+        # 布尔事实（存在才写、False 也保留、缺失不代填），否则磁盘记录无法
+        # 重建“该回合发生过取消/超时”（与 v2 payload extras 同口径）。
+        for fact_key in ("timed_out", "cancelled"):
+            if fact_key in metrics:
+                extra[fact_key] = metrics.get(fact_key)
+        record = build_attempt_record(
+            outcome=outcome,
+            failure_reason=failure_reason,
+            error=f"prepare_early_stop:{failure_reason}",
+            traceback="",
+            artifacts_available=False,
+            artifact_committed=False,
+            extra=extra,
+        )
+        path = output_dir / "execution_failure.json"
+        write_attempt_record(path, record)
+        logger.info("已写 prepare 早退失败记录：%s", path)
+        return path
+    except Exception:
+        logger.exception("写 prepare 早退 execution_failure.json 失败（不改变退出语义）")
+        return None
+
+
 def _write_rm65_episode_artifacts(result: V12EpisodeResult) -> None:
     """写出 RM65 回合的 v2 产物；失败时抛异常由调用方记录并退出。
 
@@ -1175,6 +1290,19 @@ def main() -> None:
             exc,
         )
         raise SystemExit(1) from exc
+
+    # MC-19：prepare 取消/超时且未形成合法轨迹 → 只写结构化 attempt 失败
+    # 记录并以退出码 1 结束；不调用 v2 writer、不打印占位 __RESULT__。
+    # 该分支先于 unreachable 分支，避免「早退 + 球不可达」被当成合法不可达
+    # 而以 0 退出并写 v2 产物。
+    if _is_unformed_prepare_early_stop(result):
+        _record_prepare_early_stop(result, robot_id="rm65")
+        logger.error(
+            "prepare_early_stop=true robot=rm65 outcome=%s output=%s",
+            result.metrics.get("execution_outcome"),
+            config.output_dir,
+        )
+        raise SystemExit(1)
 
     if bool(result.metrics.get("unreachable", False)):
         serve = dict(result.metrics["serve"])

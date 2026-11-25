@@ -40,10 +40,30 @@ def _unit(vector: object) -> np.ndarray:
 
 
 def _cpp_available() -> bool:
-    """C++ 扩展是否在本机可用（未编译时相关断言 skip）。"""
+    """C++ 扩展是否在本机可用（用于“cpp 或纯 Python 回退”二选一期望值）。"""
     from src.cpp import solver_cpp
 
     return bool(getattr(solver_cpp, "_CPP_AVAILABLE", False))
+
+
+# C++ 扩展缺失时的统一构建提示（AGENTS.md「测试前置」口径：明确报错，不静默 skip）
+_CPP_BUILD_HINT = "请先在本工作树构建 C++ 扩展：python setup.py build_ext --inplace"
+
+
+def _require_cpp_extension() -> None:
+    """要求 C++ 扩展可用；不可用时明确失败并提示构建（MC-30/32）。
+
+    仅用于“必须验证 C++ 语义”的用例；纯 Python 回退期望值仍用
+    :func:`_cpp_available` 二选一，照常运行。
+
+    Raises:
+        pytest.fail.Exception: C++ 扩展不可用。
+    """
+    if not _cpp_available():
+        pytest.fail(
+            f"C++ 扩展不可用（src/cpp/iLQR_Core 未构建）。{_CPP_BUILD_HINT}",
+            pytrace=False,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -174,14 +194,24 @@ def test_describe_python_solver(use_analytical: bool, expected: str) -> None:
 
 def test_describe_cpp_solver_wrapper() -> None:
     """C++ 包装类（模块为 src.cpp.solver_cpp 且扩展可用）记为 cpp。"""
-    if not _cpp_available():
-        pytest.skip("C++ 扩展不可用")
+    _require_cpp_extension()
 
     class _FakeCppSolver:
         use_analytical = True
 
     _FakeCppSolver.__module__ = "src.cpp.solver_cpp"
     assert describe_solver_backend(_FakeCppSolver()) == "cpp"
+
+
+def test_cpp_guard_fails_with_build_hint_when_extension_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """注入“扩展不可用”：门禁必须明确失败并给出构建提示（不静默 skip）。"""
+    from src.cpp import solver_cpp
+
+    monkeypatch.setattr(solver_cpp, "_CPP_AVAILABLE", False)
+    with pytest.raises(pytest.fail.Exception, match="build_ext"):
+        _require_cpp_extension()
 
 
 def test_describe_unknown_solver_raises() -> None:

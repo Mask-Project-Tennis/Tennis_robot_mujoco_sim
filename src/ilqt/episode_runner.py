@@ -1,7 +1,10 @@
 """通用管线编排器 — 组合感知/规划/安全/执行组件。
 
 仿真和真机共用此类，差异仅在注入的组件不同。
-支持 5 个 hook 插入点，允许在不动管线代码的情况下插入自定义逻辑。
+支持 6 个可选 hook 槽（``pre_plan``/``post_plan``/``post_exec``/
+``on_unsafe``/``on_done``/``on_executed``），允许在不动管线代码的情况下插入
+自定义逻辑；``on_executed`` 在 ``execute`` 完整返回后、执行侧停止/取消/超时
+判定之前运行，用于每物理步记录。
 """
 from __future__ import annotations
 
@@ -270,6 +273,11 @@ class EpisodeRunner:
         协作检查点（每处先查取消、再查绝对 deadline；命中即锁存并立即停止新增
         普通步，不依赖下一轮循环顶）：
 
+            0. ``self._mpc.start(...)`` **调用之前**（MC-12）：预取消/预到期
+               时完全不启动规划（零规划、零物理步），``mpc.stop()`` 清理、
+               on_done hooks 与 metrics 汇总照常执行，``first_plan_ms`` 记为
+               ``0.0``；执行侧已锁存的安全停止原因仍优先归因为
+               ``"execution_stop"``。运行中的同步规划不可抢占边界不变；
             1. 首规划返回后；
             2. ``first_plan_flight`` 的 ``advance_ball`` 调用前与返回后；
             3. 主循环顶；
@@ -394,15 +402,36 @@ class EpisodeRunner:
         # B3/S4：执行侧观测停止原因（只读可选字段；旧 executor 无该属性视为 None）。
         execution_stop_reason: str | None = None
         try:
-            # 2. 启动 MPC（首次同步规划；计时供不冻结模式折算球飞行步数）
-            t_first_plan = time.perf_counter()
-            self._mpc.start(ball[0], ball[1], arm_state)
-            first_plan_s = time.perf_counter() - t_first_plan
+            # 2.0 MC-12：启动 MPC 之前先检查“已有取消/超时”。预取消/预到期
+            # 回合不调用 ``mpc.start``（零规划），也不会进入首次飞行推进或
+            # 主循环（零物理步）；仍复用下面的正常收尾路径（``mpc.stop``
+            # 清理、on_done hooks、metrics），并让执行侧已锁存的安全事实
+            # 继续优先归因为 ``execution_stop``。运行中的同步规划不可抢占
+            # 边界不变——检查点只落在规划开始之前。
+            pre_start_stop = self._stop_requested(deadline_monotonic, cancellation)
+            if pre_start_stop is not None:
+                self._latch_stop(pre_start_stop)
+                logger.info(
+                    "EpisodeRunner: 启动 MPC 前已命中 %s，跳过首次规划与全部物理步",
+                    pre_start_stop,
+                )
+                # 未发生首次规划，耗时事实如实记为 0（不伪造规划耗时）。
+                first_plan_s = 0.0
+            else:
+                # 2. 启动 MPC（首次同步规划；计时供不冻结模式折算球飞行步数）
+                t_first_plan = time.perf_counter()
+                self._mpc.start(ball[0], ball[1], arm_state)
+                first_plan_s = time.perf_counter() - t_first_plan
 
             # 2.1 协作检查点 1：首规划返回后。取消优先于超时；命中时锁存并
             # 跳过 first_plan_flight 推进（主循环同样不会再进入），因此不执行
-            # 任何控制步、也不推进首次飞行球物理。
-            stop_request = self._stop_requested(deadline_monotonic, cancellation)
+            # 任何控制步、也不推进首次飞行球物理。启动前已锁存（检查点 0）
+            # 时不再重复判定：同一绝对事实已经成立，避免重复消耗时钟读数。
+            stop_request = None
+            if not self._stop_latched:
+                stop_request = self._stop_requested(
+                    deadline_monotonic, cancellation
+                )
             if stop_request is not None:
                 self._latch_stop(stop_request)
 

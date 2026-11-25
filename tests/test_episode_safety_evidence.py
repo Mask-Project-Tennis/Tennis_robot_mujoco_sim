@@ -965,7 +965,7 @@ def resolved_config() -> Any:
 
 
 def test_serialization_writes_safety_top_level_keys(resolved_config: Any) -> None:
-    """metrics 中存在安全元数据时产物顶层原样（JSON 安全）写出五个键。"""
+    """metrics 中存在安全/评价终态元数据时产物顶层原样（JSON 安全）写出七个键。"""
     safety_evidence = _applicable_safety_evidence(
         observed_forbidden_contact_steps=1,
         emergency_stop_count=2,
@@ -987,6 +987,8 @@ def test_serialization_writes_safety_top_level_keys(resolved_config: Any) -> Non
         "status": "error",
         "execution_stop_reason": "observed_forbidden_contact",
         "emergency_stop_count": 2,
+        "safety_stop_count": 1,
+        "evaluation_skipped_reason": "wall_timeout",
     }
     result = _fabricated_result(resolved_config, metrics)
     payload = build_episode_payload(result)
@@ -996,6 +998,9 @@ def test_serialization_writes_safety_top_level_keys(resolved_config: Any) -> Non
     assert payload["status"] == "error"
     assert payload["execution_stop_reason"] == "observed_forbidden_contact"
     assert payload["emergency_stop_count"] == 2
+    # B2/S9：安全停止次数与评价跳过原因同样顶层透传，与 metrics 同源。
+    assert payload["safety_stop_count"] == 1
+    assert payload["evaluation_skipped_reason"] == "wall_timeout"
     # JSON 原生：geom_names 为 list（tuple 不得泄漏进产物）。
     assert isinstance(payload["safety_evidence"]["first_observed_forbidden_contact"]["geom_names"], list)
     json.dumps(payload, ensure_ascii=False)
@@ -1013,6 +1018,11 @@ def test_serialization_omits_absent_safety_keys(resolved_config: Any) -> None:
         "status",
         "execution_stop_reason",
         "emergency_stop_count",
+        "safety_stop_count",
+        "evaluation_skipped_reason",
+        # C1-01：独立协作终止事实同样只在 metrics 实际存在时透传。
+        "timed_out",
+        "cancelled",
     ):
         assert key not in payload, f"旧产物不得新增顶层键 {key!r}"
 

@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+import types
+
 import numpy as np
 import pytest
 
@@ -466,3 +468,208 @@ def test_synchronous_unreachable_hold_still_goes_through_runner_safety_execute(
     assert metrics["total_steps"] == 1
     assert metrics["safe_steps"] == 1
     assert metrics["stop_reason"] == "mpc_done"
+
+
+# ────────────────────────────────────────────────────────────────────────
+# MC-04：同一 MPCController 跨回合生命周期（重复 start 拒绝 / 重置回合级状态）
+# ────────────────────────────────────────────────────────────────────────
+
+
+class _RecordingRefiner:
+    """记录 reset/refine 调用的 refine 替身（MC-04 只审计编排，不做真实 IK）。"""
+
+    def __init__(self) -> None:
+        self.reset_calls: int = 0
+        self.refine_calls: int = 0
+        self.last_result: types.SimpleNamespace | None = None
+
+    def reset(self) -> None:
+        """记录一次重置调用（回合级状态清零）。"""
+        self.reset_calls += 1
+
+    def refine(self, **kwargs: object) -> types.SimpleNamespace:
+        """返回确定性的 refine 建议替身，并记录调用次数。"""
+        self.refine_calls += 1
+        self.last_result = types.SimpleNamespace(
+            p_hit=np.zeros(3), k_hit=10, log="fake-refine",
+        )
+        return self.last_result
+
+
+def _install_fake_replan(
+    monkeypatch: pytest.MonkeyPatch,
+    results: list[PlanResult],
+    fallback_buffer_len: int,
+) -> None:
+    """按序返回给定 PlanResult；列表耗尽后返回可达结果（避免真实规划耗时）。"""
+    queue = list(results)
+
+    def fake_do_replan(
+        request: object,
+        env_plan: object,
+        state: object,
+        cfg: object,
+        robot_limits: object,
+        solver: object,
+    ) -> PlanResult:
+        if queue:
+            return queue.pop(0)
+        return _reachable_plan(buffer_len=fallback_buffer_len)
+
+    monkeypatch.setattr("src.ilqt.mpc_controller.do_replan", fake_do_replan)
+
+
+def test_repeated_start_rejected_without_corrupting_current_episode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """运行中重复 start 被拒：沿用既有合同，且拒绝前不得改写当前回合状态。
+
+    MC-04(a)：拒绝必须发生在任何回合级字段被重置/覆盖之前；否则一次误调用
+    就会让正在运行的回合握着他人的 `_replan_state`/`_d_hat`/`_x_current`。
+    """
+    env = _build_env()
+    config = _build_config()
+    _install_fake_replan(monkeypatch, [], fallback_buffer_len=int(config.total_horizon))
+    mpc = MPCController(env, config, robot_limits=build_robot_limits(env, _CFG))
+
+    ball_pos = np.array([0.0, -1.5, 1.8])
+    ball_vel = np.array([0.0, 2.0, 1.0])
+    arm_state = env.get_arm_state()
+    try:
+        mpc.start(ball_pos, ball_vel, arm_state)
+        state_before = mpc._replan_state
+        k_before = mpc._k_hit
+        p_before = mpc._p_hit.copy()
+        d_hat_before = mpc._d_hat.copy()
+        x_before = mpc._x_current.copy()
+        mpc_horizon_before = mpc._mpc_horizon
+
+        # 不同来球 + 不同臂状态：只要发生任何覆盖，下面的逐项断言就会变红
+        with pytest.raises(RuntimeError, match="上一代规划线程尚未退出"):
+            mpc.start(
+                np.array([0.0, -0.8, 1.4]),
+                np.array([0.0, -2.0, 1.0]),
+                arm_state + 0.01,
+            )
+
+        assert mpc._replan_state is state_before, "拒绝的 start 覆盖了 _replan_state"
+        assert mpc._replanner._state is state_before, "拒绝的 start 改写了 replanner 状态"
+        assert mpc._k_hit == k_before
+        assert mpc._mpc_horizon == mpc_horizon_before
+        np.testing.assert_allclose(mpc._p_hit, p_before)
+        np.testing.assert_allclose(mpc._d_hat, d_hat_before)
+        np.testing.assert_allclose(mpc._x_current, x_before)
+
+        # 当前回合仍可继续：拒绝不破坏本回合的 buffer / 规划现场
+        result = mpc.step(ball_pos, ball_vel, arm_state)
+        assert result.phase in ("far", "mid", "near", "follow_through")
+        assert mpc._step_count == 1
+        assert mpc.done is False
+    finally:
+        mpc.stop()
+
+
+def test_start_after_stop_resets_previous_round_failure_facts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """上一回合规划失败 → stop → 下一回合成功：失败事实/异步残留/策略状态不得泄漏。
+
+    MC-04(b)：重置只在新 start 被接受时发生，且覆盖
+    `_planning_failed/_planning_error/_last_plan_outcome/_refine_suggestion/
+    _async_short_prefix` 及同类回合级状态。
+    """
+    env = _build_env()
+    config = _build_config()
+    error_result = PlanResult(
+        outcome="error",
+        error="injected planner failure",
+        failure_reason="planner_exception",
+        nu=6,
+    )
+    _install_fake_replan(
+        monkeypatch, [error_result], fallback_buffer_len=int(config.total_horizon),
+    )
+    mpc = MPCController(env, config, robot_limits=build_robot_limits(env, _CFG))
+
+    ball_pos = np.array([0.0, -1.5, 1.8])
+    ball_vel = np.array([0.0, 2.0, 1.0])
+    arm_state = env.get_arm_state()
+    try:
+        # 第一回合：首次规划异常 → 可见终止
+        mpc.start(ball_pos, ball_vel, arm_state)
+        assert mpc.planning_failed is True
+        assert mpc.planning_error == "injected planner failure"
+        assert mpc.done is True
+        assert mpc._last_plan_outcome == "error"
+
+        # 制造上一回合的异步/建议/策略残留（真实异步回合也会留下这些字段）
+        mpc._async_short_prefix = True
+        mpc._async_prefix_len = 5
+        mpc._last_applied_generation = 7
+        mpc._refine_suggestion = "stale-suggestion"
+        mpc._replan_mode._result = error_result
+        mpc._follow_through._follow_through_start = 3
+        recording_refiner = _RecordingRefiner()
+        mpc._refiner = recording_refiner
+
+        mpc.stop()
+
+        # 第二回合：规划成功（fake 队列耗尽后返回可达结果）
+        mpc.start(ball_pos, ball_vel, arm_state)
+
+        # 上一回合的失败事实不得泄漏
+        assert mpc.done is False
+        assert mpc.planning_failed is False
+        assert mpc.planning_error is None
+        assert mpc.ball_unreachable is False
+        assert mpc._last_plan_outcome == "ok"
+        # 异步应用状态/建议/重规划模式残留不得泄漏
+        assert mpc._async_short_prefix is False
+        assert mpc._async_prefix_len == 0
+        assert mpc._last_applied_generation == 0
+        assert mpc._replan_mode._result is None
+        assert recording_refiner.reset_calls == 1
+        assert recording_refiner.refine_calls == 1
+        assert mpc._refine_suggestion is recording_refiner.last_result
+        # 策略内部回合级状态已重置
+        assert mpc._follow_through.is_active is False
+        assert mpc._follow_through.follow_through_start == -1
+        # 本回合计数/缓冲从头开始
+        assert mpc._step_count == 0
+        assert mpc._buffer_idx == 0
+        assert len(mpc._U_buffer) > 0
+        assert mpc._replan_state is not None
+        assert mpc._replan_state.is_first_plan is False
+    finally:
+        mpc.stop()
+
+
+def test_start_after_stop_with_async_mode_still_rejects_while_running(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """异步模式：运行中重复 start 同样被拒绝，且不重置当前回合的异步状态。
+
+    只审计拒绝路径，不启动真实后台规划（AsyncReplanner.submit 在无忙时提交，
+    但本用例不调用 step，故不会产生真实计算）。
+    """
+    env = _build_env()
+    config = _build_config()
+    config.async_mode = True
+    _install_fake_replan(monkeypatch, [], fallback_buffer_len=int(config.total_horizon))
+    mpc = MPCController(env, config, robot_limits=build_robot_limits(env, _CFG))
+
+    ball_pos = np.array([0.0, -1.5, 1.8])
+    ball_vel = np.array([0.0, 2.0, 1.0])
+    arm_state = env.get_arm_state()
+    try:
+        mpc.start(ball_pos, ball_vel, arm_state)
+        state_before = mpc._replan_state
+        # 异步模式 start 末尾会首次提交请求；后台线程可能正在规划，状态仍属本回合
+        with pytest.raises(RuntimeError, match="上一代规划线程尚未退出"):
+            mpc.start(np.array([0.0, -1.2, 1.6]), ball_vel, arm_state)
+        assert mpc._replan_state is state_before
+        assert mpc._planning_failed is False
+        assert mpc._planning_error is None
+        assert mpc._async_short_prefix is False
+    finally:
+        mpc.stop()

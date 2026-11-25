@@ -526,6 +526,52 @@ def _write_stopped_completion(
     )
 
 
+# 未完整回合 completion 需要保留的运行状态事实键（S3 切片 MC-16/17）。
+# 这些键来自 V12EpisodeResult.metrics 投影（execution.py/results.py 产生），
+# 只透传确实存在且非 None 的值，不伪造 0/False。
+_RUN_STATE_METRIC_KEYS = (
+    "execution_outcome",
+    "execution_stop_reason",
+    "safety_evidence",
+    "evaluation_skipped_reason",
+    "safety_stop_count",
+    "emergency_stop_count",
+    "timed_out",
+    "cancelled",
+)
+
+# 「执行侧安全原因」集合：与这些原因同现的软超时/取消必须保留安全诊断，
+# 不能只剩 timeout/cancelled。
+_SAFETY_FAILURE_REASONS = frozenset({
+    "observed_forbidden_contact",
+    "safety_evidence_incomplete",
+})
+
+
+def _copy_run_state_metrics(run_metrics: dict[str, Any]) -> dict[str, Any]:
+    """把未完整回合的运行状态事实抄进 completion metrics（不伪造缺失值）。"""
+    state: dict[str, Any] = {}
+    for key in _RUN_STATE_METRIC_KEYS:
+        if key in run_metrics and run_metrics[key] is not None:
+            state[key] = run_metrics[key]
+    return state
+
+
+def _timeout_completion_failure_reason(run_metrics: dict[str, Any]) -> str:
+    """软超时 completion 的诊断原因：安全/执行原因优先，否则保留 wall_timeout。
+
+    「禁止接触 + 超时同现」时不能只剩 timeout 诊断，但 completion.status 必须
+    仍为 "timeout"（调度层 timeout 分类兼容），超时事实 timed_out=True 保留。
+    """
+    reason = run_metrics.get("failure_reason")
+    if isinstance(reason, str) and reason in _SAFETY_FAILURE_REASONS:
+        return reason
+    outcome = run_metrics.get("execution_outcome")
+    if outcome == "failed" and isinstance(reason, str) and reason:
+        return reason
+    return "wall_timeout"
+
+
 def _write_timeout_completion(
     *,
     task: TaskSpec,
@@ -540,6 +586,11 @@ def _write_timeout_completion(
     软超时回合只有部分运行指标，没有评价/物理快照，因此不写任何
     trajectory/v12_episode/evaluation/physics_snapshot 产物；resolution
     侧把 completion.status="timeout" 直通映射为 timeout 状态。
+
+    MC-16/17：保留执行状态事实（execution_outcome/execution_stop_reason/
+    safety_evidence/evaluation_skipped_reason/safety_stop_count 等）。若同回合
+    已发生禁止接触等安全失败，failure_reason 记安全原因而不是只剩
+    wall_timeout；status 仍是 timeout，timed_out 事实不删，产物仍不提交。
     """
     run_metrics = dict(getattr(result, "metrics", None) or {})
     timeout_metadata = dict(extra_metadata or {})
@@ -547,22 +598,91 @@ def _write_timeout_completion(
         "written": False,
         "reason": "run_incomplete_soft_deadline",
     }
+    metrics: dict[str, Any] = {
+        "safe_complete_success": False,
+        "status": "timeout",
+        "timed_out": True,
+        "total_steps": int(run_metrics.get("total_steps", 0) or 0),
+        "safe_steps": int(run_metrics.get("safe_steps", 0) or 0),
+    }
+    metrics.update(_copy_run_state_metrics(run_metrics))
     _write_stopped_completion(
         task=task,
         attempt_dir=attempt_dir,
         status="timeout",
-        failure_reason="wall_timeout",
-        metrics={
-            "safe_complete_success": False,
-            "status": "timeout",
-            "timed_out": True,
-            "total_steps": int(run_metrics.get("total_steps", 0) or 0),
-            "safe_steps": int(run_metrics.get("safe_steps", 0) or 0),
-        },
+        failure_reason=_timeout_completion_failure_reason(run_metrics),
+        metrics=metrics,
         started_utc=started_utc,
         started_perf=started_perf,
         extra_metadata=timeout_metadata,
         log_message="软预算到期，写 timeout completion",
+    )
+
+
+def _write_prepare_early_stop_completion(
+    *,
+    task: TaskSpec,
+    attempt_dir: Path,
+    result: Any,
+    started_utc: str,
+    started_perf: float,
+    extra_metadata: dict[str, Any] | None = None,
+) -> None:
+    """prepare 取消/超时/失败且未形成合法轨迹时写结构化 attempt 失败。
+
+    MC-19：这类回合没有可核验轨迹，不得进入证据/轨迹/v2 产物写入路径；
+    只写结构化 attempt 失败记录并保留执行状态事实，调用方返回非零退出码。
+    软超时（timed_out）仍以 status="timeout" 落盘，保留超时事实（timed_out
+    标志、execution_outcome/execution_stop_reason），不把安全原因稀释成
+    单纯 timeout；但该 attempt 未形成合法轨迹，故进程退出码非零。
+    C1-02：status 必须按**独立超时事实**判定，不能只看 execution_outcome。
+    结果层 ``finalize_execution_status`` 按“安全优先”把「禁止接触 × 超时」
+    归一为 ``execution_outcome="failed"``，但 ``timed_out=True`` 同时成立；
+    若只按 outcome 选 status 会写成 "failed"，非零退出后调度层
+    ``resolve_attempt_outcome`` 会把该 attempt 误判成 error/execution_error，
+    破坏“调度层 timeout 分类兼容”。安全原因（如 observed_forbidden_contact）
+    仍原样保留在 failure_reason/metrics 中，不被 timeout 覆盖。
+    合法不可达回合（有评价/物理快照）不走本分支。
+    """
+    run_metrics = dict(getattr(result, "metrics", None) or {})
+    outcome = str(run_metrics.get("execution_outcome") or "")
+    # C1-02：独立超时事实优先于 execution_outcome（安全失败会在结果层胜出）。
+    timed_out_fact = run_metrics.get("timed_out") is True or outcome == "timed_out"
+    status = "timeout" if timed_out_fact else "failed"
+    failure_reason = run_metrics.get("failure_reason")
+    if not isinstance(failure_reason, str) or not failure_reason:
+        failure_reason = {
+            "cancelled": "cancelled",
+            "timed_out": "wall_timeout",
+        }.get(outcome, "episode_error")
+    metadata = dict(extra_metadata or {})
+    metadata["v2_artifacts"] = {
+        "written": False,
+        "reason": "prepare_early_stop",
+    }
+    metadata["error_kind"] = "execution_error"
+    metadata["error_stage"] = "prepare_early_stop"
+    metrics: dict[str, Any] = {
+        "safe_complete_success": False,
+        "status": status,
+        "total_steps": int(run_metrics.get("total_steps", 0) or 0),
+        "safe_steps": int(run_metrics.get("safe_steps", 0) or 0),
+    }
+    if timed_out_fact:
+        metrics["timed_out"] = True
+    elif outcome == "cancelled":
+        metrics["cancelled"] = True
+    metrics.update(_copy_run_state_metrics(run_metrics))
+    _write_stopped_completion(
+        task=task,
+        attempt_dir=attempt_dir,
+        status=status,
+        failure_reason=failure_reason,
+        metrics=metrics,
+        started_utc=started_utc,
+        started_perf=started_perf,
+        extra_metadata=metadata,
+        log_message="prepare 早退未形成合法轨迹，写结构化 attempt 失败记录",
     )
 
 
@@ -1292,6 +1412,32 @@ def _serialize_evidence(
 # ---------------------------------------------------------------------------
 
 
+def _prepare_early_stop_outcome(result: Any) -> str | None:
+    """判定「prepare 早退且未形成合法轨迹」的执行结果终态。
+
+    MC-19：满足以下四条才算早退——执行终态为 cancelled/timed_out/failed、
+    零物理步、未产生评价、且主阶段被取消/超时跳过（post_hit_skipped_reason
+    为 cancelled/timeout）；此时不存在可核验轨迹，worker 不得进入 v2 产物
+    写入路径。合法不可达回合会带评价/物理快照与证据，不走本分支；已有合法
+    部分轨迹的软超时（total_steps>0）仍由既有 timeout completion 分支处理，
+    保持调度层 timeout 分类兼容。
+    """
+    run_metrics = dict(getattr(result, "metrics", None) or {})
+    outcome = str(run_metrics.get("execution_outcome") or "")
+    if outcome not in {"cancelled", "timed_out", "failed"}:
+        return None
+    if int(run_metrics.get("total_steps", 0) or 0) != 0:
+        return None
+    if getattr(result, "evaluation", None) is not None:
+        return None
+    if str(run_metrics.get("post_hit_skipped_reason") or "") not in {
+        "cancelled",
+        "timeout",
+    }:
+        return None
+    return outcome
+
+
 def main(argv: list[str] | None = None) -> int:
     """执行一个 TaskSpec。"""
     parser = argparse.ArgumentParser(description="执行单个 R1D 调参回合")
@@ -1390,6 +1536,30 @@ def main(argv: list[str] | None = None) -> int:
             )
         except Exception:
             logger.exception("写 error completion 失败")
+        return 1
+
+    # MC-19：prepare 取消/安全失败且未形成合法轨迹（零步、无评价）时，
+    # 只写结构化 attempt 失败记录并非零退出；不进入证据/轨迹/v2 产物写入，
+    # 避免把不完整回合伪装成可回放产物或 artifact_integrity_error。
+    early_stop_outcome = _prepare_early_stop_outcome(result)
+    if early_stop_outcome is not None:
+        logger.error(
+            "prepare 早退未形成合法轨迹 task=%s outcome=%s，写结构化失败记录",
+            task.task_id,
+            early_stop_outcome,
+        )
+        try:
+            _write_prepare_early_stop_completion(
+                task=task,
+                attempt_dir=attempt_dir,
+                result=result,
+                started_utc=started_utc,
+                started_perf=started_perf,
+                extra_metadata=extra_metadata,
+            )
+        except Exception:
+            logger.exception("写结构化 prepare 早退 completion 失败")
+            return 1
         return 1
 
     # 阶段二之一半：v3 任务核对“执行侧生效物理身份”。

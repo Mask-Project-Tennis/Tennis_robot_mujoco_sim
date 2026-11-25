@@ -151,7 +151,9 @@ MPC 外循环（每 `replan_interval` 步重规划，far/mid/near 三阶段）+ 
 - 激活环境: `conda activate mujoco_tennis`
 - 安装依赖: `pip install -r requirements.txt`
 - 编译 C++ 扩展: `python setup.py build_ext --inplace`
-- Linux 设置 MuJoCo 库路径: `export LD_LIBRARY_PATH="$(python -c 'import mujoco, os; print(os.path.dirname(mujoco.__file__))'):$LD_LIBRARY_PATH"`
+- Linux 设置 MuJoCo 库路径:
+  `export LD_LIBRARY_PATH="$(python -c 'import mujoco, os; print(os.path.dirname(mujoco.__file__))'):$LD_LIBRARY_PATH"`
+  （全文件只维护这一处；下方“测试前置”只引用不重复命令）。
 
 运行仿真、评估、R1D、真机限位、关节扫描等命令统一维护在
 [scripts/README.md §常用命令](scripts/README.md#常用命令)；代码检查与测试入口见下方“测试与验证入口”。
@@ -166,8 +168,10 @@ MPC 外循环（每 `replan_interval` 步重规划，far/mid/near 三阶段）+ 
 - 评价等价性/安全证据用例需要指向历史 checkout：
   `EPISODE_ASSESSMENT_LEGACY_BASE=/path/to/legacy/worktree python -m pytest tests/`；
   未设置时这些用例直接 fail 并给出修法，不 skip、不 xfail。
-- Linux 需先设置 MuJoCo 动态库路径：
-  `export LD_LIBRARY_PATH="$(python -c 'import mujoco, os; print(os.path.dirname(mujoco.__file__))'):$LD_LIBRARY_PATH"`。
+- Linux 建议先设置 MuJoCo 动态库路径，保证运行、模型加载与 C++ 扩展使用同一套
+  MuJoCo 动态库（命令见上方 [构建与环境](#构建与环境)，此处只引用、不重复）。
+  该设置是运行一致性与 C++ 扩展加载要求；本机 2026-11-26 复核未设置时
+  `import mujoco` 与简单 `from_xml_string` 仍可成功，因此不宣称“普通导入必然失败”。
 
 - 运行测试: `pytest tests/`
 - 类型检查: `mypy src/`
@@ -228,7 +232,7 @@ R1D×V12 使用/复现/限制见 [docs/r1d_v12_usage.md](docs/r1d_v12_usage.md)�
 - 文件路径使用 `pathlib.Path`，不要拼接字符串
 - **中文路径问题**：Windows 上 MuJoCo C 层 (`mj_loadXML`) 无法打开含非 ASCII 字符的路径。
   所有 `mujoco.MjModel.from_xml_path()` 调用必须替换为 `load_mujoco_model()`（位于 `src/utils/mujoco_loader.py`），
-  该函数在 Win32 + 非 ASCII 路径下自动复制模型到临时 ASCII 目录加载；Linux 直接加载，但所有 `from_xml_path` 分支在加载前都会清空 MuJoCo 资产缓存（3.9 缓存按路径+mtime 整秒命中，满容量后新资产被拒且不淘汰；2026-11-24 本机实测冷加载比命中路径 RM65 多约 2–10 ms、R1D 右臂多约 49–85 ms，**不是零开销**）。
+  该函数在 Win32 + 非 ASCII 路径下自动复制模型到临时 ASCII 目录加载；Linux 直接加载，但所有 `from_xml_path` 分支在加载前都会清空 MuJoCo 资产缓存（3.9 缓存按路径+mtime 整秒命中，满容量后新资产被拒且不淘汰；2026-11-24 本机实测冷加载比命中路径 RM65 多约 2–10 ms、R1D 右臂多约 49–85 ms，**不是零开销**）。若清缓存 API 存在但调用失败（`TypeError`/`ValueError`/`RuntimeError`），函数**抛 `RuntimeError` 拒绝本次加载**（不静默继续、不回退旧资产）；只有旧版 MuJoCo 确实没有该 API 时才 debug 跳过。
 
 ## MuJoCo 关键注意事项
 
@@ -267,4 +271,23 @@ R1D×V12 使用/复现/限制见 [docs/r1d_v12_usage.md](docs/r1d_v12_usage.md)�
   已按本机实测更新，`1e-12` 判据与常量刷新均不回退，`tests/test_r1d_v12_acceptance.py`
   复测 3 passed；此前“3 passed”历史值为修复前口径。Windows/default 值未在本机复验，
   不得外推。详见 parity 报告附录 D 与 [docs/r1d_v12_usage.md §4](docs/r1d_v12_usage.md#4-r1d-固定案例硬验收)。
+- **2026-11-25 R1D 左右臂固定案例复核（B2 合并预检；Linux x86_64 / Python FD / seed 42；**仅仿真、provisional**）**：
+  右臂 `configs/scenarios/r1d_stage3_reachable.yaml` → `hit_type=active`、contact step 209、
+  time 1.045 s、拍面速度 1.1019603124783244 m/s、`total_steps=safe_steps=222`、`mpc_done=true`、
+  `failure_reason=null`、`max_tcp_speed=1.7861668`（≤ 1.8）、禁止接触 0 帧，同配置同 seed 连跑 3 次逐位一致
+  （NPZ sha256 `a882465ac1b4f0c15a7b8f5d9c72a9ee239c89cd7fe07ae89eec79122a5b0050`）；
+  左臂 `configs/scenarios/r1d_stage3_left_reachable.yaml` → `hit_type=active`、contact step 93、
+  time 0.465 s、拍面速度 0.6901880178604857 m/s、`total_steps=safe_steps=101`、`mpc_done=true`、
+  `failure_reason=null`、`max_tcp_speed=0.9549870018020631`（≤ 1.2）、禁止接触 0 帧，3 次逐位一致
+  （NPZ sha256 `d372ed9101f0b5e45996fb9484006efbdaf591702b1c314457890534be08bd0f`）。
+  口径与限制：上列为本机 Linux x86_64 + Python FD 的仿真复测，**Windows/default 平台值未复验（pending-native）**，
+  不得外推；左右臂各自维护自己的场景/限位/模型事实（左臂另有一套 `r1d_sim_runtime_left` 与左场景），
+  二者不得互相代填。旧记录的右臂 step 89/0.574 m/s（2026-11-18 转述、**未核实**）与右臂最小关节裕度 1.21°
+  均**不代表当前复测结果、不构成保证**；本轮实测右臂最小裕度 2.9345°（`right_wrist_pitch_joint`，step 222）、
+  左臂 21.2512°（`left_wrist_pitch_joint`，step 0）仅为各自这条轨迹的事实，不承诺所有姿态/平台。
+  详见任务记录目录下 `reports/S5-right-calibration.md` 与 `reports/S6-left-calibration.md`
+  （本地过程资料，不入库）。
+- 出处更正（MC-34，追加不改原文）：上条“阶段 3 验收”段的 step 89 记录来自 2026-11-18
+  对基点 AGENTS.md 的**转述**；`docs/experiments/reports/2026-11-16-unitree-stage3.md` 实际记录的是
+  左臂 contact step 90 命中、右侧为短回合（允许未命中）。两处出处不得互换引用。
 - 更早脚本（V6–V10 + tube + 旧实验）已归档：见 [scripts/archive/README.md](scripts/archive/README.md)。

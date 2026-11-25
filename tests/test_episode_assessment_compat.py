@@ -180,9 +180,9 @@ _PARENT_SIGNATURES: dict[str, dict[str, Any]] = {
 # 不新增必需位置参数、默认 None，旧调用方零改动。父快照保持历史原样，测试
 # 比较时先从实际契约剥离这些尾部字段再严格对账，同时单独断言它们确实是
 # keyword-only 且默认 None——防止把“新增可选参数”误当成放宽父契约。
-# evaluate_episode 的两个追加项按真实签名顺序登记：B3/S8 先追加
-# ``safety_evidence``（单源执行安全证据透传），B5/S12 再追加
-# ``face_geom_name``（权威拍面 geom 名）。
+# evaluate_episode 的两个追加项按**当前签名顺序**登记（本清单只冻结顺序，
+# 不表示二者有先后引入历史）：``safety_evidence`` 在前、``face_geom_name``
+# 在后，均为 keyword-only、默认 None；顺序或默认值漂移即破坏兼容断言。
 _ADDITIVE_KEYWORD_ONLY_EVOLUTIONS: dict[str, tuple[str, ...]] = {
     "evaluate_episode": ("safety_evidence", "face_geom_name"),
     "evaluate_unreachable": ("evaluation_contract_version",),

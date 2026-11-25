@@ -33,7 +33,7 @@ from collections.abc import Callable
 from ctypes import wintypes
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -43,6 +43,10 @@ if str(REPO_ROOT) not in sys.path:
 
 from scripts.exp import episode_process
 from scripts.exp.r1d_tuning_evidence import write_attempt_resolution
+from tests._r1d_process_handshake import (
+    HANDSHAKE_TEST_BARRIER_ENV,
+    HANDSHAKE_WRITE_SOURCE,
+)
 
 #: 仅 POSIX 可跑：真实进程组/SIGTERM 回收与 ``/proc`` 僵尸判定依赖 POSIX 语义。
 _POSIX_ONLY = pytest.mark.skipif(
@@ -56,30 +60,9 @@ _NATIVE_WINDOWS_ONLY = pytest.mark.skipif(
     reason="依赖原生 Windows Job Object 语义；本机 Linux 未运行，属未验收平台",
 )
 
-# 握手文件原子发布助手：先写同目录唯一临时文件，写完整关闭后再 os.replace。
-# 读取方要么看不到正式文件、要么看到完整内容；进程在发布前被终止不会留下内容
-# 不完整的正式握手文件，也不存在旧实现 open("w") 先创建空文件的窗口。
-# ``_HANDSHAKE_TEST_BARRIER`` 仅供确定性回归测试在 os.replace 前暂停，正常运行不设置。
-_HANDSHAKE_WRITE_SOURCE = r'''
-def _write(name, data):
-    """原子发布握手文件（同目录临时文件写完整后 os.replace）。"""
-    target = os.path.join(root, name)
-    partial = os.path.join(root, name + ".partial." + str(os.getpid()))
-    with open(partial, "w", encoding="utf-8") as handle:
-        handle.write(str(data))
-    barrier_name = os.environ.get("_HANDSHAKE_TEST_BARRIER")
-    if barrier_name == name:
-        marker = os.path.join(root, name + ".before_replace")
-        with open(marker, "w", encoding="utf-8") as marker_handle:
-            marker_handle.write(str(os.getpid()))
-        release_path = os.path.join(root, name + ".release")
-        deadline = time.monotonic() + 60.0
-        while not os.path.exists(release_path):
-            if time.monotonic() > deadline:
-                raise RuntimeError("握手发布屏障等待超时: " + name)
-            time.sleep(0.002)
-    os.replace(partial, target)
-'''
+# 握手文件原子发布源码统一来自 tests/_r1d_process_handshake.py（MC-39）：
+# 两份进程测试共享同一份 worker 源码，行为级发布窗口用例是唯一验收口径。
+
 
 # 轻量 worker：先派生一个孙进程，再写 pid/ready 握手文件并持续心跳。
 WORKER_SOURCE = (
@@ -90,7 +73,7 @@ import time
 
 root = sys.argv[1]
 '''
-    + _HANDSHAKE_WRITE_SOURCE
+    + HANDSHAKE_WRITE_SOURCE
     + r'''
 grandchild = os.fork()
 if grandchild == 0:
@@ -120,7 +103,7 @@ import time
 
 root = sys.argv[1]
 '''
-    + _HANDSHAKE_WRITE_SOURCE
+    + HANDSHAKE_WRITE_SOURCE
     + r'''
 def _ignore_term(signum, frame):
     # 故意忽略 SIGTERM：清理方必须升级到 SIGKILL 才能结束它。
@@ -155,7 +138,7 @@ import time
 
 root = sys.argv[1]
 '''
-    + _HANDSHAKE_WRITE_SOURCE
+    + HANDSHAKE_WRITE_SOURCE
     + r'''
 def _ignore_term(signum, frame):
     pass
@@ -176,6 +159,26 @@ sys.exit(0)
 '''
 )
 
+
+
+# 仅用于确定性发布窗口回归的最小 worker：写完 worker_pid/ready 后正常退出。
+# 配合 ``HANDSHAKE_TEST_BARRIER_ENV`` 可在 os.replace 前暂停，验证发布窗口内
+# 正式握手文件不存在、临时文件内容已完整。
+MINIMAL_HANDSHAKE_WORKER_SOURCE = (
+    r'''
+import os
+import sys
+import time
+
+root = sys.argv[1]
+
+'''
+    + HANDSHAKE_WRITE_SOURCE
+    + r'''
+_write("worker_pid", str(os.getpid()))
+_write("ready", "1")
+'''
+)
 
 
 def _write_worker(root: Path, source: str = WORKER_SOURCE) -> Path:
@@ -246,7 +249,17 @@ def _collect_handshake_pids(root: Path) -> list[int]:
 
 
 def _force_cleanup(pids: list[int]) -> None:
-    """测试失败兜底：只对本测试记录过的 pid 及其进程组发 SIGKILL。"""
+    """测试失败兜底：只对本测试记录过的 pid 及其进程组发 SIGKILL。
+
+    仅在 POSIX 上执行：原生 Windows 的 ``os.kill(pid, 0)`` 实际是
+    ``TerminateProcess``（会改变目标退出码），且不存在 ``/proc`` 与
+    ``os.killpg``。Windows 的进程树清理由产品侧 Job Object
+    （``KILL_ON_JOB_CLOSE``）承担，测试替身不应静默终止进程，也不应因
+    探测不存在的 pid 抛 ``OSError`` 而失败。原生 Windows 待验见
+    ``.workflow/merge-precheck-final-v1/reports/S8-native-windows.md``。
+    """
+    if os.name != "posix":
+        return
     for pid in pids:
         if pid <= 0 or _pid_gone(pid):
             continue
@@ -1295,7 +1308,7 @@ def test_confirmed_cleanup_unregisters_and_persists_group(tmp_path: Path) -> Non
 # ---------------------------------------------------------------------------
 # F-SP02（D1）：Windows 进程树“整树确认”合同（纯 mock / 平台分支注入）
 #
-# 说明：本节用例只在 POSIX CI 上运行（复用本模块 pytestmark），用假
+# 说明：本节用例只在 POSIX CI 上运行（逐用例 @_POSIX_ONLY 标注），用假
 # kernel32 / 假 Job Object 验证 ctypes 契约、失败注入与编排分支；Windows
 # 原生 Job Object 分支仍需在 Windows 主机实测，本节不构成原生 Windows 验收。
 # ---------------------------------------------------------------------------
@@ -1447,6 +1460,7 @@ def _windows_process_state(
     kernel32: Any,
     *,
     last_error: Callable[[], int] | None = None,
+    platform: str | None = None,
 ) -> str:
     """按 pid 重新打开进程查询退出状态，返回带证据的状态字符串。
 
@@ -1460,11 +1474,20 @@ def _windows_process_state(
         pid: 待查询进程 pid（只来自本测试自己启动的进程）。
         kernel32: 真实 kernel32 或单测替身。
         last_error: 读取最近 Win32 错误码的可注入函数；None 用产品同款实现。
+        platform: 显式平台声明（MC-56）；``None`` 沿用真实平台，显式传入时
+            必须是 ``"nt"``，否则立即失败——该助手只实现 Windows 语义。
 
     Returns:
         ``"exited"`` / ``"absent"``（明确退出证据）、``"alive"``（仍存活）、
         ``"unknown:open=<code>"`` / ``"unknown:wait=<code>"``（不得当作已退出）。
+
+    Raises:
+        AssertionError: ``platform`` 显式声明为非 Windows 平台。
     """
+    if platform not in (None, "nt"):
+        raise AssertionError(
+            f"Windows pid 探针只适用于 Windows 语义，收到 platform={platform!r}"
+        )
     error_getter = (
         last_error
         if last_error is not None
@@ -1493,11 +1516,13 @@ def _wait_pid_gone_windows(
     timeout_s: float = 10.0,
     kernel32: Any | None = None,
     last_error: Callable[[], int] | None = None,
+    platform: str | None = None,
 ) -> None:
     """Windows 分支：有界等待 pid 退出，且必须拿到“明确退出”证据。
 
     可注入 ``kernel32``/``last_error`` 的单测入口（Linux 上用替身覆盖
     已终止/存活/不存在/权限错误/未知错误/等待超时），不宣称原生 Windows 验收。
+    ``platform`` 由调用方显式声明平台（MC-56），避免测试篡改全局 ``os.name``。
 
     Raises:
         AssertionError: 权限不足或未知查询失败（立即失败，不当已退出）；
@@ -1514,7 +1539,9 @@ def _wait_pid_gone_windows(
     )
 
     def _gone() -> bool:
-        state = _windows_process_state(pid, probe_kernel32, last_error=error_getter)
+        state = _windows_process_state(
+            pid, probe_kernel32, last_error=error_getter, platform=platform
+        )
         if state in ("exited", "absent"):
             return True
         if state == "alive":
@@ -1527,18 +1554,31 @@ def _wait_pid_gone_windows(
     _wait_until(_gone, timeout_s=timeout_s)
 
 
-def _wait_pid_gone(pid: int, *, timeout_s: float = 10.0) -> None:
+def _wait_pid_gone(
+    pid: int,
+    *,
+    timeout_s: float = 10.0,
+    platform: str | None = None,
+) -> None:
     """有界等待本测试启动的进程退出（跨平台）。
 
     POSIX 用 ``os.kill(pid, 0)`` + ``/proc`` 僵尸判定；原生 Windows 按 pid
     重新打开进程等待句柄，仅接受“已 signaled”或“pid 明确不存在”证据：
     权限不足/未知错误直接失败，不会因为查询失败而假通过。只查询本测试自己
     记录的 pid，不做全局进程扫描。
+
+    Args:
+        pid: 本测试自己启动/记录的进程 pid。
+        timeout_s: 有界等待秒数。
+        platform: 显式平台（``"posix"``/``"nt"``）；None 用真实 ``os.name``。
+            MC-56：单测用显式参数覆盖平台分支，不再 ``monkeypatch.setattr(
+            os, "name", ...)`` 篡改全局状态。
     """
-    if os.name == "posix":
+    effective = platform if platform is not None else os.name
+    if effective == "posix":
         _wait_until(lambda: _pid_gone(pid), timeout_s=timeout_s)
         return
-    _wait_pid_gone_windows(pid, timeout_s=timeout_s)
+    _wait_pid_gone_windows(pid, timeout_s=timeout_s, platform=platform)
 
 
 def _assert_success_record_schema(record: dict[str, Any]) -> None:
@@ -1805,6 +1845,16 @@ class _FakeWindowsJob:
         self.close_calls += 1
 
 
+def _as_popen_process(fake: _FakeWindowsProcess) -> subprocess.Popen[bytes]:
+    """把测试假进程收敛为 ``Popen[bytes]``（仅类型检查用，运行期仍是替身）。"""
+    return cast(subprocess.Popen[bytes], fake)
+
+
+def _as_windows_job(fake: _FakeWindowsJob) -> episode_process._WindowsJob:
+    """把测试假 Job 收敛为 ``_WindowsJob``（仅类型检查用，运行期仍是替身）。"""
+    return cast(episode_process._WindowsJob, fake)
+
+
 class _FakeStdinPipe:
     """假闸门 stdin 写端：记录 GO 字节/关闭次数（不产生真实管道）。"""
 
@@ -1930,11 +1980,12 @@ def test_configure_kernel32_declares_ctypes_contract() -> None:
 def test_windows_job_creation_failure_raises() -> None:
     """F-SP02：CreateJobObjectW 失败必须抛 OSError，且不 Close 无效句柄。
 
-    C-R1-02：不匹配异常文本——原生 Windows 上 ``ctypes.WinError`` 的文本是
-    本地化 OS 消息、不含 API 名；用假 kernel32 的调用序列判断“哪个 API 失败”。
+    MC-52：``_windows_error`` 把含 API 名的消息传给 ``ctypes.WinError``，
+    因此已恢复 API 名断言；失败 API 仍由调用序列交叉验证。原生 Windows 上
+    异常文本是否保留该消息属待 S8 原生验证项。
     """
     fake = _FakeKernel32(create_handle=0)
-    with pytest.raises(OSError):
+    with pytest.raises(OSError, match="CreateJobObjectW"):
         episode_process._WindowsJob(kernel32=fake)
     assert fake.calls == ["CreateJobObjectW"]
     assert fake.closed_handles == []
@@ -1943,10 +1994,10 @@ def test_windows_job_creation_failure_raises() -> None:
 def test_windows_job_setinfo_failure_closes_handle() -> None:
     """F-SP02：SetInformationJobObject 失败要关闭已创建句柄并抛错。
 
-    C-R1-02：API 归属由调用序列断言，不依赖本地化 WinError 文本。
+    MC-52：已恢复 API 名断言；失败 API 同时由调用序列交叉验证。
     """
     fake = _FakeKernel32(set_info_ok=False)
-    with pytest.raises(OSError):
+    with pytest.raises(OSError, match="SetInformationJobObject"):
         episode_process._WindowsJob(kernel32=fake)
     # 调用序：CreateJobObjectW → SetInformationJobObject(失败) → CloseHandle。
     assert fake.calls[-2] == "SetInformationJobObject"
@@ -1957,11 +2008,11 @@ def test_windows_job_setinfo_failure_closes_handle() -> None:
 def test_windows_job_assign_failure_does_not_mark_assigned() -> None:
     """F-SP02：AssignProcessToJobObject 失败抛 OSError 且 assigned=False。
 
-    C-R1-02：API 归属由调用序列断言，不依赖本地化 WinError 文本。
+    MC-52：已恢复 API 名断言；失败 API 同时由调用序列交叉验证。
     """
     fake = _FakeKernel32(assign_ok=False)
     job = episode_process._WindowsJob(kernel32=fake)
-    with pytest.raises(OSError):
+    with pytest.raises(OSError, match="AssignProcessToJobObject"):
         job.assign(1234)
     # 调用序：OpenProcess → AssignProcessToJobObject(失败) → CloseHandle。
     assert fake.calls[-2] == "AssignProcessToJobObject"
@@ -1973,44 +2024,55 @@ def test_windows_job_assign_failure_does_not_mark_assigned() -> None:
     assert fake.closed_handles == [fake.open_process_handle, fake.create_handle]
 
 
-def test_windows_job_failures_detected_with_localized_winerror(
+def test_windows_error_factory_receives_code_and_api_name_message(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """C-R1-02：WinError 存在时异常文本是本地化 OS 消息，不保证含 API 名。
+    """MC-52：``_windows_error`` 必须把错误码与含 API 名的消息一起交给工厂。
 
-    原生 Windows 的 ``_windows_error`` 走 ``ctypes.WinError(code)``，消息形如
-    ``[Errno 5] Access is denied.``；用 API 名称做正则匹配的测试会假失败。
-    本用例注入"只有 OS 消息"的 WinError 工厂，证明三条失败路径仍能靠调用
-    序列 + 资源副作用检出，且这些断言在本机可复现（非原生验收）。
+    基点缺陷：``ctypes.WinError`` 存在时只传 ``code``，原生 Windows 上异常
+    文本变成不含 API 名的本地化 OS 消息，5 条既有 ``match="<API 名>"``
+    断言只能退化为调用序列断言（少一层验证，MC-52）。修复后传
+    ``factory(code, message)``：保留 winerror/错误码语义，同时让 API 名进入
+    异常文本。本用例用注入替身证明参数透传（Linux 可复现，非原生验收）；
+    原生 Windows 上 ``str(exc)`` 是否保留该消息属待 S8 原生验证项。
     """
-    # 模拟原生 Windows：ctypes.WinError 存在且返回不含 API 名的本地化消息。
-    monkeypatch.setattr(
-        ctypes,
-        "WinError",
-        lambda code: OSError(code, "Access is denied."),
-        raising=False,
-    )
+    calls: list[tuple[int, str]] = []
+
+    def fake_winerror(code: int, descr: str | None = None) -> OSError:
+        """替身：记录 (code, message) 并返回带该消息的 OSError。"""
+        assert descr is not None, "MC-52：工厂必须收到含 API 名的消息"
+        calls.append((code, descr))
+        return OSError(None, descr, None, code)
+
+    monkeypatch.setattr(episode_process, "_windows_last_error_code", lambda: 87)
+    monkeypatch.setattr(ctypes, "WinError", fake_winerror, raising=False)
 
     creation = _FakeKernel32(create_handle=0)
-    with pytest.raises(OSError) as creation_error:
+    with pytest.raises(OSError, match="CreateJobObjectW") as creation_error:
         episode_process._WindowsJob(kernel32=creation)
-    assert "CreateJobObjectW" not in str(creation_error.value)
+    assert calls, "WinError 工厂未收到 (code, message) 透传参数"
+    assert calls[-1] == (87, "CreateJobObjectW 失败（Win32 错误码 87）")
+    assert "Win32 错误码 87" in str(creation_error.value)
     assert creation.calls == ["CreateJobObjectW"]
     assert creation.closed_handles == []
 
     setinfo = _FakeKernel32(set_info_ok=False)
-    with pytest.raises(OSError) as setinfo_error:
+    with pytest.raises(OSError, match="SetInformationJobObject") as setinfo_error:
         episode_process._WindowsJob(kernel32=setinfo)
-    assert "SetInformationJobObject" not in str(setinfo_error.value)
+    assert calls, "WinError 工厂未收到 (code, message) 透传参数"
+    assert calls[-1] == (87, "SetInformationJobObject 失败（Win32 错误码 87）")
+    assert "Win32 错误码 87" in str(setinfo_error.value)
     assert setinfo.calls[-2] == "SetInformationJobObject"
     assert setinfo.closed_handles == [setinfo.create_handle]
 
     assign = _FakeKernel32(assign_ok=False)
     job = episode_process._WindowsJob(kernel32=assign)
     try:
-        with pytest.raises(OSError) as assign_error:
+        with pytest.raises(OSError, match="AssignProcessToJobObject") as assign_error:
             job.assign(1234)
-        assert "AssignProcessToJobObject" not in str(assign_error.value)
+        assert calls, "WinError 工厂未收到 (code, message) 透传参数"
+        assert calls[-1] == (87, "AssignProcessToJobObject 失败（Win32 错误码 87）")
+        assert "Win32 错误码 87" in str(assign_error.value)
         assert assign.calls[-2] == "AssignProcessToJobObject"
         assert job.assigned is False
         assert assign.closed_handles == [assign.open_process_handle]
@@ -2053,8 +2115,14 @@ def test_windows_job_assign_requires_process_terminate_access() -> None:
     job.close()
 
 
-def test_strict_fake_kernel_rejects_access_mask_without_terminate() -> None:
-    """F-R2-SP01 负例：旧 0x1100 掩码在严格 fake kernel 上必须失败。"""
+def test_fixture_fake_kernel32_rejects_access_mask_without_terminate() -> None:
+    """MC-49：夹具自检——严格 fake kernel32 必须拒绝缺 PROCESS_TERMINATE 的掩码。
+
+    本用例不验证产品行为，只证明 ``_FakeKernel32`` 这一测试夹具确实在
+    强制执行 ``0x1101`` 访问掩码（否则“产品掩码必须含 PROCESS_TERMINATE”
+    的正例会被宽松夹具假通过）。产品侧正例见
+    ``test_windows_job_assign_requires_process_terminate_access``。
+    """
     fake = _FakeKernel32()
     # 0x1100 = SET_QUOTA | QUERY_LIMITED_INFORMATION，缺 PROCESS_TERMINATE。
     assert fake.OpenProcess(0x1100, False, 1) == 0
@@ -2363,11 +2431,11 @@ def test_wait_pid_gone_dispatches_to_strict_windows_probe(
 ) -> None:
     """C-R1-03：Windows 平台分支走严格查询——权限失败不得假通过（红转绿证明）。"""
     denied = _pid_probe_fake(open_process_handle=0, open_process_error=5)
-    monkeypatch.setattr(os, "name", "nt")
     monkeypatch.setattr(episode_process, "_load_kernel32", lambda: denied)
     # 旧实现会把 OpenProcess 返回 NULL 当“已退出”而直接通过；修复后必须失败。
+    # MC-56：显式传 platform="nt"，不篡改全局 os.name。
     with pytest.raises(AssertionError):
-        _wait_pid_gone(4242, timeout_s=10.0)
+        _wait_pid_gone(4242, timeout_s=10.0, platform="nt")
 
 
 def test_assign_windows_job_closes_partial_job_on_assign_failure(
@@ -2382,9 +2450,9 @@ def test_assign_windows_job_closes_partial_job_on_assign_failure(
         "_WindowsJob",
         lambda: real_class(kernel32=fake),
     )
-    with pytest.raises(OSError):
+    with pytest.raises(OSError, match="AssignProcessToJobObject"):
         episode_process._assign_windows_job(SimpleNamespace(pid=1234))
-    # C-R1-02：失败 API 由调用序列判断，不匹配本地化 WinError 文本。
+    # MC-52：API 名断言已恢复；调用序列仍交叉验证失败 API 归属。
     assert fake.calls.count("AssignProcessToJobObject") == 1
     # 先关 OpenProcess 句柄（assign 内），再关半成品 Job（helper 内）。
     assert fake.closed_handles == [fake.open_process_handle, fake.create_handle]
@@ -2400,9 +2468,9 @@ def test_assign_windows_job_propagates_creation_failure(monkeypatch: pytest.Monk
         "_WindowsJob",
         lambda: real_class(kernel32=fake),
     )
-    with pytest.raises(OSError):
+    with pytest.raises(OSError, match="CreateJobObjectW"):
         episode_process._assign_windows_job(SimpleNamespace(pid=1234))
-    # C-R1-02：失败 API 由调用序列判断，不匹配本地化 WinError 文本。
+    # MC-52：API 名断言已恢复；调用序列仍交叉验证失败 API 归属。
     assert fake.calls[-1] == "CreateJobObjectW"
     assert fake.closed_handles == []
 
@@ -2449,6 +2517,60 @@ def test_windows_requires_registry_before_creating_any_process_or_file(
     assert job_calls == []
     assert not stdout_path.parent.exists()
     assert not (attempt_dir / "process.json").exists()
+
+
+def test_windows_launch_gate_command_requires_sys_executable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MC-46：缺 ``sys.executable`` 时闸门命令助手必须直接抛 OSError。
+
+    嵌入式解释器等环境下 ``sys.executable`` 为空；此时不得退化为“直接启动
+    目标命令”（否则启动→绑定窗口内的后代可逃逸 Job）。用例直接调用内部
+    助手，断言错误文案点明原因。
+    """
+    monkeypatch.setattr(sys, "executable", "")
+    with pytest.raises(OSError, match="缺少 sys.executable"):
+        episode_process._windows_launch_gate_command(["print('x')"])
+
+
+def test_windows_missing_sys_executable_returns_failed_outcome(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MC-46：公开入口把缺 ``sys.executable`` 转成失败 ProcessOutcome。
+
+    合同（不改产品运行行为）：``run_episode_subprocess`` 返回
+    ``exit_code=None`` 的失败结果，错误前缀“启动子进程失败：缺少
+    sys.executable”，且**没有启动任何子进程**（禁止型 Popen 替身证明）。
+    """
+    monkeypatch.setattr(episode_process, "_is_windows", lambda: True)
+    monkeypatch.setattr(sys, "executable", "")
+    popen_calls: list[object] = []
+
+    def forbidden_popen(*args: object, **kwargs: object) -> object:
+        popen_calls.append((args, kwargs))
+        raise AssertionError("缺 sys.executable 时不得启动子进程")
+
+    monkeypatch.setattr(episode_process.subprocess, "Popen", forbidden_popen)
+    attempt_dir = tmp_path / "attempt-0001"
+    attempt_dir.mkdir()
+    registry = episode_process.ProcessRegistry()
+    outcome = episode_process.run_episode_subprocess(
+        ["python", "-c", "pass"],
+        cwd=tmp_path,
+        env=dict(os.environ),
+        timeout_s=1.0,
+        stdout_path=tmp_path / "artifacts" / "stdout.log",
+        stderr_path=tmp_path / "artifacts" / "stderr.log",
+        registry=registry,
+        attempt_dir=attempt_dir,
+    )
+    assert isinstance(outcome, episode_process.ProcessOutcome)
+    assert outcome.exit_code is None
+    assert outcome.timed_out is False
+    assert outcome.interrupted is False
+    assert outcome.error is not None
+    assert outcome.error.startswith("启动子进程失败：缺少 sys.executable")
+    assert popen_calls == []
 
 
 @_POSIX_ONLY
@@ -2780,7 +2902,8 @@ def test_windows_launch_gate_blocks_target_until_job_assigned(
         return job
 
     def attach_spy(
-        process: subprocess.Popen[bytes], attached_job: object
+        process: subprocess.Popen[bytes],
+        attached_job: episode_process._WindowsJob,
     ) -> None:
         """Job 登记阶段：GO 之前，闸门 stdin 仍打开、记录仍为 running。"""
         events.append("attach")
@@ -2865,7 +2988,8 @@ def test_windows_launch_gate_releases_after_attach_and_registry(
         return job
 
     def attach_spy(
-        process: subprocess.Popen[bytes], attached_job: object
+        process: subprocess.Popen[bytes],
+        attached_job: episode_process._WindowsJob,
     ) -> None:
         """登记 Job 所有权阶段：GO 之前，记录 running 且 stdin 未关。"""
         events.append("attach")
@@ -3689,6 +3813,9 @@ def test_windows_launch_gate_stderr_survives_non_utf8_locale(
     assert raw_stderr
     # cp1252 + backslashreplace 把中文转义成 ASCII 序列：可被 ascii 解码，
     # 且含 ``\\u`` 转义——证明此 stderr 不是 UTF-8 中文文本。
+    # MC-56：这里断言的是 **CPython** ``sys.stderr.reconfigure(errors=
+    # "backslashreplace")`` 的转义行为（测试 wrapper 注入），不是产品行为；
+    # 产品只负责把闸门 stderr 原样落到文件。
     raw_stderr.decode("ascii")
     assert b"\\u" in raw_stderr
     assert job.close_calls == 1
@@ -3707,7 +3834,6 @@ def test_windows_launch_gate_stuck_gate_reclaimed_with_bounded_wait(
     marker = tmp_path / "target.marker"
     trace = Path(str(marker) + ".trace")
     registry = episode_process.ProcessRegistry()
-    job = _FakeWindowsJob()
     observed: dict[str, Any] = {"gate_pid": None}
 
     def stuck_gate_command(command: list[str]) -> list[str]:
@@ -3741,8 +3867,8 @@ def test_windows_launch_gate_stuck_gate_reclaimed_with_bounded_wait(
     assert "进程清理未确认" not in outcome.error
     assert record is not None
     assert record["state"] == "finished"
-    # 绑定阶段即失败，Job 从未创建：不得凭空关闭不存在的句柄。
-    assert job.close_calls == 0
+    # 绑定阶段即失败、假 Job 从未创建/交给产品：此处不再断言其 close_calls
+    # （避免夹具自证）；产品侧“不关闭不存在的句柄”由其他用例覆盖。
     assert not registry._processes
     _wait_pid_gone(observed["gate_pid"])
 
@@ -3755,10 +3881,10 @@ def test_registry_retain_job_creates_missing_entry(
     registry = episode_process.ProcessRegistry()
     fake_process = _FakeWindowsProcess()
     job = _FakeWindowsJob()
-    registry.retain_job(fake_process, job)
-    entry = registry._processes[fake_process]
+    registry.retain_job(_as_popen_process(fake_process), _as_windows_job(job))
+    entry = registry._processes[_as_popen_process(fake_process)]
     assert entry.job is job
-    registry.retain_job(fake_process, job)
+    registry.retain_job(_as_popen_process(fake_process), _as_windows_job(job))
     assert len(registry._processes) == 1
     registry.terminate_all()
     assert not registry._processes
@@ -3801,6 +3927,20 @@ def test_launch_gate_source_is_generated_from_parent_constants(
     }
     changed_command = episode_process._windows_launch_gate_command(["echo"])
     assert changed_command[4] == changed
+
+
+def test_windows_launch_gate_default_protocol_values_are_pinned() -> None:
+    """MC-50/51：闸门默认协议值（GO/125/127/5s）由契约用例显式守护。
+
+    MC-50：此前改 ``_WINDOWS_LAUNCH_GATE_GO`` 或 125 后测试不报警（127 只是
+    被两处用例硬编码“退出码 127”间接覆盖）。MC-51：5 s 未放行闸门回收确认
+    窗口无任何守护。这里把四个默认值钉死：任何一方漂移都必须让本用例变红，
+    防止生产协议与测试预期悄悄分叉。
+    """
+    assert episode_process._WINDOWS_LAUNCH_GATE_GO == b"G"
+    assert episode_process._WINDOWS_LAUNCH_GATE_NO_GO_EXIT_CODE == 125
+    assert episode_process._WINDOWS_LAUNCH_GATE_SPAWN_FAILED_EXIT_CODE == 127
+    assert episode_process._WINDOWS_LAUNCH_GATE_CONFIRM_TIMEOUT_S == 5.0
 
 
 def test_launch_gate_protocol_follows_patched_constants(
@@ -3882,7 +4022,10 @@ def test_launch_gate_protocol_follows_patched_constants(
         assert spawn_gate.wait(timeout=60.0) == 133
         # C-R1-02：只断言闸门写了非空 stderr；不按 UTF-8 解码匹配中文
         # 消息（原生 Windows 编码由系统 locale 决定，见 127 用例注释）。
-        assert spawn_gate.stderr.read()
+        # MC-56：显式判空，消除 ``IO[Any] | None`` 类型告警。
+        spawn_stderr = spawn_gate.stderr
+        assert spawn_stderr is not None
+        assert spawn_stderr.read()
     finally:
         if spawn_gate.poll() is None:
             spawn_gate.kill()
@@ -3893,7 +4036,8 @@ def _gate_signed_int32_converter() -> Callable[[int], int]:
     """从生成的闸门源码里 AST 提取 ``_to_signed_int32`` 并 exec 成可调用对象。
 
     这样夹具与被测协议来自同一份生成源码（不是另写一份转换实现）；本测试
-    只验证转换语义，不宣称验证了原生 Windows 退出码端到端行为。
+    只验证“按 CPython ≤3.12 Windows 行为推断出的防御性转换”语义（未在本机
+    复现），不宣称验证了原生 Windows 退出码端到端行为（待 S8）。
     """
     source = episode_process._windows_launch_gate_source()
     tree = ast.parse(source)
@@ -3903,7 +4047,8 @@ def _gate_signed_int32_converter() -> Callable[[int], int]:
         if isinstance(node, ast.FunctionDef) and node.name == "_to_signed_int32"
     ]
     assert len(functions) == 1, "闸门源码必须恰好定义一个 _to_signed_int32"
-    module = ast.Module(body=functions, type_ignores=[])
+    body: list[ast.stmt] = list(functions)
+    module = ast.Module(body=body, type_ignores=[])
     ast.fix_missing_locations(module)
     namespace: dict[str, object] = {}
     # 只执行从生成源码 AST 中提取的纯整数转换函数，不含 I/O 或外部输入。
@@ -3916,9 +4061,11 @@ def _gate_signed_int32_converter() -> Callable[[int], int]:
 def test_launch_gate_converts_high_exit_codes_to_signed_int32() -> None:
     """MC-26a：闸门把 Windows 无符号高退出码转成有符号 int32 再 sys.exit。
 
-    CPython ≤3.12 的 ``sys.exit`` 对 >``0x7FFFFFFF`` 的值溢出折叠为
-    ``0xFFFFFFFF``（bpo-24045/gh-68233）；闸门内先转有符号 int32 再由
-    ``ExitProcess`` 取低 32 位，才能保持 0/7/127/崩溃码位模式不变。
+    该转换按 CPython ≤3.12 在 Windows 上的行为（读 CPython 源码
+    ``Python/pythonrun.c`` 与议题 gh-68233 得出，未在本机复现）做的防御性
+    转换：``sys.exit`` 对 >``0x7FFFFFFF`` 的值溢出折叠为 ``0xFFFFFFFF``，
+    闸门内先转有符号 int32 再由 ``ExitProcess`` 取低 32 位，才能保持
+    0/7/127/崩溃码位模式不变。原生 Windows 端到端未验证（待 S8）。
     """
     convert = _gate_signed_int32_converter()
     cases = {
@@ -4019,13 +4166,69 @@ def test_native_windows_real_job_cancel_before_go_never_starts_target(
     _wait_pid_gone(record["pid"])
 
 
-def test_worker_sources_publish_handshake_files_atomically() -> None:
-    """R4 回归：清理测试的内嵌 worker 同样必须原子发布握手文件。"""
-    for source in (
-        WORKER_SOURCE,
-        TERM_RESISTANT_WORKER_SOURCE,
-        EARLY_EXIT_WORKER_SOURCE,
-    ):
-        assert "os.replace(partial, target)" in source
-        assert 'name + ".partial."' in source
-        assert 'open(os.path.join(root, name), "w"' not in source
+def test_handshake_publish_window_is_atomic_through_public_launch_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MC-39/R4 回归：经真实公开启动路径观察握手发布窗口是原子的。
+
+    MC-39 要求不能只搜索 worker 源码字符串（“原子写法只在字符串里、实际
+    worker 恢复非原子写”的变异无法被文本断言检出）。这里把
+    ``tests/_r1d_process_handshake.py`` 的共享源码交给真实
+    ``run_episode_subprocess`` 公开启动路径执行（经由 ``_run_command``），
+    并用确定性屏障 ``HANDSHAKE_TEST_BARRIER_ENV=worker_pid`` 让 worker 停在
+    ``os.replace`` 之前：
+
+    - 发布前：正式文件不存在、同目录恰好一个完整临时文件；
+    - 释放后：正式文件一次性出现且内容等于临时文件里的 pid、无残留临时文件。
+
+    旧实现 ``open(..., "w")`` 直接写正式文件会在“发布前”就被本用例检出。
+    """
+    worker = tmp_path / "worker.py"
+    worker.write_text(MINIMAL_HANDSHAKE_WORKER_SOURCE, encoding="utf-8")
+    monkeypatch.setenv(HANDSHAKE_TEST_BARRIER_ENV, "worker_pid")
+    registry = episode_process.ProcessRegistry()
+    outcomes: list[episode_process.ProcessOutcome] = []
+    failures: list[BaseException] = []
+    barrier_pid: list[int] = []
+    release_path = tmp_path / "worker_pid.release"
+
+    def _launch() -> None:
+        """线程内调用公开启动入口（阻塞到 worker 退出）。"""
+        try:
+            outcome, _attempt_dir, _stderr_path = _run_command(
+                tmp_path,
+                [sys.executable, str(worker), str(tmp_path)],
+                timeout_s=60.0,
+                registry=registry,
+            )
+            outcomes.append(outcome)
+        except BaseException as exc:  # noqa: BLE001 - 线程内异常需带回主线程
+            failures.append(exc)
+
+    thread = threading.Thread(target=_launch, daemon=True)
+    thread.start()
+    try:
+        _wait_file(tmp_path / "worker_pid.before_replace", timeout_s=20.0)
+        # 屏障点正好位于「内容已写完整、os.replace 尚未执行」之间。
+        assert not (tmp_path / "worker_pid").exists()
+        partials = sorted(tmp_path.glob("worker_pid.partial.*"))
+        assert len(partials) == 1
+        barrier_pid.append(_read_int(partials[0]))
+        assert barrier_pid[0] > 0
+        release_path.write_text("1", encoding="utf-8")
+        thread.join(timeout=60.0)
+        assert not thread.is_alive(), "公开启动路径未在 60s 内返回"
+        assert not failures, f"启动路径抛出异常：{failures!r}"
+        assert len(outcomes) == 1
+        outcome = outcomes[0]
+        assert outcome.error is None
+        assert outcome.exit_code == 0
+        assert _read_int(tmp_path / "worker_pid") == barrier_pid[0]
+        assert not list(tmp_path.glob("worker_pid.partial.*"))
+    finally:
+        # 失败路径也要放行屏障并回收本测试启动的进程树。
+        if not release_path.exists():
+            release_path.write_text("1", encoding="utf-8")
+        thread.join(timeout=20.0)
+        if barrier_pid:
+            _force_cleanup(barrier_pid)

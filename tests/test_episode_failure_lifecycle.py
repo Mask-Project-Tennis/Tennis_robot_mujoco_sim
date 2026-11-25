@@ -215,13 +215,13 @@ class TestRunnerDeadlineCheckpoints:
         runner, mpc, executor = _make_runner(
             pre_plan_hooks=(lambda ctx: pre_plan_calls.append(ctx.step_count),)
         )
-        # R2-04：perception 返回后新增协作检查点，时钟序列多消耗一次；
-        # 序列保持“前三个边界均未到期、pre_plan 后到期”的原语义。
-        calls = _install_clock(monkeypatch, [0.0, 0.0, 0.0, 10.0])
+        # S2 新增检查点 0（mpc.start 前）后再多消耗一次时钟读数；序列保持
+        # “前四个边界均未到期、pre_plan 执行后到期”的原语义。
+        calls = _install_clock(monkeypatch, [0.0, 0.0, 0.0, 0.0, 10.0])
 
         metrics = runner.run(max_steps=10, deadline_monotonic=5.0)
 
-        assert len(calls) == 4
+        assert len(calls) == 5
         assert runner.timed_out is True
         assert pre_plan_calls == [0]
         assert mpc.step_calls == 0

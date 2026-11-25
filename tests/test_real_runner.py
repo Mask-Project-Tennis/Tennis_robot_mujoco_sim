@@ -7,7 +7,10 @@
 from __future__ import annotations
 
 import logging
+import sys
+import types
 from pathlib import Path
+from typing import ClassVar
 
 import numpy as np
 import pytest
@@ -275,3 +278,245 @@ class TestRealRunnerTimerPacing:
 
         assert len(sleeps) == 0
         runner.stop()
+
+
+# ────────────────────────────────────────────────────────────────────────
+# MC-03：真机入口 start/loop/stop 异常安全资源清理
+# ────────────────────────────────────────────────────────────────────────
+
+
+@pytest.fixture()
+def real_entry() -> types.ModuleType:
+    """导入 scripts/run_real_robot 入口模块。
+
+    沿用 tests/test_robot_profile_entrypoint.py 的导入方式：只在测试内把
+    scripts/ 加入 sys.path（不在模块导入期改动全局导入顺序）。
+    """
+    scripts_dir = Path(__file__).resolve().parent.parent / "scripts"
+    if str(scripts_dir) not in sys.path:
+        sys.path.insert(0, str(scripts_dir))
+    import run_real_robot
+
+    return run_real_robot
+
+
+class _SpyBallSensor(SimulatedBallSensor):
+    """记录 stop 调用的 SimulatedBallSensor 子类（入口构造期清理观测）。"""
+
+    instances: ClassVar[list[_SpyBallSensor]] = []
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.stop_calls = 0
+        type(self).instances.append(self)
+
+    def stop(self) -> None:
+        """记录一次 stop 调用后执行真实停止。"""
+        self.stop_calls += 1
+        super().stop()
+
+
+class _EntryFakeRunner:
+    """run_real_robot.main() 生命周期测试替身（记录并可选注入异常）。"""
+
+    def __init__(
+        self,
+        *,
+        start_error: BaseException | None = None,
+        step_error: BaseException | None = None,
+        stop_error: BaseException | None = None,
+        done_after_steps: int = 1,
+    ) -> None:
+        self.start_error = start_error
+        self.step_error = step_error
+        self.stop_error = stop_error
+        self.done_after_steps = done_after_steps
+        self.start_calls = 0
+        self.step_calls = 0
+        self.stop_calls = 0
+        self.ball_unreachable = False
+        self._done = False
+
+    def start(self) -> None:
+        """记录 start；注入异常时抛出。"""
+        self.start_calls += 1
+        if self.start_error is not None:
+            raise self.start_error
+
+    @property
+    def done(self) -> bool:
+        """是否结束（step 达到预定步数后置位）。"""
+        return self._done
+
+    def step(self) -> dict[str, object]:
+        """记录 step；注入异常时抛出。"""
+        self.step_calls += 1
+        if self.step_error is not None:
+            raise self.step_error
+        if self.step_calls >= self.done_after_steps:
+            self._done = True
+        return {"safe": True, "step": self.step_calls}
+
+    def stop(self) -> dict[str, object]:
+        """记录 stop；注入异常时抛出，否则返回完整 metrics。"""
+        self.stop_calls += 1
+        if self.stop_error is not None:
+            raise self.stop_error
+        return {
+            "total_steps": self.step_calls,
+            "safe_steps": self.step_calls,
+            "ball_unreachable": self.ball_unreachable,
+            "safety_failed": False,
+            "replan_submit_count": 0,
+            "replan_complete_count": 0,
+        }
+
+
+def _run_main_with_fake_runner(
+    monkeypatch: pytest.MonkeyPatch,
+    entry: types.ModuleType,
+    runner: _EntryFakeRunner,
+) -> None:
+    """以替身 runner 运行 main()（不构造真实设备、不连硬件）。"""
+    args = types.SimpleNamespace(
+        config=str(entry._DEFAULT_CONFIG_PATH),
+        robot_config=None,
+        mock=True,
+        max_steps=3,
+        ball_speed=3.0,
+        no_plot=True,
+    )
+    monkeypatch.setattr(entry, "_parse_args", lambda argv=None: args)
+    monkeypatch.setattr(entry, "create_runner", lambda **kwargs: runner)
+    entry.main()
+
+
+def test_create_runner_releases_sensor_when_startup_fails(
+    monkeypatch: pytest.MonkeyPatch, real_entry: types.ModuleType
+) -> None:
+    """构造中途失败（传感器已启动）→ 传感器恰停止一次，原始异常继续抛出。"""
+    _SpyBallSensor.instances.clear()
+    monkeypatch.setattr(real_entry, "SimulatedBallSensor", _SpyBallSensor)
+
+    def _raise_build_error(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("injected build failure")
+
+    monkeypatch.setattr(
+        real_entry, "build_real_robot_mpc_config", _raise_build_error
+    )
+
+    with pytest.raises(RuntimeError, match="injected build failure"):
+        real_entry.create_runner(RealRobotConfig(), mock=True)
+
+    assert len(_SpyBallSensor.instances) == 1
+    sensor = _SpyBallSensor.instances[0]
+    assert sensor.stop_calls == 1, "构造失败时传感器必须恰清理一次"
+    assert sensor.is_running is False
+
+
+def test_create_runner_chains_cleanup_error_when_sensor_stop_fails(
+    monkeypatch: pytest.MonkeyPatch, real_entry: types.ModuleType
+) -> None:
+    """清理自身失败时：原始异常继续抛出，清理异常作为 __cause__ 保留。"""
+
+    class _FailingStopSensor(SimulatedBallSensor):
+        """stop 必失败的传感器（验证清理异常链式保留）。"""
+
+        def stop(self) -> None:
+            raise OSError("injected sensor stop failure")
+
+    monkeypatch.setattr(real_entry, "SimulatedBallSensor", _FailingStopSensor)
+
+    def _raise_build_error(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("injected build failure")
+
+    monkeypatch.setattr(
+        real_entry, "build_real_robot_mpc_config", _raise_build_error
+    )
+
+    with pytest.raises(RuntimeError, match="injected build failure") as excinfo:
+        real_entry.create_runner(RealRobotConfig(), mock=True)
+
+    assert isinstance(excinfo.value.__cause__, OSError)
+    assert "injected sensor stop failure" in str(excinfo.value.__cause__)
+
+
+def test_runner_stop_releases_resources_after_failed_start(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """start 中途失败（传感器启动前机器人已连接）→ stop 可完整释放资源。"""
+    runner = _build_test_runner()
+
+    def _raise_sensor_start() -> None:
+        raise RuntimeError("injected sensor start failure")
+
+    monkeypatch.setattr(runner._perceiver, "start_sensor", _raise_sensor_start)
+
+    with pytest.raises(RuntimeError, match="injected sensor start failure"):
+        runner.start()
+
+    metrics = runner.stop()
+
+    assert set(metrics) >= {"total_steps", "safe_steps", "ball_unreachable"}
+    assert runner._robot._connected is False
+    assert runner._perceiver._sensor.is_running is False
+    assert runner._replanner.is_running is False
+
+
+def test_main_stops_runner_once_when_start_fails(
+    monkeypatch: pytest.MonkeyPatch, real_entry: types.ModuleType
+) -> None:
+    """main()：start 抛异常 → runner.stop 恰一次，原始异常继续抛出。"""
+    runner = _EntryFakeRunner(start_error=RuntimeError("injected start failure"))
+
+    with pytest.raises(RuntimeError, match="injected start failure"):
+        _run_main_with_fake_runner(monkeypatch, real_entry, runner)
+
+    assert runner.start_calls == 1
+    assert runner.stop_calls == 1, "异常路径必须恰清理一次"
+
+
+def test_main_stops_runner_once_when_step_fails(
+    monkeypatch: pytest.MonkeyPatch, real_entry: types.ModuleType
+) -> None:
+    """main()：主循环 step 抛异常 → runner.stop 恰一次，原始异常继续抛出。"""
+    runner = _EntryFakeRunner(step_error=RuntimeError("injected step failure"))
+
+    with pytest.raises(RuntimeError, match="injected step failure"):
+        _run_main_with_fake_runner(monkeypatch, real_entry, runner)
+
+    assert runner.step_calls == 1
+    assert runner.stop_calls == 1, "异常路径必须恰清理一次"
+
+
+def test_main_chains_cleanup_error_and_keeps_original_error(
+    monkeypatch: pytest.MonkeyPatch, real_entry: types.ModuleType
+) -> None:
+    """main()：清理失败不掩盖原始异常，清理异常作为 __cause__ 保留。"""
+    runner = _EntryFakeRunner(
+        start_error=RuntimeError("injected start failure"),
+        stop_error=OSError("injected cleanup failure"),
+    )
+
+    with pytest.raises(RuntimeError, match="injected start failure") as excinfo:
+        _run_main_with_fake_runner(monkeypatch, real_entry, runner)
+
+    assert runner.stop_calls == 1
+    assert isinstance(excinfo.value.__cause__, OSError)
+    assert "injected cleanup failure" in str(excinfo.value.__cause__)
+
+
+def test_main_prints_metrics_and_stops_once_on_normal_path(
+    monkeypatch: pytest.MonkeyPatch,
+    real_entry: types.ModuleType,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """main() 正常路径：stop 恰一次，且 metrics 仍打印到 stdout。"""
+    runner = _EntryFakeRunner(done_after_steps=1)
+
+    _run_main_with_fake_runner(monkeypatch, real_entry, runner)
+
+    captured = capsys.readouterr()
+    assert "总步数" in captured.out
+    assert runner.stop_calls == 1
+

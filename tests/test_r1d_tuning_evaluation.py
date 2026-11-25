@@ -783,9 +783,8 @@ def test_recovery_bias_uses_active_dofs() -> None:
     主体 fake 与等价覆盖见 tests/test_active_dof_addressing.py（PT-R1-01）；
     本 node 名与计划验收（tuning:T01）一致。
     """
-    from test_active_dof_addressing import _recovery_prep, _reference_bias
-
     from src.sim.episode.assessment.recovery import _hold_control
+    from tests.test_active_dof_addressing import _recovery_prep, _reference_bias
 
     prep, model, data = _recovery_prep(active_dof_indices=(6, 7))
     q_ref = np.array([0.55, -0.10], dtype=np.float64)

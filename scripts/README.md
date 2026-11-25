@@ -135,9 +135,11 @@ python scripts/rm65_mpc_v12.py \
 - 模型为“单侧主动臂 + 对侧静态渲染臂”：右臂模板中左臂无关节/无执行器，只作为视觉挂件；`nq/nv/nu=7` 不变。两侧模板都带 RM65 checker 球场/白线与落地支撑柱。
 - 产物：`--output` 目录下 `r1d_episode.json`（schema `r1d_sim_episode_v1`：输入 SHA256、固定场景参数、hit/碰撞/耗时/指标）+ `r1d_episode.npz`（`X`(N+1,14)/`U`(N,7)/`ball_pos`/`ball_vel`(N+1,3)/`t`）。
 - 可视化：加 `--viewer` 会在产物写完后用 MuJoCo 被动查看器循环回放（0.2× 慢放；窗口关闭后进程退出）。无图形环境时只记警告，不影响产物。
-- 固定可达案例（阶段 3 验收）：`configs/scenarios/r1d_stage3_reachable.yaml`（右臂三路径、`seed 42`；2026-11-24 起期望 `expected_hit_type: miss`（远段 JT 抢跑→规划侧安全停止、未触球；安全停止不得写成命中），active 命中验收见 `tests/test_r1d_v12_acceptance.py` 的 V12 两模式；路径相对 scenario 文件解析）。
-- 离线仿真口径：单回合首 plan 约 6–14 s、整回合 8–14 s（Python 有限差分后端），非实时。
-- 左侧命令仍可运行（`--robot-config ... r1d_left.yaml` 等三份 left 配置），但左侧现在是渲染/短回合验证，不再承担固定案例验收。
+- 固定可达案例（阶段 3 验收；冻结数值只在 **Linux x86_64 / Python FD 本机**成立，Windows/default 未复验 = pending-native，不得跨平台代填；路径相对 scenario 文件解析）：
+  - 右臂：`configs/scenarios/r1d_stage3_reachable.yaml`（右臂三路径、`seed 42`、`expected_hit_type: active`）。2026-11-25（B2/WP4 S5）起该案例恢复 **active 物理命中硬验收**：`tests/test_r1d_closed_loop.py::test_right_fixed_case_safety_and_deterministic` 断言 contact step 209、time 1.045 s、拍面 1.1019603124783244 m/s、`total_steps=safe_steps=222`、`mpc_done=true`、`failure_reason=null`、TCP 峰值 1.7861668（≤ 1.8）、同 seed 三次逐位一致。2026-11-24 的 `expected_hit_type: miss`（远段 JT 抢跑→规划侧安全停止、未触球）是当时的安全停止回归口径，保留为历史沿革，**不再代表当前期望**；`tests/test_r1d_v12_acceptance.py` 的 V12 两模式仍独立成立。
+  - 左臂：`configs/scenarios/r1d_stage3_left_reachable.yaml`（左臂三路径、`seed 42`、`expected_hit_type: active`，2026-11-25 B2/WP5 S6 新增）：`tests/test_r1d_closed_loop.py::test_left_fixed_case_safety_and_deterministic` 断言 contact step 93、time 0.465 s、拍面 0.6901880178604857 m/s、`total_steps=safe_steps=101`、`mpc_done=true`、`failure_reason=null`、TCP 峰值 0.9549870018020631（≤ 1.2）、同 seed 三次逐位一致。注意 V12 共享管线（下一节）仍是**右臂主动、左臂渲染**；左固定案例走的是 stage3 `r1d_runner` 单侧入口。
+- 离线仿真口径：单回合首 plan 约 6–14 s、整回合 8–14 s（Python 有限差分后端）；2026-11-25 本机 S5 右固定案例实测首 plan ≈9.3 s、整回合 wall 10.7–12.7 s。均为离线量级，**不得称实时**。
+- 左侧命令仍可运行（`--robot-config ... r1d_left.yaml` 等三份 left 配置）；左臂已有独立固定案例（上条左臂 scenario，S6 起 active 硬验收），但论文/V12 验收口径仍以右臂为主（V12 共享管线左臂只渲染）。
 
 ## R1D × V12 Parity（阶段 4，2026-11-19）
 

@@ -662,6 +662,33 @@ def _resolve_emergency_stop_count(
     return value
 
 
+def _aggregate_safety_stop_count(
+    *sources: Mapping[str, Any] | None,
+) -> int | None:
+    """聚合本回合安全停止次数（存在即 1 / 取最大，不累加，未知返回 None）。
+
+    ``safety_stop_count`` 在产生侧同一回合至多锁存 1 次（``EpisodeRunner.run``
+    执行停止分支与 ``post_hit._latch_execution_stop_fact`` 互斥），但运行指标
+    （runner/post_hit 写入）与安全证据（``observer.finalize`` 写入）是两个来源
+    别名；按 S2 交接合同取 ``max``，不做 ``+=`` 或主段+打后段叠加。
+
+    Args:
+        *sources: 运行指标 / 安全证据等映射（``None`` 表示未知，跳过）。
+
+    Returns:
+        聚合后的整数值；所有来源均缺失时返回 ``None``（不伪造 0）。
+    """
+    values: list[int] = []
+    for source in sources:
+        if not isinstance(source, Mapping):
+            continue
+        raw = source.get("safety_stop_count")
+        if raw is None:
+            continue
+        values.append(int(raw))
+    return max(values) if values else None
+
+
 def _inject_execution_status(
     metrics: dict[str, Any],
     *,
@@ -918,7 +945,9 @@ def _unreachable_result(
     dt = float(config.dt)
     runtime = dict(config.runtime_overrides)
     if early_stop_cause is None:
-        failure_reason = "ball_unreachable"
+        # MC-13：本函数后续会用 ``_resolve_failure_reason``（返回 str | None）
+        # 按统一规则重算，故这里显式标注可空类型，避免 mypy 把变量收窄成 str。
+        failure_reason: str | None = "ball_unreachable"
         post_hit_skipped_reason = "ball_unreachable"
     else:
         failure_reason = _EARLY_STOP_FAILURE_REASONS[early_stop_cause]
@@ -1030,7 +1059,26 @@ def _unreachable_result(
 
     # S3/S5：早退路径没有执行步，但仍把 R1D 初始位形检查证据与规范化运行
     # 状态写入 metrics 顶层；RM65/测试替身传 None，只写 None 不伪造 0。
-    _inject_execution_status(metrics, safety_evidence=safety_evidence)
+    execution_status = _inject_execution_status(
+        metrics, safety_evidence=safety_evidence,
+    )
+    # MC-13：注入终态事实后必须按统一规则重算 failure_reason。注入前只按
+    # 「早退原因」预写的 ball_unreachable/timeout/cancelled 会被初始位形即
+    # 禁止接触、证据不可观测等真实安全失败覆盖安全原因（安全事实优先）。
+    failure_reason = _resolve_failure_reason(
+        run_metrics=metrics,
+        ball_unreachable=ball_unreachable,
+        stop_reason=str(metrics.get("stop_reason") or "") or None,
+        execution_stop_reason=execution_status["execution_stop_reason"],
+    )
+    metrics["failure_reason"] = failure_reason
+    # MC-11：安全停止次数按「存在即 1 / max」聚合到结果 metrics 顶层；
+    # 早退路径没有执行步，只有安全证据侧可能锁存 1 次（初始位形违例）。
+    safety_stop_count = _aggregate_safety_stop_count(
+        metrics, metrics.get("safety_evidence")
+    )
+    if safety_stop_count is not None:
+        metrics["safety_stop_count"] = safety_stop_count
 
     if str(bundle.robot_id) != "rm65":
         side = str(bundle.joint_names[0]).split("_", 1)[0]
@@ -1540,6 +1588,19 @@ def build_result(
     # 原始引用，未知值写 None 不伪造 0/false，旧键/数组不受影响。
     _inject_execution_status(metrics, safety_evidence=safety_evidence)
 
+    # MC-11：把本回合安全停止次数与「评价被跳过」事实从运行指标投影到结果
+    # metrics 顶层，供产物/worker completion 消费。缺失键不写、不伪造 0；
+    # safety_stop_count 按「存在即 1 / max」聚合（证据与运行指标是同一事实
+    # 的两个来源别名，绝不累加）。
+    safety_stop_count = _aggregate_safety_stop_count(
+        run_metrics, metrics.get("safety_evidence"),
+    )
+    if safety_stop_count is not None:
+        metrics["safety_stop_count"] = safety_stop_count
+    evaluation_skipped_reason = run_metrics.get("evaluation_skipped_reason")
+    if evaluation_skipped_reason is not None:
+        metrics["evaluation_skipped_reason"] = str(evaluation_skipped_reason)
+
     if robot_id != "rm65":
         side = str(bundle.joint_names[0]).split("_", 1)[0]
         artifact = _r1d_artifact_metadata(
@@ -1620,6 +1681,23 @@ def build_result(
             "hit_step": int(hit_step),
             "post_hit_steps": int(post_hit_steps),
         })
+        # MC-10：落盘前按「实际被记录的物理步集合」fail-closed 校验帧数。
+        # 记录器只记录主循环完整返回的 execute 步（E == total_steps，含执行
+        # 侧停止步）与打后段 post-hit 步（P == post_hit_steps）；首飞
+        # （advance_ball）与评价 recovery 保持步按设计不进记录器。基准以
+        # S2 交接合同的计数关系为准：observed = E + P，expected 直接由
+        # run_metrics["total_steps"] + post_hit_steps 计算，不用含初始帧的
+        # X/U 历史长度推算。少帧/多帧在 save 之前抛错，天然不留半份 NPZ；
+        # 正常路径的数值、metadata 键序与 save 参数保持不变。
+        observed_frames = len(recorder.to_trajectory().q_actual)
+        expected_frames = int(run_metrics.get("total_steps", 0)) + int(
+            post_hit_steps
+        )
+        if observed_frames != expected_frames:
+            raise ValueError(
+                "recorder 帧数与实际被记录的物理步数不一致："
+                f"observed={observed_frames} expected={expected_frames}"
+            )
         recorder.save(Path(dump_trajectory), hit_step=int(hit_step))
 
     return V12EpisodeResult(

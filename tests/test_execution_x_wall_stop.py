@@ -13,7 +13,11 @@
   ``stop_reason="execution_stop"``、metrics 追加
   ``execution_stop_reason`` / ``safety_stop_count=1``。
 
-本文件全部使用 fake 环境（不加载 MuJoCo、不跑完整回合）。
+前半部分使用 fake 环境（不加载 MuJoCo、不跑完整回合）；文件末尾的
+MC-27 用例反其道而行：用**生产** ``assemble_episode``（真实
+``resolve_v12_config`` + ``prepare_episode``）+ 真实 ``SimComponent`` +
+真实 ``TrajectoryRecorder`` 跑真实 RM65 回合，锁定“生产接线把 recorder
+放进 on_executed 槽位”这一事实（手工组装 runner 的测试不能替代）。
 """
 
 from __future__ import annotations
@@ -23,16 +27,16 @@ from typing import Any
 
 import numpy as np
 import pytest
-from test_active_dof_addressing import (
-    _NQ,
-    _NU,
-    _FakeR1DExecutionEnv,
-)
 
 from src.ilqt.components.sim_component import SimComponent
 from src.ilqt.episode_runner import EpisodeRunner
 from src.ilqt.mpc_controller import MPCStepResult
 from src.ilqt.tube_types import TubeConfig
+from tests.test_active_dof_addressing import (
+    _NQ,
+    _NU,
+    _FakeR1DExecutionEnv,
+)
 
 # RM65 bundle 的 X 墙默认（cp. rm65.py 的 _RM65_X_WALL_LIMIT）
 _DEFAULT_X_LIMIT = -0.1
@@ -411,3 +415,133 @@ def test_runner_stop_step_records_one_recorder_frame() -> None:
     assert traj.q_actual.shape[0] == 1, "停止步必须有且只有一条 recorder 帧"
     assert traj.q_actual.shape[0] == metrics["total_steps"] == 1
     np.testing.assert_allclose(traj.timestamps, [0.0])
+
+
+# ---------------------------------------------------------------------------
+# MC-27：生产装配链路（assemble_episode）+ 真实组件/记录器的停止步对齐
+# ---------------------------------------------------------------------------
+
+
+def _production_prep() -> Any:
+    """构造真实 RM65 准备阶段结果（生产入口，不使用测试替身）。
+
+    固定 ``seed=42``：RM65 生产默认 ``seed=None`` 时发球窗口由系统熵采样，
+    个别抽样（2026-11-25 全量实测 seed=130 可确定复现）会让
+    ``find_hitting_point_physics`` 返回 None，``prepare_episode`` 随即提前
+    返回不完整准备结果（``p0_real``/``x0`` 保持缺省、球初态未写入执行环境），
+    后续 ``assemble_episode`` + ``run`` 得到 0 步回合，使本文件断言出现
+    与代码无关的偶发失败。测试必须确定性，故显式定种子并 fail-fast，
+    避免把“准备阶段无击打点”的罕见抽样误报为装配接线缺陷。
+    """
+    import argparse
+
+    from src.sim.episode.preparation import prepare_episode
+    from src.sim.v12_config import resolve_v12_config
+
+    prep = prepare_episode(resolve_v12_config(argparse.Namespace(seed=42)))
+    assert prep.hit_info is not None, (
+        "生产准备阶段未找到击打点（seed=42 必须可得）；"
+        "若失败说明发球/击打点搜索语义变化，需先确认再改装配断言"
+    )
+    return prep
+
+
+def _production_prep_with_tight_wall() -> Any:
+    """在真实 RM65 准备结果上**收紧** X 墙阈值（-0.1 → -0.5）。
+
+    收紧（把允许区域变小）而非放宽/抬高硬限：初始硬约束 body 的世界 x
+    约 -0.22，因此第一个物理步之后必然越过 -0.5 而锁存，用于构造
+    “第 1 个物理步被执行侧停止”的生产回合。``XWallSpec`` 是 frozen
+    dataclass，``V12RobotBundle``/``EpisodePreparation`` 都是 dataclass，
+    可安全 ``dataclasses.replace`` 派生。
+    """
+    import dataclasses
+
+    base = _production_prep()
+    tightened = dataclasses.replace(base.bundle.x_wall, limit=-0.5)
+    bundle = dataclasses.replace(base.bundle, x_wall=tightened)
+    return dataclasses.replace(base, bundle=bundle)
+
+
+def test_production_assembly_stop_step_records_exactly_one_frame(
+    tmp_path: Any,
+) -> None:
+    """MC-27：生产 ``assemble_episode`` 下首步 X 墙锁存时执行步=记录帧=1。
+
+    守护的是**生产接线**（``build_execution_hooks`` 把 recorder hook 放进
+    ``on_executed_hooks``、并由 ``assemble_episode`` 交给真实 runner）：把
+    ``src/sim/episode/hooks.py`` 中 ``executed_hooks.append(recorder.make_hook())``
+    临时改放进 ``post_exec_hooks`` 时本用例必须失败（停止步 post_exec 不跑）。
+    """
+    from src.sim.episode.assembly import assemble_episode
+
+    prep = _production_prep_with_tight_wall()
+    assembly = assemble_episode(
+        prep, dump_trajectory=tmp_path / "trajectory.npz",
+    )
+
+    # 生产接线事实：recorder hook 只出现在 on_executed 槽位（MC-10/MC-27）。
+    assert assembly.recorder is not None
+    assert len(assembly.runner._on_executed_hooks) == 1
+    assert len(assembly.runner._post_exec_hooks) == 0
+    # MC-33：死字段 ``EpisodeAssembly.hooks`` 已删除。
+    import dataclasses
+
+    assert not hasattr(assembly, "hooks")
+    assert "hooks" not in {f.name for f in dataclasses.fields(type(assembly))}
+
+    component = assembly.sim_component
+    assert component.history_includes_initial_state is True
+    metrics = assembly.runner.run(max_steps=10)
+
+    # 执行步数 / 记录帧数 / 组件计数三者对齐且恰为 1（不补步）。
+    executed_steps = len(component.U_history)
+    frames = len(assembly.recorder.to_trajectory().q_actual)
+    assert executed_steps == frames == 1
+    assert component._step_count == 1
+    # X_history / ball_pos_history 含装配阶段播种的初始帧（1 + 执行步数）。
+    assert len(component.X_history) == executed_steps + 1
+    assert len(component.ball_pos_history) == executed_steps + 1
+    assert metrics["total_steps"] == 1
+    assert metrics["safe_steps"] == 0
+    assert metrics["stop_reason"] == "execution_stop"
+    assert metrics["execution_stop_reason"] == "x_wall_violation"
+    assert metrics["safety_stop_count"] == 1
+    assert metrics["unsafe"] is False
+    np.testing.assert_allclose(
+        assembly.recorder.to_trajectory().timestamps, [0.0],
+    )
+
+
+def test_production_assembly_cancel_after_stop_step_records_one_frame(
+    tmp_path: Any,
+) -> None:
+    """MC-27：生产装配下一物理步后取消，执行步=记录帧=1 且取消事实保留。"""
+    from src.ilqt.run_control import CancelToken
+    from src.sim.episode.assembly import assemble_episode
+
+    token = CancelToken()
+
+    def _cancel_after_step(ctx: Any) -> None:
+        """真实 post_exec 回调：第一步执行后置位取消。"""
+        token.cancel()
+
+    assembly = assemble_episode(
+        _production_prep(),
+        dump_trajectory=tmp_path / "trajectory.npz",
+        post_exec_hooks=(_cancel_after_step,),
+    )
+
+    # 生产接线事实：recorder 在 on_executed 槽位，调用方回调在 post_exec 槽位。
+    assert len(assembly.runner._on_executed_hooks) == 1
+    assert len(assembly.runner._post_exec_hooks) == 1
+    metrics = assembly.runner.run(max_steps=10, cancellation=token)
+
+    executed_steps = len(assembly.sim_component.U_history)
+    frames = len(assembly.recorder.to_trajectory().q_actual)
+    assert executed_steps == frames == 1
+    assert metrics["total_steps"] == 1
+    assert metrics["safe_steps"] == 1
+    assert metrics["cancelled"] is True
+    assert metrics["stop_reason"] == "cancelled"
+    assert metrics["unsafe"] is False

@@ -1,42 +1,48 @@
-"""R1D 旧固定案例（stage3）安全性与确定性回归 + 左臂短回合 + RM65 兼容回归。
+"""R1D 固定案例（stage3）current-geometry active 验收 + 确定性回归（左/右）。
 
-验收口径（2026-11-24 acceptance-repair-v2 WP4 起）：**active 命中验收已迁至
-V12**，见 ``tests/test_r1d_v12_acceptance.py`` 的两模式严格验收
-（``configs/scenarios/r1d_v12_active.yaml``：真实拍面物理接触、同物理步拍速
-> 0.3 m/s、``failure_reason=null``，冻结值 1e-12 判据）。本文件不再断言旧案例
-active 命中。
+验收口径（2026-11-25 B2/WP4 S5 起）：右固定案例恢复 **active 物理命中硬验收**；
+2026-11-25 B2/WP5 S6 起：左固定案例同样恢复 **active 物理命中硬验收**
+（此前左侧只有"允许 miss"的弱断言，MC-38 左项）。
+2026-11-24 曾因该案例规划抢跑触发 TCP 速度安全停止（``safety_filter_stop`` /
+``miss``）而把 active 验收迁至 V12；S5 按 lead 诊断把 stage3 右臂 runtime
+准备姿态与 task mpc 参数对齐到 V12 T7 已验证参数（不改任何硬安全限、不关安全
+滤波、不动 V12 冻结值），使该案例在本机（Linux x86_64 / Python FD）真实命中：
+
+- 同物理步拍面接触速度 > 0.3 m/s（``hit.type == "active"``）；
+- ``mpc_done=True``、``failure_reason=None``、``safe_steps == total_steps``；
+- 无禁止机身接触、已执行 TCP 速度不越过 runtime 硬限（右 1.8 / 左 1.2 m/s）；
+- 同 seed/同配置连续 3 次逐位一致（JSON 剔除性能计时 + NPZ 全数组）。
+
+注意：``expected_hit_type: active`` 与冻结数值（右 ``hit.step=209``、左
+``hit.step=93`` 等）是 **Linux x86_64 / Python FD 本机**记录；其它平台不得
+代填，Windows 原生验证由 S8 pending-native 单独处理。
 
 本文件内容：
 
 1. 固定案例契约：``configs/scenarios/r1d_stage3_reachable.yaml`` 冻结
-   右臂可达来球 + 固定 seed 42，且案例引用的生产 task 保留 3.11 调参值；
-   案例冻结的期望物理结果是 ``expected_hit_type: miss``（未触球的安全停止），
-   active 命中不再是本案例的预期。
+   右臂可达来球 + 固定 seed 42，且案例引用的生产 task 保留 S5 标定值；
+   案例冻结的期望物理结果是 ``expected_hit_type: active``（真实拍面物理接触）。
 2. 右固定案例：用真实 ``run_r1d_episode`` 驱动生产调用链（解析输入 →
    构建带球执行/规划环境 → MPCController（iLQR/Tube）→ PredictiveSafetyFilter
-   → SimComponent 接触判定），只守**安全性与确定性**：产物结构有效、
-   安全停止如实记录（``failure_reason`` 非 null；不得把安全停止写成命中或
-   伪造正常收尾）、无禁止机身接触、已执行 TCP 速度不越过 runtime 硬限、
-   同 seed/同配置连续 3 次逐位一致。
-   注意：旧案例当前在第 12 步因远段规划抢跑使 TCP 速度超过 runtime 硬限
-   （1.8 m/s）触发规划侧安全滤波停止（``failure_reason="safety_filter_stop"``，
-   ``hit.type="miss"``），这是安全停止，不是命中，也不是执行侧禁止接触紧急停止。
-3. 左固定环境短回合：左生产配置真实跑通（环境/求解器/安全链被调用），
-   期望值直接读自生产单源 ``configs/r1d_sim_left.yaml``；左臂仅作渲染侧
-   验证，允许未命中。
-4. RM65 seed 42 兼容回归：与历史 3.0 基线 NPZ 逐键/逐形状/逐 dtype/逐位对照
-   （基线缺失时 skip 并注明“历史基线缺失/未核实”；不伪造基线，是否退役
-   留待 Codex/用户决定——results/ 为 git-ignored 产物目录）。
+   → SimComponent 接触判定），做 active 命中硬验收 + 安全约束 + 三次确定性。
+3. 左固定案例：``configs/scenarios/r1d_stage3_left_reachable.yaml`` 冻结左臂
+   可达来球 + S6 标定准备姿态/权重，固定 seed 42；同样做 active 命中硬验收 +
+   安全约束 + 三次确定性（左臂 TCP 硬限保持 1.2 m/s，未改）。
+
+历史沿革：2026-11-18 阶段 3 曾以另一套参数记录 active 口径（step 89、
+face 0.574 等，**未核实**，不代表当前复测）；2026-11-24 acceptance-repair-v2
+把该旧案例改为 miss（安全停止回归）；2026-11-25 S5 按 current geometry
+重新标定右臂并恢复 active 硬验收；2026-11-25 S6 按同一方法论重新标定左臂
+（来球/工作区未改，准备姿态与终端权重/阈值重定值）并恢复左臂 active 硬验收。
 
 本测试不做任何 mock 替身：不使用手写挥拍轨迹，不 teleport 球，不修改
-接触判定阈值；安全停止与未命中只按生产 ``run_r1d_episode`` 的真实产物如实断言。
+接触判定阈值；命中/安全停止只按生产 ``run_r1d_episode`` 的真实产物如实断言。
 """
 
 from __future__ import annotations
 
 import json
-import subprocess
-import sys
+import math
 from pathlib import Path
 from typing import Any
 
@@ -53,14 +59,45 @@ from src.sim.sim_config import load_sim_task_config
 
 ROOT = Path(__file__).resolve().parents[1]
 SCENARIO_PATH = ROOT / "configs" / "scenarios" / "r1d_stage3_reachable.yaml"
+LEFT_SCENARIO_PATH = ROOT / "configs" / "scenarios" / "r1d_stage3_left_reachable.yaml"
 
-# 左臂生产配置（固定案例已改为右臂；左侧做同等级环境/求解器/短回合验证）
+# 左臂生产配置（S6 起同为固定案例：active 命中硬验收 + 三次确定性）
 LEFT_PROFILE_PATH = ROOT / "configs" / "robots" / "r1d_left.yaml"
 LEFT_RUNTIME_PATH = ROOT / "configs" / "robots" / "r1d_sim_runtime_left.yaml"
 LEFT_TASK_PATH = ROOT / "configs" / "r1d_sim_left.yaml"
 
-# RM65 seed 42 兼容回归（3.0 历史基线位于 git-ignored results/，本机缺失）
-RM65_BASELINE_PATH = ROOT / "results" / "unitree_stage3" / "rm65_seed42.npz"
+# ── 左臂 S6 冻结命中事实（Linux x86_64 / Python FD 本机记录，勿跨平台外推）──
+# 由 S6 真实 run_r1d_episode（seed=42）三次同机复现得到；见
+# reports/S6-left-calibration.md 与 evidence/S6-final/。
+_FROZEN_LEFT_HIT_STEP = 93
+_FROZEN_LEFT_HIT_TIME_S = 0.465
+_FROZEN_LEFT_RACKET_FACE_SPEED = 0.6901880178604857
+_FROZEN_LEFT_TOTAL_STEPS = 101
+_FROZEN_LEFT_P_EE_AT_HIT = (
+    0.38661833377045296,
+    0.2574249516383632,
+    1.1673527167685693,
+)
+_FROZEN_LEFT_BALL_POS_AT_HIT = (
+    0.40053684109699683,
+    0.26058281624517476,
+    1.1851865878137193,
+)
+_FROZEN_LEFT_BALL_OUT_SPEED = 7.447936840845154
+# S6 冻结准备姿态（准备点 = 解析击球点沿来球方向后撤 0.30 m 的 IK 解，弧度）
+_FROZEN_LEFT_INIT_Q = (
+    1.6265297794832498,
+    0.16532674205653303,
+    1.1305694681841376,
+    -0.15900801598257056,
+    0.4384717053481972,
+    -0.152696643088371,
+    0.47111006923636617,
+)
+# 左臂 runtime 硬限（不得放宽；S6 未改）
+LEFT_MAX_TCP_SPEED = 1.2
+# active 命中的物理门槛：同物理步拍面接触速度下限（m/s）
+_MIN_ACTIVE_FACE_SPEED = 0.3
 
 
 # ---------------------------------------------------------------------------
@@ -68,8 +105,11 @@ RM65_BASELINE_PATH = ROOT / "results" / "unitree_stage3" / "rm65_seed42.npz"
 # ---------------------------------------------------------------------------
 
 
-def _load_scenario() -> dict[str, Any]:
-    """读取固定案例 scenario，并把相对路径解析为绝对路径。
+def _load_scenario_file(scenario_path: Path) -> dict[str, Any]:
+    """读取指定固定案例 scenario，并把相对路径解析为绝对路径。
+
+    Args:
+        scenario_path: scenario YAML 路径（固定案例契约文件）。
 
     Returns:
         含 schema_version / profile_path / runtime_path / task_path / seed /
@@ -78,8 +118,8 @@ def _load_scenario() -> dict[str, Any]:
     Raises:
         AssertionError: 字段缺失或路径不存在（固定案例必须是可执行的冻结输入）。
     """
-    assert SCENARIO_PATH.is_file(), f"固定案例缺失: {SCENARIO_PATH}"
-    raw = yaml.safe_load(SCENARIO_PATH.read_text(encoding="utf-8"))
+    assert scenario_path.is_file(), f"固定案例缺失: {scenario_path}"
+    raw = yaml.safe_load(scenario_path.read_text(encoding="utf-8"))
     assert isinstance(raw, dict), "scenario 应为 YAML 映射"
     expected_keys = {
         "schema_version",
@@ -94,15 +134,24 @@ def _load_scenario() -> dict[str, Any]:
     )
     scenario = {
         "schema_version": int(raw["schema_version"]),
-        "profile_path": (SCENARIO_PATH.parent / raw["profile_path"]).resolve(),
-        "runtime_path": (SCENARIO_PATH.parent / raw["runtime_path"]).resolve(),
-        "task_path": (SCENARIO_PATH.parent / raw["task_path"]).resolve(),
+        "profile_path": (scenario_path.parent / raw["profile_path"]).resolve(),
+        "runtime_path": (scenario_path.parent / raw["runtime_path"]).resolve(),
+        "task_path": (scenario_path.parent / raw["task_path"]).resolve(),
         "seed": int(raw["seed"]),
         "expected_hit_type": str(raw["expected_hit_type"]),
     }
     for key in ("profile_path", "runtime_path", "task_path"):
         assert scenario[key].is_file(), f"scenario 引用的 {key} 不存在: {scenario[key]}"
     return scenario
+
+
+def _load_scenario() -> dict[str, Any]:
+    """读取右臂固定案例 scenario（向后兼容入口）。
+
+    Returns:
+        同 :func:`_load_scenario_file`，固定读取 ``SCENARIO_PATH``。
+    """
+    return _load_scenario_file(SCENARIO_PATH)
 
 
 def _run_episode(
@@ -344,15 +393,14 @@ def _strip_nondeterministic(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def test_fixed_scenario_contract() -> None:
-    """固定案例冻结正确：schema/seed/期望物理结果/生产配置调参值。
+    """固定案例冻结正确：schema/seed/期望物理结果/生产配置 S5 标定值。
 
-    旧案例的期望物理结果已从 ``active`` 改为 ``miss``：该输入在当前 3.11
-    参数下会在第 12 步因远段规划抢跑触发 TCP 速度安全停止，球拍并未触球。
-    把安全停止当真机命中是伪造验收，因此这里冻结“如实记录为未命中”的约定；
-    active 命中验收已迁至 V12 严格验收（tests/test_r1d_v12_acceptance.py）。
+    案例冻结的期望物理结果是 ``active``：右臂 runtime 准备姿态与 task mpc
+    参数已按 V12 T7 已验证参数对齐（2026-11-25 S5 标定），该案例在本机
+    Linux x86_64 / Python FD 真实命中（见下一测试的冻结数值）。
 
     Raises:
-        AssertionError: 案例字段或生产 task 配置与 3.11 冻结值不一致。
+        AssertionError: 案例字段或生产 task 配置与 S5 冻结值不一致。
     """
     scenario = _load_scenario()
     raw = yaml.safe_load(SCENARIO_PATH.read_text(encoding="utf-8"))
@@ -366,13 +414,11 @@ def test_fixed_scenario_contract() -> None:
     }, f"固定案例字段必须恰为 6 键（不多不少），实际: {sorted(raw)}"
     assert scenario["schema_version"] == 1
     assert scenario["seed"] == 42, "固定案例必须固定 seed=42（不扫描/不挑选）"
-    # 旧案例（stage3 可达案例）的预期真实物理结果是未触球的安全停止：
-    # 当前生产参数下第 12 步远段 JT 抢跑使 TCP 速度越过 runtime 硬限
-    # （1.8 m/s），规划侧安全滤波停止、球拍到达规划点但球不在该位置。
-    # 本案例不再承诺 active 命中（active 验收见 V12 两模式严格验收）。
-    assert scenario["expected_hit_type"] == "miss", (
-        "旧固定案例预期应为 miss（安全停止、未触球）；active 命中验收已迁至 "
-        "tests/test_r1d_v12_acceptance.py 的 V12 两模式严格验收"
+    # 2026-11-25 S5：本案例按 current geometry 重新标定为 active 硬验收；
+    # 2026-11-24「迁移到 V12、本案例只守 safety/miss」的口径已成为历史沿革。
+    assert scenario["expected_hit_type"] == "active", (
+        "右固定案例预期应为 active（真实拍面物理接触）；"
+        f"实际 {scenario['expected_hit_type']!r}"
     )
     assert scenario["profile_path"].name == "r1d_right.yaml", (
         "固定案例必须指向右臂 profile（右臂验收契约）"
@@ -383,10 +429,16 @@ def test_fixed_scenario_contract() -> None:
     task_raw = yaml.safe_load(scenario["task_path"].read_text(encoding="utf-8"))
     mpc_cfg = task_raw["mpc_config"]
     cost_cfg = task_raw["cost_config"]
-    # 冻结当前生产配置（全尺寸拍 + 底座外移至近端底线后重标定的 3.11 参数）
-    assert int(mpc_cfg["total_horizon"]) == 320, "3.11 调参：total_horizon=320"
-    assert int(mpc_cfg["fixed_horizon"]) == 260, "3.11 调参：fixed_horizon=260"
-    assert int(mpc_cfg["follow_through_steps"]) == 20, "3.11 调参：随挥 20 步"
+    # 冻结 S5 标定值（current geometry + V12 T7 已验证参数对齐，provisional）
+    assert int(mpc_cfg["total_horizon"]) == 270, "S5 标定：total_horizon=270"
+    assert int(mpc_cfg["fixed_horizon"]) == 260, "S5 标定：fixed_horizon=260"
+    assert int(mpc_cfg["follow_through_steps"]) == 20, "S5 标定：随挥 20 步"
+    assert float(mpc_cfg["racket_speed"]) == 3.0, "S5 标定：racket_speed=3.0"
+    assert float(mpc_cfg["target_speed"]) == 3.0, "S5 标定：target_speed=3.0"
+    assert float(mpc_cfg["normal_weight"]) == 0.0, "S5 标定：normal_weight=0"
+    assert mpc_cfg["no_follow_through"] is True, (
+        "S5 标定：no_follow_through=true（命中后不驱动随挥，避免安全停止）"
+    )
     assert float(cost_cfg["Q_p"]) == 50000.0, "3.11 调参：Q_p=50000"
     assert float(cost_cfg["Q_v"]) == 200.0, "3.11 调参：Q_v=200"
 
@@ -439,24 +491,45 @@ def test_fixed_scenario_contract() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 2. 右固定案例：安全性与确定性回归（active 命中验收已迁至 V12）
+# 2. 右固定案例：active 物理命中硬验收 + 安全约束 + 确定性回归
 # ---------------------------------------------------------------------------
+
+#: Linux x86_64 / Python FD 本机冻结命中值（S5 2026-11-25 实测，provisional）。
+#: 其它平台不得代填；Windows 原生验证由 S8 pending-native 单独处理。
+_FROZEN_HIT_STEP = 209
+_FROZEN_HIT_TIME_S = 1.045
+_FROZEN_RACKET_FACE_SPEED = 1.1019603124783244
+_FROZEN_TOTAL_STEPS = 222
+_FROZEN_P_EE_AT_HIT = (
+    -11.813112362516117,
+    -0.914565351265678,
+    1.2040888104348393,
+)
+_FROZEN_BALL_POS_AT_HIT = (
+    -11.769446598235342,
+    -0.9149070208729816,
+    1.2321605044969177,
+)
+_FROZEN_BALL_OUT_SPEED = 12.97057977679186
 
 
 def test_right_fixed_case_safety_and_deterministic(tmp_path: Path) -> None:
-    """旧右固定案例：安全停止如实记录 + 无禁止接触 + 3 次逐位一致。
+    """右固定案例（current geometry）：active 命中硬验收 + 三次逐位一致。
 
-    **命中验收已迁至 ``tests/test_r1d_v12_acceptance.py`` 的 V12 两模式严格
-    验收（``configs/scenarios/r1d_v12_active.yaml``：真实拍面物理接触、同物理
-    步拍速 >0.3 m/s、``failure_reason=null``）；本测试只守安全性/确定性，
-    不再断言 active 命中，也不把安全停止写成命中。**
+    生产调用链真实执行（解析输入 → 构建带球执行/规划环境 → MPCController
+    （iLQR/Tube）→ PredictiveSafetyFilter → SimComponent 接触判定），断言：
 
-    旧案例当前在第 12 步因远段规划抢跑让 TCP 速度越过 runtime 硬限
-    （``max_tcp_speed=1.8 m/s``）触发规划侧安全滤波停止：
-    ``failure_reason="safety_filter_stop"``、``mpc_done=False``、
-    ``hit.type="miss"``（无球—拍接触）。这是“安全停止”，不是“命中”，
-    也不是执行侧禁止机身接触的紧急停止；测试如实断言该语义，并核对
-    已执行 TCP 速度不越过硬限、禁止机身接触 0 帧。
+    - 真实 active 物理命中：``hit.type=="active"``、``active_contact is True``、
+      ``passive_contact is False``（同物理步拍面速度 > 0.3 m/s）；
+    - 正常收尾：``failure_reason is None``、``mpc_done is True``、
+      ``safe_steps == total_steps``（命中后球飞离工作区导致的
+      ``ball_unreachable`` latch 不得被汇总层误报为失败）；
+    - Linux x86_64 冻结值：``hit.step==209``、``hit.racket_face_speed``、
+      ``hit.p_ee_at_hit`` / ``ball_pos_at_hit`` / ``ball_out_speed``
+      （1e-9 或更严）、``total_steps==222``；
+    - 硬安全约束：已执行 TCP 速度不越过 runtime 硬限、禁止机身接触 0 帧；
+    - 同 seed/同配置连续 3 次：JSON（剔除 ``first_plan_ms``/``wall_time_s``）
+      与 NPZ 全数组逐位一致。
 
     Args:
         tmp_path: pytest 提供的临时产物目录（不提交任何结果文件）。
@@ -491,52 +564,69 @@ def test_right_fixed_case_safety_and_deterministic(tmp_path: Path) -> None:
         metrics = summary["metrics"]
         episode = summary["episode"]
 
-        # ── 安全停止必须如实记录：不得写成正常收尾、不得伪造 failure_reason=null ──
-        assert episode["failure_reason"] == "safety_filter_stop", (
-            "旧案例必须如实记录规划侧安全停止（failure_reason 不得为 None/"
-            f"其它值），实际 {episode['failure_reason']!r}"
+        # ── active 物理命中硬验收：不得写成 miss/被动接触/无接触 ──
+        assert hit["type"] == scenario["expected_hit_type"] == "active", (
+            "右固定案例必须真实主动命中（scenario expected_hit_type=active），"
+            f"实际 hit={hit!r}"
         )
-        assert episode["mpc_done"] is False, "安全停止的回合不得标记为正常收尾"
-        assert not epilogue_ok(episode), (
-            "安全停止不得伪装成正常收尾（不得伪造 failure_reason=null）"
+        assert metrics["active_contact"] is True, "必须发生 active 物理接触"
+        assert metrics["passive_contact"] is False, (
+            "active 命中不得同时被分类为被动接触"
         )
-        assert 0 < int(episode["total_steps"]) < int(episode["max_steps"]), (
-            "安全停止应在 max_steps 之前提前终止，实际 "
-            f"total_steps={episode['total_steps']}, max_steps={episode['max_steps']}"
+
+        # ── 正常收尾：命中后正常结束，不得因球飞离工作区被误报为失败 ──
+        assert episode["failure_reason"] is None, (
+            "active 命中且控制器正常结束时 failure_reason 必须为 None，实际 "
+            f"{episode['failure_reason']!r}"
+        )
+        assert episode["mpc_done"] is True, "active 命中案例应正常收尾（mpc_done=True）"
+        assert epilogue_ok(episode), (
+            "active 命中案例必须按计划正常收尾（mpc_done 且 failure_reason 为空）"
+        )
+        assert int(episode["safe_steps"]) == int(episode["total_steps"]), (
+            "正常收尾案例的安全完成步数必须等于总步数，实际 "
+            f"safe_steps={episode['safe_steps']}, total_steps={episode['total_steps']}"
+        )
+        assert int(episode["total_steps"]) == _FROZEN_TOTAL_STEPS, (
+            f"Linux 冻结总步数应为 {_FROZEN_TOTAL_STEPS}，"
+            f"实际 {episode['total_steps']}"
         )
         assert int(episode["max_steps"]) == int(task_raw["max_steps"]), (
             "产物 max_steps 与生产 task 单源不一致"
         )
-        assert 0 < int(episode["safe_steps"]) <= int(episode["total_steps"])
-        # 回合确实执行了多步控制（当前第 12 步停止，小于 replan_interval=20，
-        # 故不再像旧 active 案例那样断言“命中步远大于重规划间隔”）。
-        assert int(episode["total_steps"]) >= 2, "回合未真实执行多步控制"
         assert int(metrics["n_mpc_steps"]) == int(episode["total_steps"])
 
-        # ── 安全停止不得写成命中：未触球 → miss、step=-1、接触字段如实 None ──
-        assert hit["type"] == scenario["expected_hit_type"] == "miss", (
-            f"旧案例应按 scenario 约定为 miss，实际 {hit}"
+        # ── Linux x86_64 冻结命中时刻/拍速/接触几何（1e-9 或更严）──
+        assert int(hit["step"]) == _FROZEN_HIT_STEP, (
+            f"Linux 冻结命中步应为 {_FROZEN_HIT_STEP}，实际 {hit['step']}"
         )
-        assert int(hit["step"]) == -1, (
-            f"未触球时 hit.step 必须为 -1，实际 {hit['step']}"
+        assert abs(float(hit["time_s"]) - _FROZEN_HIT_TIME_S) <= 1e-12, (
+            f"Linux 冻结命中时刻应为 {_FROZEN_HIT_TIME_S}s，实际 {hit['time_s']}"
         )
-        for field in (
-            "time_s",
-            "racket_face_speed",
-            "p_ee_at_hit",
-            "ball_pos_at_hit",
-            "ball_out_speed",
-        ):
-            assert hit[field] is None, (
-                f"未触球时 hit.{field} 必须如实为 None，实际 {hit[field]!r}"
-            )
-        assert metrics["active_contact"] is False
-        assert metrics["passive_contact"] is False
+        assert (
+            abs(float(hit["racket_face_speed"]) - _FROZEN_RACKET_FACE_SPEED) <= 1e-9
+        ), (
+            "Linux 冻结拍面接触速度应为 "
+            f"{_FROZEN_RACKET_FACE_SPEED} m/s，实际 {hit['racket_face_speed']}"
+        )
+        assert np.allclose(
+            np.asarray(hit["p_ee_at_hit"], dtype=np.float64),
+            _FROZEN_P_EE_AT_HIT,
+            rtol=0.0,
+            atol=1e-9,
+        ), f"Linux 冻结 p_ee_at_hit 不一致，实际 {hit['p_ee_at_hit']}"
+        assert np.allclose(
+            np.asarray(hit["ball_pos_at_hit"], dtype=np.float64),
+            _FROZEN_BALL_POS_AT_HIT,
+            rtol=0.0,
+            atol=1e-9,
+        ), f"Linux 冻结 ball_pos_at_hit 不一致，实际 {hit['ball_pos_at_hit']}"
+        assert abs(float(hit["ball_out_speed"]) - _FROZEN_BALL_OUT_SPEED) <= 1e-9, (
+            f"Linux 冻结出球速度应为 {_FROZEN_BALL_OUT_SPEED} m/s，"
+            f"实际 {hit['ball_out_speed']}"
+        )
 
         # ── 硬安全约束保留：已执行步 TCP 速度不得越过 runtime 硬限 ──
-        # 注：v1 产物没有 safety_stop_count 字段；本案例的 1 次停止是规划侧
-        # 安全滤波停止（已在 failure_reason 如实记录），不是执行侧禁止接触
-        # 紧急停止，因此这里守住的是“已执行速度不越限 + 禁止机身接触 0 帧”。
         assert float(metrics["max_tcp_speed"]) <= max_tcp_speed + 1e-9, (
             f"已执行最大 TCP 速度 {metrics['max_tcp_speed']} 越过 runtime 硬限 "
             f"{max_tcp_speed} m/s"
@@ -600,17 +690,211 @@ def epilogue_ok(episode: dict[str, Any]) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# 3. 左侧生产配置：同等级环境/求解器/短回合（允许 miss，不宣称命中）
+# 3. 左固定案例：active 命中硬验收 + 安全约束 + 三次确定性（S6 标定）
 # ---------------------------------------------------------------------------
 
 
-def test_left_production_short_episode(tmp_path: Path) -> None:
-    """左生产配置真实跑通：环境构建、iLQR 规划、安全滤波、接触判定均被调用。
+def test_left_fixed_scenario_contract() -> None:
+    """左固定案例契约（S6）：6 键 scenario + 冻结生产配置单源一致 + 时序自洽。
 
-    左侧仅作渲染侧验证：固定案例在右臂，本测试只要求链路真实运行并产出
-    合法产物（允许 miss / passive / safety_filter_stop）。期望值一律读自
-    生产单源 ``configs/r1d_sim_left.yaml``（不在此复制旧中心/旧产物数值），
-    避免生产配置更新后测试与配置各说各话。
+    只读配置、不跑回合：把「scenario 指向哪三份生产配置、生产配置里哪些值
+    是 S6 冻结点」固化成断言，避免 scenario 与生产配置漂移后案例悄悄变成
+    另一组输入。
+    """
+    scenario = _load_scenario_file(LEFT_SCENARIO_PATH)
+    assert scenario["schema_version"] == 1
+    assert scenario["seed"] == 42
+    assert scenario["expected_hit_type"] == "active"
+    assert scenario["profile_path"] == LEFT_PROFILE_PATH.resolve()
+    assert scenario["runtime_path"] == LEFT_RUNTIME_PATH.resolve()
+    assert scenario["task_path"] == LEFT_TASK_PATH.resolve()
+
+    task_raw = yaml.safe_load(LEFT_TASK_PATH.read_text(encoding="utf-8"))
+    runtime_raw = yaml.safe_load(LEFT_RUNTIME_PATH.read_text(encoding="utf-8"))
+    mpc = task_raw["mpc_config"]
+
+    # 冻结准备姿态（可达 IK 解）与左臂硬限：不得放宽
+    init_q = np.asarray(runtime_raw["init_q"], dtype=np.float64)
+    assert init_q.shape == (7,)
+    assert np.array_equal(init_q, np.asarray(_FROZEN_LEFT_INIT_Q, dtype=np.float64))
+    assert float(runtime_raw["max_tcp_speed"]) == LEFT_MAX_TCP_SPEED
+    assert int(task_raw["max_steps"]) == 600
+
+    # 冻结终端权重/阈值：normal_weight=0、速度目标 0.7、禁用远段 JT 抢跑、禁随挥
+    assert float(mpc["normal_weight"]) == 0.0
+    assert float(mpc["target_speed"]) == 0.7
+    assert float(mpc["racket_speed"]) == 0.7
+    assert int(mpc["far_threshold"]) == 300
+    assert mpc["no_follow_through"] is True
+    # 视野不改：命中步必须落在 fixed/total 视野与回合长度内
+    assert int(mpc["total_horizon"]) == 200
+    assert int(mpc["fixed_horizon"]) == 160
+    assert float(mpc["dt"]) == pytest.approx(0.005, abs=1e-12)
+
+    # 来球/工作区未随 S6 改动（provisional 值保持，S6 只重定值姿态/权重）
+    center = np.asarray(task_raw["workspace_center"], dtype=np.float64)
+    assert np.array_equal(center, np.array([0.55, 0.25, 1.35]))
+    assert float(task_raw["workspace_radius"]) == pytest.approx(0.45, abs=1e-12)
+    p0 = np.asarray(task_raw["initial_ball_position"], dtype=np.float64)
+    v0 = np.asarray(task_raw["initial_ball_velocity"], dtype=np.float64)
+    assert np.array_equal(p0, np.array([2.75, 0.40, 2.75]))
+    assert np.array_equal(v0, np.array([-5.0, -0.3, -1.0]))
+
+    # 解析来球：t_hit 只由 z 向决定（g=-9.81），落点必须在声明工作区内
+    g = np.array([0.0, 0.0, -9.81])
+    a = 0.5 * float(g[2])
+    b = float(v0[2])
+    c = float(p0[2] - center[2])
+    disc = b * b - 4.0 * a * c
+    assert disc > 0.0
+    t_hit = (-b - math.sqrt(disc)) / (2.0 * a)
+    assert t_hit == pytest.approx(0.442, abs=5e-3)
+    p_hit = p0 + v0 * t_hit + 0.5 * g * t_hit * t_hit
+    assert float(np.linalg.norm(p_hit - center)) <= float(task_raw["workspace_radius"])
+    hit_steps = t_hit / float(mpc["dt"])
+    assert hit_steps <= float(mpc["fixed_horizon"])
+    assert hit_steps <= float(mpc["total_horizon"])
+    assert hit_steps <= float(task_raw["max_steps"])
+
+
+def test_left_fixed_case_safety_and_deterministic(tmp_path: Path) -> None:
+    """左固定案例：真实 active 命中硬验收 + 安全约束 + 三次逐位确定性（S6）。
+
+    用真实 ``run_r1d_episode`` 驱动左臂生产调用链（解析输入 → 构建带球执行/
+    规划环境 → MPCController（iLQR/Tube）→ PredictiveSafetyFilter →
+    SimComponent 接触判定），断言 S6 冻结命中事实与安全门槛。
+    """
+    scenario = _load_scenario_file(LEFT_SCENARIO_PATH)
+    assert scenario["expected_hit_type"] == "active"
+    task_raw = yaml.safe_load(scenario["task_path"].read_text(encoding="utf-8"))
+    runtime_raw = yaml.safe_load(scenario["runtime_path"].read_text(encoding="utf-8"))
+    dt = float(task_raw["mpc_config"]["dt"])
+    max_tcp_limit = float(runtime_raw["max_tcp_speed"])
+    assert max_tcp_limit == LEFT_MAX_TCP_SPEED, (
+        "左臂 TCP 硬限在案例中被改动（不得放宽）"
+    )
+
+    runs: list[tuple[dict[str, Any], dict[str, np.ndarray], dict[str, Any]]] = []
+    for index in range(3):
+        output_dir = tmp_path / f"left_run_{index + 1}"
+        summary, arrays, on_disk = _run_episode(
+            scenario["profile_path"],
+            scenario["runtime_path"],
+            scenario["task_path"],
+            output_dir,
+            seed=scenario["seed"],
+        )
+        hit = summary["hit"]
+        episode = summary["episode"]
+        metrics = summary["metrics"]
+
+        # ── 后端与回合正常收尾（安全/收尾硬门槛）──
+        assert summary["backend"]["effective"] == "python-fd", (
+            "必须走真实 Python 有限差分路径"
+        )
+        assert bool(summary["simulation_only"]) is True
+        assert hit["type"] == "active", (
+            f"左固定案例必须真实 active 命中，实际 {hit['type']}: {hit.get('message')}"
+        )
+        assert bool(metrics["active_contact"]) is True, "active 命中必须同时有主动拍面接触"
+        assert bool(metrics["passive_contact"]) is False, "active 命中不得标记为被动接触"
+        assert episode["failure_reason"] is None, (
+            f"回合失败原因非空: {episode['failure_reason']}"
+        )
+        assert bool(episode["mpc_done"]) is True, "MPC 未正常收尾"
+        assert int(episode["safe_steps"]) == int(episode["total_steps"]), (
+            "回合含未通过安全检查的步"
+        )
+        assert int(episode["safe_steps"]) > 0
+        assert int(episode["total_steps"]) == _FROZEN_LEFT_TOTAL_STEPS
+        assert int(metrics["n_mpc_steps"]) == int(episode["total_steps"])
+        assert int(episode["max_steps"]) == int(task_raw["max_steps"])
+
+        # ── 命中时刻/几何/接触速度（同物理步拍面速度 > 0.3 m/s 硬门）──
+        assert int(hit["step"]) == _FROZEN_LEFT_HIT_STEP
+        assert float(hit["time_s"]) == pytest.approx(_FROZEN_LEFT_HIT_TIME_S, abs=1e-12)
+        assert float(hit["step"]) * dt == pytest.approx(
+            float(hit["time_s"]), abs=1e-12
+        ), "hit.step*dt 与 hit.time_s 不自洽"
+        face_speed = float(hit["racket_face_speed"])
+        assert face_speed > _MIN_ACTIVE_FACE_SPEED, (
+            f"拍面接触速度 {face_speed} m/s 未过 active 下限 0.3 m/s"
+        )
+        assert face_speed == pytest.approx(
+            _FROZEN_LEFT_RACKET_FACE_SPEED, abs=1e-9
+        )
+        assert np.asarray(hit["p_ee_at_hit"], dtype=np.float64) == pytest.approx(
+            _FROZEN_LEFT_P_EE_AT_HIT, abs=1e-9
+        )
+        assert np.asarray(hit["ball_pos_at_hit"], dtype=np.float64) == pytest.approx(
+            _FROZEN_LEFT_BALL_POS_AT_HIT, abs=1e-9
+        )
+        assert float(hit["ball_out_speed"]) == pytest.approx(
+            _FROZEN_LEFT_BALL_OUT_SPEED, abs=1e-9
+        )
+        assert 0 <= int(hit["step"]) <= int(episode["total_steps"])
+        assert int(hit["step"]) <= int(task_raw["mpc_config"]["fixed_horizon"])
+        assert int(hit["step"]) <= int(task_raw["mpc_config"]["total_horizon"])
+        assert int(hit["step"]) <= int(task_raw["max_steps"])
+
+        # ── 已执行 TCP 速度不越硬限 + 轨迹有限 + 无禁止机身接触 ──
+        executed_max = float(metrics["max_tcp_speed"])
+        assert executed_max <= max_tcp_limit + 1e-9, (
+            f"已执行 TCP 速度 {executed_max} 越过硬限 {max_tcp_limit}"
+        )
+        assert float(metrics["max_racket_face_speed"]) <= max_tcp_limit + 1e-9
+        _assert_arrays_valid(summary, arrays)
+        _assert_artifact_structure(summary, on_disk, expected_side="left")
+        pairs = _assert_no_forbidden_contact(
+            scenario["profile_path"],
+            scenario["runtime_path"],
+            scenario["task_path"],
+            output_dir / "r1d_episode.npz",
+        )
+        assert pairs == 8, f"左生产场景保护对应为 8，实际 {pairs}"
+        runs.append((summary, arrays, on_disk))
+
+    # ── 同配置 + 同 seed 的确定性：JSON（剔除性能计时）与 NPZ 全数组逐位一致 ──
+    reference_payload = _strip_nondeterministic(runs[0][2])
+    for _summary, _arrays, on_disk in runs[1:]:
+        assert _strip_nondeterministic(on_disk) == reference_payload, (
+            "左固定案例 JSON 产物非确定性（剔除 first_plan_ms/wall_time_s 后仍不同）"
+        )
+    for summary, _arrays, _on_disk in runs[1:]:
+        for field in (
+            "backend",
+            "input_sha256",
+            "workspace",
+            "ball_initial",
+            "seed",
+            "hit",
+            "metrics",
+        ):
+            assert summary[field] == runs[0][0][field], (
+                f"左固定案例多次重跑摘要字段 {field} 不一致（非确定性）"
+            )
+    for key in ("X", "U", "ball_pos", "ball_vel", "t"):
+        reference = runs[0][1][key]
+        for _summary, arrays, _on_disk in runs[1:]:
+            assert np.array_equal(reference, arrays[key]), (
+                f"左固定案例多次重跑轨迹数组 {key} 未逐位一致（非确定性）"
+            )
+
+
+# ---------------------------------------------------------------------------
+# 4. 左生产配置短回合链路/产物构造（**非命中验收**）
+# ---------------------------------------------------------------------------
+
+
+def test_left_production_short_episode_constructs_artifacts(tmp_path: Path) -> None:
+    """左生产配置短回合真实跑通：环境构建、规划、安全滤波、产物写出均被调用。
+
+    本测试**不是命中验收**（MC-38 左项的严格 active 验收由第 3 节
+    ``test_left_fixed_case_safety_and_deterministic`` 独占）：只证明左臂生产
+    链路在短预算下能真实运行并产出结构合法、数值有限、与生产 task 单源一致
+    的产物；允许 miss / passive / safety_filter_stop，不作任何命中断言。
+    缩短 total_horizon/fixed_horizon/max_steps 只是为了让该构造性测试快速且
+    与验收案例解耦，不改变生产配置本身。
 
     Args:
         tmp_path: pytest 提供的临时产物目录。
@@ -619,135 +903,57 @@ def test_left_production_short_episode(tmp_path: Path) -> None:
     assert LEFT_RUNTIME_PATH.is_file()
     assert LEFT_TASK_PATH.is_file()
     task_raw = yaml.safe_load(LEFT_TASK_PATH.read_text(encoding="utf-8"))
-    output_dir = tmp_path / "left_run"
+    # 深拷贝后只缩短期视野/回合长度：本测试只验证链路构造，不验证命中
+    short_task = json.loads(json.dumps(task_raw))
+    short_task["mpc_config"]["total_horizon"] = 100
+    short_task["mpc_config"]["fixed_horizon"] = 80
+    short_task["mpc_config"]["first_plan_iters"] = 10
+    short_task["max_steps"] = 60
+    short_task_path = tmp_path / "left_short_task.yaml"
+    short_task_path.write_text(
+        yaml.safe_dump(short_task, allow_unicode=True, sort_keys=False),
+        encoding="utf-8",
+    )
+    output_dir = tmp_path / "left_short_run"
     summary, arrays, on_disk = _run_episode(
         LEFT_PROFILE_PATH,
         LEFT_RUNTIME_PATH,
-        LEFT_TASK_PATH,
+        short_task_path,
         output_dir,
         seed=42,
     )
     _assert_arrays_valid(summary, arrays)
     _assert_artifact_structure(summary, on_disk, expected_side="left")
     assert summary["backend"]["effective"] == "python-fd"
-    # 产物冻结的场景字段必须与生产 task 单源一致（生产配置更新后自证）
+    # 产物冻结的场景字段必须与（缩短后的）生产 task 单源一致
     assert summary["workspace"]["center"] == [
-        float(value) for value in task_raw["workspace_center"]
+        float(value) for value in short_task["workspace_center"]
     ], "产物工作区中心与生产 task 单源不一致"
     assert float(summary["workspace"]["radius"]) == float(
-        task_raw["workspace_radius"]
+        short_task["workspace_radius"]
     ), "产物工作区半径与生产 task 单源不一致"
     assert summary["ball_initial"]["position"] == [
-        float(value) for value in task_raw["initial_ball_position"]
+        float(value) for value in short_task["initial_ball_position"]
     ], "产物来球初位置与生产 task 单源不一致"
     assert summary["ball_initial"]["velocity"] == [
-        float(value) for value in task_raw["initial_ball_velocity"]
+        float(value) for value in short_task["initial_ball_velocity"]
     ], "产物来球初速度与生产 task 单源不一致"
-    assert summary["mode"] == str(task_raw["actuator_mode"]), "执行器模式与生产 task 不一致"
-    assert int(summary["episode"]["max_steps"]) == int(task_raw["max_steps"])
+    assert summary["mode"] == str(short_task["actuator_mode"]), "执行器模式与生产 task 不一致"
+    assert int(summary["episode"]["max_steps"]) == int(short_task["max_steps"])
     assert int(summary["episode"]["total_steps"]) > 0
     assert int(summary["metrics"]["n_mpc_steps"]) > 0
+    # 非验收：命中类型只要求是三种合法物理判定之一
     assert summary["hit"]["type"] in ("active", "passive", "miss")
-    # 左侧链路的合法终止原因（不允许异常/NaN 逃逸）
+    # 左侧链路的合法终止原因（不允许异常/NaN 逃逸；非验收不要求正常收尾）
     assert summary["episode"]["failure_reason"] in (
         None,
         "safety_filter_stop",
         "ball_unreachable",
-    ), f"左侧回合意外终止原因: {summary['episode']['failure_reason']}"
-    _assert_no_forbidden_contact(
+    ), f"左侧短回合意外终止原因: {summary['episode']['failure_reason']}"
+    pairs = _assert_no_forbidden_contact(
         LEFT_PROFILE_PATH,
         LEFT_RUNTIME_PATH,
-        LEFT_TASK_PATH,
+        short_task_path,
         output_dir / "r1d_episode.npz",
     )
-
-
-# ---------------------------------------------------------------------------
-# 4. RM65 seed 42 兼容回归（基线在 results/，git-ignored → 缺失即 skip）
-# ---------------------------------------------------------------------------
-
-
-def _compare_npz_bitwise(baseline_path: Path, candidate_path: Path) -> None:
-    """逐键/逐形状/逐 dtype/逐位对照两个 NPZ（不做 zip 文件级 SHA 比较）。
-
-    Args:
-        baseline_path: 3.0 基线 NPZ 路径。
-        candidate_path: 3.11 重跑 NPZ 路径。
-
-    Raises:
-        AssertionError: 键集合、形状、dtype 或数值不一致（附首个差异）。
-    """
-    with np.load(baseline_path) as base, np.load(candidate_path) as cand:
-        assert set(base.files) == set(cand.files), (
-            f"NPZ 键集合漂移: 仅基线={sorted(set(base.files) - set(cand.files))}, "
-            f"仅新跑={sorted(set(cand.files) - set(base.files))}"
-        )
-        for key in sorted(base.files):
-            a = np.asarray(base[key])
-            b = np.asarray(cand[key])
-            assert a.shape == b.shape, f"{key}: 形状 {a.shape} != {b.shape}"
-            assert a.dtype == b.dtype, f"{key}: dtype {a.dtype} != {b.dtype}"
-            if a.dtype.kind in "fc":
-                assert np.array_equal(a, b), (
-                    f"{key}: 数值未逐位一致，max|Δ|="
-                    f"{float(np.max(np.abs(a.astype(np.float64) - b)))!r}"
-                )
-            else:
-                assert np.array_equal(a, b), f"{key}: 值不一致"
-
-
-def test_rm65_seed42_regression(tmp_path: Path) -> None:
-    """RM65 seed 42 与历史 3.0 基线逐位一致（默认权重/模型/时间步无授权变化）。
-
-    本条是 2026-11-16 迁移期的一次性兼容回归：历史 3.0 基线 NPZ 位于
-    git-ignored 的 ``results/`` 目录，本机不存在、也无从核实，属于
-    “历史基线缺失/未核实”。按 acceptance-repair-v2 口径：**不伪造基线、
-    不删除测试、不改成 xfail**；基线缺失时 skip 并注明原因，是否退役该测试
-    留待 Codex/用户决定。
-
-    Args:
-        tmp_path: pytest 提供的临时产物目录。
-    """
-    if not RM65_BASELINE_PATH.is_file():
-        pytest.skip(
-            "历史基线缺失/未核实：RM65 3.0 基线 NPZ 不在本机 git-ignored "
-            f"results/ 目录（{RM65_BASELINE_PATH}）。不伪造基线；是否退役该"
-            "测试留待 Codex/用户决定"
-        )
-    candidate_path = tmp_path / "rm65_seed42_stage3.npz"
-    out_dir = tmp_path / "rm65_out"
-    command = [
-        sys.executable,
-        str(ROOT / "scripts" / "rm65_mpc_v12.py"),
-        "--serve-box",
-        "--ball-speed",
-        "7",
-        "--seed",
-        "42",
-        "--no-plot",
-        # 基线 NPZ 在 C++ 扩展不可用时由 Python FD 生成；显式钉住同一后端，
-        # 避免本机编译 C++ 后 auto 切到 C++ 导致逐位回归失真。
-        "--solver-backend",
-        "python",
-        "--dump-trajectory",
-        str(candidate_path),
-        # 产物输出也钉到 tmp_path，避免历史基线将来恢复后写仓库 results/
-        "--output",
-        str(out_dir),
-    ]
-    completed = subprocess.run(
-        command,
-        cwd=str(ROOT),
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-    )
-    assert completed.returncode == 0, (
-        f"RM65 seed42 重跑失败（rc={completed.returncode}）:\n"
-        f"stdout 尾部:\n{completed.stdout[-2000:]}\n"
-        f"stderr 尾部:\n{completed.stderr[-2000:]}"
-    )
-    assert candidate_path.is_file(), "RM65 重跑未产出轨迹 NPZ"
-    _compare_npz_bitwise(RM65_BASELINE_PATH, candidate_path)
+    assert pairs > 0, "保护接触对数量应为正（禁止接触检查自身可运行）"

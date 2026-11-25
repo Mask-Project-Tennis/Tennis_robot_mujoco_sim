@@ -410,12 +410,28 @@ def build_episode_payload(
     # 不伪造 None），值统一经 ``_jsonable`` 做 JSON 安全深拷贝（numpy→原生、
     # tuple→list、非有限 float→None）。这些字段只是新增顶层信息，不参与
     # ``input_sha256``/数组内容/旧键顺序，保持旧产物读取路径逐字兼容。
+    #
+    # B2/S9（用户协调事项①）：``safety_stop_count`` 与
+    # ``evaluation_skipped_reason`` 也属于执行/评价终态事实，旧实现只在
+    # metrics（及 safety_evidence 内层）可见、不落 v2 payload，导致同一回合
+    # 的持久化产物无法独立核验“安全停止次数”与“评价被跳过原因”。这里与其余
+    # 安全键同源透传：存在才写、缺失不写、不伪造 None。
+    #
+    # C1-01（Codex 第 1 轮）：``cancelled``/``timed_out`` 是**独立**的协作终止
+    # 事实，安全原因优先时 ``failure_reason``/``execution_outcome`` 只保留安全
+    # 归因，不能让“该回合发生过取消/超时”这一事实在落盘产物中消失（plan 第
+    # 70、81 行要求安全与协作事实共存且持久化一致）。同样只在 metrics 中确实
+    # 存在时透传，布尔 False 也保留，缺失不代填。
     for extra_key in (
         "safety_evidence",
         "execution_outcome",
         "status",
         "execution_stop_reason",
         "emergency_stop_count",
+        "safety_stop_count",
+        "evaluation_skipped_reason",
+        "timed_out",
+        "cancelled",
     ):
         if extra_key in metrics:
             payload[extra_key] = _jsonable(metrics[extra_key])

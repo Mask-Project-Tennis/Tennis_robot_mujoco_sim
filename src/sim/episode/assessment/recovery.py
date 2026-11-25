@@ -283,6 +283,12 @@ def run_recovery_hold(
     ``failed=True`` 与固定 ``RECOVERY_CANCELLED_REASON``，已完成步保留。
     取消优先于超时。
 
+    C2-01：安全失败（``safety.filter`` 拒绝或执行侧安全停止）与取消/超时
+    可以在同一边界同现。此时安全原因保持主失败原因（``failure_reason``/
+    ``safety_stop_reason``），独立终态事实仍锁存到 ``run_metrics`` 的
+    ``cancelled``/``timed_out`` 通道，由编排层读取并跳过恢复后评价；滤波
+    拒绝步不执行，执行侧安全停止步完整执行并恰记录一次，均不补步。
+
     恢复段 ``execute`` 抛异常时不补造步数或失败结果：记录“确认完整返回的
     execute 次数”后原异常对象重抛；异常 execute 可能已推进部分物理，真实
     物理步数未知。``_hold_control`` 异常保持 ``recovery_control_error:...``
@@ -427,6 +433,19 @@ def run_recovery_hold(
         safe_u, is_safe = safety.filter(control, arm_state)
         if not is_safe:
             reason = getattr(safety, "last_stop_reason", None) or "safety_filter_stop"
+            # C2-01：安全滤波拒绝与取消/超时可以在同一边界同现。拒绝步没有
+            # 执行（不多算物理步），但协作终态事实必须写入既有 run_metrics
+            # 通道，由编排层读取后跳过恢复后评价；安全原因仍是主失败原因。
+            fact = _terminal_fact(deadline_monotonic, effective_clock, cancellation)
+            if fact is not None:
+                logger.warning(
+                    "恢复保持段安全滤波拒绝与 %s 同现，保留独立终态事实"
+                    "（拒绝步未执行）",
+                    "取消" if fact == "cancelled" else "软 deadline",
+                )
+                _latch_terminal_fact(
+                    run_metrics, cancelled=(fact == "cancelled")
+                )
             return RecoveryOutcome(
                 start_step=start,
                 end_step=end,
@@ -465,6 +484,20 @@ def run_recovery_hold(
         execution_stop = getattr(sim_component, "execution_stop_reason", None)
         if execution_stop is not None:
             reason = str(execution_stop)
+            # C2-01：该物理步已完整执行并计数（恰记录一次）；若同一边界同时
+            # 发生取消/超时，独立终态事实仍须锁存到既有 run_metrics 通道，
+            # 由编排层读取后跳过恢复后评价。安全原因保持主失败原因。
+            fact = _terminal_fact(deadline_monotonic, effective_clock, cancellation)
+            if fact is not None:
+                logger.warning(
+                    "恢复保持步 %d 安全停止与 %s 同现，保留独立终态事实"
+                    "（该物理步已完整执行并计数）",
+                    steps,
+                    "取消" if fact == "cancelled" else "软 deadline",
+                )
+                _latch_terminal_fact(
+                    run_metrics, cancelled=(fact == "cancelled")
+                )
             logger.warning(
                 "恢复保持步 %d 观测到安全停止原因 %s，停止恢复段",
                 steps,

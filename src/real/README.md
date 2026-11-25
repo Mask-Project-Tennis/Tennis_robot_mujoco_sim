@@ -333,8 +333,10 @@ TCP 速度三层防御：
 
 ### 记录侧
 
-[`trajectory_recorder.py`](trajectory_recorder.py) 在仿真侧通过 `make_hook()` 挂到 EpisodeRunner 的 post-exec hook 记录
-`q_desired` / `q_actual` / `timestamp` / `tcp_pos` / `ball_pos` / `u`；`save()` 输出新格式 `.npz`，`load()` 兼容旧 pickle
+[`trajectory_recorder.py`](trajectory_recorder.py) 在仿真侧通过 `make_hook()` 挂到 EpisodeRunner 的
+**`on_executed_hooks`**（execute 完整返回后、执行侧停止/取消/超时判定之前运行）记录
+`q_desired` / `q_actual` / `timestamp` / `tcp_pos` / `ball_pos` / `u`；因此执行侧停止步也落帧。
+`save()` 输出新格式 `.npz`，`load()` 兼容旧 pickle
 （旧格式会把 `u` 当作 `q_desired`，`dt` 默认 0.005）。模式判定优先级：显式 > `env.actuator_mode` > metadata > 保守按力矩模式并告警。
 
 ## R1-A7-D单臂驱动阶段4待实机验收

@@ -20,18 +20,18 @@ from typing import Any
 
 import numpy as np
 import pytest
-from test_active_dof_addressing import (
+
+from src.ilqt.components.sim_component import SimComponent
+from src.ilqt.episode_runner import EpisodeRunner
+from src.ilqt.mpc_controller import MPCStepResult
+from src.ilqt.tube_types import TubeConfig
+from tests.test_active_dof_addressing import (
     _ACTIVE_DOF_INDICES,
     _NQ,
     _NU,
     _NV,
     _FakeR1DExecutionEnv,
 )
-
-from src.ilqt.components.sim_component import SimComponent
-from src.ilqt.episode_runner import EpisodeRunner
-from src.ilqt.mpc_controller import MPCStepResult
-from src.ilqt.tube_types import TubeConfig
 
 # 初始位形/速度取非零值：旧实现的“每步取当前 q”会立刻产生可观测漂移。
 _Q0 = np.array([0.10, -0.20, 0.30, 0.05, -0.15, 0.25, -0.10], dtype=np.float64)

@@ -16,6 +16,7 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -27,6 +28,10 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from scripts.exp import episode_process
+from tests._r1d_process_handshake import (
+    HANDSHAKE_TEST_BARRIER_ENV,
+    HANDSHAKE_WRITE_SOURCE,
+)
 
 #: 仅 POSIX 可跑：父死亡检测依赖 POSIX supervisor/进程组语义。
 _POSIX_ONLY = pytest.mark.skipif(
@@ -34,30 +39,9 @@ _POSIX_ONLY = pytest.mark.skipif(
     reason="父死亡检测的 POSIX supervisor 依赖进程组语义",
 )
 
-# 握手文件原子发布助手：先写同目录唯一临时文件，写完整关闭后再 os.replace。
-# 读取方要么看不到正式文件、要么看到完整内容；进程在发布前被终止不会留下内容
-# 不完整的正式握手文件，也不存在旧实现 open("w") 先创建空文件的窗口。
-# ``_HANDSHAKE_TEST_BARRIER`` 仅供确定性回归测试在 os.replace 前暂停，正常运行不设置。
-_HANDSHAKE_WRITE_SOURCE = r'''
-def _write(name, data):
-    """原子发布握手文件（同目录临时文件写完整后 os.replace）。"""
-    target = os.path.join(root, name)
-    partial = os.path.join(root, name + ".partial." + str(os.getpid()))
-    with open(partial, "w", encoding="utf-8") as handle:
-        handle.write(str(data))
-    barrier_name = os.environ.get("_HANDSHAKE_TEST_BARRIER")
-    if barrier_name == name:
-        marker = os.path.join(root, name + ".before_replace")
-        with open(marker, "w", encoding="utf-8") as marker_handle:
-            marker_handle.write(str(os.getpid()))
-        release_path = os.path.join(root, name + ".release")
-        deadline = time.monotonic() + 60.0
-        while not os.path.exists(release_path):
-            if time.monotonic() > deadline:
-                raise RuntimeError("握手发布屏障等待超时: " + name)
-            time.sleep(0.002)
-    os.replace(partial, target)
-'''
+# 握手文件原子发布源码统一来自 tests/_r1d_process_handshake.py（MC-39）：
+# 两份进程测试共享同一份 worker 源码，行为级发布窗口用例是唯一验收口径。
+
 
 # worker 派生一个孙进程，两者都持续写心跳；ready 表示握手完成。
 WORKER_SOURCE = (
@@ -68,7 +52,7 @@ import time
 
 root = sys.argv[1]
 '''
-    + _HANDSHAKE_WRITE_SOURCE
+    + HANDSHAKE_WRITE_SOURCE
     + r'''
 grandchild = os.fork()
 if grandchild == 0:
@@ -120,7 +104,7 @@ import time
 
 root = sys.argv[1]
 '''
-    + _HANDSHAKE_WRITE_SOURCE
+    + HANDSHAKE_WRITE_SOURCE
     + r'''
 def _ignore_term(signum, frame):
     pass
@@ -145,7 +129,7 @@ while True:
 
 
 # 仅用于确定性回归的最小 worker：写完 worker_pid/ready 后正常退出。
-# 配合 _HANDSHAKE_TEST_BARRIER 可在 os.replace 前暂停，验证发布窗口内
+# 配合 ``HANDSHAKE_TEST_BARRIER_ENV`` 可在 os.replace 前暂停，验证发布窗口内
 # 正式握手文件不存在、临时文件内容已完整。
 MINIMAL_ATOMIC_WORKER_SOURCE = (
     r'''
@@ -156,7 +140,7 @@ import time
 root = sys.argv[1]
 
 '''
-    + _HANDSHAKE_WRITE_SOURCE
+    + HANDSHAKE_WRITE_SOURCE
     + r'''
 _write("worker_pid", str(os.getpid()))
 _write("ready", "1")
@@ -204,7 +188,17 @@ def _pid_gone(pid: int) -> bool:
 
 
 def _force_cleanup(pids: list[int]) -> None:
-    """测试失败兜底：只对本测试记录过的 pid 及其进程组发 SIGKILL。"""
+    """测试失败兜底：只对本测试记录过的 pid 及其进程组发 SIGKILL。
+
+    仅在 POSIX 上执行：原生 Windows 的 ``os.kill(pid, 0)`` 实际是
+    ``TerminateProcess``（会改变目标退出码），且不存在 ``/proc`` 与
+    ``os.killpg``。Windows 的进程树清理由产品侧 Job Object
+    （``KILL_ON_JOB_CLOSE``）承担，测试替身不应静默终止进程，也不应因
+    探测不存在的 pid 抛 ``OSError`` 而失败。原生 Windows 待验见
+    ``.workflow/merge-precheck-final-v1/reports/S8-native-windows.md``。
+    """
+    if os.name != "posix":
+        return
     for pid in pids:
         if pid <= 0 or _pid_gone(pid):
             continue
@@ -370,58 +364,75 @@ def test_sigkill_coordinator_terminates_term_resistant_tree(tmp_path: Path) -> N
         _force_cleanup(known)
 
 
-def test_worker_sources_publish_handshake_files_atomically() -> None:
-    """R4 回归：内嵌 worker 的握手写入必须是临时文件 + os.replace 原子发布。
+def test_handshake_publish_window_never_exposes_partial_file(
+    tmp_path: Path,
+) -> None:
+    """MC-39/R4 回归：经真实公开启动路径观察握手发布窗口是原子的。
 
-    旧实现用 open(..., "w") 直接写正式文件：读取方看到文件存在时内容可能仍为空，
-    正是全量中 int("") 偶发失败的来源。
-    """
-    for source in (
-        WORKER_SOURCE,
-        TERM_RESISTANT_WORKER_SOURCE,
-        MINIMAL_ATOMIC_WORKER_SOURCE,
-    ):
-        assert "os.replace(partial, target)" in source
-        assert 'name + ".partial."' in source
-        # 直接写正式文件会把「存在但内容未完成」窗口重新引回来。
-        assert 'open(os.path.join(root, name), "w"' not in source
+    MC-39 要求不能只搜索 worker 源码字符串（“原子写法只在字符串里、实际
+    worker 恢复非原子写”的变异无法被文本断言检出）。这里通过
+    ``episode_process.run_episode_subprocess`` 公开启动路径真实启动最小
+    worker，并用确定性屏障 ``HANDSHAKE_TEST_BARRIER_ENV=worker_pid`` 让
+    worker 停在 ``os.replace`` 之前：
 
+    - 发布前：正式文件不存在、同目录恰好一个完整临时文件；
+    - 释放后：正式文件一次性出现且内容等于临时文件里的 pid、无残留临时文件。
 
-def test_handshake_publish_window_never_exposes_partial_file(tmp_path: Path) -> None:
-    """R4 回归：发布前窗口内正式文件不存在，临时文件内容已完整。
-
-    通过 ``_HANDSHAKE_TEST_BARRIER=worker_pid`` 让 worker 在 os.replace 前停在
-    确定性屏障；此时检查正式文件不存在、同目录临时文件已是完整 pid。释放后
-    正式文件一次性出现且可解析，证明不存在「空内容 → int('')」窗口。
-    不依赖固定 sleep、宽松断言或重试。
+    断言不依赖固定 sleep、宽松重试；旧实现 ``open(..., "w")`` 直接写正式
+    文件会在“发布前”就被本用例检出（正式文件提前存在）。
     """
     worker = tmp_path / "worker.py"
     worker.write_text(MINIMAL_ATOMIC_WORKER_SOURCE, encoding="utf-8")
     env = dict(os.environ)
-    env["_HANDSHAKE_TEST_BARRIER"] = "worker_pid"
-    proc = subprocess.Popen(
-        [sys.executable, str(worker), str(tmp_path)],
-        cwd=tmp_path,
-        env=env,
-    )
+    env[HANDSHAKE_TEST_BARRIER_ENV] = "worker_pid"
+    registry = episode_process.ProcessRegistry()
+    outcomes: list[episode_process.ProcessOutcome] = []
+    failures: list[BaseException] = []
+    release_path = tmp_path / "worker_pid.release"
+    barrier_pid: list[int] = []
+
+    def _launch() -> None:
+        """在线程里调用公开启动入口（阻塞到 worker 退出）。"""
+        try:
+            outcomes.append(
+                episode_process.run_episode_subprocess(
+                    [sys.executable, str(worker), str(tmp_path)],
+                    cwd=tmp_path,
+                    env=env,
+                    timeout_s=60.0,
+                    stdout_path=tmp_path / "stdout.log",
+                    stderr_path=tmp_path / "stderr.log",
+                    registry=registry,
+                )
+            )
+        except BaseException as exc:  # noqa: BLE001 - 线程内异常需带回主线程
+            failures.append(exc)
+
+    thread = threading.Thread(target=_launch, daemon=True)
+    thread.start()
     try:
         _wait_file(tmp_path / "worker_pid.before_replace", timeout_s=20.0)
         # 屏障点正好位于「内容已写完整、os.replace 尚未执行」之间。
         assert not (tmp_path / "worker_pid").exists()
         partials = sorted(tmp_path.glob("worker_pid.partial.*"))
         assert len(partials) == 1
-        # 临时文件内容已经完整（而不是旧实现那种空正式文件）。
-        assert _read_int(partials[0]) == proc.pid
-        (tmp_path / "worker_pid.release").write_text("1", encoding="utf-8")
-        _wait_file(tmp_path / "worker_pid", timeout_s=20.0)
-        assert _read_int(tmp_path / "worker_pid") == proc.pid
+        # 临时文件内容已经完整（而非旧实现那种空正式文件）。
+        barrier_pid.append(_read_int(partials[0]))
+        assert barrier_pid[0] > 0
+        release_path.write_text("1", encoding="utf-8")
+        thread.join(timeout=60.0)
+        assert not thread.is_alive(), "公开启动路径未在 60s 内返回"
+        assert not failures, f"启动路径抛出异常：{failures!r}"
+        assert len(outcomes) == 1
+        outcome = outcomes[0]
+        assert outcome.error is None
+        assert outcome.exit_code == 0
+        assert _read_int(tmp_path / "worker_pid") == barrier_pid[0]
         assert not list(tmp_path.glob("worker_pid.partial.*"))
-        proc.wait(timeout=20.0)
-        assert proc.returncode == 0
     finally:
-        if proc.poll() is None:
-            proc.kill()
-            try:
-                proc.wait(timeout=10.0)
-            except subprocess.TimeoutExpired:
-                pass
+        # 失败路径也要放行屏障并回收本测试启动的进程树。
+        if not release_path.exists():
+            release_path.write_text("1", encoding="utf-8")
+        thread.join(timeout=20.0)
+        if barrier_pid:
+            _force_cleanup(barrier_pid)

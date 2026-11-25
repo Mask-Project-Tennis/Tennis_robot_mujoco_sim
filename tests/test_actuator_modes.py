@@ -17,6 +17,47 @@ from src.dynamics.linearize import linearize_analytical
 from src.ilqt.cost import CompositeCost
 from src.ilqt.cost_terms import ControlEffortTerm, TerminalHitTerm
 
+# C++ 扩展缺失时的统一构建提示（AGENTS.md「测试前置」口径：明确报错，不静默 skip）
+_CPP_BUILD_HINT = "请先在本工作树构建 C++ 扩展：python setup.py build_ext --inplace"
+
+
+def _require_cpp_extension() -> None:
+    """确认 C++ iLQR 扩展在本工作树可用；不可用时明确失败（不 skip/xfail）。
+
+    以 ``src.cpp.solver_cpp._CPP_AVAILABLE`` 为唯一可用性事实：该模块在扩展
+    缺失时会退化为 Python 求解器的重导出，若只做 ``from ... import`` 会静默
+    测到 Python 实现、把 C++ 语义用例变成假通过。因此这里显式判定并
+    ``pytest.fail``，错误信息带构建命令。
+
+    Raises:
+        pytest.fail.Exception: C++ 扩展不可用。
+    """
+    from src.cpp import solver_cpp
+
+    if not bool(getattr(solver_cpp, "_CPP_AVAILABLE", False)):
+        pytest.fail(
+            f"C++ iLQR 扩展不可用（src/cpp/iLQR_Core 未构建）。{_CPP_BUILD_HINT}",
+            pytrace=False,
+        )
+
+
+class TestCppExtensionGate:
+    """C++ 扩展可用性门禁自身的行为（缺失时必须 fail，不静默 skip）。"""
+
+    def test_gate_passes_when_extension_available(self) -> None:
+        """当前工作树已构建扩展：门禁放行（返回 None，不抛异常）。"""
+        assert _require_cpp_extension() is None
+
+    def test_gate_fails_with_build_hint_when_extension_missing(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """注入「扩展不可用」：门禁必须明确失败并给出构建提示。"""
+        from src.cpp import solver_cpp
+
+        monkeypatch.setattr(solver_cpp, "_CPP_AVAILABLE", False)
+        with pytest.raises(pytest.fail.Exception, match="build_ext"):
+            _require_cpp_extension()
+
 
 def _make_env() -> RM65Env:
     """创建测试用 RM65Env 实例。"""
@@ -280,15 +321,8 @@ class TestCppLinearizePosition:
 
     验证 C++ linearize_analytical_batch 在力矩/位置两种模式下
     均与 Python linearize_analytical 结果精确匹配。
+    扩展不可用时两个用例明确失败（见 ``_require_cpp_extension``，MC-30/32）。
     """
-
-    @pytest.fixture(autouse=True)
-    def _skip_if_no_cpp(self) -> None:
-        """C++ 模块不可用时跳过。"""
-        try:
-            from src.cpp.iLQR_Core import linearize_analytical_batch
-        except ImportError:
-            pytest.skip("C++ iLQR_Core 模块未编译")
 
     @staticmethod
     def _get_ptrs(env: RM65Env) -> tuple[int, int]:
@@ -296,6 +330,7 @@ class TestCppLinearizePosition:
 
     def test_torque_mode_cpp_matches_python(self) -> None:
         """力矩模式下 C++ 和 Python 结果一致（回归验证）。"""
+        _require_cpp_extension()
         from src.cpp.iLQR_Core import linearize_analytical_batch
 
         env = _make_env()
@@ -328,6 +363,7 @@ class TestCppLinearizePosition:
 
     def test_position_mode_cpp_matches_python(self) -> None:
         """位置模式下 C++ 和 Python 结果一致。"""
+        _require_cpp_extension()
         from src.cpp.iLQR_Core import linearize_analytical_batch
 
         env = _make_env()
@@ -494,10 +530,8 @@ class TestSolverIntegration:
 
     def test_solver_cpp_position_mode(self) -> None:
         """C++ solver 位置模式 solve_few_iters 正常运行。"""
-        try:
-            from src.cpp.solver_cpp import ILQTSolver as CppSolver
-        except ImportError:
-            pytest.skip("C++ iLQR_Core 模块未编译")
+        _require_cpp_extension()
+        from src.cpp.solver_cpp import ILQTSolver as CppSolver
 
         env = _make_env()
         kp = np.array([200.0, 200.0, 200.0, 50.0, 50.0, 20.0])

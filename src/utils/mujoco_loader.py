@@ -214,7 +214,10 @@ def _cleanup_temp() -> None:
 
 
 def _clear_mujoco_asset_cache() -> None:
-    """尽力清空 MuJoCo 进程级资产缓存（MuJoCo 3.9+ 的 ``mj_clearCache``）。
+    """清空 MuJoCo 进程级资产缓存（MuJoCo 3.9+ 的 ``mj_clearCache``）。
+
+    清理 API 存在但调用失败时抛 ``RuntimeError`` 拒绝本次加载（不静默继续、
+    不回退旧资产）；仅当旧版 MuJoCo 确实没有该 API 时 debug 跳过。
 
     MuJoCo 3.9 的资产缓存键只包含「资源文件路径 + mtime **整秒**」，容量
     默认 500 MiB，满后 ``Insert`` 直接拒绝新资产、不做淘汰。若不清空，
@@ -321,10 +324,40 @@ def load_mujoco_model(model_path: Path, *, xml_text: str | None = None) -> mujoc
         logger.info("从临时路径加载模型: %s (原路径: %s)", base_xml, model_path)
 
     if xml_text is None:
-        # 清空 MuJoCo 资产缓存，避免命中「路径 + mtime 整秒」旧资产
-        _clear_mujoco_asset_cache()
-        return mujoco.MjModel.from_xml_path(str(base_xml))
+        # 清空 MuJoCo 资产缓存 → 加载；FatalError 链式转 RuntimeError（MC-41）
+        return _load_model_from_xml_path(base_xml)
     return _compile_xml_text_in_place(base_xml, xml_text)
+
+
+def _load_model_from_xml_path(xml_path: Path) -> mujoco.MjModel:
+    """清空资产缓存后加载 XML，并把 ``mujoco.FatalError`` 链式转为 ``RuntimeError``。
+
+    顺序保证（MC-41）：先清空 MuJoCo 进程级资产缓存，再调用
+    ``MjModel.from_xml_path``；缓存清空失败时后续加载根本不发生（异常由
+    :func:`_clear_mujoco_asset_cache` 直接抛出）。
+
+    ``mujoco.FatalError`` 是 MuJoCo C 层（``mj_loadXML`` 编译/加载失败）抛出的
+    异常类型。它对调用方不是稳定的公共错误类型（不同 MuJoCo 版本可能变化），
+    因此这里统一包装为 ``RuntimeError`` 并以 ``raise ... from exc`` 保留原始
+    异常为 cause；消息中带上失败路径，便于定位是模板还是参数化临时 XML。
+
+    Args:
+        xml_path: 实际交给 MuJoCo 加载的 XML 路径（可能是参数化临时 XML）。
+
+    Returns:
+        加载完成的 MjModel 对象（每次调用均为新实例）。
+
+    Raises:
+        RuntimeError: 资产缓存清理失败（原始异常为 cause），或
+            ``mujoco.FatalError`` 加载失败（原始异常为 cause）。
+    """
+    _clear_mujoco_asset_cache()
+    try:
+        return mujoco.MjModel.from_xml_path(str(xml_path))
+    except mujoco.FatalError as exc:
+        raise RuntimeError(
+            f"MuJoCo 模型加载失败（mujoco.FatalError）: {xml_path}"
+        ) from exc
 
 
 def _compile_xml_text_in_place(
@@ -363,9 +396,8 @@ def _compile_xml_text_in_place(
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
             f.write(xml_text)
         logger.debug("从参数化临时 XML 编译模型: %s (基准模板: %s)", tmp_xml, base_xml)
-        # 清空 MuJoCo 资产缓存，避免命中「路径 + mtime 整秒」旧资产
-        _clear_mujoco_asset_cache()
-        return mujoco.MjModel.from_xml_path(str(tmp_xml))
+        # 清空 MuJoCo 资产缓存 → 加载；FatalError 链式转 RuntimeError（MC-41）
+        return _load_model_from_xml_path(tmp_xml)
     finally:
         try:
             tmp_xml.unlink()

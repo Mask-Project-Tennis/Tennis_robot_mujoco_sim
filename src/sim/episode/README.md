@@ -9,9 +9,9 @@ L703-1480）。B2 把它拆成下列阶段模块；旧路径只保留 facade：
 |------|------|----------|
 | `preparation.py` | 运行时覆盖解析、`build_v12_robot`、限位应用、机器人/场景事实、发球（RNG 唯一创建/消费）、击打点 + IK 余量过滤、候选窗口/Tube、球速扰动、环境重置与球初态 | `prepare_episode(config, *, 9 个覆盖参数, robot_builder=...)` → `EpisodePreparation` |
 | `assembly.py` | MPCConfig/MPCController、感知/安全/执行组件、`EpisodeRunner`、轨迹记录 hook 组装；RM65/R1D 分支差异 | `assemble_episode(prep, *, mpc_controller_cls, sim_component_cls, dump_trajectory, post_exec_hooks)` → `EpisodeAssembly` |
-| `hooks.py` | `TrajectoryRecorder` 构造、`on_executed_hooks`（记录类）与 `post_exec_hooks`（诊断类）分槽、球初态 history 播种 | `build_execution_hooks(...)`、`_seed_ball_history(...)` |
+| `hooks.py` | `TrajectoryRecorder` 构造、`on_executed_hooks`（记录类）与 `post_exec_hooks`（诊断类）分槽、球初态 history 播种 | `build_execution_hooks(prep, *, dump_trajectory, post_exec_hooks)` → `(recorder_or_none, on_executed_hooks, post_exec_hooks)` **3 元组**（仅 `dump_trajectory` 非 None 时构造 recorder）；`_seed_ball_history(...)` |
 | `post_hit.py` | 击打后 20 步保持（stop_reason 门控 + 逐帧 append） | `run_post_hit(prep=, assembly=, run_metrics=)`、`_apply_post_hit_phase`、`_run_post_hit_hold` |
-| `results.py` | 指标汇总、R1D 产物元数据、`V12EpisodeResult` 构造、dump_trajectory；透传 `evaluation` / `physics_snapshot` / `evaluation_evidence`；失败生命周期终态与 attempt 记录 | `build_result(...)`、`build_unreachable_result(prep, ...)`、`finalize_execution_status(...)`、`build_attempt_record(...)`、`write_attempt_record(...)` |
+| `results.py` | 指标汇总、R1D 产物元数据、`V12EpisodeResult` 构造、dump_trajectory；透传 `evaluation` / `physics_snapshot` / `evaluation_evidence`；失败生命周期终态与 attempt 记录 | `build_result(...)`、`build_unreachable_result(prep, ...)`、`build_early_stop_result(prep, *, cause, ...)`（只接受 `timed_out`/`cancelled`，由 prepare 返回边界的协作早退调用）、`finalize_execution_status(...)`、`build_attempt_record(...)`、`write_attempt_record(...)` |
 | `execution.py` | 编排：prepare → assemble → run → post_hit（legacy）/评价分支（恢复→**采集一次证据→同一对象评分**） → result | `run_v12_episode_impl(...)` |
 | `evaluation_protocol.py` | 唯一评价协议定义：字段校验、规范 JSON/hash helper（旧路径同对象转发） | `EvaluationProtocol`、`canonical_json`、`sha256_text` |
 | `assessment/records.py` | T7 评价冻结记录类型（唯一类定义）：`RecoveryOutcome`、`ContactEvidence`、`EvaluationEvidence` | `RecoveryOutcome`、`ContactEvidence`、`EvaluationEvidence` |
@@ -29,8 +29,10 @@ L703-1480）。B2 把它拆成下列阶段模块；旧路径只保留 facade：
   `evaluation.py` 只是同名对象兼容 facade，不保留第二份实现，
   因此旧路径导入的名字与实现模块 `is` 相同。
 
-- `run_v12_episode` 新增 `ball_initial_state`、`evaluation_protocol`、`physics_override`
-  三个可选参数；全部为 `None` 时保持 legacy 行为。
+- `run_v12_episode` 新增 `ball_initial_state`、`evaluation_protocol`、`physics_override`、
+  `cancellation` 四个可选参数（facade 旧签名逐字保留、只在其后追加）：前三者全为 `None`
+  时保持 legacy 行为；`cancellation` 是协作式取消令牌（`None` 表示不可取消），
+  与评价模式正交，且在 runner/击打后/恢复各协作边界优先于软超时。
 - 评价模式主段预算取 `min(prep.total_steps, protocol.total_steps)`：准备阶段按
   真实击球时域 + 随挥算出的预算不得被协议总步数放大，协议总步数只作上限；
   同时把安全器 `k_hit_remaining` 设为 `int(protocol.k_hit_remaining)` 并接线
@@ -161,9 +163,12 @@ L703-1480）。B2 把它拆成下列阶段模块；旧路径只保留 facade：
 - **停止传播**（只读可选属性 `executor.execution_stop_reason`）：`EpisodeRunner`
   在初始位形、`first_plan_flight` 后、主循环 `execute` 后检查；观测停止时该
   物理步计入 `total_steps` 但不计 `safe_steps`，终止优先级高于其他终态，
-  `stop_reason="execution_stop"`，且**仅该分支**返回额外
-  `execution_stop_reason`/`safety_stop_count`（正常/`no_ball` 路径字典键逐字
-  不变）。`post_hit`/`recovery` 直接步进也逐步检查并截断。BaseException 清理、
+  `stop_reason="execution_stop"`，并返回额外 `execution_stop_reason`/
+  `safety_stop_count`（正常/`no_ball` 路径字典键逐字不变）。击打后保持段
+  （`post_hit`）与恢复段（`recovery`）直接步进也逐步检查并截断；命中时由
+  `post_hit._latch_execution_stop_fact` 写同一 `run_metrics` 键
+  （`safety_stop_count` 覆盖写 1，不累加），因此**这两段同样会给结果带上**
+  `execution_stop_reason`——不存在“只有主循环这一个分支写该键”的旧口径。BaseException 清理、
   `mpc.stop` 恰一次与既有 stop-once 契约不变；RM65/fake 不强制观察器，也不
   补假零。
 - **证据与状态**：`execution.py` 在不可达早退与正常返回前用同一
@@ -205,10 +210,14 @@ L703-1480）。B2 把它拆成下列阶段模块；旧路径只保留 facade：
   规划异常 → `planner_error`；`_resolve_failure_reason` 对 timed_out/cancelled/
   planner_error 不落 `ball_state_unavailable`。
 - **软 deadline 是协作式的**：`EpisodeRunner.run(..., deadline_monotonic=...)`（仅关键字，
-  绝对 `time.monotonic()` 时刻）在三个检查点检查——首规划返回后、主循环顶、`mpc.step`
-  之前；到期只置内部 `timed_out` 并退出，**不执行当步**、不计 `safe_steps`、不调
-  `on_unsafe`、不加 `safety_stop_count`，`stop_reason="timeout"` 且仅该分支在 metrics
-  追加 `"timed_out": True`（正常路径键集逐字不变）。该机制**不能中断**正在执行的
+  绝对 `time.monotonic()` 时刻）在编号检查点 0/1/3/4/5/6/7/8/9/10 检查，另在
+  `first_plan_flight` 推进前后各复查（编号含代码注释，清单以
+  `src/ilqt/episode_runner.py` 源码为准）；到期只置内部 `timed_out` 并退出，
+  **不执行当步**、不计 `safe_steps`、不加 `safety_stop_count`，
+  `stop_reason="timeout"` 且在 metrics 追加 `"timed_out": True`（正常路径键集逐字不变）。
+  同一步若安全滤波已拒绝，unsafe 事实（`stopped_unsafe`）与 `on_unsafe` hooks 先于该
+  检查点记录，两类事实并存、终止原因按安全事件优先（R3-04）；旧说法“到期不调
+  `on_unsafe`”只在纯超时（当步未被安全拒绝）时成立。该机制**不能中断**正在执行的
   native solver 调用；卡在求解器内部的进程由上层进程监督的硬超时兜底（worker/
   调度器，见 `scripts/exp/README.md` §B4 失败生命周期与 worker/调度器退出码），
   不得据此宣称硬实时或线程级强制停止。
@@ -396,26 +405,84 @@ B5/S12 起 R1D 评价分支的默认评分合同是 `r1d_protocol_scoring_v3`；
 | 指标 dict 与最终结果 | `results.build_result` | 其余阶段不构造 `V12EpisodeResult` |
 
 **释放/退出**：没有需要显式 `close()` 的资源；MuJoCo 环境随 `bundle`
-生命周期回收，函数返回即结束。`run_v12_episode_impl` 是唯一退出点：
-早退（`hit_info is None`）只经 `build_unreachable_result` 返回，不进入
-`assemble`；正常路径在 `build_result` 返回后结束。模块级无缓存/无全局状态。
+生命周期回收，函数返回即结束。`run_v12_episode_impl` 不是“唯一退出点”，而是三条
+返回路径：①`prepare_episode` 返回边界上的**协作式早退**（绝对 deadline 已到期或取消
+令牌已置位）经 `build_early_stop_result` 返回 `timed_out`/`cancelled` 终态，不构造
+assembly/MPC/runner、不进入首次规划与不可达判定；②评价模式下解析后生效的
+`first_plan_flight=True` 直接抛 `ValueError`（先于不可达早退）；③不可达早退
+（`hit_info is None`）经 `build_unreachable_result` 返回，不进入 `assemble`。正常路径
+在 `build_result` 返回后结束。模块级无缓存/无全局状态。
+
+### API 变化与字段删除（B2 合并预检，公开披露）
+
+口径：本切片相对基点（`a53150e`）只**删除**了 `EpisodeAssembly.hooks` 一个字段；其余条目是基点及其
+父提交（`2ac4549`、`b76c9df` 的 r1d 完整性整改）已生效的接口变化，此处统一公开披露，便于旧调用方升级
+（仓库内已无旧用法）。
+
+- **`EpisodeAssembly.hooks` 字段删除**（S2，`assembly.py`）：该字段是拆分时遗留的
+  “合并后 post_exec hook 列表”副本，**自拆分起没有任何读取方**（runner 用的是
+  `on_executed_hooks` 槽与 `post_exec_hooks` 形参）；删除后构造实参同步移除。
+  消费者影响：外部代码若读 `assembly.hooks` 会在属性访问时 `AttributeError`；
+  应改用 `assembly.on_executed_hooks`（记录类）或组装时传入的 `post_exec_hooks`。
+- **`build_post_exec_hooks` → `build_execution_hooks`，返回值 2 元组 → 3 元组**
+  （`hooks.py`）：`build_execution_hooks(prep, *, dump_trajectory, post_exec_hooks)`
+  返回 `(recorder_or_none, on_executed_hooks, post_exec_hooks)`，两槽语义不同
+  （记录类 vs 诊断类），不得混用；旧一元组解包写法会 `ValueError`。
+- **`SimComponent.check_x_wall_stop` 新增**（`src/ilqt/components/sim_component.py`）：
+  POST-step X 墙判定唯一实现，`execute` 与击打后直接步进路径共用；只锁存
+  `execution_stop_reason="x_wall_violation"`，**不推回、不补步**，由 runner/post_hit
+  下一步停止。
+- **`EpisodeRunner.on_executed_hooks` 新槽**（第 6 个 hook 槽）：execute 完整返回后、
+  执行侧停止/取消/超时判定之前调用；`post_exec_hooks` 旧语义逐字保留（仅对完整通过
+  判定的步运行）。
+- **`results.build_early_stop_result` 新增稳定入口**：只接受 `timed_out`/`cancelled`
+  两种 cause，由 `execution.py` 在 prepare 返回边界命中取消/超时时调用。
+- **主控制段的 history/记录行口径（MC-33）**：生产装配 `assemble_episode` 会先为三类含初始状态的
+  history 播种一帧：`X_history[0]`（`prep.x0`）、`ball_pos_history[0]`/`ball_vel_history[0]`
+  （环境实际初态 `p0_real`/`v0_real`，见 `hooks._seed_ball_history`），并置
+  `history_includes_initial_state=True`。此后每个**已执行物理步**由
+  `SimComponent._record_step_histories` 按固定顺序追加六类各一行。以下 `n`/`n+1` 口径只适用于
+  **主控制段**（不含首次飞行的 `advance_ball`、击停后 post-hit 保持段与评价 recovery 段）：
+  - 主控制段完整返回 `execute` 的 `n` 个步中，`X_history`/`ball_pos_history`/
+    `ball_vel_history` 在段内本地视角长度为 `n+1`：索引 `0` 是初始帧（`t=0`），索引 `k` 是
+    第 `k` 个执行步末状态（`k=1..n`）；`ball_vel_history` 与 `ball_pos_history` 一样含初始帧，
+    不要把它当成只随执行步追加。
+  - `U_history`/`tcp_speed_history`/`tau_history` 长度为 `n`：索引 `i`（从 0 起）对应第
+    `i` 个执行步施加的控制/本步 TCP 速度/驱动关节力矩，与 `X_history[i+1]` 同一步。
+  - 仅在该主控制段内，recorder 轨迹（`q_actual` 等）长度为 `n` 且行索引与 `U_history` 同步：
+    `recorder[i]` 对应 `U_history[i]` 与 `X_history[i+1]`；其 `timestamp` 取
+    `StepContext.step_count·dt`（该步起点）。该直接对齐关系不能推广到全回合。
+- **全回合的 recorder 帧数（E+P）**：主控制段的 recorder 行由 `on_executed_hooks` 槽经
+  `recorder.make_hook()` 写入，只覆盖完整返回的 `execute` 步（含执行侧停止步，
+  `E = run_metrics.total_steps`）；post-hit 阶段由 `post_hit.py` 显式调用
+  `recorder.record(...)` 写行，时间戳按该阶段自己的索引生成，**不是** `StepContext`。
+  若启用 dump，recorder 总帧数 = `E + post_hit_steps`，`results.build_result` 在保存前按该
+  expected 值 fail-closed 校验。首次飞行的 `advance_ball` 与评价 recovery 步会增长组件
+  history，但不调用该记录 hook、不进 recorder；因此**不得从全量 `X`/`U` 长度推断 recorder 帧数**。
+- **停止步的保留**：以执行侧停止（如 X 墙 `x_wall_violation`）结束的回合，停止步的物理步进
+  **已实际执行**，该步六类 history 与 recorder 行各保留恰一次、不补步、不推回（主控制段首步
+  即停止时 `n=1`，即 `U_history`/recorder 为 1、`X_history`/`ball_pos_history` 为 2，见
+  `tests/test_execution_x_wall_stop.py` 的生产装配用例）；停止原因另外写入运行指标
+  `execution_stop_reason`/`safety_stop_count`。
+- **原始组件口径不是生产合同**：原始 `SimComponent` 单独使用（不经 `assemble_episode` 播种、
+  `history_includes_initial_state=False`）时，六类 history 都只随执行步追加（均为 `n`）；
+  那是组件局部行为，不是上述生产装配的统一合同。
 
 ## 行数审查（contracts §1.7：>150 行函数 / >600 行文件）
 
 | 位置 | 行数 | 职责边界 | 不再拆的理由（摘要） |
 |------|------|----------|----------------------|
-| `preparation.prepare_episode` | ~350 | 配置→机器人→RNG/发球→击打点/IK→阈值/方向→窗口/Tube→扰动→重置 的单一路径协议 | 共享局部状态 + 严格 RNG/调用顺序；抽段需可变上下文或 30+ 参数，顺序漂移会改 RNG 消费。纯逻辑已抽 helper |
-| `results.build_result` | ~370 | 指标汇总 + 拍心轨迹重建 + metrics 字面量 + dump | 主体是 40+ 键、必须逐字保持的 schema 字面量；抽 helper 会变成 40 参数转发层且更易漂移。纯判定已抽 helper |
-| `results._unreachable_result` | ~170 | 早退结果 + 独立 metrics 字面量镜像 | 与主路径字面量相邻便于 schema 对照；抽共享构造会掩盖两条口径独立 |
-| `assembly.assemble_episode` | ~156 | RM65 / R1D 两条互斥组件构造分支 | 再抽会把 `prep` 十余字段当参数透传；同处对照两套安全/接触参数更利于审查 |
-| `preparation.py` | 852 | 准备阶段 helper + 快照 dataclass + 上述协议函数 | 文件由多个职责单一 helper/dataclass 组成，不是单体函数 |
-| `results.py` | 961 | 指标/artifact helper + 主/早退两条结果构造 | 与旧实现逐字对齐的 schema 集中地；后续若继续增长，可按 “artifact 元数据 / 指标” 拆文件（见下） |
-| `assessment.evidence.evaluate_episode` | ~60 | 组合入口：协议门禁→证据采集→纯评分（一次采集 + 一次评分） | 生命周期顺序本身是冻结契约；采集与评分分别位于 `capture_evaluation_evidence` 与 `scoring.evaluate_evidence`，两者入口校验不重复 |
-| `assessment.recovery.run_recovery_hold` | ~150 | 恢复门禁顺序 + 逐步 filter/execute（E2a 冻结契约） | 门禁顺序与异常清理契约要求单函数逐行对照，抽分派会掩盖顺序变化 |
-| `evaluation.py` | ~190 | 纯兼容 facade：同名重导出（`is` 相同）+ 历史 logger 转发 | 不得保留第二份实现；按 H2 规范只做 facade，实现位于 `assessment/` |
+| `preparation.prepare_episode` | 394 | 配置→机器人→RNG/发球→击打点/IK→阈值/方向→窗口/Tube→扰动→重置 的单一路径协议 | 共享局部状态 + 严格 RNG/调用顺序；抽段需可变上下文或 30+ 参数，顺序漂移会改 RNG 消费。纯逻辑已抽 helper |
+| `results.build_result` | 476 | 指标汇总 + 拍心轨迹重建 + metrics 字面量 + dump | 主体是 40+ 键、必须逐字保持的 schema 字面量；抽 helper 会变成 40 参数转发层且更易漂移。纯判定已抽 helper |
+| `results._unreachable_result` | 258 | 早退结果 + 独立 metrics 字面量镜像 | 与主路径字面量相邻便于 schema 对照；抽共享构造会掩盖两条口径独立 |
+| `assembly.assemble_episode` | 195 | RM65 / R1D 两条互斥组件构造分支 | 再抽会把 `prep` 十余字段当参数透传；同处对照两套安全/接触参数更利于审查 |
+| `preparation.py` | 925 | 准备阶段 helper + 快照 dataclass + 上述协议函数 | 文件由多个职责单一 helper/dataclass 组成，不是单体函数 |
+| `results.py` | 1743 | 指标/artifact helper + 主/早退两条结果构造 | 与旧实现逐字对齐的 schema 集中地；后续若继续增长，可按 “artifact 元数据 / 指标” 拆文件（见下） |
+| `assessment.evidence.evaluate_episode` | 63 | 组合入口：协议门禁→证据采集→纯评分（一次采集 + 一次评分） | 生命周期顺序本身是冻结契约；采集与评分分别位于 `capture_evaluation_evidence` 与 `scoring.evaluate_evidence`，两者入口校验不重复 |
+| `assessment.recovery.run_recovery_hold` | 256 | 恢复门禁顺序 + 逐步 filter/execute（E2a 冻结契约） | 门禁顺序与异常清理契约要求单函数逐行对照，抽分派会掩盖顺序变化 |
+| `evaluation.py` | 96 | 纯兼容 facade：同名重导出（`is` 相同）+ 历史 logger 转发 | 不得保留第二份实现；按 H2 规范只做 facade，实现位于 `assessment/` |
 
 后续可选拆分点（需先补 golden 测试，不在 B2 做）：
-
 1. `preparation`：把 IK 余量搜索抽为 `_refine_hit_point_with_ik(...)`（输入
    `execution/p_hit/k_hit_total/init_q/limits/ball_positions_all`，输出新
    `k_hit/p_hit/v_ball_hit`）——纯计算、无 RNG，风险最低。
@@ -427,9 +494,17 @@ B5/S12 起 R1D 评价分支的默认评分合同是 `r1d_protocol_scoring_v3`；
 
 原则：不为行数制造转发层；任何拆分不得改变调用顺序、RNG 消费或 metrics schema。
 
+> 行数口径：表中数字为 2026-11-25 工作树用 AST（`end_lineno - lineno + 1`）/`wc -l`
+> 实测；审查记录里的旧值（如 `results.py` 961/1667）不再引用。该表是历史重点
+> 审查对象的维护清单，不声称穷举全部 >150 行函数（如 `scoring.evaluate_evidence`
+> 451 行、`execution._run_after_main_phase` 151 行、`post_hit._run_post_hit_hold`
+> 171 行以源码为准）。
+
 ## 旧路径 facade 契约（`src/sim/v12_episode.py`）
 
-- 保留 `run_v12_episode` **逐字签名**（含 9 个 `UNSET` 覆盖参数）与
+- 保留 `run_v12_episode` **逐字签名**（含 9 个 `UNSET` 覆盖参数、`post_exec_hooks`，
+  以及追加在末尾的 `ball_initial_state`/`evaluation_protocol`/`physics_override`/
+  `cancellation` 四个可选参数；追加参数不改变旧位置/关键字调用）与
   `__all__ = ["V12EpisodeResult", "run_v12_episode"]`。
 - 重导出旧调用方/测试可见的名字（含私有 helper），对象与阶段模块内**同一**。
 - `run_v12_episode` 在**调用时**读取本模块 `build_v12_robot` /
@@ -445,17 +520,22 @@ B5/S12 起 R1D 评价分支的默认评分合同是 `r1d_protocol_scoring_v3`；
    候选窗口 → 扰动 → 重置/球初态 → 组装 → `runner.run` → 击打后保持 → 指标/落盘。
 2. 显式覆盖 > `config.runtime_overrides` > 默认；`False` / `0` 是有效值。
 3. 早退 `failure_reason="ball_unreachable"` 与 `post_hit_skipped_reason` 不变。
-4. 评价模式正常可达路径：`prepare` → `assemble` → `runner.run(max_steps=min(
+4. **prepare 返回边界的协作式早退最先判定**：`prepare_episode` 返回后、任何不可达
+   早退/组装/首次规划之前，用同一绝对 deadline 与取消令牌（取消优先）判定终态；
+   命中经 `build_early_stop_result` 返回 `timed_out`/`cancelled`，不构造
+   assembly/MPC/runner、不伪造轨迹与停止次数，只保留 prepare 已形成的事实。
+5. 评价模式正常可达路径：`prepare` → `assemble` → `runner.run(max_steps=min(
    prep.total_steps, 协议总步数))` → `run_recovery_hold` → `evaluate_episode`
    → `build_result`；`run_post_hit` 不得被评价分支调用；主段/恢复段异常直接
    穿透，不构造结果、不进入评分。
-5. 评价模式下 `prepare` 判定不可达（`prep.hit_info is None`）是合法早退：
+6. 评价模式下 `prepare` 判定不可达（`prep.hit_info is None`）是合法早退：
    仍调用 `evaluate_unreachable` 构造 `failed` 评价字典，再经
    `build_unreachable_result` 返回；此后不进入 `assemble`、`runner`、恢复或
    评分。早退结果不伪装成功。
-6. 评价模式下 `first_plan_flight` 解析后生效值为 True 时，在 `prepare` 之后、
+7. 评价模式下 `first_plan_flight` 解析后生效值为 True 时，在 `prepare` 之后、
    `hit_info is None` 早退之前抛 `ValueError`；优先级高于上述不可达早退
-   （两者同时成立时只抛错，不构造不可达结果）。
+   （两者同时成立时只抛错，不构造不可达结果），但**低于第 4 条的协作式早退**
+   （deadline/取消已命中时先返回终态结果，不抛错）。
 
 ## 允许依赖
 

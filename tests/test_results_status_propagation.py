@@ -591,5 +591,286 @@ def test_recovery_added_emergency_brake_reaches_result_and_artifact(
     assert on_disk["emergency_stop_count"] == 1
 
 
+# ── S3 切片（MC-10/11/13）：记录器帧数合同与早退状态传播 ──────────────────
+
+
+class _FakeRecorder:
+    """最小记录器替身：只暴露 ``build_result`` 落盘前后的帧数/元数据/落盘。
+
+    真实记录器在 ``save`` 里写 NPZ；替身只记录调用，使用例可以断言
+    「校验失败时 save 未被调用、目标文件不存在」而无需真实写盘。
+    """
+
+    def __init__(self, frames: int) -> None:
+        self._frames = int(frames)
+        self._metadata: dict[str, Any] = {}
+        self.trajectory_calls = 0
+        self.save_calls: list[tuple[Path, int]] = []
+
+    def to_trajectory(self, hit_step: int = -1) -> SimpleNamespace:
+        """返回只含 ``q_actual`` 的轨迹快照（``build_result`` 只读帧数）。"""
+        self.trajectory_calls += 1
+        return SimpleNamespace(
+            q_actual=np.zeros((self._frames, _NU), dtype=np.float64)
+        )
+
+    def save(self, path: Path, hit_step: int = -1) -> None:
+        """记录落盘调用（真实实现在此写 NPZ，替身不写文件）。"""
+        self.save_calls.append((Path(path), int(hit_step)))
+
+
+def _build_with_recorder(
+    recorder: _FakeRecorder,
+    *,
+    total_steps: int,
+    post_hit_steps: int,
+    dump_trajectory: Path,
+    run_metrics_extra: dict[str, Any] | None = None,
+) -> Any:
+    """用真实 ``build_result`` 构造结果，仅替换记录器与产物路径。"""
+    assembly = _make_assembly()
+    assembly.recorder = recorder
+    run_metrics = {
+        "total_steps": int(total_steps),
+        "safe_steps": int(total_steps),
+        "mpc_done": True,
+        "stop_reason": "mpc_done",
+        "unsafe": False,
+    }
+    if run_metrics_extra:
+        run_metrics.update(run_metrics_extra)
+    return build_result(
+        prep=_make_prep(),
+        assembly=assembly,
+        run_metrics=run_metrics,
+        x_current=np.zeros(_NQ),
+        t_total_start=0.0,
+        t_mpc_end=0.01,
+        post_hit_steps=int(post_hit_steps),
+        post_hit_skipped_reason=None,
+        dump_trajectory=dump_trajectory,
+    )
+
+
+@pytest.mark.parametrize(
+    ("frames", "total_steps", "post_hit_steps", "label"),
+    [
+        (2, 2, 0, "正常"),
+        (0, 0, 0, "零步"),
+        (2, 2, 0, "执行停止"),
+        (3, 2, 1, "post-hit"),
+        (2, 2, 0, "recovery"),
+    ],
+)
+def test_recorder_frame_contract_accepts_physical_step_count(
+    tmp_path: Path,
+    frames: int,
+    total_steps: int,
+    post_hit_steps: int,
+    label: str,
+) -> None:
+    """MC-10：observed 等于「实际被记录的物理步数」E+P 时正常落盘一次。
+
+    首飞（advance_ball）与评价 recovery 保持步按设计不进记录器，所以基准
+    是 ``total_steps + post_hit_steps``，不是含初始帧的 ``X``/``U`` 长度。
+    """
+    dump = tmp_path / "episode.npz"
+    recorder = _FakeRecorder(frames)
+
+    _build_with_recorder(
+        recorder,
+        total_steps=total_steps,
+        post_hit_steps=post_hit_steps,
+        dump_trajectory=dump,
+    )
+
+    # 落盘只调用一次，参数（路径与 hit_step）与既有合同一致。
+    assert recorder.save_calls == [(dump, -1)], label
+    # metadata 键序与既有合同逐字一致，不多不少。
+    assert list(recorder._metadata) == [
+        "hit_type",
+        "pos_error",
+        "hit_step",
+        "post_hit_steps",
+    ], label
+    assert recorder._metadata["post_hit_steps"] == int(post_hit_steps), label
+    # 校验读取一次轨迹帧数，不写文件。
+    assert recorder.trajectory_calls == 1, label
+
+
+@pytest.mark.parametrize(
+    ("frames", "expected_frames"),
+    [
+        (1, 2),  # 少帧
+        (4, 2),  # 多帧
+    ],
+)
+def test_recorder_frame_contract_rejects_mismatch_before_save(
+    tmp_path: Path,
+    frames: int,
+    expected_frames: int,
+) -> None:
+    """MC-10：少帧/多帧在 save 之前抛 ValueError，消息含 observed/expected。
+
+    save 未被调用 → 不会产生半份 NPZ（真实记录器只在 save 内写文件）。
+    """
+    dump = tmp_path / "episode.npz"
+    recorder = _FakeRecorder(frames)
+
+    with pytest.raises(
+        ValueError,
+        match="recorder 帧数与实际被记录的物理步数不一致",
+    ) as excinfo:
+        _build_with_recorder(
+            recorder,
+            total_steps=expected_frames,
+            post_hit_steps=0,
+            dump_trajectory=dump,
+        )
+
+    message = str(excinfo.value)
+    assert f"observed={frames}" in message
+    assert f"expected={expected_frames}" in message
+    assert recorder.save_calls == []
+    assert not dump.exists(), "校验失败不得留下半份目标 NPZ"
+
+
+def _applicable_safety_evidence(**overrides: Any) -> dict[str, Any]:
+    """构造一份安全证据（默认：观测到 1 步禁止接触、采样完整）。"""
+    evidence: dict[str, Any] = {
+        "applicability": "applicable",
+        "safety_stop_count": 1,
+        "emergency_stop_count": 0,
+        "observed_forbidden_contact_steps": 1,
+        "initial_forbidden_contact": False,
+        "sampling_complete": True,
+        "observation_error": None,
+        "incomplete_reasons": [],
+        "physical_step": 1,
+    }
+    evidence.update(overrides)
+    return evidence
+
+
+def test_build_result_projects_safety_stop_count_without_double_count(
+    tmp_path: Path,
+) -> None:
+    """MC-11：run_metrics 与安全证据同源 → 结果层取 1（max），绝不累加。"""
+    result = _build_episode_result(
+        {
+            **_completed_run_metrics(),
+            "stop_reason": "execution_stop",
+            "mpc_done": False,
+            "execution_stop_reason": "observed_forbidden_contact",
+            "emergency_stop_count": 0,
+            "safety_stop_count": 1,
+        },
+        safety_evidence=_applicable_safety_evidence(),
+    )
+
+    assert result.metrics["safety_stop_count"] == 1
+
+    payload = write_episode_artifacts(result, tmp_path)
+    assert payload["safety_evidence"]["safety_stop_count"] == 1
+
+
+def test_build_result_omits_safety_stop_count_when_unknown(
+    tmp_path: Path,
+) -> None:
+    """MC-11：无任何来源时不写 safety_stop_count，不伪造 0。"""
+    result = _build_episode_result(_completed_run_metrics())
+
+    assert "safety_stop_count" not in result.metrics
+
+    payload = write_episode_artifacts(result, tmp_path)
+    assert "safety_stop_count" not in payload
+
+
+def test_build_result_propagates_evaluation_skipped_reason(tmp_path: Path) -> None:
+    """MC-13：评价被跳过的原因必须从 run_metrics 传播到结果与产物。"""
+    result = _build_episode_result(
+        {
+            **_completed_run_metrics(),
+            "timed_out": True,
+            "stop_reason": "timeout",
+            "evaluation_skipped_reason": "wall_timeout",
+        }
+    )
+
+    assert result.metrics["evaluation_skipped_reason"] == "wall_timeout"
+
+    payload = write_episode_artifacts(result, tmp_path)
+    # MC-13：该事实必须同时进入磁盘产物顶层（serialization extras 透传），
+    # 供 worker/CLI 在产物内独立核验，而不是只存在于内存结果对象。
+    assert payload["evaluation_skipped_reason"] == "wall_timeout"
+    assert result.metrics["timed_out"] is True
+
+
+def _make_early_stop_prep() -> SimpleNamespace:
+    """构造 ``build_early_stop_result``/``build_unreachable_result`` 所需 prep。"""
+    prep = _make_prep()
+    prep.hit_info = None
+    prep.rng = np.random.default_rng(0)
+    prep.target_center = np.zeros(3, dtype=np.float64)
+    prep.workspace_radius = 0.5
+    prep.workspace_center = None
+    # _unreachable_result 需要 backend 摘要与 bundle 标识/初始关节位置。
+    prep.backend = {"solver": "test"}
+    # _unreachable_result 需要 bundle.init_q 与 robot_id 判定 r1d 产物。
+    prep.bundle.init_q = np.zeros(_NQ, dtype=np.float64)
+    prep.bundle.robot_id = "rm65"
+    return prep
+
+
+def test_early_stop_result_recomputes_failure_reason_from_injected_status() -> None:
+    """MC-13：prepare 早退注入安全证据后，failure_reason 必须按统一规则重算。
+
+    禁止接触 + 软超时同现时：执行结果为 failed，安全原因优先诊断，
+    但超时事实（timed_out/stop_reason/post_hit_skipped_reason）不得被抹掉。
+    """
+    from src.sim.episode.results import build_early_stop_result
+
+    result = build_early_stop_result(
+        _make_early_stop_prep(),
+        cause="timed_out",
+        safety_evidence=_applicable_safety_evidence(),
+        evaluation_skipped_reason="wall_timeout",
+    )
+
+    metrics = result.metrics
+    # 安全原因优先：不是只剩 timeout。
+    assert metrics["execution_outcome"] == "failed"
+    assert metrics["status"] == "error"
+    assert metrics["execution_stop_reason"] == "observed_forbidden_contact"
+    assert metrics["failure_reason"] == "observed_forbidden_contact"
+    # 超时事实保留（调度层分类兼容）。
+    assert metrics["timed_out"] is True
+    assert metrics["stop_reason"] == "timeout"
+    assert metrics["post_hit_skipped_reason"] == "timeout"
+    assert metrics["evaluation_skipped_reason"] == "wall_timeout"
+    assert metrics["safety_stop_count"] == 1
+    # 不伪造轨迹。
+    assert result.U.shape[0] == 0
+
+
+def test_early_stop_result_without_safety_keeps_timeout_diagnostics() -> None:
+    """MC-13：无安全证据时仍是 timed_out/wall_timeout，不被误判为 failed。"""
+    from src.sim.episode.results import build_early_stop_result
+
+    result = build_early_stop_result(
+        _make_early_stop_prep(),
+        cause="timed_out",
+        safety_evidence=None,
+        evaluation_skipped_reason="wall_timeout",
+    )
+
+    metrics = result.metrics
+    assert metrics["execution_outcome"] == "timed_out"
+    assert metrics["status"] == "error"
+    assert metrics["failure_reason"] == "wall_timeout"
+    assert metrics["timed_out"] is True
+    assert "safety_stop_count" not in metrics
+
+
 if __name__ == "__main__":  # pragma: no cover - 便于本地直接运行
     raise SystemExit(pytest.main([__file__]))

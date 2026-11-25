@@ -865,6 +865,83 @@ def test_loader_skips_cache_clear_when_api_absent(
 
 
 # ---------------------------------------------------------------------------
+# MC-41：mujoco.FatalError 必须链式转为 RuntimeError（不原样泄漏）
+# ---------------------------------------------------------------------------
+
+
+def _install_fatal_error_loader(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """把 ``MjModel.from_xml_path`` 换成抛 ``mujoco.FatalError`` 的探针。
+
+    注入真实的 ``mujoco.FatalError``（MuJoCo 编译/加载失败时 C 层抛出的
+    异常类型），记录每次加载尝试的路径，供断言“加载确实被尝试过且失败
+    被包装”。
+
+    Args:
+        monkeypatch: pytest 的 monkeypatch 夹具。
+
+    Returns:
+        记录到的 from_xml_path 调用路径列表。
+    """
+    calls: list[str] = []
+
+    def _fatal_from_xml_path(path: str) -> mujoco.MjModel:
+        calls.append(str(path))
+        raise mujoco.FatalError("injected compile failure")
+
+    monkeypatch.setattr(
+        mujoco.MjModel, "from_xml_path", staticmethod(_fatal_from_xml_path)
+    )
+    return calls
+
+
+def test_loader_wraps_fatal_error_as_runtime_error_plain(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """普通 XML 分支：FatalError → RuntimeError（保留 cause），清缓存先于加载。"""
+    model, _mesh = _make_mesh_project(
+        tmp_path / "plain_project", "assets/unitree_r1d/meshes/part.STL"
+    )
+    _require_native_direct_branch(model)
+    clear_records = _install_asset_cache_clear_spy(monkeypatch)
+    calls = _install_fatal_error_loader(monkeypatch)
+
+    with pytest.raises(RuntimeError, match="MuJoCo 模型加载失败") as exc_info:
+        ml.load_mujoco_model(model)
+
+    assert isinstance(exc_info.value.__cause__, mujoco.FatalError), (
+        f"原始 FatalError 未保留为 cause: {exc_info.value.__cause__!r}"
+    )
+    assert str(model) in str(exc_info.value), "错误信息未包含加载路径"
+    assert calls == [str(model)], "加载前未尝试 from_xml_path"
+    assert len(clear_records) == 1, "FatalError 路径未先清空资产缓存"
+
+
+def test_loader_wraps_fatal_error_as_runtime_error_xml_text(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """xml_text 分支：FatalError → RuntimeError；临时 XML 清理、源模板不变。"""
+    root = _make_real_project(tmp_path / "plain_project")
+    model = root / "src" / "robot" / "model.xml"
+    template = _plain_model_xml(sphere_size="0.1")
+    model.write_text(template, encoding="utf-8")
+    before = sorted(p.name for p in model.parent.iterdir())
+    clear_records = _install_asset_cache_clear_spy(monkeypatch)
+    calls = _install_fatal_error_loader(monkeypatch)
+
+    with pytest.raises(RuntimeError, match="MuJoCo 模型加载失败") as exc_info:
+        ml.load_mujoco_model(model, xml_text=_plain_model_xml(sphere_size="0.3"))
+
+    assert isinstance(exc_info.value.__cause__, mujoco.FatalError)
+    assert len(calls) == 1
+    assert len(clear_records) == 1, "xml_text 分支未先清空资产缓存"
+    assert model.read_text(encoding="utf-8") == template, "xml_text 源模板被改写"
+    assert sorted(p.name for p in model.parent.iterdir()) == before, (
+        "xml_text 临时文件未清理"
+    )
+    assert not list(model.parent.glob(".mj_text_*"))
+
+
+# ---------------------------------------------------------------------------
 # Task 2.4：内容感知副本缓存 + xml_text 参数化加载
 # ---------------------------------------------------------------------------
 

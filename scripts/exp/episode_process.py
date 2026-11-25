@@ -159,6 +159,10 @@ class ProcessRegistry:
         只有该 Job 句柄能在协调器退出/重试时确认整树是否清空；清理未确认时
         必须保留它，不能随 ``run_episode_subprocess`` 外层 finally 关闭。
 
+        条目缺失（未注册/已被注销）时只记告警并**静默跳过**，不抛错；该
+        路径不会触发 :meth:`retain_job` 兜底，因此 Job 句柄没有持久所有者
+        （已知缺口，见 ``scripts/exp/README.md`` 的未验证边界）。
+
         Args:
             process: 已注册的子进程。
             job: 成功创建并绑定本次子进程（``assigned=True``）的 Job Object。
@@ -177,14 +181,19 @@ class ProcessRegistry:
     ) -> None:
         """把 Job 句柄交给 registry **持久持有**（登记失败时的兜底所有者）。
 
-        ``attach_job`` 这种登记动作本身也可能抛错（注册表被并发改动、内存
-        错误等）；若此时让异常直接逃逸，``run_episode_subprocess`` 局部变量里
-        的 Job 句柄会随栈帧销毁而没人持有，既无法在清理未确认时支持
-        ``terminate_all`` 重试，也无法保证只关闭一次（MC-25）。
+        ``attach_job`` 这种登记动作本身也可能抛错（内存错误等）；若此时让
+        异常直接逃逸，``run_episode_subprocess`` 局部变量里的 Job 句柄会随
+        栈帧销毁而没人持有，既无法在清理未确认时支持 ``terminate_all``
+        重试，也无法保证只关闭一次（MC-25）。
 
-        因此失败路径统一调用本方法：条目已存在则直接写入 ``entry.job``
+        因此登记抛错路径统一调用本方法：条目已存在则直接写入 ``entry.job``
         （幂等，重复调用不重复登记）；条目意外缺失时补一条注册记录，避免
         句柄再次无主。本方法只转移所有权，不关闭句柄。
+
+        所有权缺口：``attach_job`` 因条目缺失而静默跳过（详见其 docstring）
+        时不会走到本方法；本方法自身失败时同样无法建立持久所有者。这两种
+        情况下 Job 句柄没有持久所有者，属已知未闭合缺口（见 README 未验证
+        边界），不得表述为“已由 registry 持有”。
 
         Args:
             process: 本次子进程（注册表键）。
@@ -646,9 +655,14 @@ def _windows_last_error_code() -> int:
 def _windows_error(action: str) -> OSError:
     """构造 Win32 API 失败异常（契约统一且可跨平台单测）。
 
-    运行时（Windows）：返回 ``OSError``（实际为 ``ctypes.WinError``，带
-    ``winerror`` 属性/错误码）。POSIX 单测注入假 kernel32 时平台没有
-    ``ctypes.WinError``，退化为带错误码文本的 ``OSError``，便于断言 action。
+    运行时（Windows）优先 ``ctypes.WinError(code, message)``：保留
+    ``winerror`` 属性/错误码语义，同时保证异常文本含真实 Win32 API 名——
+    ``WinError`` 默认使用的本地化 OS 消息（如 ``Access is denied.``）不含
+    API 名，单靠它无法定位失败入口（MC-52）。POSIX 单测注入假 kernel32 时
+    平台没有 ``ctypes.WinError``，退化为带错误码与 API 名文本的 ``OSError``。
+
+    原生 Windows 上 ``WinError`` 是否把传入消息保留为 ``strerror`` 属待 S8
+    原生验证项；Linux 注入替身只证明参数透传。
 
     Args:
         action: 失败的 API 名称，写入异常文本便于定位。
@@ -661,7 +675,7 @@ def _windows_error(action: str) -> OSError:
     factory = getattr(ctypes, "WinError", None)
     if factory is not None:
         try:
-            return factory(code)
+            return factory(code, message)
         except Exception:  # noqa: BLE001 - 退化为普通 OSError
             return OSError(message)
     return OSError(message)
@@ -1248,6 +1262,11 @@ def _attach_windows_job_to_registry(
     一次）。因此失败路径先把句柄交给 ``registry.retain_job`` 这一明确持久
     所有者，再保留**首个异常**重抛，绝不吞掉它。
 
+    注意本 helper 只覆盖“``attach_job`` 抛错”这一条路径：``attach_job``
+    条目缺失时静默返回、不会抛错，因此不会触发 ``retain_job``；若
+    ``retain_job`` 自身也失败，则句柄仍没有持久所有者（已知缺口，属 README
+    “未验证边界”）。
+
     Args:
         registry: 持久持有 Job 所有权的注册表。
         process: 已登记的子进程。
@@ -1279,15 +1298,21 @@ def _attach_windows_job_to_registry(
 #:
 #: 协议（父进程必须是唯一 stdin 写端）：父进程向闸门 stdin 写入单字节
 #: ``b"G"``（然后关闭 stdin）即放行；EOF/父进程死亡/绑定失败导致闸门读不到
-#: GO 时**绝不启动**真实命令，以 125 退出；收到 GO 但无法启动真实命令时写
-#: stderr 并以 127 退出；正常时透传真实 worker 的退出码。
+#: GO 时**绝不启动**真实命令，以
+#: :data:`_WINDOWS_LAUNCH_GATE_NO_GO_EXIT_CODE`（默认 125）退出；收到 GO 但
+#: 无法启动真实命令时写 stderr 并以
+#: :data:`_WINDOWS_LAUNCH_GATE_SPAWN_FAILED_EXIT_CODE`（默认 127）退出；
+#: 正常时透传真实 worker 的退出码。默认协议值由契约用例
+#: ``test_windows_launch_gate_default_protocol_values_are_pinned`` 守护。
 #:
 #: 使用 ``-I -S`` 隔离：不读取 PYTHONPATH/USER_SITE/用户 ``site`` 代码，
 #: 闸门只依赖标准库 ``sys``/``subprocess``，避免宿主环境影响清理语义。
 #:
-#: MC-26b：源码是**模板**，协议常量（放行字节/125/127）由
+#: MC-26b：源码是**模板**，协议常量（放行字节/未放行码/启动失败码）由
 #: :func:`_windows_launch_gate_source` 从父模块常量注入，闸门内不再手写副本：
-#: 单一事实来源避免 127 等常量漂移，协议被改动会被契约测试检出。
+#: 模板里再写死常量会被源码常量对比检出（MC-26b），默认协议值另由
+#: ``test_windows_launch_gate_default_protocol_values_are_pinned`` 契约用例
+#: 守护（MC-50/51）。
 #:
 #: GLM-R1-01：模板内除 3 个占位符外不得出现字面花括号；若确实需要字面
 #: ``{``/``}``，必须按 :meth:`str.format` 规则转义为 ``{{``/``}}``，否则
@@ -1337,7 +1362,8 @@ def _spawn_and_wait(command: list[str]) -> int:
         command: 真实 worker 命令行（``sys.argv[1:]``）。
 
     Returns:
-        真实 worker 的退出码；启动失败返回 127。
+        真实 worker 的退出码；目标启动失败返回 ``_SPAWN_FAILED_EXIT_CODE``
+        （默认 127，见父模块同名常量）。
     """
     try:
         worker = subprocess.Popen(
@@ -1362,6 +1388,10 @@ def _to_signed_int32(code: int) -> int:
     （如 ``0xC0000005``）无法原样透传给协调器。这里先按 32 位有符号解释，
     ``ExitProcess`` 再取低 32 位，从而保持位模式不变。
 
+    该转换是按 CPython ≤3.12 在 Windows 上的行为（读 CPython 源码
+    ``Python/pythonrun.c`` 与议题 gh-68233 得出，未在本机复现）做的防御性
+    转换；原生 Windows 端到端未验证（待 S8）。
+
     Args:
         code: Windows 退出码（无符号 32 位视角）。
 
@@ -1378,8 +1408,9 @@ def main() -> int:
     """闸门主流程：先等放行，再启动真实命令。
 
     Returns:
-        闸门进程退出码：未放行 125；启动失败 127；否则为真实命令退出码
-        （经 32 位有符号转换，避免 CPython ≤3.12 折叠高位退出码）。
+        闸门进程退出码：未放行 ``_NO_GO_EXIT_CODE``；启动失败
+        ``_SPAWN_FAILED_EXIT_CODE``；否则为真实命令退出码（经 32 位有符号
+        转换，避免 CPython ≤3.12 折叠高位退出码）。
     """
     if not _wait_for_go():
         return _NO_GO_EXIT_CODE
@@ -1388,6 +1419,8 @@ def main() -> int:
 
 # CPython ≤3.12 的 sys.exit 会把 >0x7FFFFFFF 的值溢出折叠为 0xFFFFFFFF；
 # 先转有符号 int32，ExitProcess 再按低 32 位还原，保持原退出码位模式。
+# 该行为按 CPython ≤3.12 Windows 行为（读 Python/pythonrun.c 与 gh-68233）
+# 推断，属防御性转换；未在本机复现，原生 Windows 端到端未验证（待 S8）。
 sys.exit(_to_signed_int32(main()))
 '''
 
@@ -1426,7 +1459,7 @@ def _windows_launch_gate_command(
             窗口，宁可不启动也不能让后代逃逸。
     """
     executable = getattr(sys, "executable", None)
-    if not executable:  # pragma: no cover - 嵌入式解释器无 sys.executable
+    if not executable:  # 嵌入式解释器无 sys.executable（MC-46 测试守护）
         raise OSError(
             "缺少 sys.executable，无法启动 Windows 启动闸门；"
             "拒绝退化为直接启动以避免启动-绑定窗口的后代逃逸"
@@ -1577,9 +1610,10 @@ def run_episode_subprocess(
     Job/进程组整树确认。确认成功才注销注册并关闭 Job，未确认则保留
     registry 条目与 Job 句柄供 ``terminate_all``/下一轮重试。
 
-    验证边界：本仓库 CI 是 POSIX；Windows 分支仅通过注入 ``_is_windows`` +
-    假 kernel32/假 Job + 真实轻量 Python 启动闸门做纯 mock 验证，**不代表
-    原生 Windows 已验收**。
+    验证边界：本仓库 CI 是 POSIX；Windows 分支通过注入 ``_is_windows`` +
+    假 kernel32/假 Job + 真实轻量 Python 启动闸门做“注入 + 真实启动闸门”
+    验证（不是纯 mock），**不代表原生 Windows 已验收**；原生 Windows 端到端
+    验证属 S8 独立未完成项（见 ``scripts/exp/README.md`` 未验证边界）。
     """
     #: F-R2-SP02/ST01：Windows 前置所有权检查——必须在 mkdir/open/Popen 之前，
     #: 确保缺失 registry 时不产生任何进程、文件或 Job 句柄。
@@ -1909,12 +1943,14 @@ def run_episode_subprocess(
         if cleanup_confirmed:
             _close_windows_job(job)
         elif job is not None:
-            # MC-25：未确认清理时 Job 所有权已由 registry 持久持有（登记成功
-            # 或登记失败后转交），供后续 terminate_all/下一轮重试；绝不在此
-            # 关闭唯一可重试的句柄，也绝不重复关闭。
+            # MC-25/MC-48：未确认清理时只在“登记成功或登记失败后转交成功”
+            # 的情况下 Job 所有权才由 registry 持久持有（供后续 terminate_all/
+            # 下一轮重试）；attach_job 条目缺失静默跳过或 retain_job 自身失败
+            # 时句柄没有持久所有者。此处绝不关闭唯一可重试的句柄，也绝不
+            # 重复关闭；日志不宣称“已持有”。
             _LOGGER.warning(
-                "进程树清理未确认，Windows Job Object 句柄交由 registry "
-                "持有以便重试（pid=%s）",
+                "进程树清理未确认，未关闭 Windows Job Object 句柄"
+                "（已登记或已转交的由 registry 持有，可供重试；pid=%s）",
                 process.pid if process is not None else None,
             )
     wall = time.monotonic() - started
@@ -2639,10 +2675,13 @@ def resolve_attempt_outcome(
     5. 主动中断（outcome.interrupted 或 completion.status=="interrupted"）→
        ``interrupted``（非终态；validation 仅在有 validated 输入时成立）；
     6. 超时 → 有 validated 输入证明则 ``timeout``，否则 ``unknown``；
-    7. 非零退出码 → 有 validated 输入证明则 ``error`` + ``execution_error``，
+    7. 非零退出码但 completion 有效声明 ``status="timeout"`` → 有 validated
+       输入证明则 ``timeout``（MC-16/19：零步 prepare 软超时按 MC-19 以非零
+       退出码结束，调度层仍须按超时分类，不得降级为通用 error）；
+    8. 非零退出码 → 有 validated 输入证明则 ``error`` + ``execution_error``，
        否则 ``unknown``；
-    8. completion 有效 + 输入 validated → 沿用 completion 状态；
-    9. completion 缺失：输入 validated → ``error`` + ``execution_error``，
+    9. completion 有效 + 输入 validated → 沿用 completion 状态；
+    10. completion 缺失：输入 validated → ``error`` + ``execution_error``，
        否则 ``unknown``。
 
     Args:
@@ -2772,6 +2811,28 @@ def resolve_attempt_outcome(
                 error_kind=None,
                 reason="timeout_without_validated_input",
             )
+    elif (
+        outcome.exit_code not in (0, None)
+        and completion_result is not None
+        and input_validated
+        and completion_result.status == "timeout"
+    ):
+        # MC-16/19（B2/S9 按原验收修正）：worker 在“零步 prepare 软超时、未形成
+        # 合法轨迹”时按 MC-19 返回非零退出码，同时以 status="timeout" 写结构化
+        # completion 保留超时事实。调度层不能仅因退出码非零就把该 attempt 降级为
+        # error/execution_error，否则“非零失败退出”与“调度层超时分类兼容”两个
+        # 验收无法同时成立。退出码仍原样记录在判定中（见 _resolution_payload）。
+        base = _resolution_payload(
+            task,
+            attempt_id,
+            input_validation_sha256=input_digest,
+            completion_sha256=completion_digest,
+            outcome=outcome,
+            effective_status="timeout",
+            validation_status="validated",
+            error_kind="timeout",
+            reason=completion_result.failure_reason or "wall_timeout",
+        )
     elif outcome.exit_code not in (0, None):
         if input_validated:
             base = _resolution_payload(

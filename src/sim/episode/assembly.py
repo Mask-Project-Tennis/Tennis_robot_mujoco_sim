@@ -230,8 +230,6 @@ class EpisodeAssembly:
         sim_component: 执行 + 诊断组件（history 宿主）。
         runner: ``EpisodeRunner`` 实例（尚未运行）。
         recorder: 轨迹记录器或 ``None``（仅 ``dump_trajectory`` 非空时）。
-        hooks: 合并后的 post_exec hook 列表（调用方外部诊断回调，不含
-            recorder hook；旧字段名保留以兼容既有诊断）。
         on_executed_hooks: 执行确认记录类 hook 列表（含 recorder hook），
             在 execute 完整返回后立即调用（MC-10）。
         backend: 以 MPC 实例为准的 ``{"requested", "effective"}``。
@@ -255,7 +253,6 @@ class EpisodeAssembly:
     sim_component: SimComponent
     runner: EpisodeRunner
     recorder: Any
-    hooks: list[Callable[[object], None]]
     on_executed_hooks: list[Callable[[object], None]]
     backend: dict[str, str]
     hard_x_body_ids: list[int]
@@ -460,7 +457,6 @@ def assemble_episode(
         sim_component=sim_component,
         runner=runner,
         recorder=recorder,
-        hooks=post_exec_hook_list,
         on_executed_hooks=on_executed_hooks,
         backend=backend,
         hard_x_body_ids=hard_x_body_ids,
