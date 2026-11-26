@@ -87,7 +87,8 @@ docs/experiments/
 | 编号 | 名称 | 设计 | 报告 | 状态 |
 |------|------|------|------|------|
 | ext-rm65-joint-tracking（历史 exp17） | RM65 单关节跟踪带宽工具 | [历史设计与结果](design/exp17_joint_bandwidth.md) | — | J1/J2a/J2b 已合入本地 main（未推送）；未真机验收（2026-11-22 本地修复批次修 STEP 边界舍入口径、指标语义单一来源、汇总图来源标注、取消/中断收尾；原列的三项债务 产物隔离 JT-03 / 保存开关 JT-04 / 实验配置 JT-06 已修复——2026-11-24 合并预检 MC-18 复核，2026-11-25 更正本行状态） |
-| ext-r1d-v12-tuning | R1D×V12 多 worker 调参与完整安全恢复 | [设计](design/r1d_v12_parallel_tuning.md)；[前置修复计划](../r1d_v12_parallel_repair_plan.md) | — | 设计存档，未实施 / 未运行 |
+| ext-r1d-v12-tuning | R1D×V12 多 worker 调参与完整安全恢复 | [设计](design/r1d_v12_parallel_tuning.md)；[前置修复计划](../r1d_v12_parallel_repair_plan.md) | — | 设计存档；Q0 验证已完成（见下行），P1/Q1/Q2 未启动 |
+| ext-r1d-v12-tuning-q0 | R1D×V12 调参 Q0 验证（新执行：100 任务 + freeze） | [设计](design/r1d_v12_parallel_tuning.md) | [2026-11-26](reports/2026-11-26-r1d-tuning-q0-validation.md) | Q0 S0–S5 完成：100/100 合法终态（ok 28 / failed 72，无 infra timeout/error/unknown）、S1 回归 946 passed/0 failed、S4 W=1/W=8 与 resume 等价、freeze 7 门禁 passed；**未合 main、未推送**、未做 Windows/真机/实时验证；P1 未启动 |
 | ext-r1d-v12 | R1D×V12 parity（T0–T9） | [设计/验收矩阵](design/r1d_v12_parity_matrix.md)；[使用与限制](../r1d_v12_usage.md) | [2026-11-18](reports/2026-11-18-r1d-v12-parity.md) | ✅ 固定案例两模式 active；留出集泛化限制如实报告；论文仍 RM-65B |
 | ext-r1d-sim-integrity | R1D 仿真可信度整改（S0–S16，47 条发现） | — | [2026-11-24](reports/2026-11-24-r1d-sim-integrity.md) | ✅ 离线集成验证；三轮工程审查及定点验证完成（Codex 第三轮五项定点验收全部通过）；待用户验收；**本地已合入 main、未推送**、未真机验收（2026-11-25 B2 合并预检勘误 MC-05：原“未合并”状态已过期） |
 | ext-merge-precheck-final | 2026-11-24 合并预检遗留收口（WP1–WP6，B1/B2 切片） | — | [2026-11-25](reports/2026-11-25-merge-precheck-final.md) | 2026-11-26 复核：Linux 软件范围完成（全量 5501 passed/9 skipped（collect 5509）；T0 四 NPZ 哈希不变；ruff/mypy 相对基点 0 新增）；已形成相对固定基点的单个候选提交，未合 main、未推送（审查/合并记录见任务工作流，不随仓库分发）；原生 Windows `user-deferred / pending-native`，待用户自测；未真机验收 |
