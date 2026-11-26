@@ -142,6 +142,7 @@ def test_module_import_is_pure() -> None:
         "import sys\n"
         "import threading\n"
         "import src.real.r1d_config\n"
+        "import src.real.r1d.r1d_config\n"
         "leaked = [m for m in sys.modules if m == 'unitree_sdk2py'\n"
         "          or m.startswith('unitree_sdk2py.') or m == 'cyclonedds'\n"
         "          or m.startswith('cyclonedds.') or m == 'mujoco'\n"

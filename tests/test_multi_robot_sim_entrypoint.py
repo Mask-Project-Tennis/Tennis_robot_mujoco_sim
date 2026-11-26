@@ -934,7 +934,8 @@ class TestImportGuard:
         令本进程 sys.modules 检查受收集污染——即使被测入口本身不导入。
         改用独立解释器验证（等价"无 SDK 机器直接运行入口"的真实条件）：
         子进程 import V12 入口 + R1D 运行器后，sys.modules 不得出现
-        src.real.robot_interface / src.real.real_runner 及 SDK 根模块。
+        src.real.robot_interface / src.real.real_runner（含 ``src.real.rm65`` 子包同名
+        实现模块）及 SDK 根模块。
         """
         import json
         import os
@@ -944,11 +945,15 @@ class TestImportGuard:
             "import json, sys\n"
             "import rm65_mpc_v12\n"
             "import src.sim.r1d_runner\n"
+            # S3 迁移收紧：实现已移入 src.real.rm65 子包，黑名单需同时覆盖新路径，
+            # 否则入口若改为 import 实现模块将绕过该隔离断言。
             "blocked = sorted(\n"
             "    name for name in sys.modules\n"
             "    if name.split('.')[0] in ('Robotic_Arm', 'rm_robot_interface')\n"
             "    or name.startswith('src.real.robot_interface')\n"
             "    or name.startswith('src.real.real_runner')\n"
+            "    or name.startswith('src.real.rm65.robot_interface')\n"
+            "    or name.startswith('src.real.rm65.real_runner')\n"
             ")\n"
             "print(json.dumps({'blocked': blocked}))\n"
             "sys.exit(1 if blocked else 0)\n"

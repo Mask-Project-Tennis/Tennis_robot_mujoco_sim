@@ -46,7 +46,7 @@ sys.path.insert(0, str(REPO_ROOT))
 
 import numpy as np  # noqa: E402 - 需先插入仓库根到 sys.path
 
-from src.real.r1d_transport import (  # noqa: E402 - 同上
+from src.real.r1d.r1d_transport import (  # noqa: E402 - 同上
     R1DChannelError,
     R1DPublishError,
     R1DTransportError,
@@ -55,7 +55,7 @@ from src.real.r1d_transport import (  # noqa: E402 - 同上
     _build_lowcmd,
     _SdkBundle,
 )
-from src.real.r1d_types import R1D_SLOT_COUNT, R1DCommandFrame  # noqa: E402 - 同上
+from src.real.r1d.r1d_types import R1D_SLOT_COUNT, R1DCommandFrame  # noqa: E402 - 同上
 
 
 # ---------------------------------------------------------------------------

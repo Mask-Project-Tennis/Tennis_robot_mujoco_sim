@@ -23,9 +23,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import mujoco  # noqa: E402
 import mujoco.viewer  # noqa: E402
 
-from src.real.replay_pipeline import ReplayConfig, run_replay  # noqa: E402
-from src.real.trajectory_recorder import TrajectoryRecorder  # noqa: E402
-from src.real.trajectory_types import ReplayTrajectory  # noqa: E402
+from src.real.rm65.replay_pipeline import ReplayConfig, run_replay  # noqa: E402
+from src.real.rm65.trajectory_recorder import TrajectoryRecorder  # noqa: E402
+from src.real.rm65.trajectory_types import ReplayTrajectory  # noqa: E402
 from src.sim.rm65_env import RM65Env  # noqa: E402
 
 # 复用 inspect_trajectory 的检查函数

@@ -256,7 +256,7 @@ def _real_config_from_content(content: Mapping[str, Any]) -> Any:
         ValueError: 快照缺少可识别的字段（内容损坏）。
     """
     # 延迟 import：仅恢复真机限位路径需要，避免模块级拉入 src.real
-    from src.real.config import RealRobotConfig
+    from src.real.rm65.config import RealRobotConfig
 
     allowed = {item.name for item in fields(RealRobotConfig)}
     kwargs: dict[str, Any] = {}
@@ -288,7 +288,7 @@ def _build_limits_layer(path: Path) -> dict[str, Any]:
     Raises:
         FileNotFoundError: 文件不存在。
     """
-    from src.real.config import RealRobotConfig
+    from src.real.rm65.config import RealRobotConfig
 
     resolved = Path(path).expanduser().resolve()
     if not resolved.is_file():
@@ -496,7 +496,7 @@ def _restore_limits_from_content(
         return False
 
     # 延迟 import：仅真机限位恢复路径需要
-    from src.real.runner_factory import build_robot_limits
+    from src.real.rm65.runner_factory import build_robot_limits
 
     real_cfg = _real_config_from_content(content)
     nu = int(getattr(bundle.execution, "NU"))

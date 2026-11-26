@@ -38,7 +38,7 @@ from _connect import (
     pre_motion_check,
     safe_disconnect,
 )
-from src.real.safety_monitor import SafetyMonitor
+from src.real.rm65.safety_monitor import SafetyMonitor
 
 # 运动结束确认轮询参数
 _IDLE_POLL_INTERVAL = 0.05   # 秒

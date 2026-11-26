@@ -25,14 +25,14 @@ from typing import Any
 import numpy as np
 import pytest
 
-from src.real.diagnostics import evaluation as evaluation_module
-from src.real.diagnostics import writing as writing_module
-from src.real.r1d_diagnostics import (
+from src.real.r1d.diagnostics import evaluation as evaluation_module
+from src.real.r1d.diagnostics import writing as writing_module
+from src.real.r1d.r1d_diagnostics import (
     R1DDiagnosticConfig,
     _DiagnosticCollector,
 )
 
-_LOGGER_NAME = "src.real.r1d_diagnostics"
+_LOGGER_NAME = "src.real.r1d.r1d_diagnostics"
 _SIGNS = (1, -1, 1, -1, 1, -1, 1)
 _OFFSETS = (0.0, 0.05, -0.1, 0.2, -0.3, 0.4, 0.0)
 _JOINT_COUNT = 7
@@ -377,12 +377,12 @@ def test_evaluate_and_build_summary_emit_no_logs(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     """纯评估与摘要装配不产生任何日志（副作用只在 finalize 集成点）。"""
-    from src.real.diagnostics.evaluation import evaluate_diagnostic
-    from src.real.diagnostics.records import (
+    from src.real.r1d.diagnostics.evaluation import evaluate_diagnostic
+    from src.real.r1d.diagnostics.records import (
         DiagnosticProvenance,
         snapshot_records,
     )
-    from src.real.diagnostics.writing import build_summary
+    from src.real.r1d.diagnostics.writing import build_summary
 
     publishes, samples, stop_info = _tracking_evidence()
     records = snapshot_records(

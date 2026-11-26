@@ -726,7 +726,7 @@ class TrackingExperiment:
 
     def _run_fake_baseline(self, config: TestConfig) -> TrackingResult:
         """用 FakeRobot 重放同一波形，返回完美跟踪基准结果。"""
-        from src.real.fake_robot import FakeRobot
+        from src.real.rm65.fake_robot import FakeRobot
 
         fake = FakeRobot(self._base_q.copy(), dt=self._dt)
         adapter = RobotAdapter(fake, BackendType.FAKE, safety_guard=None)

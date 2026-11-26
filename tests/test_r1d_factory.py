@@ -367,8 +367,8 @@ class TestSdkImportBoundary:
         code = (
             "import sys\n"
             "from pathlib import Path\n"
-            "from src.real.r1d_config import load_r1d_hardware_config\n"
-            "from src.real.r1d_factory import build_r1d_arm\n"
+            "from src.real.r1d.r1d_config import load_r1d_hardware_config\n"
+            "from src.real.r1d.r1d_factory import build_r1d_arm\n"
             "from src.robot.robot_profile import load_robot_profile\n"
             "\n"
             "class _RefusingTransport:\n"
@@ -399,6 +399,7 @@ class TestSdkImportBoundary:
             "              or m.startswith('cyclonedds.')]\n"
             "assert not leaked_sdk, leaked_sdk\n"
             "assert 'src.real.fake_robot' not in sys.modules\n"
+            "assert 'src.real.rm65.fake_robot' not in sys.modules\n"
             "print('FACTORY_PURE_OK')\n"
         )
         env = {**os.environ, "PYTHONPATH": str(_REPO_ROOT)}

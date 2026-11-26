@@ -23,7 +23,7 @@ import pytest
 import yaml
 from numpy.testing import assert_allclose
 
-from src.real.r1d_command_policy import R1DSlotHold
+from src.real.r1d_command_policy import R1DCommandPolicyError, R1DSlotHold
 from src.real.r1d_state_buffer import R1DStateError
 from src.real.r1d_types import R1DStateFrame
 from src.real.unitree_r1d_interface import (
@@ -456,6 +456,7 @@ def test_module_import_is_pure() -> None:
     code = (
         "import sys\n"
         "import threading\n"
+        "import src.real.r1d.unitree_r1d_interface\n"
         "import src.real.unitree_r1d_interface\n"
         "leaked = [m for m in sys.modules if m == 'unitree_sdk2py'\n"
         "          or m.startswith('unitree_sdk2py.') or m == 'cyclonedds'\n"
@@ -515,6 +516,65 @@ def test_constructor_records_disabled_capabilities(
     notes2 = "\n".join(arm2.capability_notes)
     assert "命令超时" not in notes2
     assert "停止确认" not in notes2
+
+
+def test_acceptance_identity_reports_read_only_construction_facts(
+    tmp_path: Path, clock: FakeClock
+) -> None:
+    """acceptance_identity：只读构造期事实快照，不触达传输、不改状态（C2-SP02）。"""
+    arm, transport = _make_arm(tmp_path, clock)
+
+    identity = arm.acceptance_identity()
+
+    assert identity["side"] == "left"
+    assert identity["robot_id"] == "unitree_r1d"
+    assert identity["joint_names"] == _LEFT_JOINT_NAMES
+    assert identity["control_period_s"] == pytest.approx(_PERIOD)
+    assert identity["joint_slots"] == {
+        name: 15 + index for index, name in enumerate(_LEFT_JOINT_NAMES)
+    }
+    assert identity["joint_signs"] == tuple(float(sign) for sign in _TEST_SIGNS)
+    assert identity["joint_offsets_rad"] == tuple(
+        float(offset) for offset in _TEST_OFFSETS
+    )
+    # 只读、无传输副作用：不 open/acquire/publish/release/close，状态仍 CLOSED。
+    assert transport.open_count == 0
+    assert transport.acquire_count == 0
+    assert transport.publish_count == 0
+    assert transport.release_count == 0
+    assert transport.close_count == 0
+    assert arm.get_status().phase == "CLOSED"
+    # 返回的是副本：调用方修改不得污染驱动内部事实。
+    identity["joint_slots"][_LEFT_JOINT_NAMES[0]] = 99
+    assert arm.acceptance_identity()["joint_slots"] == {
+        name: 15 + index for index, name in enumerate(_LEFT_JOINT_NAMES)
+    }
+
+
+def test_acceptance_identity_reports_none_for_unfrozen_facts(
+    tmp_path: Path, clock: FakeClock
+) -> None:
+    """acceptance_identity：布局/校准/周期未冻结时对应字段为 None（不代填默认值）。"""
+
+    def _mutate(data: dict[str, Any]) -> None:
+        data["layout"]["layout_verified"] = False
+        data["calibration"] = {
+            "verified": False,
+            "joint_signs": None,
+            "joint_offsets_rad": None,
+        }
+        data["timing"]["control_period_s"] = None
+
+    arm, _transport = _make_arm(tmp_path, clock, config_mutate=_mutate)
+
+    identity = arm.acceptance_identity()
+
+    # 关节名仍来自 profile（构造期事实），但周期/校准未冻结时如实返回 None。
+    assert identity["joint_names"] == _LEFT_JOINT_NAMES
+    assert identity["control_period_s"] is None
+    assert identity["joint_signs"] is None
+    assert identity["joint_offsets_rad"] is None
+    assert arm.get_status().phase == "CLOSED"
 
 
 def test_command_timeout_lower_bound_enforced(
@@ -1607,7 +1667,7 @@ def test_join_timeout_recorded_and_disconnect_proceeds(
     transport.publish_gate = gate
     assert arm.send_joint_command(_Q_ANCHORED) == 0
     assert eventually(lambda: transport.publish_entered >= 1)
-    with caplog.at_level("WARNING", logger="src.real.unitree_r1d_interface"):
+    with caplog.at_level("WARNING", logger="src.real.r1d.unitree_r1d_interface"):
         arm.disconnect()  # 0.05s join 超时后继续
     assert arm.get_status().phase == "CLOSED"
     assert any("join 超时" in rec.message for rec in caplog.records)
@@ -2228,7 +2288,7 @@ class TestStopFinalizationFaultMerge:
             arm._pending_accepted_at = accepted_at  # noqa: SLF001
             arm._activation_mode_machine = _MODE_MACHINE + 1  # noqa: SLF001
             arm._stop_done.clear()  # noqa: SLF001
-        with caplog.at_level("INFO", logger="src.real.unitree_r1d_interface"):
+        with caplog.at_level("INFO", logger="src.real.r1d.unitree_r1d_interface"):
             arm._finish_stop(  # noqa: SLF001 - 旧会话（世代 6）收尾
                 6,
                 "旧会话缓停请求",
@@ -2260,7 +2320,7 @@ class TestStopFinalizationFaultMerge:
             arm._emergency_latch = False  # noqa: SLF001
             arm._async_fault_reason = _ASYNC_CONTROL_LOSS  # noqa: SLF001
             arm._stop_confirmed = False  # noqa: SLF001
-        with caplog.at_level("INFO", logger="src.real.unitree_r1d_interface"):
+        with caplog.at_level("INFO", logger="src.real.r1d.unitree_r1d_interface"):
             arm._finish_stop(  # noqa: SLF001
                 0, "用户缓停请求", outcome=None, confirmed=True, final_fault=False
             )
@@ -2273,3 +2333,100 @@ class TestStopFinalizationFaultMerge:
         assert status.phase == "FAULT"
         assert status.stop_confirmed is True
         assert "控制权丢失" in (status.fault_reason or "")
+
+
+# ---------------------------------------------------------------------------
+# R1D-SP02：驱动层整轨迹预检（委托实际策略，能力缺失 fail-closed）
+# ---------------------------------------------------------------------------
+
+
+def test_preflight_target_sequence_delegates_to_policy(
+    tmp_path: Path, clock: FakeClock
+) -> None:
+    """整轨迹预检委托实际命令策略：合法序列通过，越限序列显式拒绝。"""
+    arm, _transport = _make_arm(tmp_path, clock, stop_confirm_dq_threshold=_STOP_DQ_THRESHOLD)
+    start = _Q_ANCHORED.copy()
+    # 每帧不超过单关节最小步长上限（min=_TEST_DQ_LIMIT[0]*_PERIOD），位置仍近锚点。
+    legal = np.stack([start + 0.001 * (index + 1) for index in range(3)])
+    arm.preflight_target_sequence(legal, start_model_q=start)
+    # 末端越过硬件位置下限（joint 0：sign=1/offset=0，SDK 值即模型值）。
+    over_bound = np.stack([start, start])
+    over_bound[-1, 0] = -(_TEST_Q_BOUND + 0.05)
+    with pytest.raises(R1DCommandPolicyError, match="目标位置限位过界"):
+        arm.preflight_target_sequence(over_bound, start_model_q=start)
+    # 形状非法：显式拒绝（不静默跳过）。
+    with pytest.raises(ValueError, match="整轨迹预检目标序列形状非法"):
+        arm.preflight_target_sequence(np.zeros((2, 6)), start_model_q=start)
+
+
+def test_preflight_target_sequence_fails_closed_when_policy_lacks_ability(
+    tmp_path: Path, clock: FakeClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """策略缺少整轨迹预检能力时 fail-closed 拒绝运动（不静默跳过）。"""
+    arm, _transport = _make_arm(tmp_path, clock)
+    monkeypatch.setattr(arm._policy, "validate_target_sequence", None)
+    start = _Q_ANCHORED.copy()
+    with pytest.raises(R1DCommandPolicyError, match="不支持整轨迹预检"):
+        arm.preflight_target_sequence(start.reshape(1, 7), start_model_q=start)
+    # 预检不改变会话状态（未 connect/activate）。
+    assert arm.get_status().phase == "CLOSED"
+
+
+# ---------------------------------------------------------------------------
+# R1D-R04：驱动有效参数快照（全部来自构造事实）
+# ---------------------------------------------------------------------------
+
+
+def test_driver_parameters_reports_constructed_values(
+    tmp_path: Path, clock: FakeClock
+) -> None:
+    """快照字段等于实际构造入参；缺失能力记 None+error，不填默认值。"""
+    arm, _transport = _make_arm(
+        tmp_path,
+        clock,
+        expected_mode_machine=_MODE_MACHINE,
+        command_timeout_s=_COMMAND_TIMEOUT,
+        stop_sequence_frames=3,
+        stop_confirm_dq_threshold=_STOP_DQ_THRESHOLD,
+    )
+    parameters = arm.driver_parameters()
+    assert parameters["control_period_s"] == pytest.approx(_PERIOD)
+    assert parameters["state_timeout_s"] == pytest.approx(_TIMEOUT)
+    assert parameters["command_timeout_s"] == pytest.approx(_COMMAND_TIMEOUT)
+    assert parameters["stop_sequence_frames"] == 3
+    assert parameters["stop_confirm_dq_threshold"] == pytest.approx(
+        _STOP_DQ_THRESHOLD
+    )
+    assert parameters["expected_mode_machine"] == _MODE_MACHINE
+    # 测试替身传输层未保存 acquire_timeout_s → 记 None + 说明，不冒充默认值。
+    assert parameters["acquire_timeout_s"] is None
+    assert parameters["acquire_timeout_s_error"]
+    # 显式槽位策略：来源 inline + 内容 sha256。
+    policies = parameters["slot_policies"]
+    assert policies["source"] == "inline"
+    assert len(policies["sha256"]) == 64
+    assert policies["slot_count"] == 28
+    assert parameters["slot_policies_error"] is None
+    # 替身传输层没有 DDS 构造参数 → transport 记 None + error。
+    assert parameters["transport"] is None
+    assert parameters["transport_error"]
+    assert parameters["transport_evidence_kind"] is None
+
+
+def test_driver_parameters_distinguishes_different_configs(
+    tmp_path: Path, clock: FakeClock
+) -> None:
+    """不同构造参数的两次运行得到可区分的有效参数快照。"""
+    arm_a, _ = _make_arm(tmp_path, clock, stop_sequence_frames=1)
+    arm_b, _ = _make_arm(
+        tmp_path,
+        clock,
+        stop_sequence_frames=4,
+        command_timeout_s=_COMMAND_TIMEOUT,
+    )
+    params_a = arm_a.driver_parameters()
+    params_b = arm_b.driver_parameters()
+    assert params_a["stop_sequence_frames"] == 1
+    assert params_b["stop_sequence_frames"] == 4
+    assert params_a["command_timeout_s"] is None
+    assert params_b["command_timeout_s"] == pytest.approx(_COMMAND_TIMEOUT)

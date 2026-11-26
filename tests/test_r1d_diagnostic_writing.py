@@ -25,15 +25,15 @@ from typing import Any
 import numpy as np
 import pytest
 
-from src.real.diagnostics import writing
-from src.real.diagnostics.records import (
+from src.real.r1d.diagnostics import writing
+from src.real.r1d.diagnostics.records import (
     DiagnosticConfigView,
     DiagnosticEvaluation,
     DiagnosticProvenance,
     DiagnosticRecords,
     snapshot_records,
 )
-from src.real.diagnostics.writing import (
+from src.real.r1d.diagnostics.writing import (
     build_summary,
     write_raw_artifacts,
     write_summary,
@@ -637,13 +637,13 @@ def test_each_artifact_write_error_propagates(
 # ---------------------------------------------------------------------------
 
 # writing 模块所在包（相对导入解析基准：1 个点 = 本包，2 个点 = src.real）
-_WRITING_PACKAGE = "src.real.diagnostics"
+_WRITING_PACKAGE = "src.real.r1d.diagnostics"
 # 项目内部唯一允许的导入目标：纯数据层 records 与槽位常量 r1d_types
 _ALLOWED_PROJECT_TARGETS = frozenset(
-    {"src.real.diagnostics.records", "src.real.r1d_types"}
+    {"src.real.r1d.diagnostics.records", "src.real.r1d.r1d_types"}
 )
 # 可能通过 ``from <包> import <子模块>`` 形式导入子模块的包路径（仅用于展开别名）
-_PACKAGE_IMPORT_TARGETS = frozenset({"src.real.diagnostics"})
+_PACKAGE_IMPORT_TARGETS = frozenset({"src.real.r1d.diagnostics"})
 # 禁止的根模块：时钟、Git、进程/线程、网络、驱动/SDK/DDS、MuJoCo
 _FORBIDDEN_IMPORT_ROOTS = frozenset(
     {
@@ -783,8 +783,8 @@ from typing import Any
 
 import numpy as np
 
-from src.real.diagnostics.records import DiagnosticConfigView
-from src.real.r1d_types import R1D_SLOT_COUNT
+from src.real.r1d.diagnostics.records import DiagnosticConfigView
+from src.real.r1d.r1d_types import R1D_SLOT_COUNT
 
 
 def _local() -> Any:
@@ -837,6 +837,32 @@ import importlib
 
 _MODULE = importlib.import_module(".evaluation")
 """
+_DRIVER_IMPORT_TOP_LEVEL_NEW = """
+import src.real.r1d.unitree_r1d_interface
+"""
+_DRIVER_IMPORT_IN_FUNCTION_NEW = """
+def _inject() -> None:
+    import src.real.r1d.unitree_r1d_interface
+"""
+_PACKAGE_EVALUATION_IMPORT_NEW = """
+from src.real.r1d.diagnostics import evaluation
+"""
+_MODULE_EVALUATION_IMPORT_NEW = """
+from src.real.r1d.diagnostics.evaluation import evaluate_diagnostic
+"""
+_LEGACY_INTEGRATION_IMPORT_NEW = """
+import src.real.r1d.r1d_diagnostics
+"""
+_DYNAMIC_DUNDER_IMPORT_NEW = """
+import importlib
+
+_MODULE = __import__("src.real.r1d.unitree_r1d_interface")
+"""
+_DYNAMIC_IMPORTLIB_IMPORT_NEW = """
+import importlib
+
+_MODULE = importlib.import_module("src.real.r1d.diagnostics.evaluation")
+"""
 
 
 def test_writing_module_imports_no_clock_git_or_driver() -> None:
@@ -861,25 +887,40 @@ def test_writing_module_imports_no_clock_git_or_driver() -> None:
         elif isinstance(node, ast.ImportFrom) and node.module is not None:
             modules.add(node.module)
     assert "src.real.r1d_diagnostics" not in modules
+    assert "src.real.r1d.r1d_diagnostics" not in modules
+    assert "src.real.r1d.unitree_r1d_interface" not in modules
     assert modules.isdisjoint({"time", "datetime", "subprocess", "socket", "git", "requests"})
     assert "tzdata" not in modules
 
 
+# 旧路径负例保留（writing 也不得 import 旧 facade）；相对导入按新包解析基准
+# （``_WRITING_PACKAGE = src.real.r1d.diagnostics``）报告违规目标，故 expected
+# 使用解析后的新路径。新路径负例紧随其后，二者共同覆盖旧/新两种写法。
 @pytest.mark.parametrize(
     ("fragment", "expected"),
     [
         (_DRIVER_IMPORT_TOP_LEVEL, "src.real.unitree_r1d_interface"),
         (_DRIVER_IMPORT_IN_FUNCTION, "src.real.unitree_r1d_interface"),
-        (_RELATIVE_EVALUATION_IMPORT, "src.real.diagnostics.evaluation"),
-        (_PACKAGE_EVALUATION_IMPORT, "src.real.diagnostics.evaluation"),
+        (_RELATIVE_EVALUATION_IMPORT, "src.real.r1d.diagnostics.evaluation"),
+        (_PACKAGE_EVALUATION_IMPORT, "src.real.diagnostics"),
         (_MODULE_EVALUATION_IMPORT, "src.real.diagnostics.evaluation"),
         (_LEGACY_INTEGRATION_IMPORT, "src.real.r1d_diagnostics"),
-        (_RELATIVE_DRIVER_IMPORT, "src.real.r1d_driver"),
+        (_RELATIVE_DRIVER_IMPORT, "src.real.r1d.r1d_driver"),
         (_CLOCK_IMPORT, "time"),
         (_SDK_IMPORT, "unitree_sdk2py.core.channel"),
         (_DYNAMIC_DUNDER_IMPORT, "src.real.unitree_r1d_interface"),
         (_DYNAMIC_IMPORTLIB_IMPORT, "src.real.diagnostics.evaluation"),
-        (_DYNAMIC_RELATIVE_IMPORT, "src.real.diagnostics.evaluation"),
+        (_DYNAMIC_RELATIVE_IMPORT, "src.real.r1d.diagnostics.evaluation"),
+        (_DRIVER_IMPORT_TOP_LEVEL_NEW, "src.real.r1d.unitree_r1d_interface"),
+        (_DRIVER_IMPORT_IN_FUNCTION_NEW, "src.real.r1d.unitree_r1d_interface"),
+        (_PACKAGE_EVALUATION_IMPORT_NEW, "src.real.r1d.diagnostics.evaluation"),
+        (_MODULE_EVALUATION_IMPORT_NEW, "src.real.r1d.diagnostics.evaluation"),
+        (_LEGACY_INTEGRATION_IMPORT_NEW, "src.real.r1d.r1d_diagnostics"),
+        (_DYNAMIC_DUNDER_IMPORT_NEW, "src.real.r1d.unitree_r1d_interface"),
+        (
+            _DYNAMIC_IMPORTLIB_IMPORT_NEW,
+            "src.real.r1d.diagnostics.evaluation",
+        ),
     ],
 )
 def test_writing_import_gate_rejects_forbidden_targets(
@@ -914,8 +955,8 @@ _MODULE = __import__(_NAME)
 
 def test_format_constants_match_protocol_sources() -> None:
     """写盘格式常量必须与协议/配置事实来源一致（防漂移）。"""
-    from src.real.r1d_config import R1D_ARM_JOINT_COUNT
-    from src.real.r1d_types import R1D_SLOT_COUNT
+    from src.real.r1d.r1d_config import R1D_ARM_JOINT_COUNT
+    from src.real.r1d.r1d_types import R1D_SLOT_COUNT
 
     assert writing._ARM_JOINT_COUNT == R1D_ARM_JOINT_COUNT == 7
     assert writing._FULL_STATE_COUNT == R1D_SLOT_COUNT == 35

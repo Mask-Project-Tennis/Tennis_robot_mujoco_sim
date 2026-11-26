@@ -26,7 +26,11 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from src.real.replay_pipeline import ReplayConfig, ReplayResult, run_replay  # noqa: E402
+from src.real.rm65.replay_pipeline import (  # noqa: E402
+    ReplayConfig,
+    ReplayResult,
+    run_replay,
+)
 
 logger = logging.getLogger(__name__)
 

@@ -17,11 +17,17 @@
 | `src/sim/` | MuJoCo 环境封装、R1D 单臂仿真栈、V12 配置/回合/产物、回放/击打检测 | [sim/README.md](../src/sim/README.md) |
 | `src/perception/` | 球状态估计（KF）与观测门控 | [ilqt/README.md §感知与噪声](../src/ilqt/README.md#感知与噪声规划层上游输入) |
 | `src/tennis/` | 网球轨迹预测、击打点计算 | [src/README.md](../src/README.md) |
-| `src/real/` | 真机边界层（RM65 真机路径 + R1D 阶段 4 单臂驱动栈；不含 MuJoCo 仿真） | [real/README.md](../src/real/README.md) |
+| `src/real/` | 真机边界层：按机体拆为 `rm65/`、`r1d/` 子包 + 共享层（不含 MuJoCo 仿真） | [real/README.md](../src/real/README.md)（子包 [rm65](../src/real/rm65/README.md)、[r1d](../src/real/r1d/README.md)） |
 | `src/cpp/` | C++ 加速（可回退纯 Python） | [docs/cpp_acceleration.md](../docs/cpp_acceleration.md) |
 | `src/utils/` | 通用数学工具、跨平台模型加载、噪声注入 | [src/README.md](../src/README.md) |
 
 模块总索引与依赖方向见 [src/README.md](../src/README.md)。
+
+真机/验收类新模块的归属：驱动与协议放 `src/real/r1d/`（RM65 放 `src/real/rm65/`），
+诊断证据与纯判定放 `src/real/r1d/diagnostics/`，现场分项入口放
+`scripts/tools/test_unitree_robot/`；验收设计按“离线探测 → 只读 → 控制/保持 → 运动”
+分层，软件/fake 证据与实机证据分开，现场说明维护在
+[docs/unitree_real_acceptance.md](../docs/unitree_real_acceptance.md)。
 
 ### 2. 检查现有代码
 - 查看目标模块中已有的文件和接口
@@ -53,7 +59,8 @@ scripts/（调用方，不属于 src/）
   │     ├── perception/ ──► utils/（噪声/数学）
   │     └── tennis/（纯数学，无 MuJoCo 依赖）
   │
-  └── 真机：real/ ──► ilqt/planning_env（规划计算）；real/ 不含 MuJoCo 仿真
+  └── 真机：real/ ──► ilqt/planning_env（规划计算）；real/ 不含 MuJoCo 仿真；
+        real/rm65 与 real/r1d 互不依赖，共享层不 import 机体子包
 ```
 
 **依赖方向必须从上到下，禁止反向依赖或循环依赖；`src/` 不得 import `scripts/`。**

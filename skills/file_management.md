@@ -112,7 +112,7 @@
 | `exp/` | 实验运行器（包装·批量·扫参） | 通过 subprocess 调用根目录仿真脚本 |
 | `extract/` | 结果提取（日志/产物 → CSV/JSON） | 解析实验日志输出结构化数据 |
 | `plot/` | 论文图表生成 | 读取数据文件生成 matplotlib 图表 |
-| `tools/` | 独立工具（查看器·扫描·诊断） | 一次性分析/可视化工具 |
+| `tools/` | 独立工具（查看器·扫描·诊断）；`test_unitree_robot/` 为 R1D 分级验收分项目录（S4–S6 实现中，见 [README](../scripts/tools/test_unitree_robot/README.md)） | 一次性分析/可视化工具；分项验收按阶段独立运行 |
 | `test/` | 快速验证脚本 | 通过 subprocess 调用仿真做快速测试 |
 
 ### 新建脚本的分类决策树
@@ -177,16 +177,34 @@ src/ilqt/strategies/replan_mode.py       → tests/test_replan_mode.py
 src/ilqt/strategies/phase_schedule.py    → tests/test_strategies.py
 src/ilqt/strategies/direction.py         → tests/test_strategies.py
 
-# ── 真机部署 ──
-src/real/config.py                → tests/test_robot_interface.py (含 SafetyConfig)
-src/real/robot_interface.py       → tests/test_robot_interface.py
-src/real/fake_robot.py            → tests/test_fake_robot.py
-src/real/real_runner.py           → tests/test_real_runner.py
-src/real/robot_arm_protocol.py    → tests/test_fake_robot.py (isinstance)
-src/real/runner_factory.py        → tests/test_real_runner.py + test_replan_core.py
-src/real/robot_executor.py        → (通过 test_real_runner 间接覆盖)
-src/real/perception_adapter.py    → (通过 test_real_runner 间接覆盖)
-src/real/safety_adapter.py        → (通过 test_real_runner 间接覆盖)
+# ── 真机边界层：RM65 子包（旧顶层路径为同对象 facade） ──
+src/real/rm65/config.py           → tests/test_robot_interface.py (含 SafetyConfig)
+src/real/rm65/robot_interface.py  → tests/test_robot_interface.py
+src/real/rm65/fake_robot.py       → tests/test_fake_robot.py
+src/real/rm65/real_runner.py      → tests/test_real_runner.py
+src/real/robot_arm_protocol.py    → tests/test_fake_robot.py (isinstance；共享层)
+src/real/rm65/runner_factory.py   → tests/test_real_runner.py + test_replan_core.py
+src/real/rm65/robot_executor.py   → (通过 test_real_runner 间接覆盖)
+src/real/perception_adapter.py    → (通过 test_real_runner 间接覆盖；共享层)
+src/real/rm65/safety_adapter.py   → (通过 test_real_runner 间接覆盖)
+
+# ── 真机边界层：R1D 子包（驱动/诊断/验收） ──
+src/real/r1d/r1d_config.py        → tests/test_r1d_config.py
+src/real/r1d/r1d_mapping.py       → tests/test_r1d_mapping.py
+src/real/r1d/r1d_command_policy.py→ tests/test_r1d_command_policy.py
+src/real/r1d/r1d_state_buffer.py  → tests/test_r1d_state_buffer.py
+src/real/r1d/r1d_transport.py     → tests/test_r1d_transport.py
+src/real/r1d/unitree_r1d_interface.py → tests/test_unitree_r1d_interface.py
+src/real/r1d/r1d_factory.py       → tests/test_r1d_factory.py
+src/real/r1d/r1d_diagnostics.py   → tests/test_r1d_diagnostics.py
+src/real/r1d/diagnostics/records.py    → tests/test_r1d_diagnostic_records.py
+src/real/r1d/diagnostics/evaluation.py → tests/test_r1d_diagnostic_evaluation.py
+src/real/r1d/diagnostics/writing.py    → tests/test_r1d_diagnostic_writing.py
+（S4–S6 新增 acceptance/sdk_probe/acceptance_config → tests/test_r1d_acceptance*.py、tests/test_r1d_sdk_probe.py；分项 CLI 入口为 scripts/tools/test_unitree_robot/，现场说明见 docs/unitree_real_acceptance.md）
+
+# ── 跨子包/迁移契约 ──
+tests/test_real_package_contracts.py → 依赖方向/facade 同一性/导入副作用/CLI 参数
+tests/test_real_rm65_migration.py / tests/test_real_r1d_migration.py → 旧路径契约
 
 # ── 网球场景 ──
 src/tennis/ball.py                → tests/test_ball.py

@@ -31,9 +31,9 @@ from src.ilqt.tube_types import ReplanState
 from src.real.adaptive_timer import AdaptiveTimer
 from src.real.ball_perceiver import BallPerceiver
 from src.real.ball_sensor import SimulatedBallSensor
-from src.real.config import RealRobotConfig
-from src.real.real_runner import RealRunner
-from src.real.runner_factory import (
+from src.real.rm65.config import RealRobotConfig
+from src.real.rm65.real_runner import RealRunner
+from src.real.rm65.runner_factory import (
     INIT_Q,
     INIT_Q_LEFT,
     ModelBinding,
@@ -44,7 +44,7 @@ from src.real.runner_factory import (
     load_validated_rm65_binding,
     validate_rm65_profile,
 )
-from src.real.safety_monitor import SafetyMonitor
+from src.real.rm65.safety_monitor import SafetyMonitor
 from src.robot.robot_profile import (
     RobotProfile,
     default_rm65_profile_path,

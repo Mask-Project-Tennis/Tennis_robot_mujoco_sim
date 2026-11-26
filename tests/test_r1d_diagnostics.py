@@ -26,7 +26,8 @@ import pytest
 import yaml
 from numpy.testing import assert_allclose, assert_array_equal
 
-from src.real import r1d_diagnostics as _diagnostics_module
+from src.real import r1d_diagnostics as _legacy_integration
+from src.real.r1d import r1d_diagnostics as _diagnostics_module
 from src.real.r1d_command_policy import R1DSlotHold
 from src.real.r1d_diagnostics import (
     R1D_DIAGNOSTIC_SCHEMA_VERSION,
@@ -447,7 +448,8 @@ def test_module_import_is_pure() -> None:
         sys.modules.pop(name, None)
     before_threads = threading.active_count()
     try:
-        import src.real.r1d_diagnostics  # noqa: F401
+        import src.real.r1d.r1d_diagnostics
+        import src.real.r1d_diagnostics  # noqa: F401 - 旧路径 facade 同对象转发
 
         for name in banned:
             assert name not in sys.modules, f"import 不应加载 {name}"
@@ -2056,11 +2058,16 @@ def _baseline_collector(case: str, output_dir: Path) -> Any:
 def _finalize_baseline(
     case: str, output_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> dict[str, Any]:
-    """以固定 SHA 与固定 UTC 调用旧 finalize，返回摘要字典。"""
+    """以固定 SHA 与固定 UTC 调用旧 finalize，返回摘要字典。
+
+    历史契约：拆分前的测试 patch 的是旧 facade 模块上的 ``_git_commit_sha`` /
+    ``datetime``，实现模块在 finalize 调用点经旧路径运行期解析这两个依赖，
+    因此这里必须 patch 旧 facade（``_legacy_integration``）才能冻结基点产物。
+    """
     monkeypatch.setattr(
-        _diagnostics_module, "_git_commit_sha", lambda: _BASELINE_FIXED_SHA
+        _legacy_integration, "_git_commit_sha", lambda: _BASELINE_FIXED_SHA
     )
-    monkeypatch.setattr(_diagnostics_module, "datetime", _FixedBaselineDatetime)
+    monkeypatch.setattr(_legacy_integration, "datetime", _FixedBaselineDatetime)
     return _baseline_collector(case, output_dir).finalize()
 
 
@@ -2125,30 +2132,33 @@ def test_baseline_no_records_artifacts(
 
 def test_old_metric_exports_are_identical() -> None:
     """旧路径三个指标函数必须是新包同一对象（facade 不复制实现）。"""
-    from src.real.diagnostics import evaluation as _evaluation
+    from src.real.diagnostics import evaluation as _legacy_evaluation
 
-    assert (
-        _diagnostics_module.compute_publish_interval_metrics
-        is _evaluation.compute_publish_interval_metrics
-    )
-    assert (
-        _diagnostics_module.compute_tracking_error_metrics
-        is _evaluation.compute_tracking_error_metrics
-    )
-    assert (
-        _diagnostics_module._pair_feedback_frames
-        is _evaluation._pair_feedback_frames
-    )
+    for name in (
+        "compute_publish_interval_metrics",
+        "compute_tracking_error_metrics",
+        "_pair_feedback_frames",
+    ):
+        legacy_object = getattr(_legacy_integration, name)
+        assert legacy_object is getattr(_legacy_evaluation, name), name
+        assert legacy_object is getattr(_diagnostics_module, name), name
 
 
 def test_legacy_collector_injection_and_git_datetime_patch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """旧采集器私有属性注入 + 旧模块 Git/UTC 补丁路径仍生效。"""
+    """采集器私有属性注入 + 旧 facade Git/UTC 补丁仍影响真实 finalize。
+
+    历史契约：2026-11-22 拆分前测试 patch 旧 facade 的 ``_git_commit_sha`` /
+    ``datetime``；实现模块在 finalize 调用点经旧路径运行期解析，故此处 patch
+    旧 facade 后真实 finalize 产物必须来自替身（不能是真实 HEAD / 实时时钟）。
+    """
+    assert _legacy_integration._git_commit_sha is _diagnostics_module._git_commit_sha
+    assert _legacy_integration.datetime is _diagnostics_module.datetime
     monkeypatch.setattr(
-        _diagnostics_module, "_git_commit_sha", lambda: _BASELINE_FIXED_SHA
+        _legacy_integration, "_git_commit_sha", lambda: _BASELINE_FIXED_SHA
     )
-    monkeypatch.setattr(_diagnostics_module, "datetime", _FixedBaselineDatetime)
+    monkeypatch.setattr(_legacy_integration, "datetime", _FixedBaselineDatetime)
     result = _finalized_verdict(_read_only_config(), tmp_path, [])
     assert result["verdict"] == "pass", result["reasons"]
     assert result["provenance"]["code_sha"] == _BASELINE_FIXED_SHA
@@ -2156,12 +2166,29 @@ def test_legacy_collector_injection_and_git_datetime_patch(
     assert result["generated_at_utc"] == _BASELINE_FIXED_UTC
 
     # Git 获取失败的降级路径：code_sha=null 且原因留痕，不编造
-    monkeypatch.setattr(_diagnostics_module, "_git_commit_sha", lambda: None)
+    monkeypatch.setattr(_legacy_integration, "_git_commit_sha", lambda: None)
     failed = _finalized_verdict(_read_only_config(), tmp_path / "git_fail", [])
     assert failed["provenance"]["code_sha"] is None
     assert failed["provenance"]["code_sha_error"] == (
         "git rev-parse HEAD 获取失败（记 null，不编造）"
     )
+
+
+def test_legacy_facade_patch_overrides_real_finalize_provenance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """旧 facade 补丁必须覆盖真实 HEAD 与实时时钟（C1-ST02 回归）。"""
+    real_head_sha = _diagnostics_module._git_commit_sha()
+    monkeypatch.setattr(_legacy_integration, "_git_commit_sha", lambda: "f" * 40)
+    monkeypatch.setattr(_legacy_integration, "datetime", _FixedBaselineDatetime)
+    result = _finalized_verdict(_read_only_config(), tmp_path, [])
+    assert result["provenance"]["code_sha"] == "f" * 40
+    assert result["provenance"]["code_sha"] != real_head_sha
+    assert result["generated_at_utc"] == _BASELINE_FIXED_UTC
+    # 回归说明：patch 实现模块的同名全局已不再影响该 finalize 路径（A2 边）
+    monkeypatch.setattr(_diagnostics_module, "_git_commit_sha", lambda: "e" * 40)
+    still_legacy = _finalized_verdict(_read_only_config(), tmp_path / "legacy", [])
+    assert still_legacy["provenance"]["code_sha"] == "f" * 40
 
 
 def test_cleanup_precedes_snapshot_and_finalize(
@@ -2181,24 +2208,24 @@ def test_cleanup_precedes_snapshot_and_finalize(
 
     monkeypatch.setattr(_DiagnosticCollector, "cleanup", _spy_cleanup)
 
-    real_snapshot = _diagnostics_module.snapshot_records
+    real_snapshot = _legacy_integration.snapshot_records
 
     def _spy_snapshot(**kwargs: Any) -> Any:
         events.append("snapshot")
         return real_snapshot(**kwargs)
 
-    monkeypatch.setattr(_diagnostics_module, "snapshot_records", _spy_snapshot)
+    monkeypatch.setattr(_legacy_integration, "snapshot_records", _spy_snapshot)
 
-    real_evaluate = _diagnostics_module.evaluate_diagnostic
+    real_evaluate = _legacy_integration.evaluate_diagnostic
 
     def _spy_evaluate(records: Any, config: Any) -> Any:
         events.append("evaluate")
         consumed_ids.append(id(records))
         return real_evaluate(records, config)
 
-    monkeypatch.setattr(_diagnostics_module, "evaluate_diagnostic", _spy_evaluate)
+    monkeypatch.setattr(_legacy_integration, "evaluate_diagnostic", _spy_evaluate)
 
-    real_build = _diagnostics_module.build_summary
+    real_build = _legacy_integration.build_summary
 
     def _spy_build(
         records: Any,
@@ -2218,9 +2245,9 @@ def test_cleanup_precedes_snapshot_and_finalize(
             send_accepted_code=send_accepted_code,
         )
 
-    monkeypatch.setattr(_diagnostics_module, "build_summary", _spy_build)
+    monkeypatch.setattr(_legacy_integration, "build_summary", _spy_build)
 
-    real_raw = _diagnostics_module.write_raw_artifacts
+    real_raw = _legacy_integration.write_raw_artifacts
 
     def _spy_raw(
         output_dir: Path, records: Any, *, send_code_names: Any
@@ -2229,15 +2256,15 @@ def test_cleanup_precedes_snapshot_and_finalize(
         consumed_ids.append(id(records))
         return real_raw(output_dir, records, send_code_names=send_code_names)
 
-    monkeypatch.setattr(_diagnostics_module, "write_raw_artifacts", _spy_raw)
+    monkeypatch.setattr(_legacy_integration, "write_raw_artifacts", _spy_raw)
 
-    real_write_summary = _diagnostics_module.write_summary
+    real_write_summary = _legacy_integration.write_summary
 
     def _spy_write_summary(output_dir: Path, summary: Any) -> None:
         events.append("write_summary")
         real_write_summary(output_dir, summary)
 
-    monkeypatch.setattr(_diagnostics_module, "write_summary", _spy_write_summary)
+    monkeypatch.setattr(_legacy_integration, "write_summary", _spy_write_summary)
 
     result, _transport, _arm = _run_controlled(
         tmp_path, clock, _read_only_config()
@@ -2279,7 +2306,7 @@ def test_finalize_snapshot_isolated_from_later_mutation(
     collector._completed_normally = True
 
     observed: dict[str, Any] = {}
-    real_build = _diagnostics_module.build_summary
+    real_build = _legacy_integration.build_summary
 
     def _spy_build(records: Any, *args: Any, **kwargs: Any) -> Any:
         summary = real_build(records, *args, **kwargs)
@@ -2292,9 +2319,9 @@ def test_finalize_snapshot_isolated_from_later_mutation(
         collector._samples[0]["error"] = "摘要后改写"
         return summary
 
-    monkeypatch.setattr(_diagnostics_module, "build_summary", _spy_build)
+    monkeypatch.setattr(_legacy_integration, "build_summary", _spy_build)
 
-    real_raw = _diagnostics_module.write_raw_artifacts
+    real_raw = _legacy_integration.write_raw_artifacts
 
     def _spy_raw(output_dir: Path, records: Any, *, send_code_names: Any) -> Any:
         observed["raw_sample_count"] = len(records.samples)
@@ -2302,7 +2329,7 @@ def test_finalize_snapshot_isolated_from_later_mutation(
         observed["raw_first_error"] = records.samples[0]["error"]
         return real_raw(output_dir, records, send_code_names=send_code_names)
 
-    monkeypatch.setattr(_diagnostics_module, "write_raw_artifacts", _spy_raw)
+    monkeypatch.setattr(_legacy_integration, "write_raw_artifacts", _spy_raw)
 
     result = collector.finalize()
     assert result["verdict"] == "pass", result["reasons"]
@@ -2340,7 +2367,7 @@ def test_artifact_failure_verdict_priority(
     def _boom(*args: Any, **kwargs: Any) -> Any:
         raise RuntimeError("模拟写盘失败")
 
-    monkeypatch.setattr(_diagnostics_module, failure_stage, _boom)
+    monkeypatch.setattr(_legacy_integration, failure_stage, _boom)
     summary = collector.finalize()
 
     assert summary["artifacts"] is None

@@ -35,7 +35,7 @@ from _connect import (
     load_and_connect,
     safe_disconnect,
 )
-from src.real.safety_monitor import SafetyMonitor
+from src.real.rm65.safety_monitor import SafetyMonitor
 
 # 透传周期（与 rm_set_movev_canfd_init 的 dt 一致，控制器据此估算加减速）
 _DT_MS = 10                  # 透传周期 ms

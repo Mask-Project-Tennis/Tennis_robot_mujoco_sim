@@ -4,7 +4,8 @@
 
 - 模型、算法、仿真和真机模块的职责与依赖见[源码索引](../src/README.md)。
 - 实验、统计、绘图和工具入口见[脚本索引](../scripts/README.md)。
-- 按领域深入：[模型与资产](../src/robot/README.md)、[仿真栈](../src/sim/README.md)、[算法与管线](../src/ilqt/README.md)、[真机边界层](../src/real/README.md)。
+- 按领域深入：[模型与资产](../src/robot/README.md)、[仿真栈](../src/sim/README.md)、[算法与管线](../src/ilqt/README.md)、[真机边界层](../src/real/README.md)（机体子包 [RM65](../src/real/rm65/README.md) / [R1D](../src/real/r1d/README.md)）。
+- Unitree R1-A7-D 分级验收（工具已实现、仅离线/fake 验证；现场分项顺序/前置/判据，**待现场执行**）：[unitree_real_acceptance.md](unitree_real_acceptance.md)；工具约定 [scripts/tools/test_unitree_robot/README.md](../scripts/tools/test_unitree_robot/README.md)。
 - 常用命令与核心算法脚本：[脚本索引 §常用命令](../scripts/README.md#常用命令)、[§核心算法脚本](../scripts/README.md#核心算法脚本)。
 - Agent 文档分工、耦合判断与持续收敛标准：[Agent 可维护性治理](agent_maintainability_governance.md)。
 
@@ -26,7 +27,8 @@ docs/
 ├── rm65_tennis_report.md              ← 项目技术总览
 ├── rm65_mpc_fast_group_report.md      ← 组会汇报材料
 ├── r1d_v12_usage.md                   ← R1D×V12 使用/复现/限制（T9）
-└── r1d_v12_parallel_repair_plan.md    ← 复审修复与球场白线的 subagent 并行计划（已实施，见第 15 节）
+├── r1d_v12_parallel_repair_plan.md    ← 复审修复与球场白线的 subagent 并行计划（已实施，见第 15 节）
+└── unitree_real_acceptance.md         ← R1D 分级验收工具现场使用说明（待现场执行，不是已运行报告）
 ```
 
 ## 参考文档
@@ -41,6 +43,7 @@ docs/
 | `rm65_evaluate_usage.md` | 评估脚本：反弹球模式、图表生成 | 运行评估 |
 | `rm65_mpc_fast_group_report.md` | 快速版方法框架，面向组会汇报 | 组会准备 |
 | `r1d_v12_usage.md` | R1D×V12：两模式固定案例、配置分层、v2 产物/回放、论文 smoke、留出集限制 | 复现 / 验收 / 维护 |
+| [unitree_real_acceptance.md](unitree_real_acceptance.md) | Unitree R1-A7-D 分级验收工具现场使用说明：SDK 能力矩阵、01–07 分项顺序、G3/G4 前置、参数冻结、失败判据、产物与汇总读取（**待现场执行，不是已运行报告**） | 现场操作员 / 维护者 |
 | [r1d_v12_parallel_repair_plan.md](r1d_v12_parallel_repair_plan.md) | 2026-11-20 复审问题、A–E 文件独占分工、接口与依赖、球场白线验收；已实施并提交（第 15 节） | 协调者 / subagent 实施与复审 |
 | [agent_maintainability_governance.md](agent_maintainability_governance.md) | Agent 可维护性治理：文档分工（单一事实来源）、按变更场景判断耦合、导入/依赖检查与合理例外、来源证据与访问核对、持续收敛与验收标准 | 维护者 / 规划重构 / 迁移历史资料 |
 | [experiments/reports/2026-11-24-r1d-sim-integrity.md](experiments/reports/2026-11-24-r1d-sim-integrity.md) | R1D 仿真可信度整改总报告：47 条发现、切片 S0–S16、最终行为、验证与限制 | 验收 / 维护 |

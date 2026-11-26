@@ -17,9 +17,9 @@ _PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent.parent
 if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
-from src.real.config import RealRobotConfig
-from src.real.robot_interface import RobotInterface
-from src.real.safety_monitor import SafetyMonitor
+from src.real.rm65.config import RealRobotConfig
+from src.real.rm65.robot_interface import RobotInterface
+from src.real.rm65.safety_monitor import SafetyMonitor
 
 # 测试默认配置路径（保守参数）
 _TEST_CONFIG = _PROJECT_ROOT / "configs" / "real_robot_test.yaml"

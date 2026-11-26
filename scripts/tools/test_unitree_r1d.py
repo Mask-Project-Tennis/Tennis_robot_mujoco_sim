@@ -2,7 +2,7 @@
 
 诊断入口：加载机器人描述与硬件配置 → 经 ``build_r1d_arm`` 构造驱动
 （真实路径触发 SDK 懒加载，见 4.5/4.7）→ 执行
-``src.real.r1d_diagnostics.run_r1d_diagnostic`` → 输出 JSON 摘要 +
+``src.real.r1d.r1d_diagnostics.run_r1d_diagnostic`` → 输出 JSON 摘要 +
 CSV/NPZ 原始序列到 ``--output-dir``。
 
 参数纪律（主代理裁定 1）：
@@ -46,19 +46,19 @@ import yaml
 # 支持从 scripts/ 目录直接运行，确保 `from src.xxx` 可导入
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
 
-from src.real.r1d_command_policy import R1DSlotHold
-from src.real.r1d_config import (
+from src.real.r1d.r1d_command_policy import R1DSlotHold
+from src.real.r1d.r1d_config import (
     R1DHardwareConfig,
     load_r1d_hardware_config,
     validate_r1d_hardware_config,
 )
-from src.real.r1d_diagnostics import (
+from src.real.r1d.r1d_diagnostics import (
     R1DDiagnosticConfig,
     R1D_SDK_IDENTITY,
     run_r1d_diagnostic,
 )
-from src.real.r1d_factory import build_r1d_arm
-from src.real.r1d_types import R1D_SLOT_COUNT
+from src.real.r1d.r1d_factory import build_r1d_arm
+from src.real.r1d.r1d_types import R1D_SLOT_COUNT
 from src.robot.robot_profile import RobotProfile, load_robot_profile
 
 logger = logging.getLogger(__name__)

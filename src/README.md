@@ -11,7 +11,7 @@
 | `cpp/` | C++ 加速模块（pybind11：线性化、前向传递、约束检查） | `solver_cpp.py`, `mujoco_utils.h`, `cost_params.h` | 91 |
 | `perception/` | 球状态估计（6D 卡尔曼滤波 + 观测门控） | `ball_estimator.py`, `ball_obs_gate.py` | 31 |
 | `tennis/` | 网球抛物线预测 + 击打点计算 + 球拍接触判断 | `ball.py`, `hitting.py` | 24 |
-| `real/` | 真机边界层（RM65 真机路径 + R1D 阶段 4 单臂驱动栈；不含 MuJoCo 仿真；边界见 [real/README.md](real/README.md)） | `robot_interface.py`, `config.py`, `safety_monitor.py`, `ball_sensor.py`, `r1d_types.py`, `unitree_r1d_interface.py`, `r1d_factory.py` | 35（阶段 4 前口径；新增 9 个 `r1d_*` 驱动模块未计入） |
+| `real/` | 真机边界层：按机体拆分为 `rm65/`、`r1d/` 子包 + 共享层 + 旧路径 facade（不含 MuJoCo 仿真；导航见 [real/README.md](real/README.md)） | `rm65/`, `r1d/`, `adaptive_timer.py`, `ball_sensor.py`, `robot_arm_protocol.py` 等 | —（B1 拆分子包后按子包 README 维护） |
 | `joint_test/` | RM65 六关节跟踪实验（J1 整组波形预检 + J2a v2 指标契约：SINE 带常数项最小二乘频响、STEP 观测阶跃响应、六项指标状态/原因与缺失值传播；旧 Metrics 字段顺序与默认保持；J2b 运行产物：`manifest.json`/`config.json`/`results.csv` 与汇总图） | `types.py`, `analyzer.py`, `metric_semantics.py`, `experiment.py`, `plotter.py`, `safety.py`, `waveform.py`, `recorder.py`, `artifacts.py`, `run_artifacts/`, `batch_config.py` | — |
 | `utils/` | 通用工具（跨平台模型加载、噪声注入、数学、MuJoCo 派生常量刷新） | `mujoco_loader.py`, `noise.py`, `math_utils.py`, `mujoco_model_state.py` | 33 |
 
@@ -22,7 +22,7 @@
 - 模型描述/装配/资产/关节布局：[robot/README.md](robot/README.md)；文件级依赖闭包与模型装配：[model_assets/README.md](robot/model_assets/README.md)、[model_building/README.md](robot/model_building/README.md)。
 - 仿真环境/配置解析/回合编排/产物回放：[sim/README.md](sim/README.md)；子包 [configuration/](sim/configuration/README.md)、[episode/](sim/episode/README.md)、[artifacts/](sim/artifacts/README.md)。
 - 算法、MPC/iLQR/Tube、策略/组件、感知与噪声、PlanningEnv：[ilqt/README.md](ilqt/README.md)；机制细节 [docs/rm65_mpc_ilqr_core.md](../docs/rm65_mpc_ilqr_core.md)。
-- 真机边界层、RealRunner 生命周期、轨迹重演、R1-A7-D 阶段 4 契约：[real/README.md](real/README.md)。
+- 真机边界层安全红线与导航：[real/README.md](real/README.md)；RM-65B 路径 [real/rm65/README.md](real/rm65/README.md)、R1-A7-D 驱动 [real/r1d/README.md](real/r1d/README.md)、诊断数据层 [real/r1d/diagnostics/README.md](real/r1d/diagnostics/README.md)。
 - 六关节跟踪实验（J1 整组预检 / J2a 指标语义 / SIM·FAKE·REAL 执行与运行产物 / 批量入口）：[joint_test/README.md](joint_test/README.md)。
 
 ## 依赖方向
@@ -180,38 +180,30 @@ from src.real.r1d_factory import build_r1d_arm              # R1D 单臂驱动�
 - `ball.py`：抛物线轨迹预测（无空气阻力）+ serve_box 随机发球
 - `hitting.py`：击打点/时刻计算 + 球拍-球接触判断
 
-### real/ — 真机部署模块
+### real/ — 真机边界层（按机体子包）
 
-纯真机接口模块，不含 MuJoCo 仿真。规划计算由 `ilqt/planning_env.py` 提供。**完整模块边界、安全红线、RealRunner 生命周期、轨迹重演与 R1-A7-D 阶段 4 契约见 [real/README.md](real/README.md)；本节只保留索引要点。** 两条路径需区分：RM65 真机路径（现役，`configs/real_robot.yaml` + `src/real/`）与 R1D 阶段 4 单臂驱动路径（软件层完成、待实机验收，G3–G5 未启动）。
+纯真机接口模块，不含 MuJoCo 仿真；规划计算由 `ilqt/planning_env.py` 提供。**完整安全红线、
+共享层、机体子包导航与兼容语义见 [real/README.md](real/README.md)**；本节只保留索引要点。
+两条机体路径彼此独立，不得互相套用流程：RM-65B 真机路径（现役，`configs/real_robot.yaml`）
+与 Unitree R1-A7-D 阶段 4 单臂驱动与分级验收路径（**软件层完成、G3/G4/G5 未启动，未实机
+验收**）。
 
-- `config.py`：`RealRobotConfig` 配置数据类（从 YAML 加载，含控制器安全参数/PD 增益/感知配置）
-- `robot_interface.py`：`RobotInterface` Realman SDK 封装（角度控制 IP/CANFD 模式 + 连接时自动配置控制器安全参数）
-- `torque_to_position.py`：`TorqueToPositionIntegrator` 力矩→位置积分器（备用，位置模式不用）
-- `adaptive_timer.py`：`AdaptiveTimer` 在线自适应频率控制（EMA 平滑）
-- `safety_monitor.py`：`SafetyMonitor` 软件层安全检查（关节位置/速度/TCP 超限 → 委托 RobotInterface 急停）
-- `ball_sensor.py`：`BallSensor` ABC + `SimulatedBallSensor`（动捕/相机抽象接口）
-- `ball_perceiver.py`：`BallPerceiver` 球感知器（sensor → 有限差分速度 → KF 滤波 → pos/vel）
-- `robot_arm_protocol.py`：`RobotArmInterface` Protocol（@runtime_checkable，真机/Mock 共同接口）
-- `fake_robot.py`：`FakeRobot` Mock 实现（简单一阶动力学，测试用）
-- `real_runner.py`：`RealRunner` 真机部署主循环（start/step/stop 分步 + run_episode EpisodeRunner 编排）
-- `runner_factory.py`：工厂函数（build_robot_limits + build_solver 重导出 + build_real_robot_mpc_config + validate_rm65_profile 纯描述校验 + validate_rm65_runtime 运行能力校验 + load_validated_rm65_binding 加载绑定校验 helper + build_robot_arm 驱动工厂（可选 binding 复用） + 共享常量）
-- `robot_executor.py`：`RobotExecutor` 适配器（RobotArmInterface → ExecutorComponent）
-- `perception_adapter.py`：`PerceptionAdapter` 适配器（BallPerceiver → PerceptionComponent）
-- `safety_adapter.py`：`SafetyAdapter` 适配器（SafetyMonitor → SafetyComponent）
+| 子包/入口 | 内容 | README |
+|---|---|---|
+| `real/rm65/` | RM-65B 位置控制、RealRunner、三层安全、轨迹重演 | [real/rm65/README.md](real/rm65/README.md) |
+| `real/r1d/` | Unitree R1-A7-D 驱动、协议映射、只读诊断、分级验收 | [real/r1d/README.md](real/r1d/README.md) |
+| `real/r1d/diagnostics/` | R1D 诊断纯数据层（证据快照/纯评估/写盘） | [real/r1d/diagnostics/README.md](real/r1d/diagnostics/README.md) |
+| `real/` 共享层 | `adaptive_timer`/`ball_sensor`/`ball_perceiver`/`perception_adapter`/`resample_strategy`/`robot_arm_protocol` | [real/README.md](real/README.md) |
+| 旧顶层路径 | 薄兼容 facade（同一对象转发，禁止第二份实现） | [real/README.md §兼容路径](real/README.md#兼容路径) |
 
-#### R1-A7-D 单臂驱动栈（阶段 4，待实机验收——G3-G5 未启动，未实机验证）
-
-协议事实来源 `configs/robots/r1d_protocol_manifest.yaml`（G1 冻结）；硬件数值载体 `configs/robots/r1d_hardware_{left,right}.yaml`（全 null 待 G4 现场冻结）。验收证据见 `docs/experiments/reports/2026-11-17-unitree-stage4.md`。
-
-- `r1d_types.py`（4.2）：R1D 整机协议数据类型——`R1DStateFrame`/`R1DCommandFrame`/`R1DStatus` + Transport Protocol + hg `LowCmd_` 35 槽位常量（纯数据层，import 零副作用）
-- `r1d_mapping.py`（4.2）：`R1DJointMapping` 七关节名称映射——`q_sdk = sign·q_model + offset` 逐关节换算（模型序 = `profile.active_joint_names`，左 15-21/右 22-28），`extract_velocities` 速度换算唯一实现点（速度仅变符号）
-- `r1d_config.py`（4.2）：`R1DHardwareConfig` 硬件配置加载/结构校验/purpose 门槛（offline→read_only→motion 梯度收紧；校准/限值/timing null 禁代填）
-- `r1d_command_policy.py`（4.3）：`R1DCommandPolicy` 全机命令构造——首帧新鲜实测锚定、变化约束过界明确拒绝不静默截断、非目标槽位（对侧臂/头/腰/升降/底盘/夹爪/空槽）保持策略须全 28 槽显式给出（R5 修订，评审 2026-11-17：显式 > 拒绝——manifest 示例数值不作运行时默认，官方示例 q=0 保持自带 2s 插值防跳变，回退会拉非零姿态跳变）
-- `r1d_state_buffer.py`（4.4）：`R1DStateBuffer` 线程安全状态缓存——时效过期 + 会话隔离 + 序号保守语义（重复丢弃/严格递增/≥2^31 回绕/小幅回退丢弃）
-- `r1d_transport.py`（4.5）：`SdkR1DTransport` SDK 传输适配——SDK 懒加载（模块 import 零副作用）、open 只读不 acquire/publish、close 幂等 + 世代门；真实路径 unitree_sdk2py + CycloneDDS（本机 11.1.0 离线验证 / 部署目标 0.10.2 锁定）
-- `unitree_r1d_interface.py`（4.6）：★ `UnitreeR1DInterface` 驱动接口——生命周期状态机（CLOSED→READ_ONLY→ACTIVE→FAULT 终态）、单一发送线程、五类看门狗（命令过期/状态过期/周期超时/控制权丢失/未确认停止）、发布节奏每控制周期至多一帧（期限自实际发布时刻顺延、不追赶）、发布许可与停止登记同锁复查（未发布帧可撤销）、停止 = 有限帧序列 + 反馈确认（未确认 → FAULT 不退权，退权窗口急停升级并入终态）、发布记录与 capability_notes
-- `r1d_factory.py`（4.7）：`build_r1d_arm` 独立构造工厂（R13 冻结签名：必填 `acquire_timeout_s` + `clock` + 驱动 kwargs 透传；构造零传输副作用、失败先于传输创建；RM65 工厂拒绝 R1D profile，FakeRobot 不用于 R1D）
-- `r1d_diagnostics.py`（4.8）：`run_r1d_diagnostic` 只读核对/单关节低速正弦 tracking 诊断——JSON verdict + provenance 可追踪指标（含 `frame_aligned`）、tracking 验收阈值必填（缺失→fail 并注明仅完成采集）、误差按帧身份（`received_at`+`sequence`）消费制配对（同一帧重复采样只为一条命令作证）、发布超期判据 = 间隔 > 1.5×期限（半拍容差吸收发布开销）、非整周期回程受限速多拍、缺共享 clock/非目标状态时降级路径如实记录
+- B1 迁移后旧 `src.real.<name>`、`src.real.r1d_*`、`src.real.unitree_r1d_interface`、
+  `src.real.diagnostics` 全部是 facade；新代码优先 import 子包。
+- R1D 验收工具链（`acceptance.py`/`sdk_probe.py`/`acceptance_config.py`/分项 CLI +
+  `summarize_attempts`）已实现并通过离线/fake 测试，**未接真实 SDK/硬件**；现场使用说明见
+  [docs/unitree_real_acceptance.md](../docs/unitree_real_acceptance.md)（**待现场执行**），
+  工具约定见 [scripts/tools/test_unitree_robot/README.md](../scripts/tools/test_unitree_robot/README.md)。
+- 依赖方向：共享层不 import 机体子包；`rm65` 与 `r1d` 互不依赖；`src/` 不得 import
+  `scripts/`；导入期不得加载 SDK/MuJoCo、建 DDS 通道或写文件。
 
 ### utils/ — 工具
 

@@ -62,7 +62,7 @@
 | 仿真环境/配置解析/回合编排/产物回放 | [src/sim/README.md](src/sim/README.md) | [configuration](src/sim/configuration/README.md)、[episode](src/sim/episode/README.md)、[artifacts](src/sim/artifacts/README.md) |
 | 算法、MPC/iLQR/Tube、策略/组件、感知与噪声 | [src/ilqt/README.md](src/ilqt/README.md) | [docs/rm65_mpc_ilqr_core.md](docs/rm65_mpc_ilqr_core.md) |
 | 当前管线架构、历史架构与勘误 | [docs/architecture_and_algorithm.md](docs/architecture_and_algorithm.md) | [docs/rm65_mpc_ilqr_pipeline.md](docs/rm65_mpc_ilqr_pipeline.md) |
-| 真机边界层、轨迹重演、R1D 阶段 4 | [src/real/README.md](src/real/README.md) | [docs/r1d_v12_usage.md](docs/r1d_v12_usage.md) |
+| 真机边界层、轨迹重演、R1D 阶段 4 与分级验收 | [src/real/README.md](src/real/README.md) | 机体子包 [rm65](src/real/rm65/README.md) / [r1d](src/real/r1d/README.md)、[docs/unitree_real_acceptance.md](docs/unitree_real_acceptance.md)、[docs/r1d_v12_usage.md](docs/r1d_v12_usage.md) |
 | 脚本索引、常用命令、核心算法脚本 | [scripts/README.md](scripts/README.md) | 各脚本子包 README |
 | 实验设计/报告/数据 | [docs/experiments/README.md](docs/experiments/README.md) | [skills/experiment_design.md](skills/experiment_design.md) |
 | C++ 加速 | [docs/cpp_acceleration.md](docs/cpp_acceleration.md) | [src/README.md](src/README.md) |
@@ -101,6 +101,7 @@
 | 论文 smoke | `scripts.exp.paper_smoke` | `scripts.exp.run_r1d_paper_smoke` |
 | 配对统计 | `scripts.extract.paired_analysis` | `scripts.extract.paired_stats` |
 | 论文图表 | `scripts.plot.paper` | `scripts.plot.paper_figs` |
+| RM65 / R1D 机体实现 | `src.real.rm65` / `src.real.r1d` | `src.real.<name>`、`src.real.r1d_*`（同对象 facade） |
 
 - 新代码优先 import 新包；改兼容路径时必须转发到同一对象，禁止第二份实现。
 - 依赖方向：`types ← 实现模块 ← facade`；`src/` 不得 import `scripts/`；`artifacts` 不反向依赖 `episode`；import 期不得加载模型/启动仿真/写文件。
@@ -190,7 +191,10 @@ MPC 外循环（每 `replan_interval` 步重规划，far/mid/near 三阶段）+ 
 ## 真机部署边界
 
 真机部署架构、模块清单、RealRunner 生命周期、三层安全架构、轨迹重演字段语义与
-R1-A7-D 阶段 4 单臂驱动的红线/协议事实来源，统一维护在 [src/real/README.md](src/real/README.md)；
+R1-A7-D 阶段 4 单臂驱动的红线/协议事实来源，统一维护在 [src/real/README.md](src/real/README.md)
+（机体子包 [rm65/](src/real/rm65/README.md) / [r1d/](src/real/r1d/README.md)）；R1D 分级验收的
+分项顺序、前置、参数冻结与判据见 [docs/unitree_real_acceptance.md](docs/unitree_real_acceptance.md)
+（工具已实现并通过离线/fake 测试，未接真实 SDK/硬件；**待现场执行**，不是已运行报告）；
 R1D×V12 使用/复现/限制见 [docs/r1d_v12_usage.md](docs/r1d_v12_usage.md)。要点：
 
 - 真机路径（RM65）为位置控制（角度指令），规划计算使用 `src/ilqt/planning_env.py`（MuJoCo 纯计算）。

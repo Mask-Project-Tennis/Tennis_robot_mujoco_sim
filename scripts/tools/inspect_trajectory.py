@@ -24,9 +24,9 @@ import numpy as np
 # 支持从 scripts/ 目录直接运行，确保 from src.xxx 可导入
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
 
-from src.real.trajectory_recorder import TrajectoryRecorder
-from src.real.trajectory_safety import _JOINT_NAMES, check_joint_limits
-from src.real.trajectory_types import ReplayTrajectory
+from src.real.rm65.trajectory_recorder import TrajectoryRecorder
+from src.real.rm65.trajectory_safety import _JOINT_NAMES, check_joint_limits
+from src.real.rm65.trajectory_types import ReplayTrajectory
 
 
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
@@ -56,7 +56,7 @@ def _load_limits(
     Returns:
         (q_lower_deg, q_upper_deg, firmware_tcp) 三元组。
     """
-    from src.real.config import RealRobotConfig
+    from src.real.rm65.config import RealRobotConfig
 
     # M5: 默认加载项目 YAML，让操作员的 YAML 编辑生效
     effective_path = config_path

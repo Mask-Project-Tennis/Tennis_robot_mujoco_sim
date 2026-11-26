@@ -15,7 +15,7 @@
 | `exp/` | ~21 + 子包 | 活跃实验基础设施（exp9-15 + R1D 论文 smoke `paper_smoke/` + T7 调参 `r1d_tuning_*`：证据/门禁/调度） | `python scripts/exp/xxx.py --args` |
 | `extract/` | 10 + 子包 | 结果提取：日志/产物 → CSV/JSON（含 `paired_analysis/`） | `python scripts/extract/xxx.py` |
 | `plot/` | 15 + 子包 | 论文图表生成 + R1D per-case smoke 图（含 `paper/`） | `python scripts/plot/xxx.py` |
-| `tools/` | 22 | 独立工具（查看器·扫描·诊断·可视化·轨迹残影渲染·R1D 模型构建与预览·R1D 只读/低速诊断·R1D 传输发布基准） | `python scripts/tools/xxx.py` |
+| `tools/` | 23 + 分项目录 | 独立工具（查看器·扫描·诊断·可视化·轨迹残影渲染·R1D 模型构建与预览·R1D 只读/低速诊断·R1D 传输发布基准）+ `test_unitree_robot/` R1D 分级验收分项目录（已实现，离线/fake 验证） | `python scripts/tools/xxx.py`；分项见 [tools/test_unitree_robot/README.md](tools/test_unitree_robot/README.md) |
 | `test/` | 10 | 快速验证脚本 | `python scripts/test/xxx.py` |
 | `archive/` | 59 | 已归档（V6-V10 + tube + 旧实验 + 旧 sim 脚本） | 详见 `archive/README.md` |
 
@@ -37,7 +37,7 @@
 
 下列命令在仓库根目录执行；仿真/真机命令的边界与前置条件见各专题文档，未通过的验收能力不得当作已验收。
 
-**真机命令需现场授权（先读）**：`run_real_robot.py`、`replay_trajectory.py` 等真机入口执行**真机路径**前需现场授权，并满足对应机体既有前置——R1D 阶段 4 须 G3 实机只读通过、G4 全部确认项冻结（G3/G4 仅约束 Unitree R1D，不适用于 RM65）；RM65 按既有安全流程执行。`replay_trajectory.py` 未加 `--mock` 时**默认连接真机**，离线验证/流程演练必须显式加 `--mock`（FakeRobot，无真机）。本节仅汇总前置提示，不新增、不取消任何操作授权；详见 [src/real/README.md §安全红线](../src/real/README.md#安全红线先读)。
+**真机命令需现场授权（先读）**：`run_real_robot.py`、`replay_trajectory.py` 等真机入口执行**真机路径**前需现场授权，并满足对应机体既有前置——R1D 阶段 4 须 G3 实机只读通过、G4 全部确认项冻结（G3/G4 仅约束 Unitree R1D，不适用于 RM65）；RM65 按既有安全流程执行。`replay_trajectory.py` 未加 `--mock` 时**默认连接真机**，离线验证/流程演练必须显式加 `--mock`（FakeRobot，无真机）。本节仅汇总前置提示，不新增、不取消任何操作授权；详见 [src/real/README.md §安全红线](../src/real/README.md#安全红线先读)。R1D 分级验收的分项顺序、前置与判据见 [docs/unitree_real_acceptance.md](../docs/unitree_real_acceptance.md)（待现场执行，不是已运行报告）与 [tools/test_unitree_robot/README.md](tools/test_unitree_robot/README.md)。
 
 ```bash
 # 仿真（力矩模式，默认）
@@ -226,7 +226,7 @@ python scripts/exp/run_r1d_paper_smoke.py \
   不变），结束输出单行 `r1d_tuning_summary_v1` 摘要并写入 manifest `summary` 键。
   详见 `scripts/exp/README.md` §B4 失败生命周期与 worker/调度器退出码。
 
-## tools/ — 独立工具（阶段 2 新增 3 个，阶段 4 新增 2 个）
+## tools/ — 独立工具（阶段 2 新增 3 个，阶段 4 新增 2 个；`test_unitree_robot/` 为 R1D 分级验收分项目录）
 
 | 文件 | 用途 |
 |------|------|
@@ -234,8 +234,23 @@ python scripts/exp/run_r1d_paper_smoke.py \
 | `inspect_robot_model.py` | R1D 模型预览与可追溯参数导出（`--robot-config` r1d_left/right.yaml + `--runtime-config` 必传，输出 JSON 报告 + front/side/oblique 三视图，`--render` 可选；异常配置退出 2） |
 | `build_r1d_model.py` | R1D 官方整机 URDF → 双侧裸臂/环境/资产片段导出（字节确定，勿手改产物） |
 | `build_d2_model.py` | D2 历史资产构建（型号更正后保留，不作 R1-A7-D 验收） |
-| `test_unitree_r1d.py` | R1D 只读/低速诊断工具（阶段 4；四基础强制参数 `--robot-config`/`--hardware-config`/`--output-dir`/`--acquire-timeout-s`，`--mode read_only/tracking` 缺省 read_only；tracking 另强制 `--tracking-error-limit-rad` 与 `--stop-latency-limit-s` 验收阈值，且需 G4 冻结的 motion 档配置否则如实失败退出非 0；产物 JSON verdict + provenance 可追踪指标。**实机诊断入口：G3 通过前不得连接硬件，见 `docs/experiments/reports/2026-11-17-r1d-field-standby-protocol.md`；真机边界与 R1-A7-D 阶段 4 契约见 [src/real/README.md](../src/real/README.md)**） |
+| `test_unitree_r1d.py` | R1D 只读/低速诊断工具（阶段 4；四基础强制参数 `--robot-config`/`--hardware-config`/`--output-dir`/`--acquire-timeout-s`，`--mode read_only/tracking` 缺省 read_only；tracking 另强制 `--tracking-error-limit-rad` 与 `--stop-latency-limit-s` 验收阈值，且需 G4 冻结的 motion 档配置否则如实失败退出非 0；产物 JSON verdict + provenance 可追踪指标。**实机诊断入口：G3 通过前不得连接硬件，见 `docs/experiments/reports/2026-11-17-r1d-field-standby-protocol.md`；分级验收分项流程见 [docs/unitree_real_acceptance.md](../docs/unitree_real_acceptance.md)（待现场执行）；真机边界与 R1-A7-D 阶段 4 契约见 [src/real/README.md](../src/real/README.md)**） |
 | `bench_r1d_transport_publish.py` | R1D 传输层发布路径基准（离线 fake SDK，不加载 unitree_sdk2py/cyclonedds）：对照冻结基线 `9a5b3f7` 旧无锁 publish/close 与当前 `SdkR1DTransport`，测发布 p50/p99、组包+CRC、RLock 开销与 close 在途 Write 等待；强制自检 `write_in_flight_at_close` 基线与当前实现分别为 True/False，失败非零退出。`--pairs/--rounds/--build-iterations/--lock-iterations/--close-block-ms/--json`，非性能门禁、不外推实机 DDS 时序） |
+
+### test_unitree_robot/ — R1D 分级验收分项目录（已实现，离线/fake 验证）
+
+`scripts/tools/test_unitree_robot/` 承载 Unitree R1-A7-D 分级验收的分项脚本：
+`01_sdk_offline.py`、`02_read_only.py`、`03_control_hold.py`、`04_point_to_point.py`、
+`05_stop_exit.py`、`06_single_joint.py`、`07_multi_joint.py` 与共享 `_common.py`，另有
+`summarize_attempts.py` 只读汇总。每项独立运行、独立 attempt 目录（已存在拒绝覆盖）；
+运动项需 `--enable-motion` + 摘要 + 操作员确认（非 TTY 需 `--yes`），确认/参数失败在
+连接前退出 2；`06` 单关节由模板唯一非零增量决定、`07` 用 `--mode sequential|simultaneous`，
+逐关节判阈、失败即停不重试；不提供跳过前置的一键全跑入口。退出码 `0`=pass/`1`=fail 或
+aborted（`01` 的 `unverifiable` 为 1）/`2`=用法错误。现场执行说明与判据见
+[docs/unitree_real_acceptance.md](../docs/unitree_real_acceptance.md)（**待现场执行**），
+工具细节见 [tools/test_unitree_robot/README.md](tools/test_unitree_robot/README.md)。
+**未接真实 SDK/硬件，G3/G4/G5 未启动**；旧只读/低速诊断入口 `test_unitree_r1d.py` 继续
+保留，产物 `r1d_diagnostic_v1` 语义不变。
 
 其余 17 个既有工具（查看器·扫描·诊断·可视化·轨迹残影渲染）完整清单见 `scripts/tools/` 目录。
 

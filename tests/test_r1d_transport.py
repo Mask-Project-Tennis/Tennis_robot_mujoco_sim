@@ -17,6 +17,7 @@ import subprocess
 import sys
 import threading
 import time
+from itertools import pairwise
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Callable
@@ -24,6 +25,7 @@ from typing import Any, Callable
 import numpy as np
 import pytest
 
+import src.real.r1d.r1d_transport as r1d_transport_impl_module
 import src.real.r1d_transport as r1d_transport_module
 from src.real.r1d_config import (
     R1DCalibrationConfig,
@@ -43,8 +45,12 @@ from src.real.r1d_transport import (
     _SdkBundle,
 )
 from src.real.r1d_types import (
+    R1D_SDK_API_NAMES,
+    R1D_SDK_STAGES,
     R1D_SLOT_COUNT,
     R1DCommandFrame,
+    R1DSdkCallEvent,
+    R1DSdkPublishPayload,
     R1DStateFrame,
     R1DTransport,
 )
@@ -1530,7 +1536,7 @@ def test_close_slow_warning_threshold(
     transport.acquire_control()
     transport._clock = _SequenceClock([0.0, elapsed])  # type: ignore[attr-defined]
 
-    with caplog.at_level(logging.WARNING, logger="src.real.r1d_transport"):
+    with caplog.at_level(logging.WARNING, logger="src.real.r1d.r1d_transport"):
         transport.close()  # 不抛错：告警不改变成功语义
 
     assert ("拆卸耗时" in caplog.text) is expect_warning, caplog.text
@@ -1615,3 +1621,550 @@ def test_from_hardware_config_injects_communication_params() -> None:
     assert sdk.factory_iface == "site_if0"
     assert any(e.startswith("subscriber_new:rt/lowstate") for e in sdk.events)
     transport.close()
+
+
+# ---------------------------------------------------------------------------
+# 观察钩子/事件发射路径（M8b：真实 SdkR1DTransport 的 _emit 与 payload 组包）
+# ---------------------------------------------------------------------------
+
+
+class _CountingClock(_FakeClock):
+    """计数时钟替身：记录调用次数，用于验证默认路径零额外时钟读取。"""
+
+    def __init__(self, start: float = 100.0, step: float = 0.01) -> None:
+        super().__init__(start=start, step=step)
+        self.calls = 0
+
+    def __call__(self) -> float:
+        self.calls += 1
+        return super().__call__()
+
+
+class _CollectingObserver:
+    """观察钩子替身：按到达顺序收集事件（不修改驱动语义）。"""
+
+    def __init__(self) -> None:
+        self.events: list[R1DSdkCallEvent] = []
+
+    def __call__(self, event: R1DSdkCallEvent) -> None:
+        self.events.append(event)
+
+
+def _run_lifecycle_with_observer(
+    sdk: _FakeSdk,
+    *,
+    clock: Any,
+    observer: Any,
+) -> SdkR1DTransport:
+    """用 fake bundle 走 open→acquire→publish→release→close 全生命周期。"""
+    sdk.switcher_checks = [(0, {"name": ""})]
+    transport = _make_transport(sdk, clock=clock)
+    if observer is not None:
+        transport.set_observer(observer)
+    transport.open(lambda frame: None)
+    transport.acquire_control()
+    transport.publish(_sentinel_command_frame())
+    transport.release_control()
+    transport.close()
+    return transport
+
+
+def test_transport_declares_real_sdk_evidence_kind() -> None:
+    """真实传输类必须带类级 evidence_kind=real_sdk（汇总侧默认契约）。"""
+    assert SdkR1DTransport.evidence_kind == "real_sdk"
+
+
+def test_injected_bundle_transport_declares_fake_evidence_kind() -> None:
+    """显式注入 bundle（测试/替身来源）→ 实例 evidence_kind 必须是 fake。
+
+    回归 C1-ST01：旧实现只有类属性 real_sdk，注入 _FakeSdk bundle 的真实
+    ``SdkR1DTransport`` 会被验收汇总当成实机记录。实例属性按构造事实覆盖类默认。
+    """
+    transport = _make_transport(_FakeSdk())
+
+    # 实例标记覆盖类默认：类属性仍作为“真实实现”默认契约，实例值据实为 fake。
+    assert transport.evidence_kind == "fake"
+    assert SdkR1DTransport.evidence_kind == "real_sdk"
+    assert transport.evidence_kind != SdkR1DTransport.evidence_kind
+
+
+def test_injected_bundle_transport_resolves_as_fake_in_acceptance() -> None:
+    """端到端负例：验收侧 provenance 解析必须把注入 bundle 的实例判为 fake。
+
+    直接调用 acceptance 的私有分类函数（``run_r1d_acceptance`` 需完整回合产物，
+    此处只覆盖其输入来源分类，避免构造重型端到端流程）。
+    """
+    from src.real.r1d.acceptance import _resolve_evidence_kind
+
+    transport = _make_transport(_FakeSdk())
+    assert _resolve_evidence_kind(transport) == "fake"
+
+
+def test_lazy_loaded_bundle_transport_keeps_real_sdk_evidence_kind(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``bundle=None`` 走真实懒加载路径时实例仍记 real_sdk（不误伤真实构造）。
+
+    用 monkeypatch 替换 ``_load_sdk_bundle``（不导入真实 SDK、不建 DDS 通道），
+    只验证构造事实分支：无注入 → real_sdk。
+    """
+    sdk = _FakeSdk()
+    monkeypatch.setattr(
+        r1d_transport_impl_module, "_load_sdk_bundle", lambda: sdk.bundle()
+    )
+    transport = SdkR1DTransport(
+        dds_domain=0,
+        network_interface="fake0",
+        switcher_timeout_s=0.1,
+        acquire_timeout_s=0.5,
+        release_retry_interval_s=0.0,
+        clock=_FakeClock(),
+        bundle=None,
+    )
+
+    assert transport.evidence_kind == "real_sdk"
+
+
+def test_legacy_facade_forwards_same_build_lowcmd_object() -> None:
+    """兼容 facade 必须转发同一对象（防第二份实现分叉；m5 恢复断言）。
+
+    历史 monkeypatch 只打旧路径 ``src.real.r1d_transport._build_lowcmd``；
+    若 facade 与实现模块各自持有一份 ``_build_lowcmd``，补丁将只能影响其中
+    一条路径，生产发布可能静默绕过测试补丁。
+    """
+    assert (
+        r1d_transport_module._build_lowcmd
+        is r1d_transport_impl_module._build_lowcmd
+    )
+
+
+def test_observer_event_stream_follows_real_call_sites() -> None:
+    """observer 收到的事件流来自真实 SDK 调用点（api/stage/outcome/序号/会话）。"""
+    observer = _CollectingObserver()
+    transport = _run_lifecycle_with_observer(
+        _FakeSdk(), clock=_CountingClock(), observer=observer
+    )
+    events = observer.events
+    assert events
+
+    apis = [event.api for event in events]
+    assert set(apis) <= set(R1D_SDK_API_NAMES)
+    for expected in (
+        "channel_factory_initialize",
+        "subscriber_create",
+        "subscriber_init",
+        "switcher_create",
+        "switcher_set_timeout",
+        "switcher_init",
+        "switcher_check_mode",
+        "publisher_create",
+        "publisher_init",
+        "publisher_write",
+        "publisher_close",
+        "subscriber_close",
+    ):
+        assert expected in apis, f"缺少事件 {expected}"
+
+    assert all(event.stage in R1D_SDK_STAGES for event in events)
+    assert all(event.outcome == "ok" for event in events)
+
+    stage_by_api = {event.api: event.stage for event in events}
+    assert stage_by_api["channel_factory_initialize"] == "open"
+    assert stage_by_api["subscriber_create"] == "open"
+    assert stage_by_api["subscriber_init"] == "open"
+    assert stage_by_api["switcher_create"] == "acquire"
+    assert stage_by_api["publisher_create"] == "acquire"
+    assert stage_by_api["publisher_write"] == "publish"
+    assert stage_by_api["publisher_close"] == "release"
+    assert stage_by_api["subscriber_close"] == "close"
+
+    # 序号单调且连续；时间单调（returned_at >= called_at，跨事件不回退）。
+    assert [event.sequence for event in events] == list(range(len(events)))
+    for event in events:
+        assert event.returned_at >= event.called_at
+    for previous, current in pairwise(events):
+        assert current.called_at > previous.called_at
+
+    # 会话号：open 建立会话前的事件 session_id 为 None，之后同一会话号贯穿。
+    session_ids = {event.session_id for event in events if event.session_id is not None}
+    assert len(session_ids) == 1
+    session_id = session_ids.pop()
+    assert stage_by_api["publisher_write"] == "publish"
+    for event in events:
+        if event.api in ("channel_factory_initialize", "subscriber_create"):
+            assert event.session_id is None
+        else:
+            assert event.session_id == session_id
+    assert transport.sdk_event_error_count() == 0
+
+
+def test_publisher_write_event_payload_matches_lowcmd_transcription() -> None:
+    """publisher_write 事件 payload 与 LowCmd_ 的 35 槽/模式/CRC 逐字段一致。"""
+    sdk = _FakeSdk()
+    sdk.switcher_checks = [(0, {"name": ""})]
+    observer = _CollectingObserver()
+    command = _sentinel_command_frame()
+    transport = _make_transport(sdk)
+    transport.set_observer(observer)
+    transport.open(lambda frame: None)
+    transport.acquire_control()
+    transport.publish(command)
+
+    write_events = [event for event in observer.events if event.api == "publisher_write"]
+    assert len(write_events) == 1
+    event = write_events[0]
+    assert event.stage == "publish"
+    assert event.outcome == "ok"
+    assert event.detail["write_result"] is True
+    payload = event.payload
+    assert payload is not None
+
+    msg = sdk.publishers[0].messages[-1]
+    assert payload.crc == int(msg.crc) == int(event.detail["crc"])
+    assert payload.mode_pr == int(command.mode_pr)
+    assert payload.mode_machine == int(command.mode_machine)
+    assert int(msg.mode_machine) == int(command.mode_machine)
+    assert msg.reserve == [0, 0, 0, 0]
+
+    for field_name in ("q", "dq", "kp", "kd", "tau"):
+        values = getattr(payload, field_name)
+        assert values.shape == (R1D_SLOT_COUNT,)
+        np.testing.assert_allclose(values, getattr(command, field_name))
+    np.testing.assert_array_equal(
+        payload.motor_mode, command.motor_mode.astype(np.uint8)
+    )
+    assert len(msg.motor_cmd) == R1D_SLOT_COUNT
+    for slot in range(R1D_SLOT_COUNT):
+        motor = msg.motor_cmd[slot]
+        assert int(motor.mode) == int(command.motor_mode[slot])
+        assert motor.q == pytest.approx(float(command.q[slot]))
+        assert motor.dq == pytest.approx(float(command.dq[slot]))
+        assert motor.kp == pytest.approx(float(command.kp[slot]))
+        assert motor.kd == pytest.approx(float(command.kd[slot]))
+        assert motor.tau == pytest.approx(float(command.tau[slot]))
+        assert motor.reserve == 0
+
+
+def test_no_observer_lifecycle_has_no_event_clock_overhead() -> None:
+    """默认不装 observer：零事件；相对基线只多出 observer 事件所需的时钟读取。
+
+    ``_begin_call`` 在未安装 observer 时直接返回 None（不读时钟），因此
+    安装 observer 的额外时钟读取应恰好等于 2×事件数（发起 + 返回各一次）。
+    """
+    baseline_clock = _CountingClock()
+    _run_lifecycle_with_observer(
+        _FakeSdk(), clock=baseline_clock, observer=None
+    )
+
+    observer = _CollectingObserver()
+    clock = _CountingClock()
+    transport = _run_lifecycle_with_observer(
+        _FakeSdk(), clock=clock, observer=observer
+    )
+    assert observer.events
+    assert transport.sdk_event_error_count() == 0
+    assert clock.calls - baseline_clock.calls == 2 * len(observer.events)
+
+
+def test_observer_exception_does_not_change_driver_semantics() -> None:
+    """observer 抛异常只计数，不改变正常返回、也不吞掉发布异常。"""
+
+    def _boom(event: R1DSdkCallEvent) -> None:
+        raise RuntimeError("observer boom")
+
+    sdk = _FakeSdk()
+    sdk.switcher_checks = [(0, {"name": ""})]
+    transport = _make_transport(sdk)
+    transport.set_observer(_boom)
+    transport.open(lambda frame: None)
+    transport.acquire_control()
+    assert transport.publish(_sentinel_command_frame()) is None
+    assert transport.sdk_event_error_count() > 0
+    transport.release_control()
+    transport.close()
+
+    # 发布异常仍按原语义抛出 R1DPublishError（observer 异常不得替换它）。
+    sdk2 = _FakeSdk()
+    sdk2.switcher_checks = [(0, {"name": ""})]
+    transport2 = _make_transport(sdk2)
+    transport2.set_observer(_boom)
+    transport2.open(lambda frame: None)
+    transport2.acquire_control()
+    sdk2.publisher_fail_write = True
+    with pytest.raises(R1DPublishError, match="fake write failure"):
+        transport2.publish(_sentinel_command_frame())
+    transport2.close()
+
+
+# ---------------------------------------------------------------------------
+# GLM-002 / I-1 审查修复回归（Write 失败事件语义 + 并发事件序号唯一性）
+# ---------------------------------------------------------------------------
+
+
+class _ThreadSafeCollectingObserver:
+    """线程安全观察钩子替身：并发收集事件，主线程取不可变快照断言。"""
+
+    def __init__(self) -> None:
+        self._events: list[R1DSdkCallEvent] = []
+        self._lock = threading.Lock()
+
+    def __call__(self, event: R1DSdkCallEvent) -> None:
+        with self._lock:
+            self._events.append(event)
+
+    def snapshot(self) -> list[R1DSdkCallEvent]:
+        """返回已收集事件的独立快照（按到达顺序，仅作集合/计数断言）。"""
+        with self._lock:
+            return list(self._events)
+
+
+def _sentinel_publish_payload(marker: int) -> R1DSdkPublishPayload:
+    """构造带唯一 crc 标记的合法发布负载（测试专用有限值，非实机数值）。"""
+    n = R1D_SLOT_COUNT
+    return R1DSdkPublishPayload(
+        q=np.full(n, 0.25),
+        dq=np.zeros(n),
+        kp=np.ones(n),
+        kd=np.zeros(n),
+        tau=np.zeros(n),
+        motor_mode=np.zeros(n, dtype=np.uint8),
+        mode_pr=0,
+        mode_machine=7,
+        crc=marker,
+    )
+
+
+class _YieldingClock:
+    """在取时刻时主动让出 GIL 的单调时钟替身（测试专用，不等待真实时间）。
+
+    I-1 回归用例用它放大“读事件序号 → 自增”之间的并发窗口：修复前该区间
+    无锁，多个线程会读到同一 ``_event_sequence``；``time.sleep(0)`` 只让出
+    执行权（零等待），使用例离线、快速且能稳定暴露旧实现的重复序号。
+    """
+
+    def __init__(self, start: float = 100.0, step: float = 0.01) -> None:
+        self._now = start
+        self._step = step
+
+    def __call__(self) -> float:
+        time.sleep(0)  # 仅让出 GIL 执行权，不依赖真实时钟等待
+        now = self._now
+        self._now += self._step
+        return now
+
+
+def test_publish_write_false_event_records_error_with_raw_detail() -> None:
+    """GLM-002：Write 返回 False 时事件记 outcome=error，detail/payload 保留原始事实。
+
+    验收事件流只看 ``outcome``；此前失败写入被记成 ok 会把真实失败当成功。
+    修复后 error_type/error_message 来自同一个 ``R1DPublishError``，detail 保留
+    ``write_result=False``、crc、模式与 topic，payload 照常携带；抛出的异常
+    时点（io 锁外）/类型/消息不变。
+    """
+    sdk = _FakeSdk()
+    sdk.switcher_checks = [(0, {"name": ""})]
+    observer = _CollectingObserver()
+    transport = _make_transport(sdk)
+    transport.set_observer(observer)
+    transport.open(lambda frame: None)
+    transport.acquire_control()
+    sdk.publisher_write_result = False
+    with pytest.raises(
+        R1DPublishError,
+        match=r"lowcmd Write 返回失败（DDS 写入未成功，命令未确认送达）",
+    ):
+        transport.publish(_sentinel_command_frame())
+
+    write_events = [event for event in observer.events if event.api == "publisher_write"]
+    assert len(write_events) == 1
+    event = write_events[0]
+    assert event.stage == "publish"
+    assert event.outcome == "error"
+    assert event.error_type == "R1DPublishError"
+    assert event.error_message == "lowcmd Write 返回失败（DDS 写入未成功，命令未确认送达）"
+    # 原始 SDK 返回事实完整保留（失败不得被改写成成功）
+    assert event.detail["write_result"] is False
+    assert event.detail["topic"] == transport._lowcmd_topic  # type: ignore[attr-defined]
+    assert event.detail["mode_pr"] == 0
+    assert event.detail["mode_machine"] == 7
+    # 命令确实写入了 DDS，payload 是原始事实，失败事件仍须携带
+    payload = event.payload
+    assert payload is not None
+    assert event.detail["crc"] == payload.crc
+    assert transport.sdk_event_error_count() == 0
+    transport.release_control()
+    transport.close()
+
+
+def test_concurrent_emit_sequences_are_unique_and_contiguous() -> None:
+    """I-1：≥4 线程并发 ``_emit`` 后事件序号严格互不相同且构成 0..N-1。"""
+    transport = _make_transport(_FakeSdk(), clock=_YieldingClock())
+    observer = _ThreadSafeCollectingObserver()
+    transport.set_observer(observer)
+
+    thread_count = 4
+    per_thread = 60
+    barrier = threading.Barrier(thread_count)
+    errors: list[Exception] = []
+
+    def _emit_batch() -> None:
+        barrier.wait()
+        for _ in range(per_thread):
+            transport._emit(
+                api="publisher_write",
+                stage="publish",
+                called_at=0.0,
+                detail={"topic": "rt/lowcmd"},
+                session_id=0,
+            )
+
+    threads = [
+        _thread_with_errors(_emit_batch, errors, name=f"emit-{index}")
+        for index in range(thread_count)
+    ]
+    for thread in threads:
+        thread.start()
+    _join_threads(*threads)
+
+    assert errors == []
+    events = observer.snapshot()
+    total = thread_count * per_thread
+    assert len(events) == total
+    sequences = [event.sequence for event in events]
+    assert len(set(sequences)) == total
+    assert sorted(sequences) == list(range(total))
+
+
+def test_concurrent_publisher_write_payload_rows_join_by_unique_sequence() -> None:
+    """I-1：并发 publisher_write 的 payload 行与事件按唯一 sequence 一一对应。
+
+    验收按 ``event.sequence`` 关联 ``sdk_call_events.csv`` 与
+    ``sdk_publish_payloads.npz``；序号若重复，关联会歧义。本用例用验收
+    recorder 记录并发写入，校验序号唯一、payload 行与事件 detail 一致、
+    每行 crc 标记无丢失/重复。
+    """
+    # 仅本用例需要验收 recorder，延迟 import 以免文件顶部加载验收模块。
+    from src.real.r1d.acceptance import _SdkEventRecorder
+
+    transport = _make_transport(_FakeSdk(), clock=_YieldingClock())
+    recorder = _SdkEventRecorder()
+    transport.set_observer(recorder.observe)
+
+    thread_count = 4
+    per_thread = 50
+    total = thread_count * per_thread
+    barrier = threading.Barrier(thread_count)
+    errors: list[Exception] = []
+
+    def _emit_batch(thread_index: int) -> None:
+        barrier.wait()
+        for index in range(per_thread):
+            marker = thread_index * per_thread + index
+            transport._emit(
+                api="publisher_write",
+                stage="publish",
+                called_at=0.0,
+                detail={
+                    "topic": "rt/lowcmd",
+                    "write_result": True,
+                    "crc": marker,
+                    "mode_pr": 0,
+                    "mode_machine": 7,
+                },
+                payload=_sentinel_publish_payload(marker),
+                session_id=0,
+            )
+
+    threads = [
+        _thread_with_errors(
+            lambda thread_index=thread_index: _emit_batch(thread_index),
+            errors,
+            name=f"payload-{thread_index}",
+        )
+        for thread_index in range(thread_count)
+    ]
+    for thread in threads:
+        thread.start()
+    _join_threads(*threads)
+
+    assert errors == []
+    assert recorder.observer_error_count == 0
+
+    payload_events = [
+        row for row in recorder.events() if row["api"] == "publisher_write"
+    ]
+    assert len(payload_events) == total
+    assert all(row["has_payload"] for row in payload_events)
+    event_sequences = [row["sequence"] for row in payload_events]
+    assert len(set(event_sequences)) == total
+    assert sorted(event_sequences) == list(range(total))
+
+    payload_rows = recorder.payloads()
+    assert len(payload_rows) == total
+    row_crc_by_sequence: dict[int, int] = {}
+    for row in payload_rows:
+        sequence = row["sequence"]
+        assert sequence not in row_crc_by_sequence, f"payload 行 sequence 重复: {sequence}"
+        row_crc_by_sequence[sequence] = int(row["crc"])
+    detail_crc_by_sequence = {
+        row["sequence"]: int(row["detail"]["crc"]) for row in payload_events
+    }
+    # 事件与 payload 行的归属一致；crc 标记集合无丢失/重复
+    assert row_crc_by_sequence == detail_crc_by_sequence
+    assert sorted(row_crc_by_sequence) == list(range(total))
+    assert sorted(row_crc_by_sequence.values()) == list(range(total))
+
+
+def test_concurrent_observer_exceptions_count_exactly(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """I-1：并发下观察者异常计数不丢（精确等于抛异常次数）。
+
+    观察者按事件序号奇偶二分：偶数序号抛异常、奇数序号正常收集。事件序号
+    由传输层分配且并发唯一连续，因此异常次数确定可算（total//2）；计数若
+    因无锁自增丢失，断言立即失败。
+    """
+    # 只看计数语义，屏蔽 120 条异常日志（logging 级别仅本用例内提升）。
+    caplog.set_level(logging.CRITICAL, logger="src.real.r1d.r1d_transport")
+
+    transport = _make_transport(_FakeSdk(), clock=_YieldingClock())
+    thread_count = 4
+    per_thread = 60
+    total = thread_count * per_thread
+    barrier = threading.Barrier(thread_count)
+    errors: list[Exception] = []
+    survived: list[R1DSdkCallEvent] = []
+    survived_lock = threading.Lock()
+
+    def _flaky_observer(event: R1DSdkCallEvent) -> None:
+        if event.sequence % 2 == 0:
+            raise RuntimeError("并发观察者异常")
+        with survived_lock:
+            survived.append(event)
+
+    transport.set_observer(_flaky_observer)
+
+    def _emit_batch() -> None:
+        barrier.wait()
+        for _ in range(per_thread):
+            transport._emit(
+                api="publisher_write",
+                stage="publish",
+                called_at=0.0,
+                detail={"topic": "rt/lowcmd"},
+                session_id=0,
+            )
+
+    threads = [
+        _thread_with_errors(_emit_batch, errors, name=f"observer-{index}")
+        for index in range(thread_count)
+    ]
+    for thread in threads:
+        thread.start()
+    _join_threads(*threads)
+
+    assert errors == []
+    assert transport.sdk_event_error_count() == total // 2
+    assert sorted(event.sequence for event in survived) == list(
+        range(1, total, 2)
+    )

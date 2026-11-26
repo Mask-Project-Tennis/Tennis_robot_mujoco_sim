@@ -7,7 +7,11 @@
 - ``evaluate_diagnostic`` 的判定文案、原因顺序、重复项、aborted 优先级与
   兜底；幂等且不修改输入记录；
 - 实际发布目标跨度对选中关节/换算参数的语义；
-- 停止延迟双口径、缺阈值、无配对样本等证据不足场景。
+- 停止延迟双口径、缺阈值、无配对样本等证据不足场景；
+- 关节跟踪相位的实际反馈响应比门（C1-SP01）：完美跟踪通过、静止/反向反馈
+  即使目标覆盖与 RMS 正常也不得通过；
+- 单/多关节验收判定必须由 ``checks["joint_tracking"]`` 参与（C1-R05）：证据
+  缺失或 ``all_phases_passed`` 非 True 时不得仅凭调用方 reasons 旁路通过。
 
 全部用例只构造 ``DiagnosticRecords`` 快照与轻量配置，不实例化驱动、
 不 sleep、不写文件；对旧模块的 import 仅用于覆盖兼容导出的转发路径（旧模块
@@ -30,19 +34,27 @@ from typing import Any, get_origin, get_type_hints
 import numpy as np
 import pytest
 
-from src.real.diagnostics import (
+from src.real.r1d.diagnostics import (
+    AcceptanceAttemptIdentity,
+    AcceptanceRecords,
     DiagnosticConfigView,
     DiagnosticEvaluation,
     DiagnosticRecords,
+    snapshot_acceptance_records,
     snapshot_records,
 )
-from src.real.diagnostics.evaluation import (
+from src.real.r1d.diagnostics.evaluation import (
+    _MOTION_EVIDENCE_MIN_RESPONSE_RATIO,
+    _evaluate_continuous_joint_window,
+    _evaluate_joint_phase,
+    _JointRampPhase,
     _pair_feedback_frames,
     compute_publish_interval_metrics,
     compute_tracking_error_metrics,
+    evaluate_acceptance,
     evaluate_diagnostic,
 )
-from src.real.r1d_diagnostics import R1DDiagnosticConfig
+from src.real.r1d.r1d_diagnostics import R1DDiagnosticConfig
 
 # 模型序 7 关节（SDK→模型换算参数取自现场校准节；测试固定值）
 _SIGNS = (1, -1, 1, -1, 1, -1, 1)
@@ -50,7 +62,12 @@ _OFFSETS = (0.0, 0.05, -0.1, 0.2, -0.3, 0.4, 0.0)
 _JOINT_COUNT = 7
 
 _EVALUATION_PATH = (
-    Path(__file__).resolve().parents[1] / "src" / "real" / "diagnostics" / "evaluation.py"
+    Path(__file__).resolve().parents[1]
+    / "src"
+    / "real"
+    / "r1d"
+    / "diagnostics"
+    / "evaluation.py"
 )
 
 
@@ -1109,7 +1126,7 @@ def test_evaluation_module_imports_are_pure() -> None:
         "math",
         "numpy",
         "typing",
-        "src.real.diagnostics.records",
+        "src.real.r1d.diagnostics.records",
     }, modules
     # 禁止文件/时钟/子进程/旧模块依赖
     for node in ast.walk(tree):
@@ -1129,8 +1146,8 @@ def test_frozen_signatures_and_joint_count_source() -> None:
     断言模块常量与配置事实来源一致、四个函数参数名与类型标注完整，防止旧
     模块按签名转发时契约漂移。
     """
-    from src.real import r1d_config
-    from src.real.diagnostics import evaluation
+    from src.real.r1d import r1d_config
+    from src.real.r1d.diagnostics import evaluation
 
     assert evaluation._R1D_ARM_JOINT_COUNT == r1d_config.R1D_ARM_JOINT_COUNT == 7
     assert evaluation._PUBLISH_INTERVAL_TOLERANCE_S == 1e-9
@@ -1160,3 +1177,645 @@ def test_frozen_signatures_and_joint_count_source() -> None:
     assert get_origin(publish_hints["published_ats"]) is Sequence
     assert publish_hints["deadline_s"] == float | None
     assert publish_hints["return"] == dict[str, Any]
+
+
+# ---------------------------------------------------------------------------
+# C1-SP01：实际反馈响应比门（静止/反向反馈不得判通过）
+# ---------------------------------------------------------------------------
+
+_TRACKING_ANCHOR = np.array(
+    [0.1, -0.1, 0.2, -0.2, 0.05, -0.05, 0.0], dtype=np.float64
+)
+"""关节跟踪相位测试锚点（模型序；与审查证据 single-ignore 场景一致）。"""
+
+
+@dataclass(frozen=True)
+class _JointTrackingConfigView:
+    """关节跟踪纯判定用最小配置视图（只提供判定实际读取的字段）。"""
+
+    control_period_s: float = 0.002
+    sample_period_s: float = 0.002
+    joint_signs: tuple[int, ...] = _SIGNS
+    joint_offsets_rad: tuple[float, ...] = _OFFSETS
+    joint_names: tuple[str, ...] = tuple(
+        f"joint_{index}" for index in range(_JOINT_COUNT)
+    )
+
+
+def _sdk_from_model(model: np.ndarray) -> np.ndarray:
+    """模型序目标 → SDK 槽位值（与驱动换算互逆；测试使用固定符号/偏置）。"""
+    signs = np.asarray(_SIGNS, dtype=np.float64)
+    offsets = np.asarray(_OFFSETS, dtype=np.float64)
+    return np.asarray(model, dtype=np.float64) / signs + offsets
+
+
+def _phase_publish_rows(
+    times: np.ndarray, targets: np.ndarray
+) -> list[dict[str, Any]]:
+    """构造相位内成功发布行（``q_sdk`` 由模型序目标换算）。"""
+    return [
+        {
+            "seq": order,
+            "session_id": 1,
+            "kind": "active",
+            "published_at": float(published_at),
+            "q_sdk": _sdk_from_model(target),
+            "mode_machine": "0",
+            "success": True,
+            "error": None,
+        }
+        for order, (published_at, target) in enumerate(zip(times, targets))
+    ]
+
+
+def _phase_sample_rows(
+    times: np.ndarray, feedbacks: np.ndarray
+) -> list[dict[str, Any]]:
+    """构造相位内状态反馈行（``q`` 已为模型序）。"""
+    return [
+        {
+            "t": float(received_at),
+            "q": np.asarray(feedback, dtype=np.float64),
+            "dq": np.zeros(_JOINT_COUNT, dtype=np.float64),
+            "full_q": None,
+            "full_dq": None,
+            "received_at": float(received_at),
+            "source_time": None,
+            "sequence": order,
+            "mode_machine": "0",
+            "error": None,
+            "model_error": None,
+            "full_error": None,
+        }
+        for order, (received_at, feedback) in enumerate(zip(times, feedbacks))
+    ]
+
+
+def _phase_feedbacks(targets: np.ndarray, mode: str) -> np.ndarray:
+    """按模式生成反馈序列：完美跟踪 / 静止（恒等锚点）/ 反向（锚点镜像）。"""
+    if mode == "track":
+        return np.asarray(targets, dtype=np.float64).copy()
+    if mode == "ignore":
+        return np.repeat(_TRACKING_ANCHOR[None, :], targets.shape[0], axis=0)
+    if mode == "reverse":
+        return 2.0 * _TRACKING_ANCHOR[None, :] - np.asarray(targets, dtype=np.float64)
+    raise AssertionError(f"未知反馈模式：{mode}")
+
+
+def _ramp_phase_case(
+    feedback_mode: str, *, joint_index: int = 1, delta_rad: float = -0.05
+) -> tuple[dict[str, Any], list[str], _JointTrackingConfigView]:
+    """构造 ramp 相位判定输入（50 发布 / 50 配对样本）。"""
+    config = _JointTrackingConfigView()
+    start_s, duration_s = 1.0, 0.1
+    publish_times = start_s + 0.001 + 0.002 * np.arange(50)
+    progress = np.clip((publish_times - start_s) / duration_s, 0.0, 1.0)
+    shape = 0.5 * (1.0 - np.cos(np.pi * progress))
+    targets = np.repeat(_TRACKING_ANCHOR[None, :], publish_times.size, axis=0)
+    targets[:, joint_index] = _TRACKING_ANCHOR[joint_index] + delta_rad * shape
+    # 第 i 条样本时刻落在第 i 条发布之后、第 i+1 条发布之前，恰好配对第 i 条发布。
+    sample_times = start_s + 0.0015 + 0.002 * np.arange(50)
+    feedbacks = _phase_feedbacks(targets, feedback_mode)
+    phase = _JointRampPhase(
+        joint_name=config.joint_names[joint_index],
+        joint_index=joint_index,
+        delta_rad=delta_rad,
+        start_ratio=0.0,
+        end_ratio=1.0,
+    )
+    result_row, reasons = _evaluate_joint_phase(
+        config,
+        phase,
+        anchor=_TRACKING_ANCHOR,
+        publishes=_phase_publish_rows(publish_times, targets),
+        samples=_phase_sample_rows(sample_times, feedbacks),
+        phase_start_s=start_s,
+        phase_end_s=start_s + duration_s,
+        total_duration_s=duration_s,
+        sample_horizon_s=2.0 * config.sample_period_s,
+        limit_rad=0.05,
+    )
+    return result_row, reasons, config
+
+
+def _sine_phase_case(
+    feedback_mode: str,
+) -> tuple[dict[str, Any], list[str], _JointTrackingConfigView]:
+    """构造连续正弦相位判定输入（200 发布 / 200 配对样本）。"""
+    config = _JointTrackingConfigView()
+    start_s, duration_s = 1.0, 0.4
+    joint_index = 1
+    amplitude_rad, frequency_hz = 0.05, 2.0
+    publish_times = start_s + 0.001 + 0.002 * np.arange(200)
+    targets = np.repeat(_TRACKING_ANCHOR[None, :], publish_times.size, axis=0)
+    targets[:, joint_index] += amplitude_rad * np.sin(
+        2.0 * np.pi * frequency_hz * (publish_times - start_s)
+    )
+    sample_times = start_s + 0.0015 + 0.002 * np.arange(200)
+    feedbacks = _phase_feedbacks(targets, feedback_mode)
+    result_row, reasons = _evaluate_continuous_joint_window(
+        config,
+        joint_name=config.joint_names[joint_index],
+        joint_index=joint_index,
+        anchor=_TRACKING_ANCHOR,
+        publishes=_phase_publish_rows(publish_times, targets),
+        samples=_phase_sample_rows(sample_times, feedbacks),
+        phase_start_s=start_s,
+        phase_end_s=start_s + duration_s,
+        amplitude_rad=amplitude_rad,
+        frequency_hz=frequency_hz,
+        sample_horizon_s=2.0 * config.sample_period_s,
+        limit_rad=0.05,
+    )
+    return result_row, reasons, config
+
+
+def test_motion_evidence_threshold_constant_is_documented_lower_bound() -> None:
+    """响应比下限是证据完备性下限（0.5），不是放松既有判据的硬件阈值。"""
+    assert _MOTION_EVIDENCE_MIN_RESPONSE_RATIO == 0.5
+
+
+def test_joint_phase_response_ratio_passes_perfect_tracking() -> None:
+    """ramp 完美跟踪：响应比≈1、response_ok=True、判定通过。"""
+    result_row, reasons, _config = _ramp_phase_case("track")
+
+    assert result_row["actual_response_ratio"] == pytest.approx(1.0, abs=1e-9)
+    assert result_row["response_ok"] is True
+    assert result_row["passed"] is True
+    assert reasons == []
+
+
+def test_joint_phase_response_ratio_blocks_static_feedback() -> None:
+    """ramp 反馈恒等锚点：RMS 未超限也不得判通过（无法证明实际运动）。"""
+    result_row, reasons, _config = _ramp_phase_case("ignore")
+
+    assert result_row["rms_rad"] is not None
+    assert result_row["rms_rad"] <= 0.05
+    assert result_row["actual_response_ratio"] == pytest.approx(0.0, abs=1e-12)
+    assert result_row["response_ok"] is False
+    assert result_row["passed"] is False
+    assert any(reason.startswith("实际响应不足：") for reason in reasons)
+
+
+def test_joint_phase_response_ratio_blocks_reversed_feedback() -> None:
+    """ramp 反向反馈（锚点镜像）：响应比≈-1，必须失败。"""
+    result_row, reasons, _config = _ramp_phase_case("reverse")
+
+    assert result_row["actual_response_ratio"] == pytest.approx(-1.0, abs=1e-9)
+    assert result_row["response_ok"] is False
+    assert result_row["passed"] is False
+    assert any(reason.startswith("实际响应不足：") for reason in reasons)
+
+
+def test_continuous_joint_window_response_ratio_passes_perfect_tracking() -> None:
+    """连续正弦完美跟踪：响应比≈1、判定通过。"""
+    result_row, reasons, _config = _sine_phase_case("track")
+
+    assert result_row["actual_response_ratio"] == pytest.approx(1.0, abs=1e-9)
+    assert result_row["response_ok"] is True
+    assert result_row["passed"] is True
+    assert reasons == []
+
+
+def test_continuous_joint_window_response_ratio_blocks_static_feedback() -> None:
+    """连续正弦目标覆盖正常但反馈不动：峰值覆盖通过也不得判通过。"""
+    result_row, reasons, _config = _sine_phase_case("ignore")
+
+    assert result_row["target_peak_ratio"] >= 0.5
+    assert result_row["coverage_ok"] is True
+    assert result_row["rms_rad"] is not None
+    assert result_row["rms_rad"] <= 0.05
+    assert result_row["actual_response_ratio"] == pytest.approx(0.0, abs=1e-12)
+    assert result_row["response_ok"] is False
+    assert result_row["passed"] is False
+    assert any(reason.startswith("实际响应不足：") for reason in reasons)
+
+
+def test_continuous_joint_window_response_ratio_blocks_reversed_feedback() -> None:
+    """连续正弦反向反馈：响应比≈-1，必须失败。"""
+    result_row, reasons, _config = _sine_phase_case("reverse")
+
+    assert result_row["actual_response_ratio"] == pytest.approx(-1.0, abs=1e-9)
+    assert result_row["response_ok"] is False
+    assert result_row["passed"] is False
+    assert any(reason.startswith("实际响应不足：") for reason in reasons)
+
+
+# ---------------------------------------------------------------------------
+# C1-R05：joint_tracking 证据直接参与 evaluate_acceptance 判定
+# ---------------------------------------------------------------------------
+
+_R05_STOP_INFO: dict[str, Any] = {
+    "requested": True,
+    "requested_at_s": 10.0,
+    "software_detected_at_s": 10.01,
+    "feedback_below_threshold_at_s": 10.02,
+    "stop_confirmed": True,
+    "final_phase": "READ_ONLY",
+    "source": "acceptance",
+}
+
+_R05_BASE_EVENTS: tuple[tuple[str, str], ...] = (
+    ("channel_factory_initialize", "open"),
+    ("subscriber_create", "open"),
+    ("subscriber_init", "open"),
+    ("subscriber_close", "close"),
+)
+
+_R05_MOTION_EVENTS: tuple[tuple[str, str], ...] = (
+    ("switcher_create", "acquire"),
+    ("switcher_set_timeout", "acquire"),
+    ("switcher_init", "acquire"),
+    ("switcher_check_mode", "acquire"),
+    ("publisher_create", "acquire"),
+    ("publisher_init", "acquire"),
+    ("publisher_write", "publish"),
+    ("publisher_close", "release"),
+    ("publisher_close", "close"),
+)
+
+
+def _r05_sdk_events(case: str) -> list[dict[str, Any]]:
+    """构造 ``case`` 所需的 SDK 原始事件（全部成功，无发布失败事实）。"""
+    events = list(_R05_BASE_EVENTS)
+    if case != "read_only":
+        events.extend(_R05_MOTION_EVENTS)
+    return [
+        {
+            "sequence": order,
+            "api": api,
+            "stage": stage,
+            "outcome": "ok",
+            "called_at": 1.0,
+            "returned_at": 1.0,
+            "session_id": 1,
+            "detail": {},
+            "error_type": None,
+            "error_message": None,
+            "has_payload": False,
+        }
+        for order, (api, stage) in enumerate(events)
+    ]
+
+
+def _r05_records(case: str) -> AcceptanceRecords:
+    """构造一组“除 joint_tracking 外全部合法”的验收证据（纯判定输入）。"""
+    samples = [
+        {
+            "t": 1.0 + 0.02 * index,
+            "q": np.zeros(_JOINT_COUNT, dtype=np.float64),
+            "dq": np.zeros(_JOINT_COUNT, dtype=np.float64),
+            "full_q": None,
+            "full_dq": None,
+            "received_at": 1.0 + 0.02 * index,
+            "source_time": None,
+            "sequence": index,
+            "mode_machine": "0",
+            "error": None,
+            "model_error": None,
+            "full_error": None,
+        }
+        for index in range(5)
+    ]
+    diagnostic = snapshot_records(
+        samples=samples,
+        sends=[],
+        publishes=[],
+        status_events=[],
+        stop_info=dict(_R05_STOP_INFO),
+        reasons=[],
+        notes=[],
+        aborted=False,
+        aborted_reason=None,
+        completed_normally=True,
+        shared_clock=False,
+        full_state_available=False,
+        frame_aligned=True,
+    )
+    return snapshot_acceptance_records(
+        attempt=AcceptanceAttemptIdentity(
+            attempt_id="r05-attempt",
+            case=case,
+            side="left",
+            created_at_utc="2026-11-26T00:00:00Z",
+        ),
+        diagnostic=diagnostic,
+        sdk_events=_r05_sdk_events(case),
+        sdk_payloads=[],
+        observer_error_count=0,
+        sdk_evidence_available=True,
+    )
+
+
+class _R05ConfigView:
+    """R05 判定测试用最小验收配置视图（其余检查全部合法）。"""
+
+    def __init__(self, case: str) -> None:
+        self.case = case
+        self.side = "left"
+        self.joint_names = tuple(
+            f"joint_{index}" for index in range(_JOINT_COUNT)
+        )
+        self.motion_mode = None
+        self.target_rad = None
+        self.deltas_rad = None
+        self.amplitude_rad = None
+        self.frequency_hz = None
+        self.position_reached_rad = None
+        # 只读用例不冻结跟踪阈值（旧路径无跟踪口径），单/多关节用例冻结。
+        self.tracking_error_limit_rad = (
+            0.05 if case in ("single_joint", "multi_joint") else None
+        )
+        self.stop_confirm_dq_rad_s = 0.05
+        self.stop_latency_limit_s = 0.2
+        self.publish_deadline_s = 0.004
+        self.joint_signs = None
+        self.joint_offsets_rad = None
+
+    def expected_sample_count(self) -> int:
+        """期望样本数（5 条合法样本恰好满足覆盖下限）。"""
+        return 5
+
+
+def test_evaluate_acceptance_requires_joint_tracking_evidence() -> None:
+    """single/multi 缺 joint_tracking 证据时必须 fail（不得靠空 reasons 旁路）。"""
+    for case in ("single_joint", "multi_joint"):
+        evaluation = evaluate_acceptance(_r05_records(case), _R05ConfigView(case))
+
+        assert evaluation.verdict == "fail"
+        assert any(
+            reason.startswith(f"缺少关节跟踪证据：{case} ")
+            for reason in evaluation.reasons
+        ), evaluation.reasons
+        # 缺失时不加入 checks 键（保持既有键集合语义）。
+        assert "joint_tracking" not in evaluation.checks
+
+
+def test_evaluate_acceptance_gates_on_all_phases_passed() -> None:
+    """single/multi 的 all_phases_passed 非 True 时必须 fail 且原因单一。"""
+    for case in ("single_joint", "multi_joint"):
+        evidence = {"all_phases_passed": False, "phases": []}
+        evaluation = evaluate_acceptance(
+            _r05_records(case), _R05ConfigView(case), joint_tracking=evidence
+        )
+
+        assert evaluation.verdict == "fail"
+        expected_prefix = f"关节跟踪未通过：{case} 的逐关节证据 all_phases_passed=False；"
+        matching = [
+            reason for reason in evaluation.reasons if reason.startswith(expected_prefix)
+        ]
+        assert len(matching) == 1, evaluation.reasons
+        assert evaluation.reasons == (matching[0],)
+        assert evaluation.checks["joint_tracking"] is evidence
+
+
+def test_evaluate_acceptance_passes_with_completed_joint_tracking() -> None:
+    """single/multi 证据齐全且 all_phases_passed=True 时允许通过。"""
+    for case in ("single_joint", "multi_joint"):
+        evidence = {"all_phases_passed": True, "phases": [{}]}
+        evaluation = evaluate_acceptance(
+            _r05_records(case), _R05ConfigView(case), joint_tracking=evidence
+        )
+
+        assert evaluation.verdict == "pass", evaluation.reasons
+        assert evaluation.reasons == ()
+        assert evaluation.checks["joint_tracking"] is evidence
+
+
+def test_evaluate_acceptance_legacy_read_only_contract_unchanged() -> None:
+    """read_only 旧路径不受新门影响：不传 joint_tracking 仍通过、checks 键不变。"""
+    case = "read_only"
+    evaluation = evaluate_acceptance(_r05_records(case), _R05ConfigView(case))
+
+    assert evaluation.verdict == "pass", evaluation.reasons
+    assert "joint_tracking" not in evaluation.checks
+    assert set(evaluation.checks) == {
+        "case",
+        "side",
+        "thresholds",
+        "sdk_evidence",
+        "sample_coverage",
+        "position_reached",
+        "stop_confirmation",
+    }
+
+
+# ---------------------------------------------------------------------------
+# C2-SP01：基础 point_to_point 的实际运动响应证据门
+# ---------------------------------------------------------------------------
+
+# 与审查证据一致的合法小增量场景：仅第 0 关节移动 0.005 rad（其余不动），
+# 既小于冻结到位容差 0.02 rad、也小于旧跟踪阈值 0.05 rad。
+_C2_P2P_DELTAS = (0.005, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+_C2_P2P_ANCHOR = np.array(
+    [0.1, -0.1, 0.2, -0.2, 0.05, -0.05, 0.0], dtype=np.float64
+)
+_C2_P2P_STEPS = 20
+
+
+class _C2P2PConfigView:
+    """基础 p2p 实际运动响应测试用最小配置视图（其余检查全部合法）。"""
+
+    def __init__(self, deltas: tuple[float, ...] = _C2_P2P_DELTAS) -> None:
+        self.case = "point_to_point"
+        self.side = "left"
+        self.joint_names = tuple(
+            f"joint_{index}" for index in range(_JOINT_COUNT)
+        )
+        self.motion_mode = "point_to_point"
+        self.target_rad = tuple(
+            float(value)
+            for value in _C2_P2P_ANCHOR + np.asarray(deltas, dtype=np.float64)
+        )
+        self.deltas_rad = tuple(float(value) for value in deltas)
+        self.amplitude_rad = None
+        self.frequency_hz = None
+        self.position_reached_rad = 0.02
+        # 与冻结 p2p 模板一致：p2p 不冻结 tracking_error_limit_rad（null）。
+        self.tracking_error_limit_rad = None
+        self.stop_confirm_dq_rad_s = 0.05
+        self.stop_latency_limit_s = 0.2
+        self.publish_deadline_s = 0.004
+        self.joint_signs = _SIGNS
+        self.joint_offsets_rad = _OFFSETS
+
+    def expected_sample_count(self) -> int:
+        """期望样本数（锚点样本 + 每个发布一帧反馈）。"""
+        return _C2_P2P_STEPS + 1
+
+
+def _c2_p2p_records(
+    *,
+    deltas: tuple[float, ...] = _C2_P2P_DELTAS,
+    feedback_mode: str,
+) -> AcceptanceRecords:
+    """构造基础 p2p 纯判定证据：发布目标按升余弦推进，反馈按 mode 生成。
+
+    ``feedback_mode``：``track`` 反馈=同一条命令的目标（响应比≈+1）、
+    ``ignore`` 反馈恒为锚点（响应比=0）、``reverse`` 反馈=锚点−目标增量
+    （响应比≈−1）。
+    """
+    signs = np.asarray(_SIGNS, dtype=np.float64)
+    offsets = np.asarray(_OFFSETS, dtype=np.float64)
+    deltas_array = np.asarray(deltas, dtype=np.float64)
+    publishes: list[dict[str, Any]] = []
+    samples: list[dict[str, Any]] = [
+        _sample_row(
+            received_at=1.0, sequence=0, q=_C2_P2P_ANCHOR.copy()
+        )
+    ]
+    for step in range(_C2_P2P_STEPS):
+        progress = (step + 1) / _C2_P2P_STEPS
+        target_model = _C2_P2P_ANCHOR + progress * deltas_array
+        publishes.append(
+            _publish_row(
+                published_at=1.0 + 0.002 * step,
+                q_sdk=target_model / signs + offsets,
+                kind="active",
+                success=True,
+                seq=step,
+            )
+        )
+        if feedback_mode == "track":
+            feedback = target_model
+        elif feedback_mode == "ignore":
+            feedback = _C2_P2P_ANCHOR.copy()
+        elif feedback_mode == "reverse":
+            feedback = _C2_P2P_ANCHOR - progress * deltas_array
+        else:  # pragma: no cover - 测试内部只使用上述三种 mode
+            raise AssertionError(f"未知 feedback_mode: {feedback_mode}")
+        samples.append(
+            _sample_row(
+                received_at=1.0 + 0.002 * step + 0.001,
+                sequence=step + 1,
+                q=np.asarray(feedback, dtype=np.float64).copy(),
+            )
+        )
+    diagnostic = snapshot_records(
+        samples=samples,
+        sends=[],
+        publishes=publishes,
+        status_events=[],
+        stop_info=_stop_info(
+            requested_at_s=1.05,
+            software_detected_at_s=1.051,
+            feedback_below_threshold_at_s=1.052,
+        ),
+        reasons=(),
+        notes=(),
+        aborted=False,
+        aborted_reason=None,
+        completed_normally=True,
+        shared_clock=False,
+        full_state_available=False,
+        frame_aligned=True,
+    )
+    return snapshot_acceptance_records(
+        attempt=AcceptanceAttemptIdentity(
+            attempt_id="c2-p2p-attempt",
+            case="point_to_point",
+            side="left",
+            created_at_utc="2026-11-26T00:00:00Z",
+        ),
+        diagnostic=diagnostic,
+        sdk_events=_r05_sdk_events("point_to_point"),
+        sdk_payloads=[],
+        observer_error_count=0,
+        sdk_evidence_available=True,
+    )
+
+
+def test_point_to_point_static_feedback_fails_motion_response() -> None:
+    """C2-SP01：0.005 rad 小增量下反馈完全不动必须 fail（旧到位/RMS 检查会放过）。"""
+    evaluation = evaluate_acceptance(
+        _c2_p2p_records(feedback_mode="ignore"), _C2P2PConfigView()
+    )
+
+    assert evaluation.verdict == "fail"
+    response_reasons = [
+        reason
+        for reason in evaluation.reasons
+        if reason.startswith("实际响应不足：joint_0 ")
+    ]
+    assert len(response_reasons) == 1, evaluation.reasons
+    # 到位/跟踪旧口径均未超限：这次失败只能来自新增的运动响应证据。
+    assert not any(
+        reason.startswith("到位检查失败") for reason in evaluation.reasons
+    ), evaluation.reasons
+    assert not any(
+        reason.startswith("跟踪误差超限") for reason in evaluation.reasons
+    ), evaluation.reasons
+    motion = evaluation.tracking_metrics["motion_response"]
+    assert motion["response_ok"] is False
+    assert motion["unavailable"] is False
+    assert motion["pair_count"] == _C2_P2P_STEPS
+    assert motion["per_joint"][0]["actual_response_ratio"] == pytest.approx(0.0)
+    assert motion["min_response_ratio"] == pytest.approx(0.0)
+
+
+def test_point_to_point_reverse_feedback_fails_with_negative_ratio() -> None:
+    """C2-SP01：反馈向负方向运动（响应比<0）必须 fail。"""
+    evaluation = evaluate_acceptance(
+        _c2_p2p_records(feedback_mode="reverse"), _C2P2PConfigView()
+    )
+
+    assert evaluation.verdict == "fail"
+    assert any(
+        reason.startswith("实际响应不足：joint_0 ")
+        for reason in evaluation.reasons
+    ), evaluation.reasons
+    motion = evaluation.tracking_metrics["motion_response"]
+    ratio = motion["per_joint"][0]["actual_response_ratio"]
+    assert ratio == pytest.approx(-1.0)
+    assert ratio < 0.0
+    assert motion["response_ok"] is False
+
+
+def test_point_to_point_small_aligned_feedback_passes_motion_response() -> None:
+    """C2-SP01：正常同向 0.005 rad 小增量必须继续 pass（响应比≈1）。"""
+    evaluation = evaluate_acceptance(
+        _c2_p2p_records(feedback_mode="track"), _C2P2PConfigView()
+    )
+
+    assert evaluation.verdict == "pass", evaluation.reasons
+    assert evaluation.reasons == ()
+    motion = evaluation.tracking_metrics["motion_response"]
+    assert motion["response_ok"] is True
+    assert motion["unavailable"] is False
+    assert motion["per_joint"][0]["actual_response_ratio"] == pytest.approx(1.0)
+    assert motion["min_response_ratio"] >= _MOTION_EVIDENCE_MIN_RESPONSE_RATIO
+    assert len(motion["anchor_model"]) == _JOINT_COUNT
+    # 既有 checks 键集合不因新增证据变化（append-only 只进 tracking_metrics）。
+    assert "motion_response" not in evaluation.checks
+    assert set(evaluation.checks) == {
+        "case",
+        "side",
+        "thresholds",
+        "sdk_evidence",
+        "sample_coverage",
+        "position_reached",
+        "stop_confirmation",
+    }
+
+
+def test_point_to_point_motion_response_reevaluation_is_deterministic() -> None:
+    """C2-SP01：同一证据重复判定（在线/重评估同口径）结果完全一致。"""
+    records = _c2_p2p_records(feedback_mode="track")
+    config = _C2P2PConfigView()
+
+    first = evaluate_acceptance(records, config)
+    second = evaluate_acceptance(records, config)
+    # 用同构输入重建一份证据（模拟离线重评估读回产物）再判一次。
+    rebuilt = evaluate_acceptance(_c2_p2p_records(feedback_mode="track"), config)
+
+    assert first == second
+    assert first.verdict == second.verdict == "pass"
+    assert first.tracking_metrics == second.tracking_metrics
+    assert first.reasons == second.reasons == rebuilt.reasons == ()
+    assert (
+        rebuilt.tracking_metrics["motion_response"]
+        == first.tracking_metrics["motion_response"]
+    )
+    assert rebuilt.checks == first.checks
+    assert rebuilt.publish_metrics == first.publish_metrics
+    assert rebuilt.stop_metrics == first.stop_metrics

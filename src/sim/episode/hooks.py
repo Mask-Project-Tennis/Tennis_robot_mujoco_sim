@@ -91,7 +91,7 @@ def build_execution_hooks(
     recorder: Any = None
     executed_hooks: list[Callable[[object], None]] = []
     if dump_trajectory is not None:
-        from src.real.trajectory_recorder import TrajectoryRecorder
+        from src.real.rm65.trajectory_recorder import TrajectoryRecorder
 
         recorder = TrajectoryRecorder(
             env=prep.execution,

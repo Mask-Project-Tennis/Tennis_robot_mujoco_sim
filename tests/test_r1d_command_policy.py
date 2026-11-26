@@ -291,6 +291,7 @@ def test_module_import_is_pure() -> None:
         sys.modules.pop(name, None)
     before_threads = threading.active_count()
     try:
+        import src.real.r1d.r1d_command_policy
         import src.real.r1d_command_policy  # noqa: F401
 
         for name in banned:
@@ -696,3 +697,123 @@ def test_slot_hold_validates_fields() -> None:
     hold = R1DSlotHold(mode=1, q=-0.1, dq=0.0, kp=10.0, kd=0.5, tau=-2.0)
     assert hold.mode == 1
     assert hold.tau == -2.0
+
+
+# ---------------------------------------------------------------------------
+# R1D-SP02：整条目标序列的运动前预检（与逐帧 build_active 同语义）
+# ---------------------------------------------------------------------------
+
+
+def _sequence_start() -> np.ndarray:
+    """整轨迹预检的实测锚点（模型序；等于锚定首帧模型序目标）。"""
+    return np.array(_LEFT_Q_DESIRED_ANCHORED, dtype=np.float64)
+
+
+def test_validate_target_sequence_accepts_legal_sequence(tmp_path: Path) -> None:
+    """合法整条序列：逐帧位置在限位内、步长不超过 dq_limit*周期 → 通过。"""
+    policy = _make_policy(tmp_path, "left")
+    start = _sequence_start()
+    # 逐关节按最大步长的 50% 递增，末帧仍在 ±_TEST_Q_BOUND 内。
+    targets = np.stack([start + (k + 1) * 0.5 * np.asarray(_MAX_STEP) for k in range(5)])
+    policy.validate_target_sequence(targets, q_start=start)
+    # 纯校验：不构造命令、不改变“在途上一命令”记录。
+    assert policy.last_target_q_sdk is None
+
+
+def test_validate_target_sequence_rejects_endpoint_below_lower_bound(
+    tmp_path: Path,
+) -> None:
+    """终点越下限：即使首帧合法，整轨迹预检也必须在发送前拒绝。"""
+    policy = _make_policy(tmp_path, "left")
+    start = _sequence_start()
+    targets = np.stack([start, start])
+    # joint 0：sign=1/offset=0 → SDK 值即模型值；-1.55 低于 -1.5 下限。
+    targets[-1, 0] = -(float(_TEST_Q_BOUND) + 0.05)
+    with pytest.raises(R1DCommandPolicyError) as excinfo:
+        policy.validate_target_sequence(targets, q_start=start)
+    message = str(excinfo.value)
+    assert "目标位置限位过界" in message
+    assert "下限位" in message
+    assert _LEFT_JOINT_NAMES[0] in message
+
+
+def test_validate_target_sequence_rejects_endpoint_above_upper_bound(
+    tmp_path: Path,
+) -> None:
+    """终点越上限：同样在发送前拒绝（不静默截断）。"""
+    policy = _make_policy(tmp_path, "left")
+    start = _sequence_start()
+    single = np.stack([np.full(7, float(_TEST_Q_BOUND) + 0.05)])
+    with pytest.raises(R1DCommandPolicyError) as excinfo:
+        policy.validate_target_sequence(single, q_start=start)
+    message = str(excinfo.value)
+    assert "目标位置限位过界" in message
+    assert "上限位" in message
+
+
+def test_validate_target_sequence_rejects_between_frame_step(
+    tmp_path: Path,
+) -> None:
+    """序列内部单步速度超限：以“第 k 帧目标”为基准检查步间增量。"""
+    policy = _make_policy(tmp_path, "left")
+    start = _sequence_start()
+    targets = np.stack([start, start, start])
+    # joint 0 单周期步长上限 = _MAX_STEP[0]；取 10 倍仍远在位置限位内。
+    targets[1, 0] = start[0] + 10.0 * _MAX_STEP[0]
+    targets[2, 0] = targets[1, 0]
+    with pytest.raises(R1DCommandPolicyError) as excinfo:
+        policy.validate_target_sequence(targets, q_start=start)
+    message = str(excinfo.value)
+    assert "目标位置变化约束过界" in message
+    assert "整轨迹预检第 2 帧以第 1 帧目标为基准" in message
+
+
+def test_validate_target_sequence_checks_first_frame_against_anchor(
+    tmp_path: Path,
+) -> None:
+    """首帧以实测锚点为基准：锚点→首帧步长超限同样拒绝。"""
+    policy = _make_policy(tmp_path, "left")
+    start = _sequence_start()
+    targets = start.reshape(1, 7).copy()
+    targets[0, 0] = start[0] + 10.0 * _MAX_STEP[0]
+    with pytest.raises(R1DCommandPolicyError) as excinfo:
+        policy.validate_target_sequence(targets, q_start=start)
+    message = str(excinfo.value)
+    assert "目标位置变化约束过界" in message
+    assert "整轨迹预检第 1 帧以实测锚点为基准" in message
+
+
+def test_validate_target_sequence_accepts_zero_anchor_and_single_frame(
+    tmp_path: Path,
+) -> None:
+    """锚点=0 边界与长度 1 序列：单帧等于锚点视为合法（步长 0）。"""
+    policy = _make_policy(tmp_path, "left")
+    zero_start = np.zeros(7, dtype=np.float64)
+    policy.validate_target_sequence(zero_start.reshape(1, 7), q_start=zero_start)
+    # 单帧但偏离锚点一个允许步长 → 合法。
+    step_target = zero_start.reshape(1, 7).copy()
+    step_target[0] = 0.5 * np.asarray(_MAX_STEP)
+    policy.validate_target_sequence(step_target, q_start=zero_start)
+    # 单帧偏离超过一个步长 → 拒绝。
+    over_step = np.asarray([2.0 * np.asarray(_MAX_STEP, dtype=np.float64)])
+    with pytest.raises(R1DCommandPolicyError, match="整轨迹预检第 1 帧以实测锚点为基准"):
+        policy.validate_target_sequence(over_step, q_start=zero_start)
+
+
+def test_validate_target_sequence_rejects_bad_shape_and_non_finite(
+    tmp_path: Path,
+) -> None:
+    """形状/有限性/锚点维度等输入非法时显式拒绝（不静默跳过）。"""
+    policy = _make_policy(tmp_path, "left")
+    start = _sequence_start()
+    with pytest.raises(R1DCommandPolicyError, match="目标序列形状非法"):
+        policy.validate_target_sequence(np.zeros((2, 6)), q_start=start)
+    with pytest.raises(R1DCommandPolicyError, match="目标序列为空"):
+        policy.validate_target_sequence(np.zeros((0, 7)), q_start=start)
+    nan_targets = np.stack([start, start])
+    nan_targets[1, 0] = np.nan
+    with pytest.raises(R1DCommandPolicyError, match="非有限值"):
+        policy.validate_target_sequence(nan_targets, q_start=start)
+    with pytest.raises(R1DCommandPolicyError, match="实测锚点维度非法"):
+        policy.validate_target_sequence(start.reshape(1, 7), q_start=np.zeros(6))
+    policy.validate_target_sequence(start.reshape(1, 7), q_start=start)

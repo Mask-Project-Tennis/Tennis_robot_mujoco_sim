@@ -32,7 +32,7 @@ from _connect import (
     pre_motion_check,
     safe_disconnect,
 )
-from src.real.safety_monitor import SafetyMonitor
+from src.real.rm65.safety_monitor import SafetyMonitor
 
 
 def interactive_input(q_current_deg: np.ndarray) -> np.ndarray:

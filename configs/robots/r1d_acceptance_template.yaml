@@ -1,0 +1,68 @@
+# R1D（宇树 R1）分级验收配置模板（S4 切片冻结的字段契约）
+#
+# 重要：本模板**不是可直接上机的默认配置**。所有与硬件相关的阈值与数值一律
+# 为 null（= 本次尝试未冻结），在 G4 现场冻结前不得代填；null 值运行前会被
+# acceptance.build_r1d_acceptance_config 按用例要求拒绝（缺运动参数或必需阈值
+# 即失败，绝不以默认值放行）。
+#
+# 控制周期（control_period_s）不在本文件中设置：唯一事实来源是
+# configs/robots/r1d_hardware_{left,right}.yaml 的 timing.control_period_s；
+# 本文件出现控制周期类字段会被加载器显式拒绝。
+#
+# 字段名/类型/失败语义已在 .workflow/unitree-real-readiness-v1/reports/S4-contract.md
+# 冻结，S5/S6 只消费同名字段，不再扩展。
+
+schema_version: 1
+
+# 验收用例：read_only / hold / point_to_point / stop / single_joint / multi_joint。
+case: null
+
+# 机体侧：left / right；必须与 hardware 配置的 side 一致。
+side: null
+
+# 模型关节名（模型序 7 关节，取自 robot profile 的 active_joint_names）。
+joint_names: null
+
+# 运动参数（非运动用例可全部保持 null）。
+motion:
+  # 运动执行方式：hold / point_to_point / wave。
+  # 用例与执行方式绑定（构造/加载期校验）：read_only 无运动参数；hold 用 hold；
+  # point_to_point 用 point_to_point；stop 用 hold；single_joint 用
+  # point_to_point（升余弦点到点）或 wave（连续正弦）；multi_joint 用
+  # point_to_point（逐关节/同步）。
+  mode: null
+  # 用例时长（秒）；缺省时由 hardware.timing.diagnostic_duration_s 提供。
+  duration_s: null
+  # 采样周期（秒）；read_only 用例必填（须显式冻结，不由控制周期代填）。
+  sample_period_s: null
+  # 目标位姿（模型序 7 关节，rad；hold/point_to_point 用）。
+  target_rad: null
+  # 逐关节增量（模型序 7 关节，rad；point_to_point 用）。
+  deltas_rad: null
+  # 单关节连续正弦幅值（rad）与频率（Hz；仅 single_joint + wave 用）。
+  # 幅值不得超过该关节冻结增量绝对值（rad）；时长内须至少一个完整周期。
+  amplitude_rad: null
+  frequency_hz: null
+
+# 验收判定阈值（全部 null = 未冻结；缺必需阈值只能“采到数据”，不得通过）。
+thresholds:
+  # 到位容差（rad）。
+  position_reached_rad: null
+  # 跟踪误差 RMS 上限（rad，模型序）。
+  tracking_error_limit_rad: null
+  # 停止确认速度阈值（rad/s，反馈 |dq| 低于它才算降速确认）。
+  stop_confirm_dq_rad_s: null
+  # 停止确认延迟上限（秒，从停止请求到反馈降速确认）。
+  stop_latency_limit_s: null
+  # 发布间隔期限（秒，超期判据同诊断层：间隔 > 1.5×期限）。
+  publish_deadline_s: null
+
+# 冻结来源（G4 现场填写；null 表示未冻结，运行前按用例要求拒绝）。
+provenance:
+  frozen_at: null
+  frozen_by: null
+
+notes:
+  - "本模板不是可直接上机的默认配置：全部硬件阈值与数值均为 null（未冻结）。"
+  - "控制周期唯一来源是 hardware 配置的 timing.control_period_s，本文件不得设置。"
+  - "S4–S6 已实现六个用例（read_only/hold/point_to_point/stop/single_joint/multi_joint）；本模板未冻结相应阈值时，构造配置必须显式拒绝（不得伪 pass）。"

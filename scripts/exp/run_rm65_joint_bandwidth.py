@@ -921,7 +921,7 @@ def _build_adapter(
         包装好的 RobotAdapter。
     """
     if backend == BackendType.FAKE:
-        from src.real.fake_robot import FakeRobot
+        from src.real.rm65.fake_robot import FakeRobot
 
         return RobotAdapter(
             FakeRobot(base_q.copy(), dt=dt), BackendType.FAKE, safety_guard=None

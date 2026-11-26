@@ -52,16 +52,16 @@ progressive disclosure（渐进披露）、modularity（模块化）。这些是
 
 ## 4. 本项目历史观察：核实与处置状态
 
-以下按当前实现（2026-11-23 工作区）核实；过期的行数/结论已更新，不照抄旧笔记。
+以下按当前实现（2026-11-26 工作区复核；2026-11-23 原始核实口径保留在行内）核对；过期的行数/结论已更新，不照抄旧笔记。
 
 | 观察（2026-11-21 笔记） | 当前核实结果 | 处置 |
 |---|---|---|
-| 根 `AGENTS.md` 812 行、内容重复 | 现 259 行；已建“任务→先读文档”路由与模块索引 | **已处理**；历史验收记录块仍较长，按“已失效不扩展”原则保留 |
-| 拆分为深子包后导航分散 | `src/README.md`（221 行）+ 14 个模块/子包 README + 12 组兼容 facade 已就位 | **已处理** |
+| 根 `AGENTS.md` 812 行、内容重复 | 现 293 行（2026-11-26 `wc -l` 实测；2026-11-23 口径 259 行为旧值）；已建“任务→先读文档”路由与模块索引 | **已处理**；历史验收记录块仍较长，按“已失效不扩展”原则保留 |
+| 拆分为深子包后导航分散 | `src/README.md` + 各模块/子包 README + 12 组兼容 facade 已就位；2026-11-26 结构阶段将 `src/real` 按机体拆为 `src/real/rm65/`、`src/real/r1d/` 子包，并保留 `src/real/*` 的 28 条同对象 facade（`is` 同一对象转发，禁止第二份实现） | **已处理**：real 子包导航见 `src/real/README.md` 与各子包 README，契约由 `tests/test_real_package_contracts.py`、`tests/test_r1d_*` 守护；结构阶段的过程日志在 `.workflow`（不入库），不作为可追溯证据 |
 | 兼容 facade 只是属性转发垫片 | `src/sim/episode_artifacts.py` 用 `_FacadeModule`（`ModuleType` 子类）把属性读写同步到 11 个实现模块，服务历史 monkeypatch；只做转发 | **保留**：理由明确（旧路径第三方 monkeypatch/导入）；须保持“同一对象转发”测试，禁止第二份实现 |
 | `serialization` 与 `dependencies` 逻辑双向依赖 | 现 `dependencies` 明确不反向依赖 `serialization`（模块注释 + 测试断言）；`serialization` 仍有函数内延迟导入 `dependencies._assets_section` | **已处理（A1 artifact 依赖方向）**；延迟导入保留以避免导入期环/副作用，由 `tests/test_artifact_dependency_direction.py` 守护 |
-| `_DiagnosticCollector` 集中执行/证据/判定/写盘；测试构造私有对象 | 类仍在 `src/real/r1d_diagnostics.py`；`tests/test_r1d_diagnostics.py` 仍通过 `_DiagnosticCollector` 私有状态构造 verdict | **待验证**：先文档化接口契约与拆分边界，再决定是否重构；不为“看起来更模块化”做高风险拆分 |
-| `joint_test` 技术债未审查 | 2026-11-21 记录 2 P1 + 5 P2（负幅值/STEP 绕过预检等）**仍未修**，记录在本地 `docs/architecture/`（不入库） | **未处理/待验证**：不在文档治理范围；引用时以记录日期为准，不宣称已修复 |
+| `_DiagnosticCollector` 集中执行/证据/判定/写盘；测试构造私有对象 | 证据快照/纯评估/写盘已拆分（`1a70ee2`；B1 后位于 `src/real/r1d/diagnostics/`，契约见该子包 README）；集成边界仍为私有类（`src/real/r1d/r1d_diagnostics.py:549`），`tests/test_r1d_diagnostics.py` 仍通过其私有状态构造 verdict | **部分处理/待验证**：拆分边界已文档化，集成边界是否重构待 S4–S6 验收判定落地后按风险决定；不为“看起来更模块化”做高风险拆分 |
+| `joint_test` 技术债未审查 | 2026-11-21 记录的负幅值/STEP 绕过预检与 SINE/STEP 指标问题已修复：`4e7d1ac`（J1 整组波形预检，新增 `src/joint_test/parameters.py` 与 `tests/test_joint_tracking_preflight.py` 等）与 `871afbf`（J2a 指标语义，改 `analyzer.py`/`types.py`/`plotter.py`/`experiment.py`，新增 `tests/test_joint_tracking_metrics.py` 等）；`src/joint_test/safety.py:204-226` 以真实跳变检查 STEP 幅值，`parameters.py:170-174` 要求幅值有限且 ≥0 | **已针对描述项修复**；原始 2 P1 + 5 P2 清单来自未入库 `docs/architecture/` 笔记，**无法逐项复核→原始债务清单待核实**，不据此宣称全部清债 |
 | 历史报告引用行号/目录易漂移 | 本轮修复 8 个失效历史报告链接（数据目录改名/相对深度/背景链日期）与 2 个未随仓库分发文档链接；核心文档行号引用改为符号/模块定位 | **已处理**：新增/修改引用优先符号定位与可解析链接，避免行号 |
 | `docs/architecture/` 过程资料有长期价值 | 该目录不入库；长期有效的模块约束在根 AGENTS 与模块 README，本文承接可公开的治理结论 | **已处理**：过程归档不提交，正式资料落在 `docs/` |
 

@@ -124,7 +124,7 @@ def build_fake_adapter(dt: float) -> RobotAdapter:
     Returns:
         RobotAdapter 包装的 FakeRobot 实例。
     """
-    from src.real.fake_robot import FakeRobot
+    from src.real.rm65.fake_robot import FakeRobot
 
     fake_robot = FakeRobot(INIT_Q.copy(), dt=dt)
     return RobotAdapter(fake_robot, BackendType.FAKE, safety_guard=None)
@@ -363,6 +363,9 @@ def _run_real_backend(args: argparse.Namespace) -> None:
         load_and_connect,
         safe_disconnect,
     )
+
+    # A2 兼容边：真机后端仍经旧路径 facade 延迟导入 SafetyMonitor，保留
+    # tests/test_joint_tracking_cli_artifacts.py 的历史 monkeypatch 契约。
     from src.real.safety_monitor import SafetyMonitor
 
     # ① 连接（此后任何异常都必须经过 finally 安全断开）
