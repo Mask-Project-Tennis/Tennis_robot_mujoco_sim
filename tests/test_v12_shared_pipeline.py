@@ -436,6 +436,8 @@ def test_require_t0_cpp_backend_fails_instead_of_skipping(
         _require_t0_cpp_backend()
 
 
+@pytest.mark.acceptance
+@pytest.mark.slow
 def test_rm65_torque_matches_t0_baseline(tmp_path: Path) -> None:
     """T0 基线命令（torque seed42）经新管线复跑后逐位一致。"""
     baseline = _require_t0_baseline(_T0_TORQUE_BASELINE)
@@ -470,6 +472,8 @@ def test_rm65_torque_matches_t0_baseline(tmp_path: Path) -> None:
     _compare_npz_bitwise(baseline, out)
 
 
+@pytest.mark.acceptance
+@pytest.mark.slow
 def test_rm65_position_matches_t0_baseline(tmp_path: Path) -> None:
     """T0 基线命令（position seed42）经新管线复跑后逐位一致。"""
     baseline = _require_t0_baseline(_T0_POSITION_BASELINE)

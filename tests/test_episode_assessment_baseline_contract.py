@@ -13,11 +13,13 @@
   完整展开未跟踪文件（防止仓库级 ``status.showUntrackedFiles=no`` 隐藏
   未跟踪源码后假通过）。
 
-本文件不跑真实回合、不比较评分输出、不依赖 ``EPISODE_ASSESSMENT_LEGACY_BASE``
-即可执行大部分用例；唯一需要历史 checkout 的用例
-``test_real_legacy_base_identity_passes`` 在缺失环境变量时 **pytest.fail**
-并给出清晰修法（绝不 skip）。真实评分差分在
-``tests/test_episode_assessment_equivalence.py``（H2 主测试）中完成。
+本文件不跑真实回合、不比较评分输出，fake git/sha 身份用例可独立运行，
+无需设置 ``EPISODE_ASSESSMENT_LEGACY_BASE``；真实环境变量门禁的
+缺失/无效拒绝语义由
+``tests/test_episode_assessment_equivalence.py`` 保留的主测试
+``test_legacy_scoring_parent_vs_new`` 承担（该测试开头真实调用
+``_require_legacy_base_root()``，缺失时 **pytest.fail**，绝不 skip）。
+真实评分差分同样在该 H2 主测试中完成。
 
 旧 nodeid → H1/H2 归属表（本文件历史版本的 14 个测试函数；H3 见
 ``tests/test_episode_assessment_current_behavior.py``）：
@@ -548,19 +550,3 @@ def test_real_git_hidden_untracked_still_rejected(
     message = str(excinfo.value)
     assert "src/ilqt/solver/__init__.py" in message
     assert "--untracked-files=all" in message
-
-
-# ---------------------------------------------------------------------------
-# 真实历史 checkout 身份（唯一需要 EPISODE_ASSESSMENT_LEGACY_BASE 的用例）
-# ---------------------------------------------------------------------------
-
-
-def test_real_legacy_base_identity_passes() -> None:
-    """真实冻结历史 checkout 必须通过完整身份校验。
-
-    缺失环境变量时 ``_require_legacy_base_root`` 会 pytest.fail 并给出
-    清晰修法；本测试绝不 skip。
-    """
-    h2 = _load_h2_module()
-    base = h2._require_legacy_base_root()
-    h2._assert_legacy_base_identity(base)

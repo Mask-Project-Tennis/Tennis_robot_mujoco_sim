@@ -57,6 +57,7 @@ def test_analytical_vs_fd(env: MujocoEnv, test_state: np.ndarray, test_control: 
     assert rel_err_xnext < 0.01, f"x_next 相对误差 {rel_err_xnext:.4f} > 1%"
 
 
+@pytest.mark.performance
 def test_analytical_speedup(env: MujocoEnv, test_state: np.ndarray, test_control: np.ndarray) -> None:
     """轨迹级解析线性化速度必须 >= 5 倍加速。"""
     horizon = 25

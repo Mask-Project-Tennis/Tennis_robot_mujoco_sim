@@ -1048,24 +1048,31 @@ def _previous_phase_rows(
 
 
 def _verify_phase_expansion(
-    config: CampaignConfig,
     phase: str,
     tasks: Sequence[TaskSpec],
     phase_start: Mapping[str, Any],
     *,
-    root: Path,
-) -> dict[str, Any]:
-    """用 ``expand_phase_plan`` 精确核对任务展开（多重集，不只看集合）。
+    plan: Mapping[str, Any],
+) -> None:
+    """用已展开的阶段计划精确核对任务展开（多重集，不只看集合）。
 
-    比较 ``(mode, candidate_id, case_id, physics_condition_id)`` 的完整多重集：
+    调用方（:func:`_validate_phase_gates`）已在真实门禁通过后只展开一次，
+    本函数复用同一 ``plan``，不再重复生成候选/case。比较
+    ``(mode, candidate_id, case_id, physics_condition_id)`` 的完整多重集：
     数量不符、缺失、多余、重复、错配一律拒绝。停止模式（决策 selected 为空）
     合法展开为 0 个任务，不再要求该模式跑满 case/条件全集；P2–P4 的决策
-    selected 必须等于计划候选去掉 baseline。
+    selected 必须等于计划候选去掉 baseline（计划候选非空时第一项按展开规则
+    即 baseline）。
 
-    Returns:
-        本次阶段的展开计划（供 manifest 记录 ``planned_task_count``）。
+    Args:
+        phase: P2–P4。
+        tasks: 调度器读到的任务清单。
+        phase_start: 真实门禁返回的阶段启动记录（含 ``decision``）。
+        plan: 已展开的阶段计划（``expand_phase_plan`` 的返回值）。
+
+    Raises:
+        SchedulerError: 任务清单与计划不一致，或决策与计划候选不符。
     """
-    plan = cases_module.expand_phase_plan(config, phase, root=root)
     expected = [tuple(item) for item in plan["expected_tuples"]]
     actual = [
         (
@@ -1107,28 +1114,22 @@ def _verify_phase_expansion(
             raise SchedulerError(
                 f"{phase} 决策缺少 selected(mode→候选列表)"
             )
-        generated = cases_module.generate_candidates(config)
         for mode in MODES:
-            baseline_id = next(
-                candidate.candidate_id
-                for candidate in generated[mode]
-                if candidate.is_baseline
-            )
+            planned = [
+                str(candidate_id)
+                for candidate_id in plan["candidates"][mode]
+            ]
+            # 计划候选非空时第一项由展开规则固定为 baseline，其余为晋级候选。
+            plan_chosen = planned[1:] if planned else []
             chosen = [
                 str(candidate_id)
                 for candidate_id in selected.get(mode, ()) or ()
-            ]
-            plan_chosen = [
-                candidate_id
-                for candidate_id in plan["candidates"][mode]
-                if candidate_id != baseline_id
             ]
             if sorted(chosen) != sorted(plan_chosen):
                 raise SchedulerError(
                     f"{phase}/{mode} 决策 selected 与展开计划不一致："
                     f"decision={sorted(chosen)} planned={sorted(plan_chosen)}"
                 )
-    return plan
 
 
 def _validate_phase_gates(
@@ -1142,8 +1143,11 @@ def _validate_phase_gates(
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """调用 S3 门禁；P2–P4 传入前序规范行并核对精确展开计划。
 
+    真实门禁成功之后只展开一次；P2–P4 复用同一份 ``plan`` 做精确多重集
+    校验，不再重复生成候选/case。
+
     Returns:
-        ``(phase_start, plan)``；P2–P4 的 plan 是精确多重集校验用过的计划。
+        ``(phase_start, plan)``；P2–P4 的 plan 已用于精确多重集校验。
     """
     previous_rows = _previous_phase_rows(config, root, phase)
     kwargs: dict[str, Any] = {
@@ -1172,9 +1176,7 @@ def _validate_phase_gates(
         raise SchedulerError(f"{phase} 阶段启动门禁未通过：{exc}") from exc
     plan = cases_module.expand_phase_plan(config, phase, root=root)
     if phase in ("P2", "P3", "P4"):
-        plan = _verify_phase_expansion(
-            config, phase, tasks, phase_start, root=root
-        )
+        _verify_phase_expansion(phase, tasks, phase_start, plan=plan)
     return dict(phase_start), plan
 
 

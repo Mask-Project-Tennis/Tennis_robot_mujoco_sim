@@ -513,6 +513,8 @@ _FROZEN_BALL_POS_AT_HIT = (
 _FROZEN_BALL_OUT_SPEED = 12.97057977679186
 
 
+@pytest.mark.acceptance
+@pytest.mark.slow
 def test_right_fixed_case_safety_and_deterministic(tmp_path: Path) -> None:
     """右固定案例（current geometry）：active 命中硬验收 + 三次逐位一致。
 
@@ -757,6 +759,8 @@ def test_left_fixed_scenario_contract() -> None:
     assert hit_steps <= float(task_raw["max_steps"])
 
 
+@pytest.mark.acceptance
+@pytest.mark.slow
 def test_left_fixed_case_safety_and_deterministic(tmp_path: Path) -> None:
     """左固定案例：真实 active 命中硬验收 + 安全约束 + 三次逐位确定性（S6）。
 
@@ -886,6 +890,7 @@ def test_left_fixed_case_safety_and_deterministic(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.slow
 def test_left_production_short_episode_constructs_artifacts(tmp_path: Path) -> None:
     """左生产配置短回合真实跑通：环境构建、规划、安全滤波、产物写出均被调用。
 

@@ -341,3 +341,35 @@ def test_v2_and_v3_share_materialization_but_not_identity(
     for v2_task, v3_task in zip(v2_tasks, v3_tasks):
         assert v2_task.task_id != v3_task.task_id
         assert v2_task.physics_model_hash == v3_task.physics_model_hash
+
+
+def test_v3_multi_condition_identity_derived_once_per_combination(
+    campaign_v3: schema.CampaignConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """v3 有效物理身份按唯一 (mode, 配置, 条件) 只派生一次并跨 case 复用。"""
+    base_candidates = _baseline_candidates(campaign_v3)
+    cases_subset = cases.build_cases(campaign_v3, "P0")[:2]
+    conditions = _conditions(campaign_v3)
+    selected = [conditions["nominal"], conditions["damping_x0p5"]]
+    original = cases._task_effective_physics_hash
+    calls = {"count": 0}
+
+    def spy(config: Any, physics_condition: Any) -> str:
+        """包装真实派生函数并累计调用次数。"""
+        calls["count"] += 1
+        return original(config, physics_condition)
+
+    monkeypatch.setattr(cases, "_task_effective_physics_hash", spy)
+    tasks = cases.build_phase_tasks(
+        campaign_v3,
+        "P0",
+        candidates_by_mode=base_candidates,
+        cases=cases_subset,
+        conditions=selected,
+    )
+    unique_combinations = len(schema.MODES) * len(selected)
+    assert len(tasks) == unique_combinations * len(cases_subset)
+    assert calls["count"] == unique_combinations
+    assert len({task.effective_physics_hash for task in tasks}) == (
+        unique_combinations
+    )

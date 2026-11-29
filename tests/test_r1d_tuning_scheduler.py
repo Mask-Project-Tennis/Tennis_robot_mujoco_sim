@@ -10,6 +10,7 @@ import logging
 import os
 import sys
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
@@ -36,6 +37,8 @@ from scripts.exp.r1d_tuning_evidence import (
 )
 from scripts.exp.r1d_tuning_schema import (
     MODES,
+    CampaignConfig,
+    TaskSpec,
     load_campaign,
     read_tasks,
     write_tasks,
@@ -1870,19 +1873,70 @@ def _pin_fake_code_identity(monkeypatch):
     )
 
 
-def _p2_selected(config) -> dict[str, list[str]]:
-    """为每个模式选 1 个非 baseline 候选，构成合法 P2 决策。"""
-    from scripts.exp import r1d_tuning_cases as cases_module
+def _campaign_candidate_ids(root: Path) -> dict[str, tuple[str, ...]]:
+    """从已物化的 P0 记录读取各模式候选 ID，不重跑候选生成。
 
-    generated = cases_module.generate_candidates(config)
+    物化时 ``manifests/P0.materialized.json`` 的 ``candidate_ids`` 按
+    ``r1d_tuning_cases._expand_phase`` 的生成顺序记录各模式候选。生成规则
+    保证每个模式第 0 项是 baseline（``generate_candidates`` 的 docstring 与
+    ``preflight`` 的 ``candidates[0].is_baseline`` 检查）；这里再从磁盘读
+    第 0 项对应的 ``candidates/<id>.json`` 的 ``is_baseline`` 做交叉验证，
+    避免 manifest 结构或生成顺序变化时测试静默选错 baseline。
+
+    Args:
+        root: 本测试刚物化得到的 campaign 根目录。
+
+    Returns:
+        各模式的候选 ID 元组，顺序与生成顺序一致（第 0 项为 baseline）。
+
+    Raises:
+        TypeError: ``candidate_ids`` 不是字典结构。
+        ValueError: 物化记录缺少候选，或首项不是 baseline。
+    """
+    manifest_path = root / "manifests" / "P0.materialized.json"
+    payload = json.loads(manifest_path.read_text(encoding="utf-8"))
+    raw_ids = payload.get("candidate_ids")
+    if not isinstance(raw_ids, dict):
+        raise TypeError(f"P0 物化记录缺少 candidate_ids：{manifest_path}")
+    candidate_ids: dict[str, tuple[str, ...]] = {}
+    for mode in MODES:
+        raw = raw_ids.get(mode)
+        if not isinstance(raw, list) or not raw:
+            raise ValueError(f"P0 物化记录缺少 {mode} 候选：{manifest_path}")
+        ids = tuple(str(candidate_id) for candidate_id in raw)
+        candidate_ids[mode] = ids
+        baseline_path = root / "candidates" / f"{ids[0]}.json"
+        baseline_payload = json.loads(
+            baseline_path.read_text(encoding="utf-8")
+        )
+        if baseline_payload.get("is_baseline") is not True:
+            raise ValueError(
+                f"P0 候选顺序假设失效（首项不是 baseline）：{baseline_path}"
+            )
+    return candidate_ids
+
+
+def _p2_selected(
+    candidate_ids: dict[str, tuple[str, ...]],
+) -> dict[str, list[str]]:
+    """为每个模式选第一个非 baseline 候选，构成合法 P2 决策。
+
+    ``candidate_ids`` 由 :func:`_campaign_candidate_ids` 从物化记录读出，
+    按生成顺序排列且第 0 项已从磁盘验证为 baseline，因此
+    ``candidate_ids[mode][1]`` 就是该模式第一个非 baseline 候选。
+
+    Args:
+        candidate_ids: 各模式的候选 ID 元组。
+
+    Returns:
+        各模式选中的候选 ID 列表（每模式 1 个）。
+    """
     selected: dict[str, list[str]] = {}
     for mode in MODES:
-        candidates = [
-            candidate
-            for candidate in generated[mode]
-            if not candidate.is_baseline
-        ]
-        selected[mode] = [candidates[0].candidate_id]
+        ids = candidate_ids.get(mode, ())
+        if len(ids) < 2:
+            raise ValueError(f"{mode} 候选不足，无法选非 baseline 候选")
+        selected[mode] = [ids[1]]
     return selected
 
 
@@ -1940,11 +1994,34 @@ def _patch_p2_modules(monkeypatch, selected: dict[str, list[str]]):
     return captured
 
 
-def _prime_p2(tmp_path: Path, monkeypatch, selected: dict[str, list[str]]):
-    """物化 P0 后构造合法 P2：写 P1 空任务清单并 fake 决策/门禁/前序行。"""
+def _prime_p2(
+    config: CampaignConfig,
+    root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    selected: dict[str, list[str]],
+) -> tuple[CampaignConfig, Path, Path, list[TaskSpec], dict[str, Any]]:
+    """在已物化的 campaign root 上构造合法 P2 准备状态。
+
+    调用方先经 :func:`_make_campaign` 物化一次 P0，并用
+    :func:`_campaign_candidate_ids` / :func:`_p2_selected` 从同一 root 的
+    物化记录派生 selected；本函数不再重复物化 campaign，只写 fake 回合
+    脚本、清空 P1 任务清单（停止语义）、替换跨模块 I/O，并用真实
+    ``build_tasks`` 生成本阶段任务清单。
+
+    Args:
+        config: 已加载的 campaign 配置（来自 :func:`_make_campaign`）。
+        root: 本测试唯一的 campaign 根目录（来自 :func:`_make_campaign`）。
+        tmp_path: pytest 临时目录，用于写 fake 回合脚本。
+        monkeypatch: pytest monkeypatch，用于替换跨模块 I/O。
+        selected: 各模式的决策选中候选 ID 列表。
+
+    Returns:
+        ``(config, root, fake, tasks, captured)``；``captured`` 由
+        :func:`_patch_p2_modules` 返回，用于断言门禁收到的前序规范行。
+    """
     from scripts.exp import r1d_tuning_cases as cases_module
 
-    config, root = _make_campaign(tmp_path)
     fake = _write_fake_episode(tmp_path)
     tasks_dir = root / config.paths["tasks"]
     # P2 门禁需要已物化的 P1 任务清单；空清单代表前一阶段停止（合法）。
@@ -1983,41 +2060,41 @@ def _run(
 
 
 def test_p2_decision_selected_plus_baseline_dry_run_passes(
-    tmp_path, monkeypatch
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """R1-04：P2 决策 selected 非空时展开为 baseline+selected，合法通过。"""
-    config, _root = _make_campaign(tmp_path)
-    selected = _p2_selected(config)
+    config, root = _make_campaign(tmp_path)
+    candidate_ids = _campaign_candidate_ids(root)
+    selected = _p2_selected(candidate_ids)
     config, root, fake, tasks, captured = _prime_p2(
-        tmp_path, monkeypatch, selected
+        config, root, tmp_path, monkeypatch, selected
     )
     assert captured == {}
     code = _run(config, root, fake, phase="P2", dry_run=True)
     assert code == 0
     # 门禁必须收到前序阶段规范行（空列表也要显式传入，不能是 None）。
     assert captured["previous_rows"] == []
-    from scripts.exp import r1d_tuning_cases as cases_module
-
-    generated = cases_module.generate_candidates(config)
     for mode in MODES:
-        baseline = next(
-            candidate.candidate_id
-            for candidate in generated[mode]
-            if candidate.is_baseline
-        )
         mode_candidates = {
             task.candidate_id for task in tasks if task.mode == mode
         }
-        # 计划 = baseline + 决策 selected（去重、baseline 在前）。
-        assert mode_candidates == {baseline, selected[mode][0]}
+        # 计划 = baseline + 决策 selected（去重、baseline 在前）；baseline 即
+        # 物化记录中该模式候选顺序的第 0 项。
+        assert mode_candidates == {
+            candidate_ids[mode][0],
+            selected[mode][0],
+        }
 
 
-def test_p2_missing_candidate_case_pair_rejected(tmp_path, monkeypatch):
+def test_p2_missing_candidate_case_pair_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """R1-04/R1-10：少一个 candidate×case 配对（非整候选缺失）必须拒绝。"""
-    config, _root = _make_campaign(tmp_path)
-    selected = _p2_selected(config)
+    config, root = _make_campaign(tmp_path)
+    candidate_ids = _campaign_candidate_ids(root)
+    selected = _p2_selected(candidate_ids)
     config, root, fake, tasks, _captured = _prime_p2(
-        tmp_path, monkeypatch, selected
+        config, root, tmp_path, monkeypatch, selected
     )
     # 只删一个 (candidate, case) 任务，保留同候选其他 case → 数量不对。
     write_tasks(
@@ -2027,24 +2104,18 @@ def test_p2_missing_candidate_case_pair_rejected(tmp_path, monkeypatch):
         _run(config, root, fake, phase="P2", dry_run=True)
 
 
-def test_p2_mismatched_tuples_rejected(tmp_path, monkeypatch):
+def test_p2_mismatched_tuples_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """R1-04/R1-10：任务文件整批合法但元组错配（另一组候选）必须拒绝。"""
-    from scripts.exp import r1d_tuning_cases as cases_module
-
-    config, _root = _make_campaign(tmp_path)
-    generated = cases_module.generate_candidates(config)
-    selected_a: dict[str, list[str]] = {}
-    selected_b: dict[str, list[str]] = {}
-    for mode in MODES:
-        candidates = [
-            candidate
-            for candidate in generated[mode]
-            if not candidate.is_baseline
-        ]
-        selected_a[mode] = [candidates[0].candidate_id]
-        selected_b[mode] = [candidates[1].candidate_id]
+    config, root = _make_campaign(tmp_path)
+    candidate_ids = _campaign_candidate_ids(root)
+    selected_a = _p2_selected(candidate_ids)
+    # manifest 第 1、2 项都是非 baseline：A 取第 1 项，B 取第 2 项。
+    selected_b = {mode: [candidate_ids[mode][2]] for mode in MODES}
+    assert selected_a != selected_b
     config, root, fake, tasks_a, _captured = _prime_p2(
-        tmp_path, monkeypatch, selected_a
+        config, root, tmp_path, monkeypatch, selected_a
     )
     assert tasks_a
     # 运行时的决策/计划切到 B：任务文件本身合法，但 tuple 集合与计划错配。
@@ -2053,27 +2124,28 @@ def test_p2_mismatched_tuples_rejected(tmp_path, monkeypatch):
         _run(config, root, fake, phase="P2", dry_run=True)
 
 
-def test_p2_decision_selected_mismatch_plan_rejected(tmp_path, monkeypatch):
+def test_p2_decision_selected_mismatch_plan_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """R1-04：门禁返回的 decision.selected 必须等于计划候选去掉 baseline。"""
-    config, _root = _make_campaign(tmp_path)
-    selected = _p2_selected(config)
+    config, root = _make_campaign(tmp_path)
+    candidate_ids = _campaign_candidate_ids(root)
+    selected = _p2_selected(candidate_ids)
     config, root, fake, _tasks, _captured = _prime_p2(
-        tmp_path, monkeypatch, selected
+        config, root, tmp_path, monkeypatch, selected
     )
-    from scripts.exp import r1d_tuning_cases as cases_module
     from scripts.exp import r1d_tuning_gates as gates
 
-    generated = cases_module.generate_candidates(config)
-    wrong = {
-        mode: [
-            candidate.candidate_id
-            for candidate in generated[mode]
-            if not candidate.is_baseline
-        ][:2]
-        for mode in MODES
-    }
+    # 前两个非 baseline 候选（manifest 第 1、2 项）与计划 selected 不同。
+    wrong = {mode: list(candidate_ids[mode][1:3]) for mode in MODES}
 
-    def _wrong_decision(config, root, phase, tasks, **kwargs):
+    def _wrong_decision(
+        config: CampaignConfig,
+        root: Path,
+        phase: str,
+        tasks: list[TaskSpec],
+        **kwargs: Any,
+    ) -> dict[str, Any]:
         del config, root, phase, tasks, kwargs
         return {
             "previous": "P1",
@@ -2090,14 +2162,15 @@ def test_p2_decision_selected_mismatch_plan_rejected(tmp_path, monkeypatch):
 
 
 def test_p2_stopped_mode_expands_zero_tasks_other_mode_full(
-    tmp_path, monkeypatch
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """R1-09：一个模式停止→该模式 0 任务；另一模式仍跑满 baseline+selected。"""
-    config, _root = _make_campaign(tmp_path)
-    selected = _p2_selected(config)
+    config, root = _make_campaign(tmp_path)
+    candidate_ids = _campaign_candidate_ids(root)
+    selected = _p2_selected(candidate_ids)
     selected["torque"] = []
     config, root, fake, tasks, captured = _prime_p2(
-        tmp_path, monkeypatch, selected
+        config, root, tmp_path, monkeypatch, selected
     )
     code = _run(config, root, fake, phase="P2", dry_run=True)
     assert code == 0
@@ -2108,29 +2181,23 @@ def test_p2_stopped_mode_expands_zero_tasks_other_mode_full(
         mode: {task.candidate_id for task in tasks if task.mode == mode}
         for mode in MODES
     }
-    from scripts.exp import r1d_tuning_cases as cases_module
-
-    generated = cases_module.generate_candidates(config)
-    baseline = {
-        mode: next(
-            candidate.candidate_id
-            for candidate in generated[mode]
-            if candidate.is_baseline
-        )
-        for mode in MODES
-    }
+    baseline = {mode: candidate_ids[mode][0] for mode in MODES}
     assert plans["torque"] == set()
     assert plans["position"] == {baseline["position"], selected["position"][0]}
 
 
 def test_p2_all_modes_stopped_returns_zero_without_subprocess(
-    tmp_path, monkeypatch
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """R1-09：两模式都停止→展开 0 任务，直接返回 0，不启动任何子进程。"""
-    config, _root = _make_campaign(tmp_path)
+    config, root = _make_campaign(tmp_path)
+    # 所有模式停止时 selected 必须是空列表（不是缺省/None）。候选仍从物化
+    # 记录读取并断言存在，排除“候选缺失”造成的伪停止。
+    candidate_ids = _campaign_candidate_ids(root)
+    assert all(len(candidate_ids[mode]) >= 2 for mode in MODES)
     selected = {mode: [] for mode in MODES}
     config, root, fake, tasks, captured = _prime_p2(
-        tmp_path, monkeypatch, selected
+        config, root, tmp_path, monkeypatch, selected
     )
     assert tasks == []
     code = _run(config, root, fake, phase="P2", dry_run=False)

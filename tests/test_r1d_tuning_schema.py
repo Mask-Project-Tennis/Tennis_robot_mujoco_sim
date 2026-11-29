@@ -6,21 +6,26 @@ import dataclasses
 import json
 import re
 import sys
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
+import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from scripts.exp.r1d_tuning_cases import (
+    MaterializationError,
     PreflightError,
     assert_preflight,
     build_cases,
     build_tasks,
     generate_candidates,
+    generate_phase_inputs,
     materialize_campaign,
     preflight,
 )
@@ -933,3 +938,155 @@ def test_campaign_v3_uses_strict_protocol_and_versioned_id(campaign) -> None:
         CampaignConfig.from_dict(
             {**v2_payload, "effective_physics_hash": "b" * 64}
         )
+
+
+@pytest.mark.parametrize(
+    "entrypoint",
+    (
+        "expand_phase_plan",
+        "build_tasks",
+        "generate_phase_inputs",
+        "materialize_campaign",
+    ),
+)
+def test_public_expansion_generates_inputs_once(
+    campaign: CampaignConfig,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    entrypoint: str,
+) -> None:
+    """公开展开入口在一次调用内只生成候选/case/阶段条件各一次。"""
+    import scripts.exp.r1d_tuning_cases as cases_module
+
+    local = dataclasses.replace(
+        campaign,
+        paths={**campaign.paths, "root": str(tmp_path / "campaigns")},
+    )
+    counts = {
+        "generate_candidates": 0,
+        "build_cases": 0,
+        "_phase_conditions": 0,
+    }
+    originals = {
+        name: getattr(cases_module, name)
+        for name in counts
+    }
+
+    def make_spy(name: str) -> Callable[..., Any]:
+        """构造计数 spy：调用真实实现一次并累计次数。"""
+
+        def spy(*args: Any, **kwargs: Any) -> Any:
+            counts[name] += 1
+            return originals[name](*args, **kwargs)
+
+        return spy
+
+    for name in counts:
+        monkeypatch.setattr(cases_module, name, make_spy(name))
+
+    getattr(cases_module, entrypoint)(local, "P0")
+
+    assert counts == {
+        "generate_candidates": 1,
+        "build_cases": 1,
+        "_phase_conditions": 1,
+    }
+
+
+def test_expansion_reloads_changed_inputs_between_calls(
+    campaign: CampaignConfig, tmp_path: Path
+) -> None:
+    """同一逻辑路径的 runtime 文件被改写后，第二次展开必须重新读取。"""
+    source = Path(campaign.runtime_path)
+    if not source.is_absolute():
+        source = REPO_ROOT / source
+    runtime_path = tmp_path / "runtime.yaml"
+    runtime_payload = yaml.safe_load(source.read_text(encoding="utf-8"))
+    runtime_path.write_text(
+        yaml.safe_dump(runtime_payload, sort_keys=True, allow_unicode=True),
+        encoding="utf-8",
+    )
+    local = dataclasses.replace(campaign, runtime_path=str(runtime_path))
+
+    first_candidates, first_cases, first_tasks = generate_phase_inputs(
+        local, "P0"
+    )
+    changed = dict(runtime_payload)
+    changed["kp"] = [float(value) + 5.0 for value in runtime_payload["kp"]]
+    runtime_path.write_text(
+        yaml.safe_dump(changed, sort_keys=True, allow_unicode=True),
+        encoding="utf-8",
+    )
+    second_candidates, second_cases, second_tasks = generate_phase_inputs(
+        local, "P0"
+    )
+
+    assert [candidate.candidate_id for candidate in second_candidates] == [
+        candidate.candidate_id for candidate in first_candidates
+    ]
+    assert [case.case_id for case in second_cases] == [
+        case.case_id for case in first_cases
+    ]
+    assert [task.task_id for task in second_tasks] != [
+        task.task_id for task in first_tasks
+    ]
+
+
+def test_materialization_rechecks_decision_before_reuse(
+    campaign: CampaignConfig,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """物化复用前必须重新核验上游决策；决策变化时拒绝复用旧产物。"""
+    import scripts.exp.r1d_tuning_cases as cases_module
+
+    local = dataclasses.replace(
+        campaign,
+        paths={**campaign.paths, "root": str(tmp_path / "campaigns")},
+    )
+    generated = generate_candidates(local)
+    selected = {
+        mode: next(
+            candidate.candidate_id
+            for candidate in generated[mode]
+            if not candidate.is_baseline
+        )
+        for mode in ("torque", "position")
+    }
+    state = {"selected": {mode: [candidate_id] for mode, candidate_id in selected.items()}}
+
+    def fake_decision(
+        config: CampaignConfig,
+        phase: str,
+        *,
+        root: Path | None = None,
+    ) -> dict[str, list[str]]:
+        """返回当前桩决策；篡改 state 后第二次物化必须发现内容变化。"""
+        return {
+            mode: list(candidate_ids)
+            for mode, candidate_ids in state["selected"].items()
+        }
+
+    monkeypatch.setattr(
+        cases_module, "_decision_selected_for_phase", fake_decision
+    )
+
+    first = materialize_campaign(
+        local, "P2", selected_candidates=state["selected"]
+    )
+    assert first["task_count"] > 0
+    reused = materialize_campaign(
+        local, "P2", selected_candidates=state["selected"]
+    )
+    assert reused["reused"] is True
+    assert reused["content_sha256"] == first["content_sha256"]
+
+    other = next(
+        candidate.candidate_id
+        for candidate in generated["torque"]
+        if not candidate.is_baseline
+        and candidate.candidate_id != selected["torque"]
+    )
+    state["selected"]["torque"] = [other]
+    with pytest.raises((MaterializationError, ValueError)):
+        materialize_campaign(local, "P2")

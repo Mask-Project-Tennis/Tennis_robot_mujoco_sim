@@ -1675,22 +1675,6 @@ def _decision_fixture(
     return path, tasks, rows, tasks_path
 
 
-def test_validate_decision_accepts_file_digest_plus_tasks_and_rows(
-    tmp_path: Path, campaign: CampaignConfig
-) -> None:
-    path, tasks, rows, tasks_path = _decision_fixture(tmp_path, campaign)
-    payload = validate_phase_decision(
-        path,
-        campaign_id=campaign.campaign_id,
-        source_phase="P1",
-        source_tasks_sha256=sha256_file(tasks_path),
-        source_tasks=tasks,
-        source_rows=rows,
-        require_source_verification=True,
-    )
-    assert payload["phase_closed"] is True
-
-
 def test_validate_decision_accepts_canonical_tasks_digest(
     tmp_path: Path, campaign: CampaignConfig
 ) -> None:

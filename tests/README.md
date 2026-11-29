@@ -1,118 +1,79 @@
-# tests/ — 单元测试
+# tests/ — 单元测试与回归测试
 
-> 332 tests，38 文件，~7000 行
-> 运行需设 MuJoCo 库路径：`export LD_LIBRARY_PATH="$(python -c 'import mujoco, os; print(os.path.dirname(mujoco.__file__))'):$LD_LIBRARY_PATH"`
+> 测试文件与 `src/`、`scripts/` 结构对应；运行命令统一从仓库根目录执行。
+> 分类 marker（`acceptance` / `performance` / `slow`）注册在根目录 `pytest.ini`，默认全量执行，
+> 可用 `-m` 过滤。marker 只做分类，不改变任何测试自身的断言、容差、期望与预算。
 
 ## 运行
 
 ```bash
-# 全量测试
-pytest tests/ -q
+# 全量测试（根 pytest.ini 设置 testpaths=tests，等价于 python -m pytest tests/ -q）
+python -m pytest -q
+
+# 快测：跳过 acceptance / performance / slow 分类用例
+python -m pytest -q -m "not acceptance and not performance and not slow"
+
+# 只跑验收、性能基准与长耗时用例
+python -m pytest -q -m "acceptance or performance or slow"
 
 # 单文件
-pytest tests/test_replay.py -v
+python -m pytest tests/test_replay.py -v
 
 # 按 keyword 筛选
-pytest tests/ -k "safety" -v
+python -m pytest tests/ -k "safety" -v
 
 # 显示警告
-pytest tests/ -q -W default::RuntimeWarning
+python -m pytest tests/ -q -W default::RuntimeWarning
 ```
 
-## 测试清单（按 src/ 结构分组）
+> `testpaths` 只限制默认发现边界；显式指定 `tests/` 以外的路径时仍按参数运行。
 
-### 基础模块（5 文件 / 41 tests）
+### 环境前置
 
-| 文件 | tests | 覆盖模块 | 说明 |
-|------|-------|---------|------|
-| `test_kinematics.py` | 5 | `src/robot/kinematics.py` | FK / Jacobian 正确性 |
-| `test_linearize.py` | 5 | `src/dynamics/linearize.py` | 动力学线性化（解析 vs 有限差分） |
-| `test_jacobian_cache.py` | 8 | `src/ilqt/planning_env.py` | 雅可比缓存回归 |
-| `test_noise.py` | 17 | `src/utils/noise.py` | 噪声注入（标量/per-axis/Z clamp） |
-| `test_robot_env_protocol.py` | 1 | `src/ilqt/robot_env_protocol.py` | RobotEnv Protocol 验证 |
+- **C++ 扩展必须在当前工作树真实构建**：`python setup.py build_ext --inplace`；
+  禁止跨工作树共享/链接 `.so`。未构建时 `tests/test_cpp_*` 只对“确有 C++ 语义”的用例明确报错
+  （不静默跳过），纯 Python 回退用例照常运行。
+- **历史等价性/安全证据用例需要冻结历史 checkout**：
+  `EPISODE_ASSESSMENT_LEGACY_BASE=/path/to/legacy/worktree python -m pytest ...`；
+  未设置时相关测试直接 fail 并给出修法，不 skip、不 xfail。
+- **Linux 建议先设置 MuJoCo 动态库路径**：命令唯一维护在
+  [AGENTS.md §构建与环境](../AGENTS.md#构建与环境)，本文件只引用、不重复展开。
+  该设置用于让运行、模型加载与 C++ 扩展使用同一套 MuJoCo 动态库并保证扩展加载；
+  它不是普通 `import mujoco` 能否成功的硬性前置，本机未设置时简单导入仍可成功。
 
-### iLQR + C++ 加速（3 文件 / 24 tests）
+> 快测集合仍包含真实 MuJoCo 仿真与子进程测试，不承诺固定秒数；分类只表示相对耗时预算，
+> 具体行为以各测试文件内的断言与命令参数为准。
 
-| 文件 | tests | 覆盖模块 | 说明 |
-|------|-------|---------|------|
-| `test_mpc.py` | 6 | `src/ilqt/solver.py` + `cost.py` | iLQR 基本求解 + 代价函数 |
-| `test_cpp_forward_pass.py` | 14 | `src/cpp/forward_pass.cpp` | C++ 前向传递 vs Python 等效性 |
-| `test_cpp_backward_pass.py` | 4 | `src/cpp/backward_pass.cpp` | C++ 后向传递 vs Python 等效性 |
+## 模块导航（按 tests/ 实际目录结构）
 
-### 管线架构（4 文件 / 21 tests）
+`tests/` 采用扁平布局（每个测试文件对应 `src/` 或 `scripts/` 的一个模块/关注点），
+共享辅助模块为 `r1d_reference.py`、`_r1d_process_handshake.py`；
+`fixtures/` 存放冻结数据与契约样例（`fixtures/t0_baselines/`、`fixtures/r1d_review_contract/`）。
 
-| 文件 | tests | 覆盖模块 | 说明 |
-|------|-------|---------|------|
-| `test_episode_runner.py` | 6 | `episode_runner.py` + `step_context.py` + `strategy_config.py` | 管线循环 + hook 调用 + 策略 DI |
-| `test_component_protocols.py` | 3 | `components/protocols.py` | 3 个 Protocol `@runtime_checkable` 验证 |
-| `test_mpc_controller.py` | 4 | `mpc_controller.py` | MPCController 生命周期 |
-| `test_sim_components.py` | 8 | `components/sim_*.py` | SimComponent + SimPerception + Safety 组件 |
-
-### 策略模块（7 文件 / 51 tests）
-
-| 文件 | tests | 覆盖模块 | 说明 |
-|------|-------|---------|------|
-| `test_strategies.py` | 10 | `strategies/phase_schedule.py` + `direction.py` | 阶段调度 + 方向策略 |
-| `test_follow_through.py` | 11 | `strategies/follow_through.py` | PlannedFollowThrough（触发/控制/kp/kd） |
-| `test_hit_point_refiner.py` | 4 | `strategies/hit_point_refiner.py` | HybridRefiner（安全/危险/锁定） |
-| `test_replan_mode.py` | 11 | `strategies/replan_mode.py` | Sync/Async 重规划模式 |
-| `test_replan_config.py` | 15 | `replan_config.py` | ReplanConfig 字段 + `from_mpc_config` + `to_dict` |
-| `test_replan_core.py` | 2 | `replan_core.py` | do_replan 端到端 |
-| `test_mpc_helpers.py` | 3 | `mpc_helpers.py` | JT 初始控制 + fix_joint5 |
-
-### 仿真环境（4 文件 / 68 tests）
-
-| 文件 | tests | 覆盖模块 | 说明 |
-|------|-------|---------|------|
-| `test_actuator_modes.py` | 46 | `sim/rm65_env.py` | 双模式执行器（力矩/位置）物理正确性 |
-| `test_planning_env.py` | 10 | `planning_env.py` | PlanningEnv FK/Jacobian/step/IK |
-| `test_planning_env_ball.py` | 2 | `planning_env.py` + `ball_predictor.py` | PlanningEnv 球轨迹预测 |
-| `test_mpc.py` | 6 | （同 iLQR 组） | （跨组复用） |
-
-### 回放 + 击打检测（2 文件 / 20 tests）
-
-| 文件 | tests | 覆盖模块 | 说明 |
-|------|-------|---------|------|
-| `test_replay.py` | 14 | `sim/replay.py` | 碰撞窗口纯函数 + 弹性反弹物理 + 完整回放管线 |
-| `test_hit_detection.py` | 6 | `sim/hit_detection.py` | 击球结果分类 + `determine_hit_from_type` |
-
-### 安全（2 文件 / 7 tests）
-
-| 文件 | tests | 覆盖模块 | 说明 |
-|------|-------|---------|------|
-| `test_safety_contract.py` | 4 | `predictive_safety.py` + `v12.py` | X-wall 常量一致性 + PredictiveSafetyFilter 拒绝不安全输入 |
-| `test_safety_monitor.py` | 3 | `real/safety_monitor.py` | 关节位置/速度/TCP 三重检查 |
-
-### 感知（7 文件 / 82 tests）
-
-| 文件 | tests | 覆盖模块 | 说明 |
-|------|-------|---------|------|
-| `test_ball.py` | 9 | `tennis/ball.py` | 抛物线轨迹 + 弹跳 + serve_box 生成 |
-| `test_ball_estimator.py` | 22 | `perception/ball_estimator.py` | 6D 卡尔曼滤波（预测/更新/弹跳/per-axis R/收敛） |
-| `test_ball_obs_gate.py` | 21 | `perception/ball_obs_gate.py` | 观测门控（频率/噪声/KF 集成） |
-| `test_ball_predictor.py` | 4 | `ilqt/ball_predictor.py` | 解析抛物线预测 |
-| `test_ball_sensor.py` | 9 | `real/ball_sensor.py` | BallSensor ABC + SimulatedBallSensor |
-| `test_estimator_pipeline.py` | 22 | `perception/` → `ilqt/` 端到端 | 噪声→KF→规划链路 |
-| `test_noise.py` | 17 | （同基础模块组） | （跨组复用） |
-
-### 真机部署（6 文件 / 25 tests）
-
-| 文件 | tests | 覆盖模块 | 说明 |
-|------|-------|---------|------|
-| `test_real_runner.py` | 5 | `real/real_runner.py` | RealRunner Mock 闭环（start/step/stop） |
-| `test_robot_interface.py` | 11 | `real/robot_interface.py` | Realman SDK Mock（连接/读关节/写角度/安全配置） |
-| `test_fake_robot.py` | 2 | `real/fake_robot.py` | FakeRobot Mock |
-| `test_torque_to_position.py` | 3 | `real/torque_to_position.py` | 力矩→位置积分器 |
-| `test_adaptive_timer.py` | 3 | `real/adaptive_timer.py` | 自适应频率控制 |
-| `test_async_replanner.py` | 1 | `ilqt/async_replanner.py` | 异步重规划器 |
+| 关注点 | 代表性测试文件 |
+|--------|----------------|
+| 基础数值/模型/加载 | `test_kinematics.py`、`test_linearize.py`、`test_jacobian_cache.py`、`test_math_utils.py`、`test_noise.py`、`test_mujoco_loader.py`、`test_model_*.py` |
+| iLQR/代价/C++ 加速 | `test_mpc.py`、`test_cost_*.py`、`test_composite_cost.py`、`test_cpp_*.py`、`test_multi_robot_*.py`、`test_warmstart_helpers.py` |
+| 回合管线/组件 | `test_episode_runner.py`、`test_mpc_controller.py`、`test_component_protocols.py`、`test_sim_components.py`、`test_v12_*.py`、`test_runner_*.py`、`test_async_plan_generation.py` |
+| 策略/重规划 | `test_strategies.py`、`test_follow_through.py`、`test_hit_point_refiner.py`、`test_replan_*.py`、`test_mpc_helpers.py` |
+| 仿真环境/场景/执行 | `test_actuator_modes.py`、`test_planning_env*.py`、`test_court_*.py`、`test_tennis_scene.py`、`test_robot_factory.py`、`test_execution_*.py` |
+| 感知/球/估计 | `test_ball*.py`、`test_estimator_pipeline.py`、`test_contact_observation_gap_detection.py` |
+| 产物/回放/评估 | `test_replay*.py`、`test_artifact_*.py`、`test_episode_artifact*.py`、`test_episode_assessment_*.py`、`test_episode_safety_evidence.py`、`test_trajectory_*.py` |
+| R1D 专项与验收 | `test_r1d_*.py`（模型/配置/管线/物理/调参/验收证据链）、`test_unitree_r1d_*.py` |
+| 真机部署 | `test_real_*.py`、`test_robot_interface.py`、`test_safety_monitor.py`、`test_fake_robot.py`、`test_torque_to_position.py`、`test_adaptive_timer.py` |
+| 脚本/实验设施/论文图表 | `test_joint_tracking_*.py`、`test_paper_*.py`、`test_paired_*.py`、`test_plot_r1d_smoke_stats.py`、`test_run_20hits_video.py`、`test_inspect_*.py` |
+| 契约/迁移/防回归 | `test_*_contract*.py`、`test_*migration*.py`、`test_refactor_shared_types.py`、`test_production_sim_config_guard.py`、`test_facade_cancellation.py` |
 
 ## 编写规范
 
-- **文件命名**：`test_<模块名>.py`，与 `src/` 结构对应
+- **文件命名**：`test_<模块名>.py`，与 `src/`、`scripts/` 结构对应
 - **中文 docstring**：所有测试函数和类使用中文 docstring（Google 风格）
 - **Mock 优先**：不依赖 MuJoCo 的测试用 Fake 类（如 `FakeMPC`、`FakeExecutor`、`FakeRobot`）
-- **环境变量**：需 MuJoCo 的测试通过 fixture 提供 `RM65Env` 实例，不硬编码模型路径
+- **环境变量**：需 MuJoCo 的测试通过 fixture 提供环境实例，不硬编码模型路径
 - **TDD 纪律**：新功能先写 RED 测试，watch fail，再写 GREEN 实现
+- **测试分类**：新增固定场景/冻结基线/端到端验收到 `acceptance`；对墙钟耗时或加速比设阈值到
+  `performance`；运行时间较长、无独立验收语义的到 `slow`。只加 decorator，不改变测试内容；
+  不得用 `addopts` 或文件级排除改变默认全量执行的行为。
 
 ## Mock 基础设施
 
@@ -126,4 +87,5 @@ pytest tests/ -q -W default::RuntimeWarning
 | `FakeSafety` | SafetyComponent | 总是放行 |
 | `UnsafeSafety` | SafetyComponent | 总是拒绝 |
 
-位于 `test_fake_robot.py` 的 `FakeRobot` 实现 `RobotArmInterface` Protocol，供真机模块测试使用。
+`FakeRobot` 实现在 `src/real/fake_robot.py`，由 `test_fake_robot.py` 验证其满足
+`RobotArmInterface` 协议，供真机模块测试使用。

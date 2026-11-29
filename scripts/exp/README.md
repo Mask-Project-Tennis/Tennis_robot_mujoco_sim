@@ -138,6 +138,21 @@ python scripts/extract/extract_r1d_tuning_results.py \
   --catalog experiment_data/r1d_v12_tuning/<campaign_id>/catalog.json --phase P0
 ```
 
+### 阶段展开与门禁独立校验
+
+- `expand_phase_plan` / `build_tasks` / `generate_phase_inputs` / `materialize_campaign`
+  每次公开调用只在**调用内展开一次**：候选生成 → 上游决策校验/选参 → cases → 阶段
+  conditions → 计划；同一份私有展开对象同时供任务构造与预期元组顺序比对，不跨调用
+  复用、不落全局/会话缓存。
+- 同路径输入文件（如 runtime/robot 配置）被修改后，下一次调用会重新读取并重新解析，
+  不按路径或 mtime 缓存；物化每次先重新生成任务与内容摘要，再按 content SHA256 判定
+  幂等，配置/决策变化不会被旧物化结果掩盖。
+- `run_campaign` 在 `CoordinatorLock` 内、真实 `validate_phase_start` 成功之后才展开
+  一次阶段计划，并用同一份 plan 做 P2–P4 决策 selected 的精确多重集校验；门禁内部
+  的阶段启动/决策/冻结身份独立重算保留，不由展开复用替代，零任务短路与锁语义不变。
+- v2 任务不构建 MuJoCo 模型；v3 的逐 (mode, resolved config, condition) 有效物理身份
+  派生在同一调用内按唯一键复用，跨 case 不重复构建。
+
 ### attempt 产物与证据
 
 每个 `raw/<task_id>/attempt-XXXX/` 下的文件语义：

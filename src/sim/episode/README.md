@@ -638,13 +638,13 @@ hash、校验矩阵）、`tests/test_r1d_tuning_evaluation.py`（成功/失败�
 
 | 旧 nodeid | 归属 | 当前验证位置 / 说明 |
 |---|---|---|
-| `equivalence.py::test_missing_base_env_fails_not_skips` | H2 | `test_missing_legacy_base_env_fails_not_skips`（+旧 env 不认负例、空白/不存在/marker/同 worktree 负例） |
+| `equivalence.py::test_missing_base_env_fails_not_skips` | H2 | 环境变量门禁 fail-not-skip 负例（缺失/旧变量/空白/不存在/marker/同 worktree）由 `tests/test_episode_assessment_baseline_contract.py` 承担；真实门禁与冻结身份由 H2 主测试 `test_legacy_scoring_parent_vs_new` 开头校验 |
 | `equivalence.py::test_fixture_parent_vs_new` | H2 + H3 | H2 `test_legacy_scoring_parent_vs_new`（纯评分 5 组 + supplement + 12 边界）；H3 承接 recovery 3 组语义与 `evaluate_episode` 包装层对比 |
 | `equivalence.py::test_fixture_runner_deterministic_on_new_root` | H3 | `test_current_scoring_is_deterministic_across_children`（+ recovery 重复执行） |
 | `equivalence.py::test_real_round_parent_vs_new` | H1 | 仅 history checkout 原文件执行；当前分支已删除整回合逐位等价 |
 | `baseline_contract.py::test_default_phase_is_e1` | H1 | E1 phase 概念只属于历史整回合合同 |
 | `baseline_contract.py::test_e3_phase_freezes_approved_parent` | H1 | 同上 |
-| `baseline_contract.py::test_unknown_or_blank_phase_fails_not_skips`（8 参数） | H1 | H2 替代：`test_missing_legacy_base_env_fails_not_skips` / `test_blank_legacy_env_fails_not_skips` |
+| `baseline_contract.py::test_unknown_or_blank_phase_fails_not_skips`（8 参数） | H1 | H2 替代：`test_missing_legacy_env_fails_not_skips` / `test_blank_legacy_env_fails_not_skips`（均在 baseline_contract） |
 | `baseline_contract.py::test_clean_parent_accepted_for_both_phases`（2 参数） | H1 + H2 | H2 `test_identity_accepts_clean_pinned_root` + `test_real_git_clean_status_passes_and_tracked_change_rejected` |
 | `baseline_contract.py::test_dirty_parent_rejected_for_both_phases`（2 参数） | H1 + H2 | H2 `test_identity_rejects_dirty_status` + 真实 git 已跟踪改动拒绝 |
 | `baseline_contract.py::test_unreadable_parent_status_rejected` | H2 | `test_identity_rejects_unreadable_status` |

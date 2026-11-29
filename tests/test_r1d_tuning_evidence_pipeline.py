@@ -1061,8 +1061,8 @@ def test_p0_p1_freeze_gate_accepts_real_record_and_rejects_tamper(tmp_path):
 
 
 def test_p1_decision_consumed_by_p2_materialization_and_tamper_rejected(
-    tmp_path, monkeypatch
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """P1 决策 v2 被 P2 物化实际消费：候选集合/空列表停止/篡改拒绝。"""
     config, root = _make_campaign(tmp_path)
     p1_tasks, ids = _p1_fixture_tasks(config, root)
@@ -1111,6 +1111,27 @@ def test_p1_decision_consumed_by_p2_materialization_and_tamper_rejected(
     reused = materialize_campaign(config, "P2")
     assert reused["reused"] is True
     assert reused["content_sha256"] == result["content_sha256"]
+
+    # R1-05：同一 root 已成功物化 P2 后，篡改真实决策文件（只改 selected，
+    # 不更新 payload/摘要），重试必须在幂等复用判定之前重新验签真实决策；
+    # 拒绝期间旧任务文件与物化记录不得被改写。
+    p2_tasks_path = root / config.paths["tasks"] / "P2.jsonl"
+    p2_manifest_path = root / "manifests" / "P2.materialized.json"
+    p2_tasks_sha = sha256_file(p2_tasks_path)
+    p2_manifest_sha = sha256_file(p2_manifest_path)
+    real_decision_path = root / config.paths["decisions"] / "P1.json"
+    original_decision_bytes = real_decision_path.read_bytes()
+    same_root_tampered = json.loads(original_decision_bytes.decode("utf-8"))
+    same_root_tampered["selected"]["torque"] = [ids["baseline_torque"]]
+    atomic_write_json(real_decision_path, same_root_tampered)
+    try:
+        with pytest.raises(ValueError, match="决策校验失败|摘要"):
+            materialize_campaign(config, "P2")
+    finally:
+        real_decision_path.write_bytes(original_decision_bytes)
+    assert sha256_file(p2_tasks_path) == p2_tasks_sha
+    assert sha256_file(p2_manifest_path) == p2_manifest_sha
+
     # 显式传入与决策不一致的候选集合必须拒绝。
     with pytest.raises(ValueError, match="不一致"):
         materialize_campaign(

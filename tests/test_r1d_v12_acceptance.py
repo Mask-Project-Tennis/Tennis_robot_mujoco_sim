@@ -132,6 +132,8 @@ def _run_and_write(mode: str, tmp_path: Path) -> dict[str, Any]:
     return payload
 
 
+@pytest.mark.acceptance
+@pytest.mark.slow
 @pytest.mark.parametrize("mode", ["torque", "position"])
 def test_frozen_seed42_real_active_face_contact(mode: str, tmp_path: Path) -> None:
     """两模式固定 seed42：真实拍面物理接触 + 同物理步拍速 > 0.3 + 无安全拒绝。"""

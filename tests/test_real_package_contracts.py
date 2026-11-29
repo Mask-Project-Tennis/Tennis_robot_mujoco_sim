@@ -24,6 +24,7 @@ import os
 import subprocess
 import sys
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
@@ -181,8 +182,22 @@ def _matches(
 
 # ── 静态扫描工具 ──────────────────────────────────────────────────────────────
 def _relative_path(path: Path) -> str:
-    """返回相对仓库根的 posix 路径，便于断言消息定位。"""
+    """返回相对仓库根的 posix 路径（解析符号链接后），便于断言消息定位。"""
     return path.resolve().relative_to(REPO_ROOT).as_posix()
+
+
+def _lexical_relative_path(path: Path) -> str:
+    """返回扫描时的词法相对路径（不解析符号链接），用于包归属判定。"""
+    return path.relative_to(REPO_ROOT).as_posix()
+
+
+def _diagnostic_relative_path(path: Path) -> str:
+    """返回解析符号链接后的相对路径，用于失败消息与允许清单定位。
+
+    与 ``_relative_path`` 同义；独立函数名让扫描事实中的“词法来源”和
+    “诊断路径”在调用处一眼可辨，避免再次把两者混用。
+    """
+    return _relative_path(path)
 
 
 def _python_files(root: Path) -> list[Path]:
@@ -203,11 +218,13 @@ def _module_path(module_name: str) -> Path:
     return base.with_suffix(".py")
 
 
-def _textual_import_targets(path: Path) -> list[tuple[int, str]]:
+def _textual_import_targets(source: str) -> list[tuple[int, str]]:
     """AST 解析失败时的文本兜底扫描（历史脚本可能存在 3.11 无法解析的语法）。
 
+    接收已读取的源码字符串，兜底路径不再重复读文件；扫描语义与修改前一致。
+
     Args:
-        path: 待扫描文件。
+        source: 已按 UTF-8 解码的源码文本。
 
     Returns:
         ``(行号, 模块全名)`` 列表；相对导入不参与判定。
@@ -218,9 +235,7 @@ def _textual_import_targets(path: Path) -> list[tuple[int, str]]:
         r"^\s*(?:from\s+([A-Za-z_][\w.]*)\s+import|import\s+([A-Za-z_][\w.]*))"
     )
     targets: list[tuple[int, str]] = []
-    for lineno, line in enumerate(
-        path.read_text(encoding="utf-8-sig", errors="replace").splitlines(), start=1
-    ):
+    for lineno, line in enumerate(source.splitlines(), start=1):
         match = pattern.match(line)
         if not match:
             continue
@@ -243,7 +258,7 @@ def _absolute_import_targets_with_status(
     try:
         tree = ast.parse(source, filename=str(path))
     except SyntaxError:
-        return _textual_import_targets(path), False
+        return _textual_import_targets(source), False
 
     targets: list[tuple[int, str]] = []
     for node in ast.walk(tree):
@@ -259,19 +274,54 @@ def _absolute_import_targets_with_status(
     return targets, True
 
 
-def _absolute_import_targets(path: Path) -> list[tuple[int, str]]:
-    """抽取文件中全部绝对导入目标（含函数内 import，AST 级扫描）。
+@dataclass(frozen=True)
+class _ImportScanRecord:
+    """单个 Python 文件的静态导入扫描事实（冻结记录，供多条规则复用）。
 
-    对 ``from src.real import config`` 这类包内相对名，额外合成
-    ``src.real.config`` 目标，避免绕过旧路径检查。
+    Attributes:
+        relative_path: 解析符号链接后的相对仓库根路径，用于失败消息定位与
+            允许清单匹配（与人工在消息里看到的真实目标位置一致）。
+        lexical_path: 扫描时的词法相对路径（不解析符号链接），用于判定文件
+            所属包/目录；符号链接不得改变包归属，否则可绕过依赖方向门禁。
+        parsed: AST 是否解析成功；False 表示走了文本兜底扫描。
+        targets: ``(行号, 绝对导入模块全名)`` 元组，已含包内别名合成目标。
+    """
 
-    Args:
-        path: 待扫描的 Python 文件。
+    relative_path: str
+    lexical_path: str
+    parsed: bool
+    targets: tuple[tuple[int, str], ...]
+
+
+def _collect_import_scan_facts() -> tuple[_ImportScanRecord, ...]:
+    """一次性扫描 ``src/`` 与 ``scripts/`` 全部 Python 文件，返回冻结导入事实。
+
+    每条记录同时保留词法来源路径与诊断路径：包归属、通用模块索引等语义判断
+    使用 ``lexical_path``；失败消息与允许清单使用 ``relative_path``。记录不承载
+    可变 AST 对象；多条扫描规则共享本函数的返回值，但各自独立过滤与断言。
 
     Returns:
-        ``(行号, 模块全名)`` 列表。
+        按（``src/`` 先、``scripts/`` 后，内部按路径排序）排列的冻结记录元组。
     """
-    return _absolute_import_targets_with_status(path)[0]
+    records: list[_ImportScanRecord] = []
+    for root in (REPO_ROOT / "src", REPO_ROOT / "scripts"):
+        for path in _python_files(root):
+            targets, parsed = _absolute_import_targets_with_status(path)
+            records.append(
+                _ImportScanRecord(
+                    relative_path=_diagnostic_relative_path(path),
+                    lexical_path=_lexical_relative_path(path),
+                    parsed=parsed,
+                    targets=tuple(targets),
+                )
+            )
+    return tuple(records)
+
+
+@pytest.fixture(scope="module")
+def import_scan_facts() -> tuple[_ImportScanRecord, ...]:
+    """模块作用域 fixture：整个测试模块只执行一次全量扫描/解析。"""
+    return _collect_import_scan_facts()
 
 
 def _parent_map(tree: ast.AST) -> dict[ast.AST, ast.AST]:
@@ -292,14 +342,13 @@ _UNPARSEABLE_SCRIPT_ALLOWLIST: frozenset[str] = frozenset(
 )
 
 
-def test_import_scan_fallback_limited_to_preexisting_files() -> None:
+def test_import_scan_fallback_limited_to_preexisting_files(
+    import_scan_facts: tuple[_ImportScanRecord, ...],
+) -> None:
     """语法不可解析的文件必须仅限基点提交即存在的历史脚本。"""
-    unparseable: set[str] = set()
-    for root in (REPO_ROOT / "src", REPO_ROOT / "scripts"):
-        for path in _python_files(root):
-            _, parsed = _absolute_import_targets_with_status(path)
-            if not parsed:
-                unparseable.add(_relative_path(path))
+    unparseable: set[str] = {
+        record.relative_path for record in import_scan_facts if not record.parsed
+    }
     assert unparseable == set(_UNPARSEABLE_SCRIPT_ALLOWLIST), (
         "出现新的不可解析 Python 文件（可能是本次迁移引入的语法错误）："
         f"{sorted(unparseable - set(_UNPARSEABLE_SCRIPT_ALLOWLIST))}"
@@ -307,8 +356,17 @@ def test_import_scan_fallback_limited_to_preexisting_files() -> None:
 
 
 # ── 1. 静态依赖方向 ──────────────────────────────────────────────────────────
-def test_rm65_package_has_no_r1d_dependency() -> None:
-    """RM65 子包（含函数内 import）不得引用 R1D 实现或旧 R1D 路径。"""
+def _rm65_dependency_violations(
+    facts: Sequence[_ImportScanRecord],
+) -> list[str]:
+    """按词法归属返回 RM65 子包中违规依赖 R1D 的 import 定位列表。
+
+    Args:
+        facts: 共享的冻结扫描记录（包归属使用 ``lexical_path``）。
+
+    Returns:
+        形如 ``"<诊断路径>:<行号> -> <目标>"`` 的违规列表；空列表表示通过。
+    """
     forbidden_prefixes = (
         "src.real.r1d",
         "src.real.diagnostics",
@@ -317,80 +375,225 @@ def test_rm65_package_has_no_r1d_dependency() -> None:
         "tests",
     )
     violations: list[str] = []
-    for path in _python_files(REPO_ROOT / "src" / "real" / "rm65"):
-        for lineno, target in _absolute_import_targets(path):
+    for record in facts:
+        if not record.lexical_path.startswith("src/real/rm65/"):
+            continue
+        for lineno, target in record.targets:
             if _matches(
                 target,
                 prefixes=forbidden_prefixes,
                 exact=_LEGACY_R1D_MODULES | {"src.real.r1d"},
             ):
-                violations.append(f"{_relative_path(path)}:{lineno} -> {target}")
-    assert violations == [], "RM65 子包违规依赖 R1D：\n" + "\n".join(violations)
+                violations.append(f"{record.relative_path}:{lineno} -> {target}")
+    return violations
 
 
-def test_r1d_package_has_no_rm65_dependency() -> None:
-    """R1D 子包（含函数内 import）不得引用 RM65 实现或旧 RM65 路径。"""
+def _r1d_dependency_violations(
+    facts: Sequence[_ImportScanRecord],
+) -> list[str]:
+    """按词法归属返回 R1D 子包中违规依赖 RM65 的 import 定位列表。"""
     violations: list[str] = []
-    for path in _python_files(REPO_ROOT / "src" / "real" / "r1d"):
-        for lineno, target in _absolute_import_targets(path):
+    for record in facts:
+        if not record.lexical_path.startswith("src/real/r1d/"):
+            continue
+        for lineno, target in record.targets:
             if _matches(
                 target,
                 prefixes=("src.real.rm65", "scripts", "tests"),
                 exact=_LEGACY_RM65_MODULES | {"src.real.rm65"},
             ):
-                violations.append(f"{_relative_path(path)}:{lineno} -> {target}")
-    assert violations == [], "R1D 子包违规依赖 RM65：\n" + "\n".join(violations)
+                violations.append(f"{record.relative_path}:{lineno} -> {target}")
+    return violations
 
 
-def test_generic_real_layer_does_not_import_body_packages() -> None:
-    """通用层（6 个通用模块 + 包 ``__init__``）不得 import 任一机体实现。"""
+def _generic_real_records_by_lexical_path(
+    facts: Sequence[_ImportScanRecord],
+) -> dict[str, _ImportScanRecord]:
+    """以词法路径为键索引共享扫描记录（符号链接不改变通用模块归属）。"""
+    return {record.lexical_path: record for record in facts}
+
+
+def _generic_dependency_violations(
+    facts: Sequence[_ImportScanRecord],
+) -> list[str]:
+    """按词法归属返回通用层模块违规依赖机体包的 import 定位列表。
+
+    Raises:
+        AssertionError: 任一通用模块在扫描事实中缺失（保持原失败定位）。
+    """
+    records_by_path = _generic_real_records_by_lexical_path(facts)
     violations: list[str] = []
     for module_name in sorted(_GENERIC_REAL_MODULES):
-        path = REPO_ROOT / (module_name.replace(".", "/") + ".py")
-        assert path.is_file(), f"通用模块缺失：{module_name}"
-        for lineno, target in _absolute_import_targets(path):
+        relative_path = module_name.replace(".", "/") + ".py"
+        if relative_path not in records_by_path:
+            raise AssertionError(f"通用模块缺失：{module_name}")
+        record = records_by_path[relative_path]
+        for lineno, target in record.targets:
             if _matches(
                 target,
                 prefixes=("src.real.rm65", "src.real.r1d", "src.real.diagnostics"),
                 exact=_LEGACY_ALL_MODULES,
             ):
-                violations.append(f"{_relative_path(path)}:{lineno} -> {target}")
+                violations.append(f"{record.relative_path}:{lineno} -> {target}")
+    return violations
 
-    init_path = REPO_ROOT / "src" / "real" / "__init__.py"
-    assert _absolute_import_targets(init_path) == [], (
+
+def _src_scripts_violations(
+    facts: Sequence[_ImportScanRecord],
+) -> list[str]:
+    """按词法归属返回 ``src/``（``src/real/`` 之外）反向依赖 scripts 的违规。"""
+    violations: list[str] = []
+    for record in facts:
+        if not record.lexical_path.startswith("src/"):
+            continue
+        if record.lexical_path.split("/")[:2] == ["src", "real"]:
+            continue
+        for lineno, target in record.targets:
+            if _matches(target, prefixes=("scripts",), exact={"scripts"}):
+                violations.append(f"{record.relative_path}:{lineno} -> {target}")
+    return violations
+
+
+def test_rm65_package_has_no_r1d_dependency(
+    import_scan_facts: tuple[_ImportScanRecord, ...],
+) -> None:
+    """RM65 子包（含函数内 import）不得引用 R1D 实现或旧 R1D 路径。"""
+    violations = _rm65_dependency_violations(import_scan_facts)
+    assert violations == [], "RM65 子包违规依赖 R1D：\n" + "\n".join(violations)
+
+
+def test_r1d_package_has_no_rm65_dependency(
+    import_scan_facts: tuple[_ImportScanRecord, ...],
+) -> None:
+    """R1D 子包（含函数内 import）不得引用 RM65 实现或旧 RM65 路径。"""
+    violations = _r1d_dependency_violations(import_scan_facts)
+    assert violations == [], "R1D 子包违规依赖 RM65：\n" + "\n".join(violations)
+
+
+def test_generic_real_layer_does_not_import_body_packages(
+    import_scan_facts: tuple[_ImportScanRecord, ...],
+) -> None:
+    """通用层（6 个通用模块 + 包 ``__init__``）不得 import 任一机体实现。"""
+    violations = _generic_dependency_violations(import_scan_facts)
+    records_by_path = _generic_real_records_by_lexical_path(import_scan_facts)
+    init_relative_path = "src/real/__init__.py"
+    init_record = records_by_path.get(init_relative_path)
+    assert init_record is not None, f"通用模块缺失：{init_relative_path}"
+    assert init_record.targets == (), (
         "src/real/__init__.py 不得聚合导入子包或实现模块（避免导入期副作用）"
     )
     assert violations == [], "通用层违规依赖机体包：\n" + "\n".join(violations)
 
 
-def test_src_does_not_import_scripts() -> None:
+def test_src_does_not_import_scripts(
+    import_scan_facts: tuple[_ImportScanRecord, ...],
+) -> None:
     """``src/``（除 ``src/real/`` 由上一用例覆盖）不得 import ``scripts``。"""
-    violations: list[str] = []
-    for path in _python_files(REPO_ROOT / "src"):
-        if "real" in path.relative_to(REPO_ROOT / "src").parts[:1]:
-            continue
-        for lineno, target in _absolute_import_targets(path):
-            if _matches(target, prefixes=("scripts",), exact={"scripts"}):
-                violations.append(f"{_relative_path(path)}:{lineno} -> {target}")
+    violations = _src_scripts_violations(import_scan_facts)
     assert violations == [], "src/ 反向依赖 scripts/：\n" + "\n".join(violations)
 
 
+@pytest.mark.parametrize("rule", ("rm65", "r1d", "src", "generic"))
+def test_scan_rules_classify_by_lexical_origin(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    rule: str,
+) -> None:
+    """扫描规则必须按词法来源判断包归属，诊断路径仅用于失败定位。
+
+    构造“词法路径位于受控子包、解析后落在别处”的替身文件（与符号链接
+    ``src/real/rm65/shared.py -> src/utils/shared.py`` 的语义一致），确认
+    四条规则在符号链接场景仍能检出违规，且消息使用解析后的诊断路径。
+    """
+    repository = tmp_path / "repo"
+    (repository / "src" / "real").mkdir(parents=True)
+    (repository / "scripts").mkdir(parents=True)
+    lexical_to_diagnostic: dict[str, str] = {}
+    sources: dict[str, str] = {}
+
+    if rule == "rm65":
+        lexical = "src/real/rm65/shared.py"
+        sources[lexical] = "import src.real.r1d\n"
+        lexical_to_diagnostic[lexical] = "src/utils/shared.py"
+    elif rule == "r1d":
+        lexical = "src/real/r1d/shared.py"
+        sources[lexical] = "import src.real.rm65\n"
+        lexical_to_diagnostic[lexical] = "src/utils/shared.py"
+    elif rule == "src":
+        lexical = "src/custom/link.py"
+        sources[lexical] = "import scripts.foo\n"
+        lexical_to_diagnostic[lexical] = "src/real/r1d/shared.py"
+    elif rule == "generic":
+        for module_name in _GENERIC_REAL_MODULES:
+            relative = module_name.replace(".", "/") + ".py"
+            sources[relative] = ""
+        sources["src/real/ball_perceiver.py"] = "import src.real.rm65\n"
+        sources["src/real/__init__.py"] = ""
+        lexical = "src/real/ball_perceiver.py"
+        lexical_to_diagnostic[lexical] = "src/utils/ball_perceiver.py"
+    else:  # pragma: no cover - 参数化集合固定
+        raise AssertionError(f"未知规则：{rule}")
+
+    for relative, source in sources.items():
+        path = repository / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(source, encoding="utf-8")
+
+    monkeypatch.setattr(sys.modules[__name__], "REPO_ROOT", repository)
+
+    def fake_diagnostic_relative_path(path: Path) -> str:
+        """模拟符号链接解析：受控路径返回解析目标，其余保持词法路径。"""
+        lexical_path = path.relative_to(repository).as_posix()
+        return lexical_to_diagnostic.get(lexical_path, lexical_path)
+
+    monkeypatch.setattr(
+        sys.modules[__name__],
+        "_diagnostic_relative_path",
+        fake_diagnostic_relative_path,
+    )
+
+    facts = _collect_import_scan_facts()
+    diagnostic_path = lexical_to_diagnostic[lexical]
+    if rule == "rm65":
+        violations = _rm65_dependency_violations(facts)
+        expected_target = "src.real.r1d"
+        message = "RM65 子包违规依赖 R1D：\n"
+    elif rule == "r1d":
+        violations = _r1d_dependency_violations(facts)
+        expected_target = "src.real.rm65"
+        message = "R1D 子包违规依赖 RM65：\n"
+    elif rule == "src":
+        violations = _src_scripts_violations(facts)
+        expected_target = "scripts.foo"
+        message = "src/ 反向依赖 scripts/：\n"
+    else:
+        violations = _generic_dependency_violations(facts)
+        expected_target = "src.real.rm65"
+        message = "通用层违规依赖机体包：\n"
+
+    assert violations == [f"{diagnostic_path}:1 -> {expected_target}"], message
+    record = next(item for item in facts if item.lexical_path == lexical)
+    assert record.lexical_path == lexical
+    assert record.relative_path == diagnostic_path
+
+
 # ── 2. 生产消费者已切新路径 ───────────────────────────────────────────────────
-def test_only_allowlisted_legacy_consumer_imports_remain() -> None:
+def test_only_allowlisted_legacy_consumer_imports_remain(
+    import_scan_facts: tuple[_ImportScanRecord, ...],
+) -> None:
     """``src/``、``scripts/`` 中旧迁移路径 import 只允许列明的兼容边。"""
     violations: list[str] = []
-    for root in (REPO_ROOT / "src", REPO_ROOT / "scripts"):
-        for path in _python_files(root):
-            rel = _relative_path(path)
-            for lineno, target in _absolute_import_targets(path):
-                if not _matches(
-                    target,
-                    prefixes=("src.real.diagnostics",),
-                    exact=_LEGACY_ALL_MODULES,
-                ):
-                    continue
-                if (rel, target) not in _ALLOWED_LEGACY_CONSUMER_IMPORTS:
-                    violations.append(f"{rel}:{lineno} -> {target}")
+    for record in import_scan_facts:
+        rel = record.relative_path
+        for lineno, target in record.targets:
+            if not _matches(
+                target,
+                prefixes=("src.real.diagnostics",),
+                exact=_LEGACY_ALL_MODULES,
+            ):
+                continue
+            if (rel, target) not in _ALLOWED_LEGACY_CONSUMER_IMPORTS:
+                violations.append(f"{rel}:{lineno} -> {target}")
     assert violations == [], (
         "生产消费者仍在使用旧迁移路径（应改新包路径）：\n" + "\n".join(violations)
     )

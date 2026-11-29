@@ -21,7 +21,10 @@
   未登记的额外路径直接 fail。
 - **缺环境 / 错基点 / 模块解析错误一律 fail，不 skip**：环境缺失、空白、
   不存在、缺仓库标记、与当前 worktree 相同、HEAD/status/源码 SHA 不符、
-  子进程 import 到其他副本，全部 ``pytest.fail``。
+  子进程 import 到其他副本，全部 ``pytest.fail``。其中环境变量与身份负向
+  分支的独立用例集中在
+  ``tests/test_episode_assessment_baseline_contract.py``；本文件由保留的
+  主测试做真实门禁校验。
 
 H1（历史完整回合 oracle，原 8+1 真实回合合同）不再由本文件承担，而是由
 history checkout 内的**原封不动**文件执行，命令（cwd 必须是 history）：
@@ -34,10 +37,11 @@ history checkout 内的**原封不动**文件执行，命令（cwd 必须是 his
 
 旧 nodeid → H1/H2/H3 归属表（本文件历史版本的 4 个测试函数）：
 
-- ``test_missing_base_env_fails_not_skips`` → H2
-  ``test_missing_legacy_base_env_fails_not_skips``（新环境变量；旧
-  ``EPISODE_ASSESSMENT_BASE`` 明确不认，负例见
-  ``test_old_base_env_var_is_not_accepted``）。
+- ``test_missing_base_env_fails_not_skips`` → H2：环境变量门禁的
+  fail-not-skip 负向用例（缺失/旧变量/空白/不存在/缺仓库标记/当前
+  worktree 等）由 ``tests/test_episode_assessment_baseline_contract.py``
+  覆盖；本文件由主测试 ``test_legacy_scoring_parent_vs_new`` 开头调用
+  ``_require_legacy_base_root()`` 真实承担环境变量与冻结身份校验。
 - ``test_fixture_parent_vs_new`` → H2 主测试
   ``test_legacy_scoring_parent_vs_new``（纯评分 eval 5 组 + facade 补充输出 +
   R1-01 边界语义）；旧 recovery 3 组的差分职责由 H3
@@ -2213,76 +2217,6 @@ def _assert_scoring_guards(payload: dict[str, Any], label: str) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_missing_legacy_base_env_fails_not_skips(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """缺失/空白 EPISODE_ASSESSMENT_LEGACY_BASE 必须 pytest.fail，绝不 skip。"""
-    monkeypatch.delenv(_LEGACY_BASE_ENV_VAR, raising=False)
-    monkeypatch.delenv(_OLD_BASE_ENV_VAR, raising=False)
-    with pytest.raises(pytest.fail.Exception) as excinfo:
-        _require_legacy_base_root()
-    message = str(excinfo.value)
-    assert _LEGACY_BASE_ENV_VAR in message
-    assert "skip" in message
-
-
-def test_old_base_env_var_is_not_accepted(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    """旧 H1 变量 EPISODE_ASSESSMENT_BASE 不得被 H2 接受（防回退/混用）。"""
-    monkeypatch.delenv(_LEGACY_BASE_ENV_VAR, raising=False)
-    monkeypatch.setenv(_OLD_BASE_ENV_VAR, str(tmp_path))
-    with pytest.raises(pytest.fail.Exception) as excinfo:
-        _require_legacy_base_root()
-    message = str(excinfo.value)
-    assert _LEGACY_BASE_ENV_VAR in message
-    assert _OLD_BASE_ENV_VAR in message
-
-
-@pytest.mark.parametrize("raw", ["", "   "])
-def test_blank_legacy_base_env_fails_not_skips(
-    monkeypatch: pytest.MonkeyPatch, raw: str
-) -> None:
-    """空白环境变量值必须 fail（不 skip），并给出明确修法。"""
-    monkeypatch.setenv(_LEGACY_BASE_ENV_VAR, raw)
-    with pytest.raises(pytest.fail.Exception) as excinfo:
-        _require_legacy_base_root()
-    assert _LEGACY_BASE_ENV_VAR in str(excinfo.value)
-
-
-def test_nonexistent_legacy_base_env_fails_not_skips(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    """不存在的历史 checkout 路径必须 fail，不 skip。"""
-    missing = tmp_path / "does-not-exist"
-    monkeypatch.setenv(_LEGACY_BASE_ENV_VAR, str(missing))
-    with pytest.raises(pytest.fail.Exception) as excinfo:
-        _require_legacy_base_root()
-    assert "不是已存在目录" in str(excinfo.value)
-
-
-def test_base_without_repo_marker_fails_not_skips(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    """缺少仓库标记的目录不是有效 checkout，必须 fail。"""
-    empty = tmp_path / "not-a-repo"
-    empty.mkdir()
-    monkeypatch.setenv(_LEGACY_BASE_ENV_VAR, str(empty))
-    with pytest.raises(pytest.fail.Exception) as excinfo:
-        _require_legacy_base_root()
-    assert _REPO_MARKER in str(excinfo.value)
-
-
-def test_current_worktree_rejected_as_legacy_base(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """把当前 worktree 当 legacy base 必须 fail（差分无意义）。"""
-    monkeypatch.setenv(_LEGACY_BASE_ENV_VAR, str(_REPO_ROOT))
-    with pytest.raises(pytest.fail.Exception) as excinfo:
-        _require_legacy_base_root()
-    assert "与当前 worktree 相同" in str(excinfo.value)
-
-
 def test_fixture_serialization_is_pinned() -> None:
     """固定序列化证据输入的 SHA256 与钉死常量一致，且键集稳定。"""
     fixtures = _build_scoring_fixtures()
@@ -2375,18 +2309,6 @@ def test_comparator_rejects_missing_legacy_field() -> None:
     with pytest.raises(pytest.fail.Exception) as excinfo:
         _assert_legacy_fields_equal(history, current, "unit")
     assert "failure_reason" in str(excinfo.value)
-
-
-def test_legacy_base_identity_pins_frozen_commit() -> None:
-    """真实历史基点必须通过 HEAD/status/execution/evaluation 四重身份校验。"""
-    base = _require_legacy_base_root()
-    _assert_legacy_base_identity(base)
-    assert _sha256_file(base / _LEGACY_REL_FILES["execution"]) == (
-        _LEGACY_EXECUTION_SHA
-    )
-    assert _sha256_file(base / _LEGACY_REL_FILES["evaluation"]) == (
-        _LEGACY_EVALUATION_SHA
-    )
 
 
 def test_legacy_scoring_parent_vs_new(tmp_path: Path) -> None:

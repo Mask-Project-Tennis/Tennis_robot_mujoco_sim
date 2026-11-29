@@ -11,6 +11,7 @@
 
 import numpy as np
 import pytest
+
 from src.ilqt.cost import CompositeCost
 from src.ilqt.cost_terms import ControlEffortTerm, SmoothnessTerm, TerminalHitTerm
 
@@ -83,8 +84,12 @@ def test_composite_cost_derivatives_shape():
     assert l_uu.shape == (6, 6)
 
 
-def test_composite_cost_delegates_update_target():
-    """CompositeCost.update_target 委托给实现了 TargetUpdatable 的项。"""
+def test_composite_cost_delegates_update_target() -> None:
+    """CompositeCost.update_target 委托给实现了 TargetUpdatable 的项。
+
+    除验证底层 term 的目标被更新外，还经 CompositeCost 的 @property
+    透传路径（p_hit / v_hit）断言新目标可读——这是被移除的旧用例独有覆盖。
+    """
     env = _MockEnv()
     term = TerminalHitTerm(
         np.zeros(3), np.zeros(3), np.eye(3), np.eye(3), Q_n=0.0
@@ -93,8 +98,12 @@ def test_composite_cost_delegates_update_target():
     new_p = np.array([1.0, 0.0, 0.0])
     new_v = np.array([0.0, 1.0, 0.0])
     composite.update_target(new_p, new_v)
+    # 底层 term 目标已更新
     assert np.allclose(term.p_hit, new_p)
     assert np.allclose(term.v_hit, new_v)
+    # CompositeCost @property 透传路径同步返回新目标
+    assert np.allclose(composite.p_hit, new_p)
+    assert np.allclose(composite.v_hit, new_v)
 
 
 def test_composite_cost_delegates_set_u_prev():
@@ -137,15 +146,25 @@ def test_composite_cost_exposes_terminal_attributes():
     assert np.allclose(composite.n_des, [0, 0, 1.0])
 
 
-def test_composite_cost_attributes_reflect_weight_update():
-    """update_weights 后 @property 返回更新后的 Q_p/Q_v。"""
+def test_composite_cost_attributes_reflect_weight_update() -> None:
+    """update_weights 后 @property 返回更新后的 Q_p/Q_v 两个缩放。
+
+    用显式 Q_p、Q_v 矩阵构造 TerminalHitTerm（Q_v 取与 Q_p 不同的数值，
+    使 2.0/3.0 两个缩放因子可区分），先断言初始透传值，
+    再断言 update_weights(Q_p_scale=2.0, Q_v_scale=3.0) 后两个 @property 各自的缩放结果。
+    """
     env = _MockEnv()
-    Q_p = np.eye(3) * 100.0
-    term = TerminalHitTerm(np.zeros(3), np.zeros(3), Q_p, np.eye(3), Q_n=0.0)
+    Q_p = np.diag([100.0, 110.0, 120.0])
+    Q_v = np.diag([10.0, 20.0, 30.0])
+    term = TerminalHitTerm(np.zeros(3), np.zeros(3), Q_p, Q_v, Q_n=0.0)
     composite = CompositeCost(env, running_terms=[], terminal_terms=[term])
+    # 初始透传值与构造参数一致
     assert np.allclose(composite.Q_p, Q_p)
-    composite.update_weights(Q_p_scale=2.0, Q_v_scale=1.0)
+    assert np.allclose(composite.Q_v, Q_v)
+    composite.update_weights(Q_p_scale=2.0, Q_v_scale=3.0)
+    # @property 返回更新后的 Q_p / Q_v 两个缩放
     assert np.allclose(composite.Q_p, Q_p * 2.0)
+    assert np.allclose(composite.Q_v, Q_v * 3.0)
 
 
 # ── R3b 修复测试：额外委托方法 ──

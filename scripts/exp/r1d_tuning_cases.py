@@ -24,6 +24,7 @@ import json
 import math
 import re
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -50,6 +51,7 @@ from scripts.exp.r1d_tuning_schema import (
     CampaignConfig,
     CandidateSpec,
     CaseSpec,
+    PhysicalCondition,
     TaskSpec,
     atomic_write_json,
     atomic_write_text,
@@ -557,20 +559,36 @@ def _phase_conditions(campaign: CampaignConfig, phase: str) -> list[Any]:
     ]
 
 
-def expand_phase_plan(
+@dataclass(frozen=True)
+class _PhaseExpansion:
+    """一次阶段展开的只读快照：候选、case、条件与计划共用同一结果。
+
+    公开/内部入口在一次调用内只展开一次，再把同一份数据用于计划、任务生成
+    与物化，避免重复生成候选、case 与配置解析。字段只读消费，不修改其中
+    对象；``plan`` 与 ``expand_phase_plan`` 的公开返回结构保持一致。
+    """
+
+    generated: Mapping[str, tuple[CandidateSpec, ...]]
+    cases: tuple[CaseSpec, ...]
+    conditions: tuple[PhysicalCondition, ...]
+    plan: dict[str, Any]
+
+
+def _expand_phase(
     campaign: CampaignConfig,
     phase: str,
     *,
     selected_candidates: Mapping[str, Sequence[str]] | None = None,
     root: Path | None = None,
-) -> dict[str, Any]:
+) -> _PhaseExpansion:
     """唯一展开规则：把阶段决策展开成确定的候选/case/条件/任务元组全集。
 
     P0 每模式只跑基线；P1 每模式跑全部 48 个候选；P2–P4 消费上一阶段
     决策：selected 非空时为 ``[baseline] + selected``（去重、保序、baseline
     在前），selected 为空表示该模式停止，严格产生 0 个任务（绝不补
-    baseline）。返回的 ``expected_tuples`` 是调度器校验任务清单时使用的
-    精确多重集。
+    baseline）。返回的 ``plan["expected_tuples"]`` 是调度器校验任务清单时
+    使用的精确多重集；``generated``/``cases``/``conditions`` 与该计划同源，
+    供任务生成与物化直接复用。
 
     Args:
         campaign: 冻结 campaign 配置。
@@ -580,8 +598,7 @@ def expand_phase_plan(
         root: 覆盖 campaign 根目录（P2–P4 读决策用）。
 
     Returns:
-        ``{"phase","campaign_id","candidates","stopped","case_ids",
-        "condition_ids","expected_tuples","task_count"}``。
+        含同源 ``generated``/``cases``/``conditions``/``plan`` 的展开快照。
 
     Raises:
         ValueError: 阶段非法、决策缺失/不一致或候选不存在。
@@ -634,9 +651,8 @@ def expand_phase_plan(
             candidates[mode] = ordered
     cases = build_cases(campaign, phase)
     case_ids = [case.case_id for case in cases]
-    condition_ids = [
-        condition.condition_id for condition in _phase_conditions(campaign, phase)
-    ]
+    conditions = _phase_conditions(campaign, phase)
+    condition_ids = [condition.condition_id for condition in conditions]
     if not condition_ids:
         raise ValueError("physical_conditions 缺少 nominal 条件")
     expected_tuples = [
@@ -646,7 +662,7 @@ def expand_phase_plan(
         for case_id in case_ids
         for condition_id in condition_ids
     ]
-    return {
+    plan: dict[str, Any] = {
         "phase": phase,
         "campaign_id": campaign.campaign_id,
         "candidates": candidates,
@@ -656,6 +672,45 @@ def expand_phase_plan(
         "expected_tuples": expected_tuples,
         "task_count": len(expected_tuples),
     }
+    return _PhaseExpansion(
+        generated={mode: tuple(generated[mode]) for mode in MODES},
+        cases=tuple(cases),
+        conditions=tuple(conditions),
+        plan=plan,
+    )
+
+
+def expand_phase_plan(
+    campaign: CampaignConfig,
+    phase: str,
+    *,
+    selected_candidates: Mapping[str, Sequence[str]] | None = None,
+    root: Path | None = None,
+) -> dict[str, Any]:
+    """唯一展开规则的计划入口；单次展开后返回公开计划结构。
+
+    展开顺序与规则见 :func:`_expand_phase`：phase 校验 → 候选生成 →
+    阶段决策校验/选参 → case 生成 → 条件选择 → 计划。本函数只返回计划，
+    供调度器/测试核对；任务生成与物化走内部展开快照，避免重复计算。
+
+    Args:
+        campaign: 冻结 campaign 配置。
+        phase: P0–P4。
+        selected_candidates: 可选 ``mode → 候选 ID``；P2–P4 传入时必须与
+            上游决策集合一致（顺序无关）。
+        root: 覆盖 campaign 根目录（P2–P4 读决策用）。
+
+    Returns:
+        ``{"phase","campaign_id","candidates","stopped","case_ids",
+        "condition_ids","expected_tuples","task_count"}``。
+
+    Raises:
+        ValueError: 阶段非法、决策缺失/不一致或候选不存在。
+    """
+    expansion = _expand_phase(
+        campaign, phase, selected_candidates=selected_candidates, root=root
+    )
+    return expansion.plan
 
 
 def _select_candidates(
@@ -801,20 +856,21 @@ def _task_effective_physics_hash(
     return identity_hash.lower()
 
 
-def build_phase_tasks(
+def _build_phase_tasks_from_generated(
     campaign: CampaignConfig,
     phase: str,
     *,
+    generated: Mapping[str, Sequence[CandidateSpec]],
     candidates_by_mode: Mapping[str, Sequence[str]],
     cases: Sequence[CaseSpec],
-    conditions: Sequence[Any],
+    conditions: Sequence[PhysicalCondition],
 ) -> list[TaskSpec]:
-    """把已展开的候选/case/条件多重集物化为任务列表（唯一物化实现）。
+    """用已生成的候选与已展开的 case/条件物化任务列表（唯一物化内核）。
 
-    本函数是 :func:`build_tasks` 的确定性内核：输入已校验的候选集、case
-    列表与物理条件列表，输出按 mode → 候选 → case → condition 顺序展开的
-    任务。``build_tasks`` 负责阶段策略（``expand_phase_plan`` +
-    ``_phase_conditions``），本函数不读取上游决策。
+    本函数是任务物化的确定性内核：输入已生成的候选映射、已校验的候选集、
+    case 列表与物理条件列表，输出按 mode → 候选 → case → condition 顺序
+    展开的任务。阶段策略（``_expand_phase``）由调用方负责，本函数不读取
+    上游决策、不再重复生成候选。
 
     v2 任务的 ``physics_model_hash`` 与 task_id 逐字节不变（不构建模型）；
     v3 任务的 ``effective_physics_hash`` 逐 (mode, candidate resolved
@@ -824,6 +880,7 @@ def build_phase_tasks(
     Args:
         campaign: 冻结 campaign 配置。
         phase: P0–P4（写入任务与身份）。
+        generated: 每个模式已生成的候选序列（按生成顺序）。
         candidates_by_mode: 每个模式的候选 ID 序列（已按阶段策略裁剪）。
         cases: 阶段 case 列表。
         conditions: 阶段物理条件对象列表（含 nominal）。
@@ -836,7 +893,6 @@ def build_phase_tasks(
     """
     if phase not in PHASES:
         raise ValueError(f"未知阶段：{phase!r}")
-    generated = generate_candidates(campaign)
     by_mode_id = {
         mode: {
             candidate.candidate_id: candidate
@@ -995,6 +1051,46 @@ def build_phase_tasks(
     return tasks
 
 
+def build_phase_tasks(
+    campaign: CampaignConfig,
+    phase: str,
+    *,
+    candidates_by_mode: Mapping[str, Sequence[str]],
+    cases: Sequence[CaseSpec],
+    conditions: Sequence[Any],
+) -> list[TaskSpec]:
+    """把外部给定的候选/case/条件多重集物化为任务列表（公开入口）。
+
+    公开签名与语义保持不变：先校验阶段，再生成一次候选，然后调用唯一
+    物化内核 :func:`_build_phase_tasks_from_generated`；本入口不读取上游
+    决策、也不展开 case/条件（由调用方传入）。
+
+    Args:
+        campaign: 冻结 campaign 配置。
+        phase: P0–P4（写入任务与身份）。
+        candidates_by_mode: 每个模式的候选 ID 序列（已按阶段策略裁剪）。
+        cases: 阶段 case 列表。
+        conditions: 阶段物理条件对象列表（含 nominal）。
+
+    Returns:
+        物化任务列表（顺序 = mode → 候选 → case → condition）。
+
+    Raises:
+        ValueError: 阶段非法、候选不存在或 v3 有效物理身份派生失败。
+    """
+    if phase not in PHASES:
+        raise ValueError(f"未知阶段：{phase!r}")
+    generated = generate_candidates(campaign)
+    return _build_phase_tasks_from_generated(
+        campaign,
+        phase,
+        generated=generated,
+        candidates_by_mode=candidates_by_mode,
+        cases=cases,
+        conditions=conditions,
+    )
+
+
 def build_tasks(
     campaign: CampaignConfig,
     phase: str,
@@ -1029,25 +1125,44 @@ def build_tasks(
     """
     if phase not in PHASES:
         raise ValueError(f"未知阶段：{phase!r}")
-    plan = expand_phase_plan(
+    expansion = _expand_phase(
         campaign, phase, selected_candidates=selected_candidates, root=root
     )
-    cases = build_cases(campaign, phase)
-    if [case.case_id for case in cases] != plan["case_ids"]:
-        raise CaseGenerationError(f"{phase} case 生成与展开计划不一致")
-    conditions = _phase_conditions(campaign, phase)
-    condition_ids = [condition.condition_id for condition in conditions]
-    if condition_ids != plan["condition_ids"]:
-        raise ValueError("physical_conditions 缺少 nominal 条件")
-    if phase in ("P0", "P1") and plan["task_count"] == 0:
-        raise CaseGenerationError(f"{phase} 任务展开为空（P0/P1 不允许）")
+    return _tasks_from_expansion(campaign, phase, expansion)
 
-    tasks = build_phase_tasks(
+
+def _tasks_from_expansion(
+    campaign: CampaignConfig,
+    phase: str,
+    expansion: _PhaseExpansion,
+) -> list[TaskSpec]:
+    """从单次展开快照派生任务，并集中保留非空与顺序一致性校验。
+
+    ``P0``/``P1`` 必须非空；任务四元组序列必须与同一快照的
+    ``plan["expected_tuples"]`` 严格相等（顺序敏感，不做集合化比较）。
+    这样所有调用方共享同一次候选/case/条件展开结果，不再重复生成。
+
+    Args:
+        campaign: 冻结 campaign 配置。
+        phase: P0–P4。
+        expansion: :func:`_expand_phase` 的展开快照。
+
+    Returns:
+        按 mode → 候选 → case → condition 顺序展开的任务列表。
+
+    Raises:
+        CaseGenerationError: P0/P1 为空或任务顺序/集合与计划不一致。
+    """
+    plan = expansion.plan
+    if phase in ("P0", "P1") and int(plan["task_count"]) == 0:
+        raise CaseGenerationError(f"{phase} 任务展开为空（P0/P1 不允许）")
+    tasks = _build_phase_tasks_from_generated(
         campaign,
         phase,
+        generated=expansion.generated,
         candidates_by_mode=plan["candidates"],
-        cases=cases,
-        conditions=conditions,
+        cases=expansion.cases,
+        conditions=expansion.conditions,
     )
     actual_tuples = [
         (
@@ -1058,7 +1173,7 @@ def build_tasks(
         )
         for task in tasks
     ]
-    if actual_tuples != plan["expected_tuples"]:
+    if actual_tuples != [tuple(item) for item in plan["expected_tuples"]]:
         raise CaseGenerationError(
             f"{phase} 任务展开顺序/集合与 expand_phase_plan 不一致"
         )
@@ -1128,14 +1243,21 @@ def _materialize_locked(
     *,
     selected_candidates: Mapping[str, Sequence[str]] | None,
 ) -> dict[str, Any]:
-    """物化主体：先校验冻结/决策，再按内容摘要做幂等判定。"""
+    """物化主体：先校验冻结/决策，再单次展开，最后按内容摘要做幂等判定。
+
+    P1 的 P0 冻结校验仍最先执行；随后只用一份展开快照同时派生任务、
+    候选与 case，内容摘要确定之后才判断是否复用既有物化记录。写入
+    manifest 的条件列表仍是 campaign 全部物理条件，与任务使用的阶段条件
+    保持区分。
+    """
     if phase == "P1":
         _validate_p0_freeze(campaign, root)
-    tasks = build_tasks(
+    expansion = _expand_phase(
         campaign, phase, selected_candidates=selected_candidates, root=root
     )
-    generated = generate_candidates(campaign)
-    cases = build_cases(campaign, phase)
+    tasks = _tasks_from_expansion(campaign, phase, expansion)
+    generated = expansion.generated
+    cases = expansion.cases
 
     tasks_path = root / campaign.paths["tasks"] / f"{phase}.jsonl"
     candidate_ids = {
@@ -1437,13 +1559,14 @@ def generate_phase_inputs(
         CaseGenerationError: 任务展开与计划不一致。
         ValueError: 阶段/决策/候选不一致。
     """
-    plan = expand_phase_plan(
+    expansion = _expand_phase(
         campaign, phase, selected_candidates=selected_candidates
     )
-    generated = generate_candidates(campaign)
+    plan = expansion.plan
     by_mode_id = {
         mode: {
-            candidate.candidate_id: candidate for candidate in generated[mode]
+            candidate.candidate_id: candidate
+            for candidate in expansion.generated[mode]
         }
         for mode in MODES
     }
@@ -1452,21 +1575,5 @@ def generate_phase_inputs(
         for mode in MODES
         for candidate_id in plan["candidates"][mode]
     ]
-    cases = build_cases(campaign, phase)
-    tasks = build_tasks(
-        campaign, phase, selected_candidates=selected_candidates
-    )
-    actual_tuples = [
-        (
-            task.mode,
-            task.candidate_id,
-            task.case_id,
-            task.physics_condition_id,
-        )
-        for task in tasks
-    ]
-    if actual_tuples != plan["expected_tuples"]:
-        raise CaseGenerationError(
-            f"{phase} 任务展开与 expand_phase_plan 不一致"
-        )
-    return candidates, cases, tasks
+    tasks = _tasks_from_expansion(campaign, phase, expansion)
+    return candidates, list(expansion.cases), tasks

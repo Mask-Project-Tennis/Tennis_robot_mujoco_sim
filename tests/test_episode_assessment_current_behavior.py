@@ -45,6 +45,7 @@
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 import importlib.util
 import json
@@ -215,6 +216,34 @@ def _run_current_root(tmp_path: Path, label: str) -> dict[str, Any]:
         label=label,
         expected_head=None,
     )
+
+
+# ---------------------------------------------------------------------------
+# 模块级真实子进程结果夹具（两次解释器隔离，消费者各自深拷贝）
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture(scope="module")
+def _current_scoring_runs(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """在临时根下用两个独立目录各跑一次真实评分子进程。
+
+    两次 ``_run_current_root`` 各自启动独立解释器、写独立输出目录，因此仍是
+    两次真实子进程运行的隔离结果；H2 输入 SHA 与历史 oracle 校验不在此层改变。
+    """
+    base_dir = tmp_path_factory.mktemp("current_scoring_runs")
+    first = _run_current_root(base_dir / "run1", "current 第一次")
+    second = _run_current_root(base_dir / "run2", "current 第二次")
+    return first, second
+
+
+@pytest.fixture()
+def current_scoring_runs(
+    _current_scoring_runs: tuple[dict[str, Any], dict[str, Any]],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """每个消费者拿到两份独立深拷贝，避免修改污染模块级保存的真实结果。"""
+    return copy.deepcopy(_current_scoring_runs)
 
 
 def _eval_fixture_records(
@@ -573,12 +602,15 @@ def _execute_shared_recovery_fixtures() -> dict[str, dict[str, Any]]:
 
 
 def test_current_scoring_is_deterministic_across_children(
-    tmp_path: Path,
+    current_scoring_runs: tuple[dict[str, Any], dict[str, Any]],
 ) -> None:
-    """当前分支纯评分子进程连跑两次，输出必须逐位一致。"""
+    """当前分支纯评分子进程连跑两次，输出必须逐位一致。
+
+    两份结果由模块级夹具在两个独立目录各启动一次真实子进程得到，本用例只消费
+    逐测深拷贝，不改变模块级保存的真实结果。
+    """
     h2 = _load_h2_module()
-    first = _run_current_root(tmp_path / "run1", "current 第一次")
-    second = _run_current_root(tmp_path / "run2", "current 第二次")
+    first, second = current_scoring_runs
     h2._assert_scoring_guards(first, "current 第一次")
     h2._assert_scoring_guards(second, "current 第二次")
     h2._assert_legacy_fields_equal(
@@ -595,14 +627,16 @@ def test_current_scoring_is_deterministic_across_children(
         )
 
 
-def test_current_scoring_output_structure_baseline(tmp_path: Path) -> None:
+def test_current_scoring_output_structure_baseline(
+    current_scoring_runs: tuple[dict[str, Any], dict[str, Any]],
+) -> None:
     """当前纯评分输出结构基线：legacy_v1 的 19 顶层键与各子字典键集固定。
 
     H2 固定 fixture 证据不带 ``safety_evidence``，因此默认推断为 legacy_v1；
     v2 的 23 键结构由 ``test_current_scoring_v2_contract_baseline`` 单独覆盖，
-    本用例不放宽 legacy 断言。
+    本用例不放宽 legacy 断言。只消费两份真实结果的第一份深拷贝。
     """
-    payload = _run_current_root(tmp_path, "current 结构基线")
+    payload, _ = current_scoring_runs
     records = _eval_fixture_records(payload)
     assert records, "结构基线未取到任何评分记录"
     for name, record in records.items():
@@ -891,10 +925,15 @@ def test_current_scoring_v3_contract_baseline() -> None:
     json.dumps(v3_ok, allow_nan=False)
 
 
-def test_current_scoring_semantics_baseline(tmp_path: Path) -> None:
-    """当前纯评分语义基线：5 组 fixture 分支与 12 个边界 case 行为冻结。"""
+def test_current_scoring_semantics_baseline(
+    current_scoring_runs: tuple[dict[str, Any], dict[str, Any]],
+) -> None:
+    """当前纯评分语义基线：5 组 fixture 分支与 12 个边界 case 行为冻结。
+
+    只消费两份真实结果的第一份深拷贝。
+    """
     h2 = _load_h2_module()
-    payload = _run_current_root(tmp_path, "current 语义基线")
+    payload, _ = current_scoring_runs
     h2._assert_scoring_guards(payload, "current 语义基线")
     supplement = payload["supplement"]["output"]
     contact = supplement["contact_success_success_full"]
@@ -946,9 +985,12 @@ def test_current_scoring_semantics_baseline(tmp_path: Path) -> None:
 
 
 def test_current_evaluate_episode_matches_pure_scoring(
-    tmp_path: Path,
+    current_scoring_runs: tuple[dict[str, Any], dict[str, Any]],
 ) -> None:
-    """evaluate_episode 包装层输出必须与纯评分子进程输出逐字段一致。"""
+    """evaluate_episode 包装层输出必须与纯评分子进程输出逐字段一致。
+
+    只消费两份真实结果的第一份深拷贝。
+    """
     h2 = _load_h2_module()
     from src.sim.episode.evaluation import (
         EvaluationProtocol,
@@ -956,7 +998,7 @@ def test_current_evaluate_episode_matches_pure_scoring(
         evaluate_episode,
     )
 
-    payload = _run_current_root(tmp_path, "current 包装层")
+    payload, _ = current_scoring_runs
     fixtures = h2._build_scoring_fixtures()
     child_records = _eval_fixture_records(payload)
     compared = 0

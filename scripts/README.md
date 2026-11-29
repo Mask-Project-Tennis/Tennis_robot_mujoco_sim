@@ -16,7 +16,7 @@
 | `extract/` | 10 + 子包 | 结果提取：日志/产物 → CSV/JSON（含 `paired_analysis/`） | `python scripts/extract/xxx.py` |
 | `plot/` | 15 + 子包 | 论文图表生成 + R1D per-case smoke 图（含 `paper/`） | `python scripts/plot/xxx.py` |
 | `tools/` | 23 + 分项目录 | 独立工具（查看器·扫描·诊断·可视化·轨迹残影渲染·R1D 模型构建与预览·R1D 只读/低速诊断·R1D 传输发布基准）+ `test_unitree_robot/` R1D 分级验收分项目录（已实现，离线/fake 验证） | `python scripts/tools/xxx.py`；分项见 [tools/test_unitree_robot/README.md](tools/test_unitree_robot/README.md) |
-| `test/` | 10 | 快速验证脚本 | `python scripts/test/xxx.py` |
+| `test/` | 1 | 快速验证脚本（check_substep_sensitivity.py） | `python scripts/test/check_substep_sensitivity.py` |
 | `archive/` | 59 | 已归档（V6-V10 + tube + 旧实验 + 旧 sim 脚本） | 详见 `archive/README.md` |
 
 ## 可维护性子包与兼容入口
