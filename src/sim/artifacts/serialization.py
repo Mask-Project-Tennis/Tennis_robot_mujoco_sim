@@ -435,6 +435,12 @@ def build_episode_payload(
     ):
         if extra_key in metrics:
             payload[extra_key] = _jsonable(metrics[extra_key])
+    # T8：目标/recorder 证据是**可选**产物段，只在结果侧确实构造了
+    # ``metrics["objective"]`` 时透传（缺失不写、不补填，旧产物字节不变）。
+    # 冻结/JSON-safe 校验在 episode.results 的构造入口完成；这里只做
+    # ``_jsonable`` 深拷贝以隔离 result 对象与 payload。
+    if "objective" in metrics:
+        payload["objective"] = _jsonable(metrics["objective"])
     if generation_id is not None:
         version = (
             ARTIFACT_COMMIT_VERSION

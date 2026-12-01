@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+from src.sim.artifacts.types import ArtifactInputSnapshot
 from src.sim.configuration.types import ResolvedV12Config
 
 if TYPE_CHECKING:  # 仅类型检查期导入，运行时保持零依赖（不加载评分/证据模块）
@@ -67,6 +68,12 @@ class V12EpisodeResult:
             不可伪造轨迹证据，由调用方以 ``kind=unreachable`` 记录）。
             该字段只承载内存对象，不参与 JSON 序列化，禁止
             ``dataclasses.asdict`` 整包写出。
+        input_snapshots: 本回合目标声明输入的加载时快照（B2 接线）。
+            由 ``ObjectiveInputs.sources`` 投影为
+            :class:`ArtifactInputSnapshot`（角色/哈希/原始字节/中性相对
+            路径），**不含加载时的源文件路径**。默认空元组保持旧构造点与
+            旧产物的兼容；产物写盘入口据此把加载时字节冻结进快照，源文件
+            删除/改写不影响回放重建。
     """
 
     config: ResolvedV12Config
@@ -95,3 +102,5 @@ class V12EpisodeResult:
     evaluation: dict[str, Any] | None = None
     physics_snapshot: dict[str, Any] | None = None
     evaluation_evidence: EvaluationEvidence | None = None
+    # B2 接线：目标声明输入的加载时快照（默认空元组，旧构造点/旧产物兼容）。
+    input_snapshots: tuple[ArtifactInputSnapshot, ...] = ()

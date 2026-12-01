@@ -12,7 +12,7 @@
 import numpy as np
 import pytest
 
-from src.ilqt.cost import CompositeCost
+from src.ilqt.cost import CompositeCost, TerminalDerivatives
 from src.ilqt.cost_terms import ControlEffortTerm, SmoothnessTerm, TerminalHitTerm
 
 
@@ -63,7 +63,9 @@ def test_composite_cost_terminal():
     p_hit = np.array([0.5, -0.3, 1.0])
     v_hit = np.array([0.0, -3.0, 0.0])
     term = TerminalHitTerm(p_hit, v_hit, np.eye(3) * 100, np.eye(3) * 10, Q_n=0.0)
-    composite = CompositeCost(env, running_terms=[], terminal_terms=[term])
+    composite = CompositeCost(
+        env, running_terms=[], terminal_terms=[term], hit_term=term
+    )
     # 末端恰好在击打点
     cost = composite.terminal_cost(np.zeros(12))
     assert cost == pytest.approx(0.0)
@@ -94,7 +96,9 @@ def test_composite_cost_delegates_update_target() -> None:
     term = TerminalHitTerm(
         np.zeros(3), np.zeros(3), np.eye(3), np.eye(3), Q_n=0.0
     )
-    composite = CompositeCost(env, running_terms=[], terminal_terms=[term])
+    composite = CompositeCost(
+        env, running_terms=[], terminal_terms=[term], hit_term=term
+    )
     new_p = np.array([1.0, 0.0, 0.0])
     new_v = np.array([0.0, 1.0, 0.0])
     composite.update_target(new_p, new_v)
@@ -136,7 +140,9 @@ def test_composite_cost_exposes_terminal_attributes():
     Q_p = np.eye(3) * 100.0
     Q_v = np.eye(3) * 10.0
     term = TerminalHitTerm(p_hit, v_hit, Q_p, Q_v, Q_n=5.0, n_des=np.array([0, 0, 1.0]))
-    composite = CompositeCost(env, running_terms=[], terminal_terms=[term])
+    composite = CompositeCost(
+        env, running_terms=[], terminal_terms=[term], hit_term=term
+    )
     # 全部属性可读且值正确
     assert np.allclose(composite.p_hit, p_hit)
     assert np.allclose(composite.v_hit, v_hit)
@@ -157,7 +163,9 @@ def test_composite_cost_attributes_reflect_weight_update() -> None:
     Q_p = np.diag([100.0, 110.0, 120.0])
     Q_v = np.diag([10.0, 20.0, 30.0])
     term = TerminalHitTerm(np.zeros(3), np.zeros(3), Q_p, Q_v, Q_n=0.0)
-    composite = CompositeCost(env, running_terms=[], terminal_terms=[term])
+    composite = CompositeCost(
+        env, running_terms=[], terminal_terms=[term], hit_term=term
+    )
     # 初始透传值与构造参数一致
     assert np.allclose(composite.Q_p, Q_p)
     assert np.allclose(composite.Q_v, Q_v)
@@ -184,25 +192,29 @@ def test_composite_cost_delegates_set_smoothness_scale():
     assert smooth._Q_du_eff == pytest.approx(0.5)
 
 
-def test_composite_cost_no_op_when_term_absent():
-    """委托方法在无对应 term 时静默跳过（不崩溃）。"""
+def test_composite_cost_setter_absent_term_and_retired_entry():
+    """无对应 term 的委托静默跳过；已退役的旧在线入口必须显式报错。"""
     env = _MockEnv()
     composite = CompositeCost(env, running_terms=[], terminal_terms=[])
-    # 全部不崩溃
-    composite.set_q_des_traj(None, None)
+    # 仍存在的委托方法在无对应 term 时跳过（不崩溃）
     composite.set_smoothness_scale(1.0, 1.0, 1.0)
-    composite.set_midpoint_target(None, None)
+    # 已退役入口不再容忍任何调用（含 None），避免静默丢目标
+    with pytest.raises(ValueError, match="已退役"):
+        composite.set_q_des_traj(None, None)
+    with pytest.raises(ValueError, match="已退役"):
+        composite.set_q_des_traj(np.zeros((10, 6)), Q_joint=None)
+    with pytest.raises(ValueError, match="已退役"):
+        composite.set_midpoint_target(None, None)
 
 
-# ── G5 修复特征化测试：set_q_des_traj / set_midpoint_target 为 no-op ──
-# 无 JointTrackUpdatable / MidpointUpdatable 具体实现类，调用不影响 running_cost。
+# ── P3 契约：set_q_des_traj / set_midpoint_target 已退役，调用即显式报错 ──
 
 
 @pytest.fixture
 def composite_cost_with_standard_terms():
     """构建生产路径风格代价（ControlEffortTerm + SmoothnessTerm + TerminalHitTerm）。
 
-    用于特征化测试验证 set_q_des_traj / set_midpoint_target 为 no-op。
+    用于验证已退役的 set_q_des_traj / set_midpoint_target 显式报错且不改评分。
     """
     env = _MockEnv()
     ctrl = ControlEffortTerm(R=0.0001, NU=6)
@@ -214,38 +226,145 @@ def composite_cost_with_standard_terms():
         np.eye(3) * 200.0,
         Q_n=0.0,
     )
-    return CompositeCost(env, running_terms=[ctrl, smooth], terminal_terms=[term])
+    return CompositeCost(
+        env, running_terms=[ctrl, smooth], terminal_terms=[term], hit_term=term
+    )
 
 
-def test_set_q_des_traj_is_noop(composite_cost_with_standard_terms):
-    """set_q_des_traj 无 JointTrackUpdatable 实现时为 no-op。
-
-    G5 修复：JointTrackUpdatable Protocol 已删除（零实现类）。
-    方法保留为显式 no-op 以兼容 8+ 活跃脚本调用。
-    """
+def test_set_q_des_traj_rejects_legacy_online_data(composite_cost_with_standard_terms):
+    """set_q_des_traj 已退役：旧在线数据必须显式失败并指向参考文件目标。"""
     x = np.zeros(12)
     u = np.zeros(6)
     k = 5
     cost_before = composite_cost_with_standard_terms.running_cost(x, u, k)
-    composite_cost_with_standard_terms.set_q_des_traj(
-        np.ones((10, 6)), Q_joint={0: 100.0}
-    )
+    with pytest.raises(ValueError, match="tennis_joint_reference"):
+        composite_cost_with_standard_terms.set_q_des_traj(
+            np.ones((10, 6)), Q_joint={0: 100.0}
+        )
     cost_after = composite_cost_with_standard_terms.running_cost(x, u, k)
     np.testing.assert_allclose(cost_before, cost_after)
 
 
-def test_set_midpoint_target_is_noop(composite_cost_with_standard_terms):
-    """set_midpoint_target 无 MidpointUpdatable 实现时为 no-op。
-
-    G5 修复：MidpointUpdatable Protocol 已删除（零实现类）。
-    方法保留为显式 no-op 以兼容 run_20hits_video.py 调用。
-    """
+def test_set_midpoint_target_rejects_legacy_call(composite_cost_with_standard_terms):
+    """set_midpoint_target 已退役：显式失败，不静默忽略（含 None）。"""
     x = np.zeros(12)
     u = np.zeros(6)
     k = 5
     cost_before = composite_cost_with_standard_terms.running_cost(x, u, k)
-    composite_cost_with_standard_terms.set_midpoint_target(
-        5, np.array([1.0, 2.0, 3.0])
-    )
+    with pytest.raises(ValueError, match="已退役"):
+        composite_cost_with_standard_terms.set_midpoint_target(
+            5, np.array([1.0, 2.0, 3.0])
+        )
+    with pytest.raises(ValueError, match="已退役"):
+        composite_cost_with_standard_terms.set_midpoint_target(None, None)
     cost_after = composite_cost_with_standard_terms.running_cost(x, u, k)
     np.testing.assert_allclose(cost_before, cost_after)
+
+
+# ── T3：显式 hit_term 角色与额外终端项 ──
+# CompositeCost 不再用 hasattr(p_hit) 猜测击球角色：hit_term 必须显式声明且
+# 与 terminal_terms 中的项按身份匹配；未声明时兼容属性抛 RuntimeError。
+# extra_terminal_terms 显式给出“除击球终端外的额外终端项”，供消融组合使用。
+
+
+class _QuadraticTerminal:
+    """假终端项：只在 q 上生效的二次代价，用于验证额外终端项保留。
+
+    注意它刻意也带一个 ``p_hit`` 属性（诱饵），用于证明 CompositeCost 的
+    p_hit 等属性按显式 hit_term 读取、不会误取额外终端项。
+    """
+
+    needs_fk = False
+
+    def __init__(self, ref, Q):
+        self.ref = np.asarray(ref, dtype=np.float64)
+        self.Q = np.asarray(Q, dtype=np.float64)
+        self.p_hit = np.array([9.0, 9.0, 9.0])  # 诱饵：不应被 CompositeCost 选中
+
+    def terminal_cost(self, x, fk=None):
+        err = x[:len(self.ref)] - self.ref
+        return float(0.5 * err @ self.Q @ err)
+
+    def terminal_derivatives(self, x, fk=None):
+        err = x[:len(self.ref)] - self.ref
+        l_x = np.zeros(12)
+        l_xx = np.zeros((12, 12))
+        n = len(self.ref)
+        l_x[:n] = self.Q @ err
+        l_xx[:n, :n] = self.Q
+        return TerminalDerivatives(l_x=l_x, l_xx=l_xx)
+
+
+def test_composite_cost_explicit_hit_term_and_extras():
+    """显式 hit_term + 额外终端项：代价值、导数、属性角色都按声明归属。
+
+    构造成本：
+      - hit_term：TerminalHitTerm，_MockEnv 的 FK 恰好等于其目标 → 0 代价，
+        位置/速度 Hessian 为 100I3 / 10I3；
+      - extra：_QuadraticTerminal(ref=[0.1,0.2,0,0,0,0], Q=diag(2,4,6))，
+        在 x=0 处代价 ½(2·0.01+4·0.04)=0.09，梯度 [-0.2,-0.8,0...]，
+        Hessian diag(2,4,6)。
+    期望值均为手算常量（不调用生产终端项导数）。
+    """
+    env = _MockEnv()
+    p_hit = np.array([0.5, -0.3, 1.0])
+    v_hit = np.array([0.0, -3.0, 0.0])
+    hit = TerminalHitTerm(
+        p_hit, v_hit, np.eye(3) * 100.0, np.eye(3) * 10.0, Q_n=0.0
+    )
+    extra = _QuadraticTerminal(
+        ref=np.array([0.1, 0.2, 0.0, 0.0, 0.0, 0.0]),
+        Q=np.diag([2.0, 4.0, 6.0, 0.0, 0.0, 0.0]),
+    )
+    composite = CompositeCost(
+        env,
+        running_terms=[],
+        terminal_terms=[extra, hit],
+        hit_term=hit,
+    )
+
+    # 额外终端项 = terminal_terms 中除 hit_term 外的项（按身份）
+    extras = composite.extra_terminal_terms
+    assert len(extras) == 1 and extras[0] is extra
+    assert composite.hit_term is hit
+
+    # 终端代价 = 击球项 0 + 额外项 0.09
+    assert composite.terminal_cost(np.zeros(12)) == pytest.approx(0.09)
+
+    l_x, l_xx = composite.terminal_derivatives(np.zeros(12))
+    expected_l_x = np.zeros(12)
+    expected_l_x[:6] = np.array([-0.2, -0.8, 0.0, 0.0, 0.0, 0.0])
+    np.testing.assert_allclose(l_x, expected_l_x, atol=1e-12)
+    expected_l_xx = np.zeros((12, 12))
+    expected_l_xx[:6, :6] = np.diag([102.0, 104.0, 106.0, 0.0, 0.0, 0.0])
+    expected_l_xx[6:, 6:] = np.diag([10.0, 10.0, 10.0, 0.0, 0.0, 0.0])
+    np.testing.assert_allclose(l_xx, expected_l_xx, atol=1e-12)
+
+    # 属性角色：取 hit_term 的值，不取额外终端项的诱饵 p_hit
+    np.testing.assert_allclose(composite.p_hit, p_hit)
+    np.testing.assert_allclose(composite.v_hit, v_hit)
+    np.testing.assert_allclose(composite.Q_p, np.eye(3) * 100.0)
+    np.testing.assert_allclose(composite.Q_v, np.eye(3) * 10.0)
+    assert composite.Q_n == pytest.approx(0.0)
+
+
+def test_composite_cost_rejects_undeclared_hit_role():
+    """未声明 hit_term 时兼容属性抛 RuntimeError；非法 hit_term 抛 ValueError。"""
+    env = _MockEnv()
+    hit = TerminalHitTerm(
+        np.zeros(3), np.zeros(3), np.eye(3), np.eye(3), Q_n=0.0
+    )
+    # 1) 未声明 hit_term：6 个 softmin 兼容属性各自抛 RuntimeError（可操作提示）
+    undeclared = CompositeCost(env, running_terms=[], terminal_terms=[hit])
+    assert undeclared.hit_term is None
+    assert undeclared.extra_terminal_terms == (hit,)
+    for name in ("p_hit", "v_hit", "Q_p", "Q_v", "Q_n", "n_des"):
+        with pytest.raises(RuntimeError, match="hit_term"):
+            getattr(undeclared, name)
+
+    # 2) hit_term 不在 terminal_terms 中（按身份匹配）→ ValueError
+    other = TerminalHitTerm(
+        np.ones(3), np.ones(3), np.eye(3), np.eye(3), Q_n=0.0
+    )
+    with pytest.raises(ValueError, match="hit_term"):
+        CompositeCost(env, running_terms=[], terminal_terms=[hit], hit_term=other)

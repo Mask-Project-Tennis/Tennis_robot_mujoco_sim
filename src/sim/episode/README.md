@@ -21,6 +21,35 @@ L703-1480）。B2 把它拆成下列阶段模块；旧路径只保留 facade：
 | `evaluation.py` | 纯兼容 facade：只做同名重导出（`is` 相同、`__module__` 指向 `assessment.*`），不保留第二份实现 | 旧路径全部名字（`EvaluationProtocol`、`contact_success`、`run_recovery_hold`、`evaluate_episode`、历史私有 helper） |
 | `physics.py` | T7 物理失配覆盖：先拒绝共享执行/规划模型；只改执行模型 damping/armature/球拍质量/restitution，刷新派生常量并保存双环境快照（含派生字段）；B5/S13 另提供有效物理身份 `effective_physics_identity`（`r1d_effective_physics_v1`，按构建后实际数组/override scale 派生） | `PhysicsOverride`、`apply_physics_override`、`capture_physics_snapshot`、`effective_physics_identity` |
 | `types.py` | 共享结果类型（B1/P1 迁入，唯一类定义） | `V12EpisodeResult` |
+| `objective_wiring.py` | B2/T6 目标输入接线 helper：目标 spec/settings 解析、`base_dir`、声明输入原始字节→`ArtifactInputSnapshot` 转换（中性数据，不带源路径） | `prepare_episode_objective(...)`、`resolve_objective_base_dir(config)`、`objective_inputs_to_artifact_snapshots(inputs)`、`input_snapshots_by_role(snapshots)` |
+
+## B2/T6 目标输入接线（episode 层）
+
+- 每回合在 `prepare_episode` 内、任何早退分支（`hit_info is None` / 到期 /
+  取消）之前，**恰一次**调用 `DEFAULT_OBJECTIVE_FACTORY.prepare`：`spec` 取
+  `config.objective_spec`（`None` 时用 `default_objective_spec()` 的缺省
+  `tennis_hit`），`settings` 由 `objective_settings_from_config(config.mpc_config,
+  motion_weights=cost_config["motion_weights"], tube_config=tube_cfg)` 投影，
+  `joint_names` 取本回合 `bundle.joint_names`（空则按规划环境
+  `env_joint_names` 推导），`actuator_mode` 由 `is_position_mode` 决定。
+- 冻结的 `(objective_factory, objective_inputs)` 存入
+  `EpisodePreparation` 新字段，组装阶段只把**同一对象**透传给
+  `MPCController(objective_factory=..., objective_inputs=...)`，不重新
+  prepare、不复制、不跨回合缓存；同一 `objective_spec` 也随 `MPCConfig`
+  下传，避免直接 MPC 入口与 episode 层目标分叉。
+- `base_dir`（解析 `spec.params.reference_path` 相对路径的基准）优先取
+  已解析配置 `task_path`/`runtime_path`/`racket_path`/`robot_profile_path`
+  中第一个非 `None` 的父目录（R1D 即 `configs/`），全部缺省时回退
+  `Path.cwd()`（RM65 语义）。声明输入只由工厂在 `prepare` 时读取一次。
+- 结果层：`V12EpisodeResult.input_snapshots` 是该回合冻结
+  `ObjectiveInputs.sources` 的 `tuple[ArtifactInputSnapshot, ...]`
+  （`role`/`sha256`/`raw_bytes`，`relative_path="inputs/<role>.bin"`，
+  **不含 source 路径**）。`r1d_runner.write_v12_r1d_artifacts` 把该元组透传给
+  `write_episode_artifacts_with_projection`，产物快照因此在源文件删除后仍可
+  重建参考轨迹；无声明输入的回合该字段为 `()`、旧产物字节不变。
+- 范围：本层不扩展旧 RM65 CLI（`scripts/rm65_mpc_v12.py` 的
+  `write_episode_artifacts` 冻结入口）与其他实验 runner 的参考输入能力；
+  它们保持既有产物语义，未覆盖项见 B2 报告。
 
 ## T1 评价协议（`assessment/` / `evaluation.py` facade / `physics.py`）
 

@@ -14,7 +14,9 @@
 
 本模块的运行期直接依赖为 :mod:`types`、:mod:`encoding`、:mod:`serialization`、
 :mod:`source_paths`、:mod:`dependencies` 与 :mod:`transaction`
-（``V12EpisodeResult`` 仅作类型检查引用）。完整依赖图与包级禁入入口以
+（不 import 回合实现层：写盘只消费
+:class:`~src.sim.artifacts.types.EpisodeResultLike` 中性结构合同）。
+完整依赖图与包级禁入入口以
 ``src/sim/artifacts/README.md`` 为唯一事实来源。
 """
 
@@ -27,7 +29,7 @@ from typing import Any, Mapping, TYPE_CHECKING
 
 import numpy as np
 
-if TYPE_CHECKING:  # pragma: no cover - 仅类型检查
+if TYPE_CHECKING:  # pragma: no cover - 仅类型检查（p0 冻结注解）
     from src.sim.episode.types import V12EpisodeResult
 
 from src.sim.artifacts.types import (
@@ -38,13 +40,17 @@ from src.sim.artifacts.types import (
     DEPENDENCY_MANIFEST_VERSION as DEPENDENCY_MANIFEST_VERSION,
     EPISODE_SCHEMA as EPISODE_SCHEMA,
     INPUT_SHA_ROLES as INPUT_SHA_ROLES,
+    INPUT_SNAPSHOT_ROLES as INPUT_SNAPSHOT_ROLES,
     SNAPSHOT_CONFIG_NAME as SNAPSHOT_CONFIG_NAME,
     SNAPSHOT_DIR_NAME as SNAPSHOT_DIR_NAME,
     SNAPSHOT_FILES_DIR_NAME as SNAPSHOT_FILES_DIR_NAME,
+    SNAPSHOT_INPUTS_DIRNAME as SNAPSHOT_INPUTS_DIRNAME,
     SNAPSHOT_MANIFEST_NAME as SNAPSHOT_MANIFEST_NAME,
     SNAPSHOT_ROLES as SNAPSHOT_ROLES,
     SNAPSHOT_SCENE_NAME as SNAPSHOT_SCENE_NAME,
+    ArtifactIntegrityError as ArtifactIntegrityError,
     CompatProjection as CompatProjection,
+    EpisodeResultLike as EpisodeResultLike,
 )
 from src.sim.artifacts.encoding import (
     _is_eol_normalized_role as _is_eol_normalized_role,
@@ -76,17 +82,151 @@ _LOGGER = logging.getLogger(__name__)
 _ARRAY_KEYS = ("X", "U", "ball_pos", "ball_vel", "time", "racket_pos")
 
 
+def _normalize_input_snapshots(
+    input_snapshots: Mapping[str, Any] | None,
+) -> list[tuple[str, bytes, str]]:
+    """把调用方投影的输入快照整理为 ``(role, raw_bytes, sha256)``。
+
+    接受两类中性输入：一是 ``raw_bytes``/``sha256`` 映射（writer 公开合同），
+    二是任意带 ``raw_bytes``/``sha256`` 属性的对象（例如
+    :class:`src.ilqt.objectives.types.ObjectiveInputSnapshot`）。artifacts 不
+    import 该类型、不解析内容，只做角色白名单与内容哈希一致性校验。
+
+    Args:
+        input_snapshots: 角色到中性输入快照数据的映射；``None`` 表示不携带。
+
+    Returns:
+        按 :data:`INPUT_SNAPSHOT_ROLES` 顺序排列的 ``(role, raw_bytes, sha256)``。
+
+    Raises:
+        TypeError: 映射结构或 ``raw_bytes``/``sha256`` 类型非法。
+        ValueError: 角色不在白名单内。
+        ArtifactIntegrityError: 声明 ``sha256`` 与实际字节不一致。
+    """
+    if input_snapshots is None:
+        return []
+    if not isinstance(input_snapshots, Mapping):
+        raise TypeError(
+            "input_snapshots 必须是角色到中性输入快照数据的映射，"
+            f"收到 {type(input_snapshots)!r}"
+        )
+    normalized: list[tuple[str, bytes, str]] = []
+    for role in INPUT_SNAPSHOT_ROLES:
+        if role not in input_snapshots:
+            continue
+        value = input_snapshots[role]
+        if isinstance(value, Mapping):
+            raw_bytes = value.get("raw_bytes")
+            declared = value.get("sha256")
+        else:
+            raw_bytes = getattr(value, "raw_bytes", None)
+            declared = getattr(value, "sha256", None)
+        if isinstance(raw_bytes, bytearray):
+            raw_bytes = bytes(raw_bytes)
+        if not isinstance(raw_bytes, bytes):
+            raise TypeError(
+                f"输入快照 {role!r} 的 raw_bytes 必须是 bytes，收到 {type(raw_bytes)!r}"
+            )
+        if not isinstance(declared, str):
+            raise TypeError(
+                f"输入快照 {role!r} 的 sha256 必须是字符串，收到 {type(declared)!r}"
+            )
+        digest = _sha256_bytes(raw_bytes)
+        if digest != declared:
+            raise ArtifactIntegrityError(
+                f"输入快照 {role!r} 声明 sha256 与加载时字节不一致："
+                f"{declared!r} != {digest!r}"
+            )
+        normalized.append((role, raw_bytes, digest))
+    unknown = [str(role) for role in input_snapshots if str(role) not in INPUT_SNAPSHOT_ROLES]
+    if unknown:
+        raise ValueError(
+            "未声明的输入快照角色（不得新增无合同数据通道）："
+            f"{unknown}；允许的角色为 {INPUT_SNAPSHOT_ROLES}"
+        )
+    return normalized
+
+
+def _project_input_snapshots_from_result(
+    result: Any,
+) -> Mapping[str, Any] | None:
+    """从回合结果已冻结的 ``input_snapshots`` 投影出中性输入快照映射。
+
+    公开入口 ``write_episode_artifacts(result, output_dir)`` 保持 p0 冻结的
+    两参数签名，因此写盘所需的中性输入快照必须从结果对象自身投影，不能靠
+    调用方另传关键字参数，更不能静默丢弃（R1-E9）。artifacts 层只按
+    ``role``/``sha256``/``raw_bytes`` 读取，不 import 目标类型、不解析内容。
+
+    Args:
+        result: 回合结果对象；可带 ``input_snapshots`` 属性（元组/列表/映射
+            等可迭代快照集合，元素为带 ``role``/``sha256``/``raw_bytes`` 的
+            中性对象或映射）。
+
+    Returns:
+        角色到快照对象的映射；结果未携带快照时返回 ``None``（保持旧产物
+        不写 ``inputs/<role>.bin`` 的既有语义）。
+
+    Raises:
+        TypeError: ``input_snapshots`` 不是可迭代快照集合，或元素缺少非空
+            字符串 ``role``。
+        ValueError: 同一结果内出现重复角色（不得让后一条静默覆盖前一条）。
+    """
+    snapshots = getattr(result, "input_snapshots", None)
+    if not snapshots:
+        return None
+    if isinstance(snapshots, Mapping):
+        return dict(snapshots)
+    if isinstance(snapshots, (str, bytes)):
+        raise TypeError(
+            "result.input_snapshots 必须是快照集合，"
+            f"收到 {type(snapshots)!r}"
+        )
+    try:
+        iterator = iter(snapshots)
+    except TypeError as exc:
+        raise TypeError(
+            "result.input_snapshots 必须是可迭代的快照集合，"
+            f"收到 {type(snapshots)!r}"
+        ) from exc
+    projection: dict[str, Any] = {}
+    for snapshot in iterator:
+        role = getattr(snapshot, "role", None)
+        if isinstance(snapshot, Mapping):
+            role = snapshot.get("role")
+        if not isinstance(role, str) or not role:
+            raise TypeError(
+                "result.input_snapshots 的元素必须携带非空字符串 role，"
+                f"收到 {snapshot!r}"
+            )
+        if role in projection:
+            raise ValueError(
+                f"result.input_snapshots 中存在重复角色：{role!r}"
+            )
+        projection[role] = snapshot
+    return projection
+
+
 def _write_snapshot(
     output_dir: Path,
     config: Any,
+    *,
+    input_snapshots: Mapping[str, Any] | None = None,
 ) -> tuple[dict[str, dict[str, Any]], dict[str, str]]:
-    """复制配置源文件到快照目录，返回 (manifest 条目表, input_sha256)。
+    """复制配置源文件与输入快照到快照目录，返回 (manifest 条目表, input_sha256)。
+
+    Args:
+        output_dir: 暂存目录（其下写 ``snapshot/``）。
+        config: 回合解析配置（按角色提供机器人/运行时/任务/球拍/模型来源）。
+        input_snapshots: 可选的中性输入快照投影（角色 → ``raw_bytes`` +
+            ``sha256``，可带 ``source_path`` 仅作诊断）；加载时字节被逐字节
+            落盘到 ``snapshot/files/inputs/<role>.bin``，不回读当前源路径。
 
     Returns:
         ``(entries_by_role, input_sha256)``：条目表含 role/source/
-        relative_path/sha256/size；``input_sha256`` 只含 INPUT_SHA_ROLES 中
-        实际存在的角色（缺失角色为空串），并额外包含 scene_snapshot
-        （由调用方在写入前补齐）。
+        relative_path/sha256/size（输入快照条目不含 source 路径，避免把
+        装载时刻的路径身份写进语义证据）；``input_sha256`` 含快照角色与
+        输入快照角色，缺失的配置角色为空串，``scene_snapshot`` 由调用方在
+        写入前补齐。
     """
     snapshot_dir = output_dir / SNAPSHOT_DIR_NAME
     files_dir = snapshot_dir / SNAPSHOT_FILES_DIR_NAME
@@ -130,6 +270,23 @@ def _write_snapshot(
             "size": size,
         }
         input_sha256[role] = digest
+    for role, raw_bytes, digest in _normalize_input_snapshots(input_snapshots):
+        relative = (
+            Path(SNAPSHOT_FILES_DIR_NAME)
+            / SNAPSHOT_INPUTS_DIRNAME
+            / f"{role}.bin"
+        )
+        dest = snapshot_dir / relative
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        # 加载时原始字节原样落盘：源文件后续删除/改写不影响本产物。
+        dest.write_bytes(raw_bytes)
+        entries_by_role[role] = {
+            "role": role,
+            "relative_path": relative.as_posix(),
+            "sha256": digest,
+            "size": len(raw_bytes),
+        }
+        input_sha256[role] = digest
     return entries_by_role, input_sha256
 
 
@@ -151,7 +308,11 @@ def _write_snapshot_metadata(
         # 根目录 artifact_commit.json（不哈希自身）。
         "artifact_commit_version": payload.get("artifact_commit_version"),
         "generation_id": payload.get("generation_id"),
-        "files": [dict(entries[role]) for role in SNAPSHOT_ROLES if role in entries],
+        "files": [
+            dict(entries[role])
+            for role in (*SNAPSHOT_ROLES, *INPUT_SNAPSHOT_ROLES)
+            if role in entries
+        ],
         # 装配依赖闭包清单（F08）：与 payload["dependencies"] 同源，回放按
         # asset_id 解析哈希匹配文件；旧 artifact 无此段 → legacy 分支。
         "dependency_manifest_version": payload.get("dependency_manifest_version"),
@@ -224,6 +385,54 @@ def _write_compat_projection(
     return (json_posix.as_posix(), npz_posix.as_posix())
 
 
+def _validate_staged_input_snapshots(
+    staging_dir: Path,
+    sha_section: Mapping[str, Any],
+    manifest_payload: Mapping[str, Any],
+) -> None:
+    """校验暂存输入快照：清单登记、文件字节与声明摘要三方一致。
+
+    输入快照是中性数据（``role``/``sha256``/``raw_bytes``），发布前必须
+    证明“写入的字节 == 登记哈希 == payload 声明哈希”，避免损坏或张冠李戴
+    的内容进入目标目录。
+    """
+    registered_files = manifest_payload.get("files")
+    entries: dict[str, Mapping[str, Any]] = {}
+    if isinstance(registered_files, list):
+        for item in registered_files:
+            if isinstance(item, Mapping) and isinstance(item.get("role"), str):
+                entries[str(item["role"])] = item
+    snapshot_root = (staging_dir / SNAPSHOT_DIR_NAME).resolve()
+    for role in INPUT_SNAPSHOT_ROLES:
+        digest = sha_section.get(role)
+        if digest is None or digest == "":
+            continue
+        if not isinstance(digest, str):
+            raise TypeError(f"暂存 payload.input_sha256[{role!r}] 必须是字符串")
+        entry = entries.get(role)
+        if entry is None:
+            raise ValueError(f"暂存快照清单缺少输入快照角色登记：{role}")
+        if entry.get("sha256") != digest:
+            raise ArtifactIntegrityError(
+                f"输入快照 {role!r} 清单摘要与 payload 声明不一致："
+                f"{entry.get('sha256')!r} != {digest!r}"
+            )
+        relative = entry.get("relative_path")
+        if not isinstance(relative, str) or not relative:
+            raise ValueError(f"输入快照 {role!r} 缺少相对路径登记")
+        path = (staging_dir / SNAPSHOT_DIR_NAME / relative).resolve()
+        if not path.is_relative_to(snapshot_root) or not path.is_file():
+            raise ValueError(f"输入快照 {role!r} 文件越界或缺失：{relative}")
+        raw_bytes = path.read_bytes()
+        if _sha256_bytes(raw_bytes) != digest:
+            raise ArtifactIntegrityError(f"输入快照 {role!r} 文件内容与登记哈希不一致")
+        size = entry.get("size")
+        if not isinstance(size, int) or size != len(raw_bytes):
+            raise ArtifactIntegrityError(
+                f"输入快照 {role!r} 文件大小与登记不一致：{size!r} != {len(raw_bytes)}"
+            )
+
+
 def _validate_staged_artifacts(
     staging_dir: Path,
     payload: Mapping[str, Any],
@@ -265,7 +474,10 @@ def _validate_staged_artifacts(
     snapshot_manifest = staging_dir / SNAPSHOT_DIR_NAME / SNAPSHOT_MANIFEST_NAME
     if not snapshot_manifest.is_file():
         raise ValueError(f"暂存目录缺少快照清单：{snapshot_manifest}")
-    json.loads(snapshot_manifest.read_text(encoding="utf-8"))
+    manifest_payload = json.loads(snapshot_manifest.read_text(encoding="utf-8"))
+    if not isinstance(manifest_payload, Mapping):
+        raise TypeError("暂存快照清单必须是 JSON 对象")
+    _validate_staged_input_snapshots(staging_dir, sha_section, manifest_payload)
     for name in compat_names:
         path = staging_dir / name
         if not path.is_file():
@@ -284,17 +496,26 @@ def write_episode_artifacts(
 ) -> dict[str, Any]:
     """把回合结果写为 ``v12_episode_v2`` JSON + NPZ + 快照的事务提交（T1–T2）。
 
-    这是保持 p0 冻结签名（``result, output_dir``）的公开入口；需要同事务
-    生成兼容投影（如 R1D ``r1d_episode.*``）的内部调用方使用
+    这是保持 p0 冻结行为（``result, output_dir`` 必选参数）的公开入口；需要
+    同事务生成兼容投影（如 R1D ``r1d_episode.*``）的内部调用方使用
     :func:`write_episode_artifacts_with_projection`。两者是同一事务实现，
     不存在第二套写盘逻辑。
 
     Args:
-        result: 回合结果（成功或失败均可）。
+        result: 回合结果（成功或失败均可）；只需满足
+            :class:`~src.sim.artifacts.types.EpisodeResultLike` 中性结构合同。
         output_dir: 输出目录（不存在则创建）。
 
     Returns:
         写入的 payload 字典。
+
+    Note:
+        保持 p0 冻结的两参数签名（调用方不传 ``input_snapshots``）。若结果
+        对象自身已冻结 ``input_snapshots``（B2/T7 加载时字节），本入口会从
+        结果字段投影并可靠写盘，不会静默丢弃；没有快照的旧结果保持旧产物
+        布局（不写 ``inputs/<role>.bin``、不补收 ``input_sha256`` 角色）。
+        需要同事务兼容投影（如 R1D ``r1d_episode.*``）的内部调用方仍使用
+        :func:`write_episode_artifacts_with_projection`。
     """
     return write_episode_artifacts_with_projection(
         result, output_dir, compat_projection=None
@@ -306,6 +527,7 @@ def write_episode_artifacts_with_projection(
     output_dir: Path,
     *,
     compat_projection: CompatProjection | None = None,
+    input_snapshots: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """事务写入 v2 产物与可选兼容投影（内部共享入口，不加入包聚合导出）。
 
@@ -319,35 +541,52 @@ def write_episode_artifacts_with_projection(
         output_dir: 输出目录（不存在则创建）。
         compat_projection: 可选兼容投影；其数组须含全部 NPZ 键（含
             ``schema``/``simulation_only``）。
+        input_snapshots: 可选的中性输入快照投影（角色 → 加载时 ``raw_bytes``
+            + ``sha256``）；值可带 ``source_path`` 仅作诊断，写盘永不回读。
+            为 ``None`` 时回落到 ``result.input_snapshots`` 的已冻结投影，
+            保证公开入口与内部共享入口对同一结果写盘一致。
 
     Returns:
         写入的 payload 字典。
 
     Raises:
+        TypeError: 结果对象不满足中性结构合同，或其 ``input_snapshots``
+            不是可迭代快照集合/元素缺少角色。
         NonFiniteArtifactContentError: 回合数组含非有限值（科学内容无法物化，
             调用方可显式跳过写出）。
         ValueError: 数组形状/对齐/joint_names 不一致，或依赖闭包不完整/
-            摘要漂移/暂存校验失败等产物完整性错误。
+            摘要漂移/暂存校验失败等产物完整性错误；输入快照角色不在白名单
+            （不得新增无合同数据通道）。
+        ArtifactIntegrityError: 输入快照声明摘要与实际加载时字节不一致。
         ArtifactBusyError: 目标目录已被其它受控操作占用。
         IncompleteArtifactError: 目标目录存在发布中断标记或清除标记失败。
         OSError: 目录/文件写入失败。
     """
-    from src.sim.episode.types import V12EpisodeResult  # 延迟导入避免环
-
-    if not isinstance(result, V12EpisodeResult):
+    if not isinstance(result, EpisodeResultLike):
         raise TypeError(
-            f"write_episode_artifacts 只接受 V12EpisodeResult，收到 {type(result)!r}"
+            "write_episode_artifacts 只接受满足回合结果中性结构合同的对象"
+            f"（V12EpisodeResult 或等价结构），收到 {type(result)!r}"
         )
+    # R1-E9：调用方未显式给投影时，回落到结果对象已冻结的 input_snapshots。
+    # 显式参数优先（CLI/worker 路径可继续传加载时投影），两者对同一结果的
+    # 加载时字节/哈希必须一致；任何不支持/不一致都在写盘前明确报错。
+    projection = (
+        _project_input_snapshots_from_result(result)
+        if input_snapshots is None
+        else input_snapshots
+    )
     output = Path(output_dir)
     generation = new_generation_id()
     with staging_directory(output) as staging:
         arrays = _arrays_from_result(result)
         payload = build_episode_payload(result, generation_id=generation)
 
-        entries, snapshot_sha = _write_snapshot(staging, result.config)
-        for role in ("robot_profile", "runtime", "task", "racket", "model"):
-            if snapshot_sha.get(role):
-                payload["input_sha256"][role] = snapshot_sha[role]
+        entries, snapshot_sha = _write_snapshot(
+            staging, result.config, input_snapshots=projection
+        )
+        for role, digest in snapshot_sha.items():
+            if digest:
+                payload["input_sha256"][role] = digest
         # F08：装配依赖闭包（模板/include/兄弟片段/网格/纹理）。条目来自
         # 装配过程本身（result.model_dependency_manifest）；字段尚未落地时
         # 按配置推导并显式标记 derived（弱证据，不假装已验证闭包）。

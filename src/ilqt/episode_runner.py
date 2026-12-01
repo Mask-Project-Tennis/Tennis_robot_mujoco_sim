@@ -12,7 +12,7 @@ import inspect
 import logging
 import time
 from collections.abc import Callable, Mapping
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from src.ilqt.run_control import cancellation_requested, deadline_reached
 
@@ -74,6 +74,53 @@ def _advance_ball_with_deadline(
     return advance(elapsed_s)
 
 
+def _build_control_record(
+    *,
+    step_count: int,
+    result: Any,
+    controller_u: Any,
+    executor_input_u: Any,
+    call_status: str,
+    reason: str | None = None,
+) -> dict[str, object]:
+    """构造单步控制/执行证据记录（中性 dict，不含 actuator 力矩口径）。
+
+    ``controller_u`` 是 ``MPCStepResult.u_cmd`` 原样（规划器输出）；
+    ``executor_input_u`` 是安全滤波/后处理后真正交给 ``execute`` 的数组。
+    两者差异表示执行前发生过改写，不得把 ``executor_input_u`` 称作最终
+    actuator ctrl 或实际力矩（环境内仍可能裁剪/转 PD 力矩）。
+
+    ``control_source`` / ``plan_id`` / ``accepted_buffer_index`` 由
+    ``MPCStepResult`` 正式提供（B3/T8 合同）；这里用 ``getattr`` 兼容既有
+    测试替身，缺失时记 ``unknown``/None 而不伪造来源。
+
+    Args:
+        step_count: 当前 episode 步号（与 ``StepContext.step_count`` 同源）。
+        result: 本步 ``MPCStepResult``。
+        controller_u: 规划器输出的控制指令（原样引用）。
+        executor_input_u: 真正交给执行器的控制数组（原样引用）。
+        call_status: ``called`` / ``not_called`` / ``started``。
+        reason: 未发起执行时的阻挡原因（``unsafe`` / ``cancelled`` /
+            ``timeout``）；其余情况为 None。
+
+    Returns:
+        可交给证据记录器的中性记录（记录器负责复制与深拷贝）。
+    """
+    record: dict[str, object] = {
+        "episode_step": int(step_count),
+        "phase": getattr(result, "phase", None),
+        "plan_id": getattr(result, "plan_id", None),
+        "accepted_buffer_index": getattr(result, "accepted_buffer_index", None),
+        "control_source": getattr(result, "control_source", "unknown"),
+        "controller_u": controller_u,
+        "executor_input_u": executor_input_u,
+        "call_status": call_status,
+    }
+    if reason is not None:
+        record["reason"] = reason
+    return record
+
+
 class EpisodeRunner:
     """通用管线编排器 — 组合 4 个组件 + 6 个可选 hook。
 
@@ -87,6 +134,10 @@ class EpisodeRunner:
         → if not is_safe: [on_unsafe_hooks]; break
         5. executor.execute(safe_u) 完整返回后立即:
         → [on_executed_hooks]      ← 记录类职责（轨迹/球速），先于停止判定
+
+    B3/T8：``objective_evidence`` 非空时，execute 前写 ``started``、完整返回后
+    立即写 ``completed``（先于 ``on_executed_hooks``）；只有 execute 自身抛
+    ``BaseException`` 才写 ``raised`` 后原样重抛，hook 抛错仍保持 completed。
         6. 判定执行侧停止 / execute 后取消 / execute 后超时
         → [post_exec_hooks]        ← 仅“完整通过上述判定”的步，保持旧语义
 
@@ -109,6 +160,7 @@ class EpisodeRunner:
         on_unsafe_hooks: list[Callable] | None = None,
         on_done_hooks: list[Callable] | None = None,
         on_executed_hooks: list[Callable] | None = None,
+        objective_evidence: Any | None = None,
     ) -> None:
         """注入 4 个组件 + 6 个可选 hook 列表。
 
@@ -128,6 +180,11 @@ class EpisodeRunner:
                 停止/取消/超时判定之前）。用于“每个真实物理步恰好一条记录”
                 的记录类职责（轨迹 recorder、球速 history），保证停止步也
                 落帧；hook 不得追加物理步，也不得改变停止原因优先级。
+            objective_evidence: 可选执行证据记录器，必须满足
+                :class:`~src.ilqt.components.protocols.ExecutionCallEvidence`
+                的 ``begin_execute``/``complete_execute``/``fail_execute``，
+                并可选提供 ``record_consumed``。``None``（默认）时完全保持
+                旧行为；记录器自身抛错只记日志，不改变执行/异常语义。
         """
         self._mpc = mpc
         self._perception = perception
@@ -139,6 +196,8 @@ class EpisodeRunner:
         self._on_unsafe_hooks = on_unsafe_hooks or []
         self._on_done_hooks = on_done_hooks or []
         self._on_executed_hooks = on_executed_hooks or []
+        # B3/T8：目标/执行证据记录器（窄协议 duck typing；None 时零开销）。
+        self._objective_evidence = objective_evidence
         # S11/C-002：协作式 soft deadline 命中标志；每次 run 开始时复位。
         self._timed_out = False
         # R2-05：协作式取消命中标志（与超时互斥、取消优先）；每次 run 复位。
@@ -243,6 +302,140 @@ class EpisodeRunner:
             failure,
         )
         return True
+
+    # ── B3/T8：执行调用证据写入（窄协议；记录器缺失/抛错时静默跳过）──
+
+    def _call_evidence(
+        self,
+        method_name: str,
+        *args: object,
+        suppress_base_exceptions: bool = False,
+    ) -> Any | None:
+        """调用证据记录器方法，返回其返回值。
+
+        记录器缺失、未实现该方法或自身抛错时返回 ``None`` 并记日志：证据
+        记录是次级职责，绝不能改变执行/停止/异常语义（尤其不能覆盖原异常）。
+
+        默认只吞掉 ``Exception``：正常路径上证据层抛出的 ``BaseException``
+        （如用户 ``KeyboardInterrupt``）语义不变、照常传播。仅当调用方正在
+        处理一个“原异常”、调用证据写入属于异常清理动作时，才传
+        ``suppress_base_exceptions=True``：此时任何证据层次级异常（含
+        ``KeyboardInterrupt``）都只记日志，原异常对象与 traceback 保持。
+
+        Args:
+            method_name: 证据记录器方法名。
+            *args: 原样透传的位置参数。
+            suppress_base_exceptions: 为 True 时证据层 ``BaseException`` 也
+                不再传播（仅用于保留原异常的清理路径）。
+
+        Returns:
+            方法返回值；跳过或失败时为 None。
+        """
+        recorder = self._objective_evidence
+        if recorder is None:
+            return None
+        method = getattr(recorder, method_name, None)
+        if method is None:
+            return None
+        try:
+            return method(*args)
+        except Exception:
+            logger.exception(
+                "EpisodeRunner: 目标证据记录失败（method=%s），不影响执行语义",
+                method_name,
+            )
+            return None
+        except BaseException:
+            if not suppress_base_exceptions:
+                raise
+            logger.exception(
+                "EpisodeRunner: 异常清理期间证据层抛次级异常（method=%s），"
+                "保留原异常",
+                method_name,
+            )
+            return None
+
+    def _record_consumed_evidence(self, record: Mapping[str, object]) -> None:
+        """登记“控制已消费”事实（MPC 输出已进入安全/执行链路）。"""
+        self._call_evidence("record_consumed", record)
+
+    def _record_step_consumption(
+        self,
+        *,
+        step_count: int,
+        result: Any,
+        call_status: str,
+        executor_input_u: Any = None,
+        reason: str | None = None,
+        suppress_base_exceptions: bool = False,
+    ) -> None:
+        """登记“本步控制已产生”的消费事实（每个已返回结果的步恰一条）。
+
+        ``mpc.step`` 已返回即代表该步控制已产生；此后任何退出边界（取消/
+        超时/规划失败/hook 抛错/安全滤波抛错）都必须保留消费事实，但不制造
+        execute 调用：未形成执行输入时 ``executor_input_u=None``，
+        ``call_status="not_called"`` 并给出真实 ``reason``。
+
+        Args:
+            step_count: 当前步序号（0 基数）。
+            result: ``MPC.step`` 返回值（提供 phase/plan_id/控制来源等）。
+            call_status: ``"called"`` 或 ``"not_called"``。
+            executor_input_u: 安全滤波后实际下发数组；尚未形成时为 None。
+            reason: ``not_called`` 的真实原因（取消/超时/不安全/异常等）。
+            suppress_base_exceptions: 异常清理路径上吞掉证据层 BaseException。
+        """
+        self._call_evidence(
+            "record_consumed",
+            _build_control_record(
+                step_count=step_count,
+                result=result,
+                controller_u=result.u_cmd,
+                executor_input_u=executor_input_u,
+                call_status=call_status,
+                reason=reason,
+            ),
+            suppress_base_exceptions=suppress_base_exceptions,
+        )
+
+    def _begin_execute_evidence(
+        self, record: Mapping[str, object],
+    ) -> int | None:
+        """在 ``execute`` 之前登记调用，返回调用 id；记录失败时返回 None。"""
+        call_id = self._call_evidence("begin_execute", record)
+        if call_id is None:
+            return None
+        try:
+            return int(call_id)
+        except (TypeError, ValueError):
+            logger.exception(
+                "EpisodeRunner: begin_execute 返回非整数 id=%r，本次调用不记录完成",
+                call_id,
+            )
+            return None
+
+    def _complete_execute_evidence(self, call_id: int | None) -> None:
+        """在 ``execute`` 完整返回后立即标记完成（先于 on_executed hooks）。"""
+        if call_id is None:
+            return
+        self._call_evidence("complete_execute", call_id)
+
+    def _fail_execute_evidence(
+        self, call_id: int | None, exc: BaseException,
+    ) -> None:
+        """标记 ``execute`` 自身抛出异常（物理结果未知），随后由调用方重抛。
+
+        该调用发生在异常清理路径上：证据层任何次级异常（含 ``BaseException``）
+        都不得覆盖或替换正在传播的原异常对象/traceback。
+        """
+        if call_id is None:
+            return
+        self._call_evidence(
+            "fail_execute",
+            call_id,
+            type(exc).__name__,
+            str(exc),
+            suppress_base_exceptions=True,
+        )
 
     def run(
         self,
@@ -546,31 +739,76 @@ class EpisodeRunner:
 
                 # 检查点 6：``mpc.step`` 返回后、任何 post_plan hook/安全滤波/
                 # execute 之前。慢求解器或 done=True 的最后一步都不能绕开该
-                # 检查：命中则当步零执行、不计 safe_steps。
+                # 检查：命中则当步零执行、不计 safe_steps；但控制已由
+                # ``mpc.step`` 产生，必须保留该步消费事实（R1-E5）。
                 stop_request = self._stop_requested(deadline_monotonic, cancellation)
                 if stop_request is not None:
+                    self._record_step_consumption(
+                        step_count=step_count,
+                        result=result,
+                        call_status="not_called",
+                        reason=stop_request,
+                    )
                     self._latch_stop(stop_request)
                     break
 
                 # R1-08 规划失败门控：控制器 outcome=error 时不得继续 post_plan
-                # hook/安全滤波/execute，也不得归为 mpc_done。
+                # hook/安全滤波/execute，也不得归为 mpc_done；控制同样已产生，
+                # 保留消费事实后退出（R1-E5）。
                 if self._latch_planning_failure():
+                    self._record_step_consumption(
+                        step_count=step_count,
+                        result=result,
+                        call_status="not_called",
+                        reason="planner_error",
+                    )
                     break
 
-                # post_plan hooks
-                for hook in self._post_plan_hooks:
-                    hook(ctx)
+                # post_plan hooks。hook 抛错也属于“step 已产生控制后的退出
+                # 边界”：异常清理路径先登记消费事实（吞掉证据层次级异常），
+                # 再原样重抛原异常（R1-E5/R1-E6）。
+                try:
+                    for hook in self._post_plan_hooks:
+                        hook(ctx)
+                except BaseException:
+                    self._record_step_consumption(
+                        step_count=step_count,
+                        result=result,
+                        call_status="not_called",
+                        reason="post_plan_error",
+                        suppress_base_exceptions=True,
+                    )
+                    raise
 
                 # 检查点 7：post_plan hook 后、安全滤波之前。慢 hook 修改完
-                # u_cmd 也要在滤波前收敛，命中时当步零执行。
+                # u_cmd 也要在滤波前收敛，命中时当步零执行；消费事实保留。
                 stop_request = self._stop_requested(deadline_monotonic, cancellation)
                 if stop_request is not None:
+                    self._record_step_consumption(
+                        step_count=step_count,
+                        result=result,
+                        call_status="not_called",
+                        reason=stop_request,
+                    )
                     self._latch_stop(stop_request)
                     break
 
-                # 安全滤波
+                # 安全滤波。滤波抛错同样发生在 step 已产生控制之后：异常清理
+                # 路径保留消费事实，且不覆盖原异常（R1-E5/R1-E6）。
                 u_for_safety = ctx.u_cmd if ctx.u_cmd is not None else result.u_cmd
-                safe_u, is_safe = self._safety.filter(u_for_safety, ctx.arm_state)
+                try:
+                    safe_u, is_safe = self._safety.filter(
+                        u_for_safety, ctx.arm_state
+                    )
+                except BaseException:
+                    self._record_step_consumption(
+                        step_count=step_count,
+                        result=result,
+                        call_status="not_called",
+                        reason="safety_error",
+                        suppress_base_exceptions=True,
+                    )
+                    raise
                 ctx.u_cmd = safe_u
                 ctx.is_safe = is_safe
 
@@ -580,21 +818,83 @@ class EpisodeRunner:
                 if not is_safe:
                     logger.warning(f"步 {step_count}: 安全检查失败，停止 episode")
                     stopped_unsafe = True
-                    for hook in self._on_unsafe_hooks:
-                        hook(ctx)
+                    # hook 抛错同样属于“step 已产生控制后的退出边界”：异常
+                    # 清理路径先登记本步消费事实（not_called+unsafe），再原样
+                    # 重抛原异常，证据层次级异常不覆盖原异常（R1-E5/R1-E6）。
+                    try:
+                        for hook in self._on_unsafe_hooks:
+                            hook(ctx)
+                    except BaseException:
+                        self._record_step_consumption(
+                            step_count=step_count,
+                            result=result,
+                            call_status="not_called",
+                            executor_input_u=safe_u,
+                            reason="unsafe",
+                            suppress_base_exceptions=True,
+                        )
+                        raise
 
                 # 检查点 8：safety.filter 返回后、execute 之前。慢滤波同样
                 # 不得在到期/取消后推进物理（与 unsafe 事实并存时两者都保留）。
                 stop_request = self._stop_requested(deadline_monotonic, cancellation)
                 if stop_request is not None:
                     self._latch_stop(stop_request)
-                    break
 
+                # B3/T8：记录“控制已消费”事实（每个完成规划步恰一条）。安全
+                # 滤波拒绝或检查点 8 命中的取消/超时按 not_called+reason 记录，
+                # 不制造执行调用；否则记 called，随后才发起唯一 execute。
+                not_called_reason: str | None = None
+                if not is_safe:
+                    not_called_reason = "unsafe"
+                elif stop_request is not None:
+                    not_called_reason = stop_request
+                if not_called_reason is not None:
+                    self._record_consumed_evidence(
+                        _build_control_record(
+                            step_count=step_count,
+                            result=result,
+                            controller_u=result.u_cmd,
+                            executor_input_u=safe_u,
+                            call_status="not_called",
+                            reason=not_called_reason,
+                        )
+                    )
+                else:
+                    self._record_consumed_evidence(
+                        _build_control_record(
+                            step_count=step_count,
+                            result=result,
+                            controller_u=result.u_cmd,
+                            executor_input_u=safe_u,
+                            call_status="called",
+                        )
+                    )
+
+                if stop_request is not None:
+                    break
                 if not is_safe:
                     break
 
-                # 执行
-                self._executor.execute(safe_u)
+                # 执行 + 执行调用证据（B3/T8）：本方法唯一 execute 调用点。
+                # started 在调用前登记；complete 在 execute 完整返回后立即写入，
+                # 先于既有 on_executed hooks（hook 抛错时保持 completed，不得
+                # 改 raised）；仅 execute 自身抛 BaseException 记 raised 后裸重抛。
+                evidence_call_id = self._begin_execute_evidence(
+                    _build_control_record(
+                        step_count=step_count,
+                        result=result,
+                        controller_u=result.u_cmd,
+                        executor_input_u=safe_u,
+                        call_status="started",
+                    )
+                )
+                try:
+                    self._executor.execute(safe_u)
+                except BaseException as exc:
+                    self._fail_execute_evidence(evidence_call_id, exc)
+                    raise
+                self._complete_execute_evidence(evidence_call_id)
                 # 仅记录“确认完整返回”的 execute 次数；异常 execute 不在此列
                 completed_execute_calls += 1
 

@@ -52,12 +52,18 @@ from src.sim.v12_episode import run_v12_episode
 # A 段：facade → impl 的参数透传与调用时注入
 # ──────────────────────────────────────────────────────────────────────
 def test_facade_cancellation_is_keyword_only_default_none() -> None:
-    """facade ``cancellation`` 必须是签名末尾的 keyword-only、默认 None。"""
+    """facade ``cancellation`` 必须是 keyword-only、默认 None。
+
+    B3/T8 在签名末尾追加 ``objective_evidence`` 后，cancellation 不再是
+    最后一个参数，因此这里不再绑定末尾位置，只校验 keyword-only 语义。
+    """
     parameters = inspect.signature(run_v12_episode).parameters
-    assert list(parameters)[-1] == "cancellation"
     cancellation = parameters["cancellation"]
     assert cancellation.kind is inspect.Parameter.KEYWORD_ONLY
     assert cancellation.default is None
+    objective_evidence = parameters["objective_evidence"]
+    assert objective_evidence.kind is inspect.Parameter.KEYWORD_ONLY
+    assert objective_evidence.default is None
 
 
 def test_facade_forwards_cancellation_token_to_impl(
@@ -316,9 +322,11 @@ class _StubMPC(_RunnerMPC):
     """装配期可构造的 MPC 替身：保留 runner/SimComponent 需要的接口。
 
     ``assemble_episode`` 以
-    ``(planning, mpc_config, robot_limits=..., planning_env_factory=...)``
+    ``(planning, mpc_config, robot_limits=..., planning_env_factory=...,
+    objective_factory=..., objective_inputs=...)``
     构造控制器，并读取 ``effective_backend``；``run_post_hit`` 读取
-    ``ball_unreachable``。这里只补齐这些事实，规划步返回零控制。
+    ``ball_unreachable``。这里只补齐这些事实，规划步返回零控制；
+    B2/T6 目标注入 kwargs 原样记录，不改变本文件受测的取消/安全边界。
     """
 
     effective_backend = "python-analytic"
@@ -331,9 +339,11 @@ class _StubMPC(_RunnerMPC):
         *,
         robot_limits: Any = None,
         planning_env_factory: Any = None,
+        **objective_injection: Any,
     ) -> None:
         super().__init__()
         self.stop_calls = 0
+        self.objective_injection = objective_injection
 
     def stop(self) -> None:
         self.stop_calls += 1

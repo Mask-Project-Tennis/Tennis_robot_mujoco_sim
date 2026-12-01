@@ -42,6 +42,9 @@ from src.ilqt.tube_types import HitWindow
 from src.robot.constants import INIT_Q_LEFT
 from src.robot.court_geometry import court_profile_metadata
 from src.sim.configuration.types import ResolvedV12Config
+from src.sim.episode.objective_wiring import (
+    objective_inputs_to_artifact_snapshots,
+)
 from src.sim.episode.post_hit import _POST_HIT_ALLOWED_STOP_REASONS
 from src.sim.episode.preparation import (
     EpisodePreparation,
@@ -689,15 +692,132 @@ def _aggregate_safety_stop_count(
     return max(values) if values else None
 
 
+#: 产物可选 ``objective`` 段的外层 schema 版本（T8）。
+_OBJECTIVE_SECTION_SCHEMA_VERSION = 1
+
+
+def _freeze_json_value(value: Any, path: str) -> Any:
+    """递归复制为 JSON 原生值，并拒绝非 JSON-safe 输入（T8 目标证据冻结）。
+
+    允许类型：``None``/``bool``/``str``/``int``/有限 ``float``/字符串键
+    ``Mapping``/``list``/``tuple``。拒绝 numpy 标量/数组、非有限浮点数、
+    非字符串键以及其它自定义对象；这样写盘前的 ``json.dumps(...,
+    allow_nan=False)`` 不会在更晚的位置才失败。全程新建容器（深拷贝语义），
+    调用方构造后修改输入 mapping 不会影响返回值。
+
+    Args:
+        value: 待冻结的值（证据映射的任意一层）。
+        path: 当前值的逻辑路径（用于错误信息定位，如
+            ``objective.evidence.inputs.joint_reference.sha256``）。
+
+    Returns:
+        JSON 原生的深拷贝（``Mapping`` 转 ``dict``、``tuple`` 转 ``list``）。
+
+    Raises:
+        ValueError: 值类型不是 JSON 原生类型、含非有限浮点数或非字符串键。
+    """
+    if value is None or isinstance(value, (bool, str)):
+        return value
+    if isinstance(value, np.ndarray):
+        raise ValueError(  # noqa: TRY004 - T8 合同：非 JSON-safe 输入统一 ValueError
+            f"objective 证据 {path} 是 numpy 数组（shape={value.shape}），"
+            "请先编码为 JSON 原生列表"
+        )
+    if isinstance(value, np.generic):
+        raise ValueError(  # noqa: TRY004 - T8 合同：非 JSON-safe 输入统一 ValueError
+            f"objective 证据 {path} 是 numpy 标量（dtype={value.dtype}），"
+            "请先转成 Python 原生类型"
+        )
+    if isinstance(value, float):
+        if not np.isfinite(value):
+            raise ValueError(
+                f"objective 证据 {path} 是非有限浮点数（NaN/Infinity），"
+                "无法写入 JSON 产物"
+            )
+        return value
+    if isinstance(value, int):
+        return value
+    if isinstance(value, Mapping):
+        frozen: dict[str, Any] = {}
+        for key, item in value.items():
+            if not isinstance(key, str):
+                raise ValueError(  # noqa: TRY004 - T8 合同：键类型错误统一 ValueError
+                    f"objective 证据 {path} 的键 {key!r} 不是字符串，"
+                    "JSON 对象只允许字符串键"
+                )
+            frozen[key] = _freeze_json_value(item, f"{path}.{key}")
+        return frozen
+    if isinstance(value, (list, tuple)):
+        return [
+            _freeze_json_value(item, f"{path}[{index}]")
+            for index, item in enumerate(value)
+        ]
+    raise ValueError(
+        f"objective 证据 {path} 的类型 {type(value).__name__} "
+        "不是 JSON 原生类型，无法写入产物"
+    )
+
+
+def _objective_section(
+    objective_evidence: Mapping[str, Any] | None,
+) -> dict[str, Any] | None:
+    """把 recorder 快照冻结为产物可选 ``objective`` 段（``None`` 表示不写）。
+
+    外层结构固定为 ``{"schema_version": 1, "evidence": <冻结快照>}``；若输入
+    mapping 自带 ``schema_version``，则要求同为 1（以包外层为准），避免同一段
+    出现两套版本语义。``None`` 时返回 ``None``，调用方不写键以保持旧产物
+    字节不变。
+
+    Args:
+        objective_evidence: 中性 mapping 形态的 recorder 快照；``None`` 表示
+            本次结果不携带目标证据（旧调用形态）。
+
+    Returns:
+        冻结后的 ``objective`` 段，或 ``None``（不写键）。
+
+    Raises:
+        ValueError: 输入不是 Mapping、含非 JSON-safe 值或内层
+            ``schema_version`` 与外层 1 不一致。
+    """
+    if objective_evidence is None:
+        return None
+    if not isinstance(objective_evidence, Mapping):
+        raise ValueError(  # noqa: TRY004 - T8 合同：入口类型错误统一 ValueError
+            "objective_evidence 必须是 Mapping（JSON-safe 的只读快照），"
+            f"收到 {type(objective_evidence).__name__}"
+        )
+    declared = objective_evidence.get("schema_version")
+    if declared is not None and (
+        isinstance(declared, bool)
+        or not isinstance(declared, int)
+        or declared != _OBJECTIVE_SECTION_SCHEMA_VERSION
+    ):
+        raise ValueError(
+            "objective_evidence 自带的 schema_version="
+            f"{declared!r} 与产物 objective.schema_version="
+            f"{_OBJECTIVE_SECTION_SCHEMA_VERSION} 不一致"
+        )
+    evidence = _freeze_json_value(objective_evidence, "objective.evidence")
+    return {
+        "schema_version": _OBJECTIVE_SECTION_SCHEMA_VERSION,
+        "evidence": evidence,
+    }
+
+
 def _inject_execution_status(
     metrics: dict[str, Any],
     *,
     safety_evidence: Mapping[str, Any] | None,
+    objective_evidence: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """把安全证据与运行状态写入 metrics 顶层（原地修改并返回状态字典）。
 
     ``safety_evidence`` 保留原始引用（不复制、不改写），未知字段写 ``None``，
     不伪造 0/false。返回的状态字典供 failure_reason 判定复用。
+
+    ``objective_evidence`` 非 ``None`` 时，经 :func:`_objective_section` 递归
+    冻结（拒绝 numpy/非有限浮点等非 JSON-safe 值）后写入
+    ``metrics["objective"]``；``None`` 时不写键，旧产物字节保持不变。
     """
     execution_status = finalize_execution_status(
         metrics, safety_evidence=safety_evidence,
@@ -711,6 +831,9 @@ def _inject_execution_status(
     metrics["emergency_stop_count"] = _resolve_emergency_stop_count(
         metrics, safety_evidence,
     )
+    objective_section = _objective_section(objective_evidence)
+    if objective_section is not None:
+        metrics["objective"] = objective_section
     return execution_status
 
 
@@ -811,6 +934,7 @@ def build_attempt_record(
     artifact_committed: bool,
     generation_id: int | str | None = None,
     extra: Mapping[str, Any] | None = None,
+    objective_evidence: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """构造一次回合尝试（attempt）的结构化记录（schema r1d_episode_attempt_v1）。
 
@@ -828,6 +952,9 @@ def build_attempt_record(
         artifact_committed: 产物是否已原子提交（未提交时上层可安全重试/清理）。
         generation_id: 生成代号（worker 重试/覆盖时用于区分尝试；可为 ``None``）。
         extra: 附加 JSON 原生字段（只并入顶层，不覆盖既有 schema 字段）。
+        objective_evidence: 可选的目标/recorder 证据快照（中性 mapping）；非
+            ``None`` 时经 :func:`_objective_section` 冻结后写入
+            ``record["objective"]``，不影响既有字段与 schema 版本。
 
     Returns:
         可直接 ``json.dumps`` 的字典。
@@ -846,6 +973,9 @@ def build_attempt_record(
     if extra:
         for key, value in dict(extra).items():
             record.setdefault(str(key), value)
+    objective_section = _objective_section(objective_evidence)
+    if objective_section is not None:
+        record["objective"] = objective_section
     return record
 
 
@@ -919,6 +1049,8 @@ def _unreachable_result(
     early_stop_cause: str | None = None,
     ball_unreachable: bool = True,
     evaluation_skipped_reason: str | None = None,
+    objective_inputs: Any = None,
+    objective_evidence: Mapping[str, Any] | None = None,
 ) -> V12EpisodeResult:
     """构造早退结果（不可达 / prepare 边界到期或取消共用同一 metrics 字面量）。
 
@@ -936,6 +1068,12 @@ def _unreachable_result(
             ``False``。
         evaluation_skipped_reason: 评价协议存在但因早退跳过时写入 metrics
             顶层的原因（``wall_timeout``/``cancelled``）；``None`` 不写键。
+        objective_inputs: 准备阶段冻结的目标输入（B2/T6/T7）；非 None 时
+            投影为 ``input_snapshots`` 随结果携带，供产物写盘冻结加载时
+            字节。假 prep 缺该属性时由调用方传 ``None``。
+        objective_evidence: 可选的目标/recorder 证据快照（中性 mapping，T8）；
+            非 ``None`` 时冻结为 ``metrics["objective"]`` 随结果携带，缺省
+            ``None`` 不写键以保持旧产物字节不变。
     """
     nq = int(execution.NQ)  # type: ignore[attr-defined]
     nx = int(execution.NX)  # type: ignore[attr-defined]
@@ -1060,7 +1198,9 @@ def _unreachable_result(
     # S3/S5：早退路径没有执行步，但仍把 R1D 初始位形检查证据与规范化运行
     # 状态写入 metrics 顶层；RM65/测试替身传 None，只写 None 不伪造 0。
     execution_status = _inject_execution_status(
-        metrics, safety_evidence=safety_evidence,
+        metrics,
+        safety_evidence=safety_evidence,
+        objective_evidence=objective_evidence,
     )
     # MC-13：注入终态事实后必须按统一规则重算 failure_reason。注入前只按
     # 「早退原因」预写的 ball_unreachable/timeout/cancelled 会被初始位形即
@@ -1159,6 +1299,8 @@ def _unreachable_result(
         evaluation=evaluation,
         physics_snapshot=physics_snapshot,
         evaluation_evidence=evaluation_evidence,
+        # B2/T7：早退结果同样携带目标输入快照（写盘层据此冻结字节）。
+        input_snapshots=objective_inputs_to_artifact_snapshots(objective_inputs),
     )
 
 
@@ -1169,6 +1311,7 @@ def build_unreachable_result(
     physics_snapshot: dict[str, Any] | None = None,
     evaluation_evidence: EvaluationEvidence | None = None,
     safety_evidence: Mapping[str, Any] | None = None,
+    objective_evidence: Mapping[str, Any] | None = None,
 ) -> V12EpisodeResult:
     """早退编排入口：由准备阶段快照构造 ``ball_unreachable`` 结果。
 
@@ -1178,6 +1321,8 @@ def build_unreachable_result(
         physics_snapshot: 物理参数快照或 ``None``。
         evaluation_evidence: 评价证据（旧参数，当前早退路径不采集）。
         safety_evidence: R1D 初始位形安全证据快照或 ``None``（RM65）。
+        objective_evidence: 可选的目标/recorder 证据快照（JSON-safe 中性
+            mapping）；``None``（默认）不写 ``objective`` 段，保持旧产物兼容。
 
     Returns:
         :class:`V12EpisodeResult`。
@@ -1197,6 +1342,9 @@ def build_unreachable_result(
         evaluation=evaluation,
         physics_snapshot=physics_snapshot,
         safety_evidence=safety_evidence,
+        # B2/T7：早退路径同样把准备阶段冻结的目标输入投影进结果。
+        objective_inputs=getattr(prep, "objective_inputs", None),
+        objective_evidence=objective_evidence,
     )
 
 
@@ -1209,6 +1357,7 @@ def build_early_stop_result(
     evaluation_evidence: EvaluationEvidence | None = None,
     safety_evidence: Mapping[str, Any] | None = None,
     evaluation_skipped_reason: str | None = None,
+    objective_evidence: Mapping[str, Any] | None = None,
 ) -> V12EpisodeResult:
     """prepare 返回边界已到期/取消时构造共享早退结果（R3-05）。
 
@@ -1228,6 +1377,8 @@ def build_early_stop_result(
         safety_evidence: R1D 初始位形安全证据快照或 ``None``（RM65）。
         evaluation_skipped_reason: 评价协议存在但因早退跳过时写入 metrics
             顶层的原因（``wall_timeout``/``cancelled``）；``None`` 不写键。
+        objective_evidence: 可选的目标/recorder 证据快照（JSON-safe 中性
+            mapping）；``None``（默认）不写 ``objective`` 段，保持旧产物兼容。
 
     Returns:
         :class:`V12EpisodeResult`。
@@ -1259,6 +1410,9 @@ def build_early_stop_result(
         early_stop_cause=cause,
         ball_unreachable=getattr(prep, "hit_info", None) is None,
         evaluation_skipped_reason=evaluation_skipped_reason,
+        # B2/T7：提前返回（timed_out/cancelled）同样携带目标输入快照。
+        objective_inputs=getattr(prep, "objective_inputs", None),
+        objective_evidence=objective_evidence,
     )
 
 
@@ -1282,6 +1436,7 @@ def build_result(
     physics_snapshot: dict[str, Any] | None = None,
     evaluation_evidence: EvaluationEvidence | None = None,
     safety_evidence: Mapping[str, Any] | None = None,
+    objective_evidence: Mapping[str, Any] | None = None,
 ) -> V12EpisodeResult:
     """把运行期事实汇总为 ``V12EpisodeResult``（旧 L1033-1150 语义）。
 
@@ -1309,6 +1464,10 @@ def build_result(
         evaluation_evidence: 评价证据或 ``None``。
         safety_evidence: 单源安全证据快照（S3 字段）或 ``None``（RM65/旧调用）；
             仅写入 metrics 顶层，不改变既有数值/数组字段。
+        objective_evidence: 可选的目标/recorder 证据快照（JSON-safe 中性
+            mapping，T8）；非 ``None`` 时冻结为 ``metrics["objective"]``，
+            由产物 writer 透传为可选顶层字段；``None``（默认）不写键，保持
+            旧产物字节不变。
 
     Returns:
         :class:`V12EpisodeResult`。
@@ -1585,8 +1744,13 @@ def build_result(
         metrics["emergency_stop_count"] = emergency_stop_count
 
     # S3/S5（B3）：安全证据与运行状态写入 metrics 顶层；safety_evidence 保留
-    # 原始引用，未知值写 None 不伪造 0/false，旧键/数组不受影响。
-    _inject_execution_status(metrics, safety_evidence=safety_evidence)
+    # 原始引用，未知值写 None 不伪造 0/false，旧键/数组不受影响。T8 目标证据
+    # 非 None 时冻结为 metrics["objective"]（缺省不写键，旧产物字节不变）。
+    _inject_execution_status(
+        metrics,
+        safety_evidence=safety_evidence,
+        objective_evidence=objective_evidence,
+    )
 
     # MC-11：把本回合安全停止次数与「评价被跳过」事实从运行指标投影到结果
     # metrics 顶层，供产物/worker completion 消费。缺失键不写、不伪造 0；
@@ -1742,4 +1906,8 @@ def build_result(
         evaluation=evaluation,
         physics_snapshot=physics_snapshot,
         evaluation_evidence=evaluation_evidence,
+        # B2/T7：正常结果把准备阶段冻结的目标输入投影为产物中性快照。
+        input_snapshots=objective_inputs_to_artifact_snapshots(
+            getattr(prep, "objective_inputs", None)
+        ),
     )

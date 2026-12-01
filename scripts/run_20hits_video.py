@@ -31,7 +31,7 @@ from src.tennis.ball import (
     generate_ball_from_serve_box,
 )
 from src.tennis.hitting import find_hitting_point_physics
-from src.ilqt.cost import CompositeCost
+from src.ilqt.cost import CompositeCost, build_legacy_objective
 from src.ilqt.cost_terms import ControlEffortTerm, SmoothnessTerm, TerminalHitTerm
 from src.ilqt.robot_limits import (
     RobotLimits,
@@ -45,11 +45,11 @@ try:
     from src.cpp.solver_cpp import ILQTSolver
 except ImportError:
     from src.ilqt.solver import ILQTSolver
+from src.ilqt.solver import build_solver
 
 from src.ilqt.mpc_helpers import (
     fix_joint5_control,
     compute_jacobian_init_control,
-    compute_joint1_backswing_trajectory,
     generate_backswing_warm_start,
     resample_control_sequence,
     compute_r_schedule,
@@ -441,7 +441,8 @@ def run_batch() -> None:
         # 组装基准代价（Tube 包装前的底座）：
         #   运行项：控制代价（含关节级缩放 + R 退火）+ 关节平滑代价（速度/加速度/控制变化率）
         #   终端项：击打代价（位置 + 速度 + 法向量）
-        # Q_joint=None 时关节跟踪本就为 no-op，故不组装 JointTrackingTerm
+        # 旧 JointTrackingTerm 已删除：关节参考只能经统一目标 tennis_joint_reference
+        # 提供，不在局部代价里组装在线跟踪项。
         _q_qdot = float(config_dict["cost"].get("Q_qdot", 0.0))
         _q_qddot = float(config_dict["cost"].get("Q_qddot", 0.0))
         _q_du = float(config_dict["cost"].get("Q_du", 0.0))
@@ -637,7 +638,6 @@ def run_batch() -> None:
                     v_terminal_v5 = v_hit_at_contact
                     base_cost_fn.update_target(p_terminal_v5, v_terminal_v5,
                                                n_des=n_des_new)
-                    base_cost_fn.set_midpoint_target(None, None)
 
                     if need_candidates:
                         hw = search_hit_window(
@@ -735,32 +735,9 @@ def run_batch() -> None:
                     else:
                         fast_lin = True
 
-                    if use_backswing and horizon_full > 0:
-                        q_hit_ik = env.solve_ik(
-                            p_hit_new, q_init=x_current[:NQ],
-                            max_iter=150, eps=1e-3)
-                        env.set_arm_state(
-                            np.concatenate([q_hit_ik, np.zeros(NQ)]))
-                        J_p_new = env.get_ee_jacp()
-                        qdot_hit_new = np.linalg.lstsq(
-                            J_p_new, v_hit_at_contact, rcond=None)[0]
-                        qd_n = np.linalg.norm(qdot_hit_new)
-                        if qd_n > 3.0:
-                            qdot_hit_new *= 3.0 / qd_n
-                        bs_scale_plan = horizon_full / max(k_hit_total, 1)
-                        q_des_full = np.zeros((horizon_full, NQ))
-                        q_des_full[:, 0] = compute_joint1_backswing_trajectory(
-                            x_current[0], x_current[NQ], q_hit_ik[0],
-                            qdot_hit_new[0], horizon_full,
-                            backswing_offset=cur_backswing_offset * bs_scale_plan,
-                            backswing_ratio=backswing_ratio,
-                        )
-                        for j in range(1, NQ):
-                            q_des_full[:, j] = np.linspace(
-                                x_current[j], q_hit_ik[j], horizon_full)
-                        cost_fn.set_q_des_traj(q_des_full[:horizon_plan],
-                                                Q_joint=None)
-
+                    # 旧 set_q_des_traj 在线关节轨迹入口已退役（不是统一目标的
+                    # 绝对时序 N+1 参考文件），此处不再构造/注入；后摆暖启动
+                    # 由 generate_backswing_warm_start 独立求解。
                     if len(U_prev) >= horizon_full // 3:
                         U_warm = resample_control_sequence(
                             U_prev, horizon_full)[:horizon_plan]
@@ -779,13 +756,36 @@ def run_batch() -> None:
                         )[:horizon_plan]
 
                     ball_pos_save, ball_vel_save = env.get_ball_state()
-                    X_mpc, U_mpc, iter_costs, solver_ok = solver.solve_few_iters(
-                        env, cost_fn, x_current, U_warm,
-                        max_iter=iters_plan,
-                        skip_linesearch=skip_ls,
-                        limits=fp_limits,
-                        use_fast_lin=fast_lin,
-                    )
+                    if isinstance(cost_fn, CompositeCost):
+                        # 旧 CompositeCost 含 Q_du 局部项，禁止直接送 legacy 求解入口
+                        # （solver 会显式抛 ValueError）；适配为统一目标后 Q_du 转入
+                        # ControlDifferencePenalty，权重不丢、守卫不放宽。
+                        plan_objective = build_legacy_objective(
+                            cost_fn, horizon=len(U_warm))
+                        plan_solver = build_solver(
+                            env=env,
+                            backend="python",
+                            config=ilqt_cfg,
+                            objective=plan_objective,
+                            horizon=len(U_warm),
+                        )
+                        X_mpc, U_mpc, iter_costs, solver_ok = (
+                            plan_solver.solve_few_iters(
+                                env, None, x_current, U_warm,
+                                max_iter=iters_plan,
+                                skip_linesearch=skip_ls,
+                                limits=fp_limits,
+                                use_fast_lin=fast_lin,
+                            )
+                        )
+                    else:
+                        X_mpc, U_mpc, iter_costs, solver_ok = solver.solve_few_iters(
+                            env, cost_fn, x_current, U_warm,
+                            max_iter=iters_plan,
+                            skip_linesearch=skip_ls,
+                            limits=fp_limits,
+                            use_fast_lin=fast_lin,
+                        )
                     env.set_ball_state(ball_pos_save, ball_vel_save)
                     env.set_arm_state(x_current)
 

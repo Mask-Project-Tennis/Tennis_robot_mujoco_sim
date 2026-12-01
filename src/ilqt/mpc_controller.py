@@ -8,11 +8,12 @@
 
 from __future__ import annotations
 
+import copy
 import logging
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Literal, Mapping, TYPE_CHECKING
+from typing import Any, Callable, ClassVar, Literal, Mapping, TYPE_CHECKING
 
 import numpy as np
 
@@ -44,9 +45,13 @@ from src.ilqt.strategy_config import StrategyConfig
 if TYPE_CHECKING:
     # 仅类型标注：绑定环境（R1D 规划副本）作为 MPCController 的 env
     from src.sim.bound_robot_env import BoundRobotEnv
+    from src.ilqt.objectives.types import ObjectiveSpec
     from src.ilqt.robot_env_protocol import RobotEnv
 
 logger = logging.getLogger(__name__)
+
+# R1-E8：controller 侧拒收明细的硬上限（防无限增长；超出部分只保留计数）。
+_DIAG_MAX_REJECTION_RECORDS = 256
 
 
 @dataclass
@@ -169,11 +174,23 @@ class MPCConfig:
     # + tube 子字典）。do_replan 会把 Q_p/Q_v 提取为终端基准（乘 sigmoid
     # 调度 scale），其余键透传 build_production_cost。None = RM65 缺省路径。
     cost_config: Mapping[str, Any] | None = None
+    # 主动关节名（绑定顺序；V12 装配由机器人 bundle 注入，缺省空表示未知）。
+    joint_names: tuple[str, ...] = ()
     # 求解器后端（3.5 build_solver backend 参数；R1D 传 env 后 auto 自动
     # 落 Python FD，显式 'cpp' 不兼容时报 ValueError）
     solver_backend: Literal["auto", "python", "cpp"] = "auto"
     # 求解器数值参数覆盖（3.5 build_solver config；缺省用求解器缺省值）
     solver_config: dict[str, Any] | None = None
+    # 目标外壳（T6）：V12 由配置壳解析并注入；None → 直接 MPC 入口使用
+    # 缺省 tennis_hit 目标并在构造期 prepare 一次冻结 Inputs。
+    objective_spec: ObjectiveSpec | None = None
+
+    # ── 目标注入与规划策略（T6）──
+    # 远段策略：默认保留 V11 的 JT 捷径（不运行目标）；'optimize' 才真实求解。
+    far_plan_policy: Literal["jt", "optimize"] = "jt"
+    # 步长策略：默认沿用既有线搜索/跳过策略；'fixed' 强制固定步长（仍用真实
+    # 目标计值，不提供零成本哨兵）。
+    solver_step_policy: Literal["line_search", "fixed"] = "line_search"
 
     # ── 异步重规划 ──
     async_mode: bool = False
@@ -204,6 +221,10 @@ class MPCStepResult:
     p_hit: np.ndarray | None = None       # (3,) 当前击球点
     n_des: np.ndarray | None = None       # (3,) 期望拍面法向量
     info: dict = field(default_factory=dict)  # 额外信息
+    # T8 执行证据：本步控制来源与计划/安装 buffer 索引（无计划时为 None）。
+    control_source: str = "unknown"
+    plan_id: int | None = None
+    accepted_buffer_index: int | None = None
 
 
 def describe_solver_backend(solver: object) -> str:
@@ -264,12 +285,15 @@ class MPCController:
 
     def __init__(
         self,
-        env: "PlanningEnv | BoundRobotEnv",
+        env: PlanningEnv | BoundRobotEnv,
         config: MPCConfig,
         robot_limits: RobotLimits,
-        strategies: "StrategyConfig | None" = None,
+        strategies: StrategyConfig | None = None,
         *,
-        planning_env_factory: "Callable[[], RobotEnv] | None" = None,
+        planning_env_factory: Callable[[], RobotEnv] | None = None,
+        objective_factory: Any | None = None,
+        objective_inputs: Any | None = None,
+        objective_evidence: Any | None = None,
     ) -> None:
         """初始化 solver/limits/replanner/state 构建。
 
@@ -282,6 +306,13 @@ class MPCController:
                 仿真通常用 ``build_robot_limits(env, RealRobotConfig())``，
                 研究对比可传入自定义限位。
             strategies: 可选策略注入容器。None → 全部使用 MPCConfig 驱动的默认实现。
+            objective_factory: 可选的统一目标工厂（T6 两阶段协议）。
+                None → do_replan 内部按缺省目标装配（无外部输入）。
+            objective_inputs: 与 objective_factory 配套的每回合冻结输入
+                （由 episode 准备阶段 prepare 一次得到；submit 不重读）。
+            objective_evidence: 可选的回合内执行证据记录器
+                （``src.ilqt.objectives.reporting.ObjectiveEvidenceRecorder``）；
+                主线程单写，规划/执行事实只登记真实发生的事件。
             planning_env_factory: 可选规划环境工厂。None 时保持 T0 行为：
                 RM65 用 ``type(env)(model_path, dt=...)`` 延迟构造独立 env_plan；
                 绑定环境（R1D）不允许异步。提供时（R1D 异步唯一合法路径）
@@ -294,7 +325,11 @@ class MPCController:
                 对模型校验失败。
         """
         self._env = env
-        self._config = config
+        # 回合冻结：配置与规划限位在 controller 创建时深拷贝，调用方在回合
+        # 运行期间修改原始对象不影响已冻结的评分/安全语义。
+        self._config = copy.deepcopy(config)
+        config = self._config
+        frozen_robot_limits = copy.deepcopy(robot_limits)
         self._NU: int = env.NU
         self._NQ: int = env.NQ
         # 绑定环境（BoundRobotEnv 族，R1D 路径）：策略/后端/校验按
@@ -302,6 +337,14 @@ class MPCController:
         self._is_bound_env: bool = _is_bound_env(env)
         # 规划环境工厂：None → T0 语义；提供 → R1D 独立规划环境注入
         self._planning_env_factory = planning_env_factory
+        # 目标注入（T6）：工厂+冻结输入在回合创建时确定，规划期只读使用。
+        self._objective_factory = objective_factory
+        self._objective_inputs = objective_inputs
+        # T8 执行证据：目标使用/计划接受/执行事实（调用方注入；可为 None）。
+        self._objective_evidence = objective_evidence
+        self._plan_id_counter: int = 0
+        self._active_plan_id: int | None = None
+        self._active_plan_control_source: str = "unknown"
 
         # ── R1D：工作空间中心/半径显式来自当前侧配置并对模型校验 ──
         # （中心 IK 可达 + 限位内；不能读 RM65 SHOULDER_POS/WORKSPACE_RADIUS）
@@ -310,7 +353,7 @@ class MPCController:
                 env,
                 np.asarray(config.effective_workspace_center, dtype=np.float64),
                 float(config.workspace_radius),
-                robot_limits=robot_limits,
+                robot_limits=frozen_robot_limits,
             )
 
         # ── R1D 异步重规划：仅在注入独立规划环境工厂时开放 ──
@@ -323,8 +366,51 @@ class MPCController:
                 "或设 async_mode=False。不静默改为同步。"
             )
 
-        # ── RobotLimits（调用方注入，依赖方向不再反转到 src.real）──
+        # ── RobotLimits（调用方注入，依赖方向不再反转到 src.real；回合冻结）──
+        # 注入对象保持同一性（兼容既有依赖方向断言）；规划/安全判定统一
+        # 使用下方冻结快照，外部回合中途修改原对象不影响规划语义。
         self._robot_limits = robot_limits
+        self._frozen_robot_limits = frozen_robot_limits
+        # ── T6 目标工厂/冻结输入：构造期准备一次 ──
+        # 无显式 Inputs 时用缺省目标 + 配置静态参数 prepare 一次，覆盖直接
+        # MPCController 入口；显式 Inputs 必须与其工厂同源，禁止无工厂的
+        # 裸输入（否则无法证明目标装配事实）。
+        if objective_inputs is not None and objective_factory is None:
+            raise ValueError(
+                "提供 objective_inputs 时必须同时提供 objective_factory："
+                "冻结输入必须与产生它的工厂同源使用。"
+            )
+        if objective_inputs is None:
+            from src.ilqt.objectives.factory import (
+                DEFAULT_OBJECTIVE_FACTORY,
+                default_objective_spec,
+                env_joint_names,
+                objective_settings_from_config,
+            )
+
+            factory = objective_factory or DEFAULT_OBJECTIVE_FACTORY
+            spec = config.objective_spec
+            if spec is None:
+                spec = default_objective_spec()
+            settings = objective_settings_from_config(
+                config, tube_config=config.tube_cfg,
+            )
+            raw_joint_names = tuple(str(n) for n in config.joint_names)
+            joint_names = raw_joint_names or env_joint_names(env)
+            objective_inputs = factory.prepare(
+                spec,
+                dt=float(getattr(env, "dt", config.dt)),
+                joint_names=joint_names,
+                actuator_mode=(
+                    "position" if config.is_position_mode else "torque"
+                ),
+                settings=settings,
+                base_dir=Path.cwd(),
+            )
+            objective_factory = factory
+        self._objective_factory = objective_factory
+        self._objective_inputs = objective_inputs
+
         # Task 3.8: env 注入 build_solver —— R1D（非 C++ 兼容）自动落
         # Python FD；RM65（兼容环境）行为与旧 build_solver() 零参一致
         self._solver: Any = build_solver(
@@ -354,9 +440,12 @@ class MPCController:
                 / "rm65_model.xml"
             )
             self._replanner = AsyncReplanner(
-                env, do_replan, config, robot_limits, self._replan_solver,
+                env, do_replan, config, self._frozen_robot_limits,
+                self._replan_solver,
                 state=None, model_path=model_path,
                 planning_env_factory=planning_env_factory,
+                objective_factory=self._objective_factory,
+                objective_inputs=self._objective_inputs,
             )
         self._replan_state: ReplanState | None = None
 
@@ -391,6 +480,16 @@ class MPCController:
         self._planning_error: str | None = None
         # 最近一次规划的 outcome（ok/degraded/unreachable/error；遥测/日志用）
         self._last_plan_outcome: str = "ok"
+        # 最近一次规划实际采用的目标与策略（回合冻结事实，供产物/诊断读取）
+        self._last_plan_far_policy: str = str(
+            getattr(config, "far_plan_policy", "jt")
+        )
+        self._last_plan_solver_step_policy: str = str(
+            getattr(config, "solver_step_policy", "line_search")
+        )
+        self._last_plan_objective_id: str = ""
+        self._last_plan_formula_version: str = ""
+
         # 异步结果应用：真实前缀长度、短前缀提前重规划标志、已应用代际
         self._async_prefix_len: int = 0
         self._async_short_prefix: bool = False
@@ -471,6 +570,8 @@ class MPCController:
         self._step_count = 0
         self._U_buffer = np.zeros((0, self._NU))
         self._buffer_idx = 0
+        self._active_plan_id = None
+        self._active_plan_control_source = "unknown"
         self._k_hit = 0
         self._p_hit = np.zeros(3)
         self._v_ball_hit = np.zeros(3)
@@ -502,6 +603,8 @@ class MPCController:
         self._refiner.reset()
         # 重规划模式的请求/结果标志
         self._replan_mode = self._make_replan_mode()
+        # R1-E8：回合级异步诊断记录（拒收/接受计数/收尾快照）随 reset 清空。
+        self._reset_async_diagnostics()
 
     def _sync_replan_fn(self, request: PlanRequest) -> Any:
         """同步重规划闭包 — 供 SyncReplanMode 调用。
@@ -519,11 +622,47 @@ class MPCController:
         )
         assert env_plan is not None
         assert self._replan_state is not None
+        injection = self._objective_injection()
         return do_replan(
             request, env_plan,
             self._replan_state, self._config,
-            self._robot_limits, self._solver,
+            self._frozen_robot_limits, self._solver,
+            **injection,
         )
+
+    # ── 兼容性：测试替身以 object.__new__ 构造，未跑 __init__ ──
+    # 既有单元测试只注入 apply/terminal 路径所需字段；T8 新增的证据与
+    # 生命周期状态必须有惰性缺省值，否则既有测试会因缺少私有属性而失败。
+    # 真实实例的 __init__ 会显式赋值，__getattr__ 只在属性确实不存在时生效。
+    _LAZY_DEFAULTS: ClassVar[dict[str, Any]] = {
+        "_objective_evidence": None,
+        "_plan_id_counter": 0,
+        "_active_plan_id": None,
+        "_active_plan_control_source": "unknown",
+        "_last_plan_outcome": "ok",
+        "_last_plan_far_policy": "jt",
+        "_last_plan_solver_step_policy": "line_search",
+        "_last_plan_objective_id": "",
+        "_last_plan_formula_version": "",
+    }
+
+    def __getattr__(self, name: str) -> Any:
+        """为未初始化实例提供 T8 字段的只读缺省值（不掩盖其他属性错误）。"""
+        defaults = type(self)._LAZY_DEFAULTS
+        if name in defaults:
+            return defaults[name]
+        raise AttributeError(
+            f"{type(self).__name__!s} 对象没有属性 {name!r}"
+        )
+
+    def _objective_injection(self) -> dict[str, Any]:
+        """构造 do_replan 的目标注入关键字（无注入时返回空以保持兼容）。"""
+        if self._objective_factory is None and self._objective_inputs is None:
+            return {}
+        return {
+            "objective_factory": self._objective_factory,
+            "objective_inputs": self._objective_inputs,
+        }
 
     def start(self, ball_pos: np.ndarray, ball_vel: np.ndarray,
               arm_state: np.ndarray) -> None:
@@ -600,10 +739,12 @@ class MPCController:
         )
         assert env_plan is not None, "env_plan 未就绪"
         t_replan_start = time.perf_counter()
+        injection = self._objective_injection()
         result = do_replan(
             first_request, env_plan,
             self._replan_state, self._config,
-            self._robot_limits, self._solver,
+            self._frozen_robot_limits, self._solver,
+            **injection,
         )
         t_replan_ms = (time.perf_counter() - t_replan_start) * 1000
         logger.info(
@@ -614,6 +755,7 @@ class MPCController:
         # 6. 终止结果处理（同步路径同样消费 outcome：error/unreachable 可见终止）
         outcome = self._result_outcome(result)
         self._last_plan_outcome = outcome
+        plan_id = self._record_plan_attempt(result, 0)
         if outcome == "error":
             # 规划异常：holding 终止，失败原因经只读属性暴露
             self._planning_failed = True
@@ -659,7 +801,11 @@ class MPCController:
             p_hit=self._p_hit, k_hit=self._k_hit,
             remaining=self._config.total_horizon,
             env=self._env, arm_state=self._x_current,
-            robot_limits=self._robot_limits,
+            robot_limits=getattr(
+                self,
+                "_frozen_robot_limits",
+                getattr(self, "_robot_limits", None),
+            ),
         )
         self._refine_suggestion = refine_result
         logger.info(
@@ -673,6 +819,10 @@ class MPCController:
         # 9. 初始化 buffer（V11 行 1381-1382）
         self._U_buffer = result.U_buffer.copy()
         self._buffer_idx = 0
+        self._accept_plan(
+            result, 0, plan_id=plan_id,
+            accepted_prefix_len=len(self._U_buffer), source_offset=0,
+        )
         self._step_count = 0
         self._mpc_horizon = self._config.total_horizon
 
@@ -725,6 +875,7 @@ class MPCController:
             return MPCStepResult(
                 u_cmd=u_hold, phase="done", k_hit=0,
                 ball_unreachable=self._ball_unreachable,
+                control_source="hold",
             )
 
         # ── 1. 检查随挥触发 → FollowThroughPolicy ──
@@ -739,7 +890,11 @@ class MPCController:
             env=self._env,
             # Task 3.8: 绑定环境位置模式随挥 IK 误差/限位校验用；
             # RM65 策略忽略该字段（原行为）
-            robot_limits=self._robot_limits,
+            robot_limits=getattr(
+                self,
+                "_frozen_robot_limits",
+                getattr(self, "_robot_limits", None),
+            ),
         )
         if not self._follow_through.is_active:
             if self._follow_through.should_trigger(follow_ctx):
@@ -749,6 +904,7 @@ class MPCController:
                     u_cmd=u_cmd, phase="follow_through", k_hit=0,
                     p_hit=self._p_hit.copy(), n_des=self._n_des.copy(),
                     info={"follow_step": 0},
+                    control_source="follow_through",
                 )
         else:
             # ── 已在随挥阶段 ──
@@ -759,6 +915,7 @@ class MPCController:
                     u_cmd=u_cmd, phase="follow_through", k_hit=0,
                     p_hit=self._p_hit.copy(), n_des=self._n_des.copy(),
                     info={"follow_step": step_in_follow},
+                    control_source="follow_through",
                 )
             else:
                 # 随挥完成
@@ -766,6 +923,7 @@ class MPCController:
                 u_hold = self._hold_control(arm_state)
                 return MPCStepResult(
                     u_cmd=u_hold, phase="done", k_hit=0,
+                    control_source="hold",
                 )
 
         # ── 2. MPC 阶段（A3 统一：ReplanMode 调度）──
@@ -816,11 +974,17 @@ class MPCController:
                     replanned = True
 
         # ── 3. 提取 U_buffer（V11 行 1889-1912）──
+        accepted_buffer_index: int | None = None
+        consumed_plan_id: int | None = None
         if self._buffer_idx < len(self._U_buffer):
             u_cmd = self._U_buffer[self._buffer_idx].copy()
+            accepted_buffer_index = self._buffer_idx
+            consumed_plan_id = getattr(self, "_active_plan_id", None)
+            control_source = getattr(self, "_active_plan_control_source", "unknown")
             self._buffer_idx += 1
         else:
             u_cmd = self._compute_buffer_fallback(arm_state)
+            control_source = "buffer_fallback"
 
         # ── 3.5 递减 k_hit（每步减 1，触发随挥 should_trigger 的 k_hit<=1 条件）──
         # 不递减则 k_hit 保持在最近一次 replan 的值，随挥永远不触发，
@@ -834,12 +998,40 @@ class MPCController:
             u_cmd=u_cmd, phase=phase, k_hit=self._k_hit,
             replanned=replanned,
             p_hit=self._p_hit.copy(), n_des=self._n_des.copy(),
+            info={
+                "effective_far_plan_policy": self._last_plan_far_policy,
+                "effective_solver_step_policy": (
+                    self._last_plan_solver_step_policy
+                ),
+                "objective_id": self._last_plan_objective_id,
+                "formula_version": self._last_plan_formula_version,
+            },
+            control_source=control_source,
+            plan_id=consumed_plan_id,
+            accepted_buffer_index=accepted_buffer_index,
         )
 
     def stop(self) -> None:
-        """停止 AsyncReplanner 后台线程（幂等；未构造重规划器时为空操作）。"""
+        """停止后台规划线程并冻结本回合异步诊断快照（幂等）。
+
+        R1-E8：worker 线程从不写 recorder；stop 收尾时由主线程读取
+        ``diagnostic_snapshot()``，冻结保存到 ``last_diagnostic_snapshot``，
+        并在首次收尾时 duck-type 调用 ``recorder.record_diagnostic`` 一次。
+        未构造重规划器时 ``_replanner`` 为 None，仅做诊断冻结。
+        """
         if self._replanner is not None:
-            self._replanner.stop()
+            stop_fn = getattr(self._replanner, "stop", None)
+            if callable(stop_fn):
+                stop_fn()
+        self._finalize_diagnostics()
+
+    @property
+    def last_diagnostic_snapshot(self) -> Mapping[str, object] | None:
+        """stop() 收尾时冻结的诊断快照（reset 后为 None；返回独立副本）。"""
+        snapshot = self._diag_state()["last_snapshot"]
+        if snapshot is None:
+            return None
+        return copy.deepcopy(snapshot)
 
     @property
     def replanner(self) -> AsyncReplanner | None:
@@ -877,6 +1069,26 @@ class MPCController:
         return self._refine_suggestion
 
     @property
+    def last_plan_far_policy(self) -> str:
+        """最近一次规划实际使用的远段策略（jt/optimize）。"""
+        return self._last_plan_far_policy
+
+    @property
+    def last_plan_solver_step_policy(self) -> str:
+        """最近一次规划实际使用的步长策略（line_search/fixed）。"""
+        return self._last_plan_solver_step_policy
+
+    @property
+    def last_plan_objective_id(self) -> str:
+        """最近一次规划使用的目标 ID（空串表示尚未规划）。"""
+        return self._last_plan_objective_id
+
+    @property
+    def last_plan_formula_version(self) -> str:
+        """最近一次规划使用的目标公式版本（空串表示尚未规划）。"""
+        return self._last_plan_formula_version
+
+    @property
     def async_prefix_len(self) -> int:
         """最近一次成功应用的异步计划前缀真实长度（行数；未应用为 0）。"""
         return self._async_prefix_len
@@ -895,6 +1107,257 @@ class MPCController:
     # ──────────────────────────────────────────────────────────────────
     # 私有方法：重规划（A3 统一辅助）
     # ──────────────────────────────────────────────────────────────────
+
+    # ──────────────────────────────────────────────────────────────────
+    # 私有方法：T8 目标证据与计划接受
+    # ──────────────────────────────────────────────────────────────────
+
+    @staticmethod
+    def _objective_report_mapping(result: Any) -> dict[str, object] | None:
+        """把 PlanResult 携带的目标报告转为中性 JSON 映射（不可用时 None）。"""
+        report = getattr(result, "objective_report", None)
+        if report is None:
+            return None
+        try:
+            from src.ilqt.objectives.reporting import objective_report_to_mapping
+        except ImportError:
+            logger.debug("MPCController: objectives.reporting 不可用，报告不落证据")
+            return None
+        try:
+            return dict(objective_report_to_mapping(report))
+        except (TypeError, ValueError):
+            logger.warning(
+                "MPCController: 目标报告无法映射为中性 payload", exc_info=True,
+            )
+            return None
+
+    @staticmethod
+    def _plan_control_origin(result: Any) -> str:
+        """规划结果的控制来源（solver/solver_postprocessed/jt/unknown）。"""
+        origin = getattr(result, "control_origin", None)
+        if isinstance(origin, str) and origin:
+            return origin
+        return "solver" if bool(getattr(result, "solver_ok", True)) else "jt"
+
+    # ──────────────────────────────────────────────────────────────────
+    # R1-E8：异步诊断快照（controller 侧拒收记录 + 收尾冻结）
+    # ──────────────────────────────────────────────────────────────────
+    @staticmethod
+    def _optional_int(value: Any) -> int | None:
+        """把可选整数宽松转成 int（None/非法值返回 None）。"""
+        if value is None:
+            return None
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return None
+
+    def _diag_state(self) -> dict[str, Any]:
+        """惰性获取 controller 侧诊断状态（测试替身不经 __init__ 也安全）。"""
+        state = self.__dict__.get("_async_diag_state")
+        if state is None:
+            state = {
+                "rejection_records": [],
+                "rejection_reasons": {},
+                "rejection_overflow": 0,
+                "accepted_plans": 0,
+                "last_snapshot": None,
+                "recorded": False,
+            }
+            self.__dict__["_async_diag_state"] = state
+        return state
+
+    def _reset_async_diagnostics(self) -> None:
+        """清空 controller 侧诊断记录（回合 reset / 重新 start 时调用）。"""
+        self.__dict__["_async_diag_state"] = {
+            "rejection_records": [],
+            "rejection_reasons": {},
+            "rejection_overflow": 0,
+            "accepted_plans": 0,
+            "last_snapshot": None,
+            "recorded": False,
+        }
+
+    def _record_async_rejection(
+        self,
+        result: Any,
+        step: int,
+        reason: str,
+        *,
+        elapsed: int | None = None,
+        source: str | None = None,
+        source_len: int | None = None,
+    ) -> None:
+        """记录一次异步结果拒收（只进诊断快照，不写 attempt/accepted）。"""
+        state = self._diag_state()
+        reasons: dict[str, int] = state["rejection_reasons"]
+        reasons[str(reason)] = int(reasons.get(str(reason), 0)) + 1
+        records: list[dict[str, object]] = state["rejection_records"]
+        if len(records) < _DIAG_MAX_REJECTION_RECORDS:
+            records.append(
+                {
+                    "reason": str(reason),
+                    "step": int(step),
+                    "request_step": self._optional_int(
+                        getattr(result, "request_step", None)
+                    ),
+                    "result_generation": self._optional_int(
+                        getattr(result, "generation", None)
+                    ),
+                    "current_generation": int(self._replanner_generation()),
+                    "elapsed": None if elapsed is None else int(elapsed),
+                    "source": None if source is None else str(source),
+                    "source_len": None if source_len is None else int(source_len),
+                }
+            )
+        else:
+            state["rejection_overflow"] = int(state["rejection_overflow"]) + 1
+        logger.debug(
+            "ASYNC_REJECT step=%d reason=%s elapsed=%s source=%s",
+            step, reason, elapsed, source,
+        )
+
+    def diagnostic_snapshot(self) -> Mapping[str, object]:
+        """返回异步诊断快照（worker 合并 + controller 拒收记录，冻结深拷贝）。
+
+        结构（Task 8 诊断合同，schema_version=1）：
+        - ``generation``：当前规划代际；
+        - ``worker``：``AsyncReplanner.diagnostic_snapshot()`` 的深拷贝；
+          无异步后端或后端不支持时为 None；
+        - ``controller``：``accepted_plans`` / ``rejected`` /
+          ``rejected_by_reason`` / ``rejection_records`` / ``plan_attempts``。
+
+        worker 侧丢弃只留在其自有快照，本方法不把任何拒收结果补入 accepted
+        历史；返回结构可安全交给产物层（全 JSON 标量）。
+        """
+        state = self._diag_state()
+        reasons: dict[str, int] = state["rejection_reasons"]
+        records: list[dict[str, object]] = state["rejection_records"]
+        controller_part: dict[str, object] = {
+            "accepted_plans": int(state["accepted_plans"]),
+            "rejected": int(sum(int(count) for count in reasons.values())),
+            "rejected_by_reason": {
+                str(reason): int(count) for reason, count in reasons.items()
+            },
+            "rejection_records": [dict(record) for record in records],
+            "rejection_overflow": int(state["rejection_overflow"]),
+            "plan_attempts": int(getattr(self, "_plan_id_counter", 0)),
+        }
+
+        worker_part: dict[str, object] | None = None
+        replanner = getattr(self, "_replanner", None)
+        snapshot_fn = getattr(replanner, "diagnostic_snapshot", None)
+        if callable(snapshot_fn):
+            try:
+                raw_worker = snapshot_fn()
+            except Exception:
+                logger.warning(
+                    "MPCController.diagnostic_snapshot: worker 快照读取失败",
+                    exc_info=True,
+                )
+            else:
+                if raw_worker is not None:
+                    worker_part = copy.deepcopy(dict(raw_worker))
+
+        snapshot: dict[str, object] = {
+            "schema_version": 1,
+            "generation": int(self._replanner_generation()),
+            "worker": worker_part,
+            "controller": controller_part,
+        }
+        return copy.deepcopy(snapshot)
+
+    def _finalize_diagnostics(self) -> None:
+        """收尾：冻结诊断快照，并由主线程经 duck-type 写 recorder 一次。
+
+        worker 线程从不写 recorder；只有这里（stop 收尾）在确认后端停止后
+        读取冻结快照。旧 recorder 没有 ``record_diagnostic`` 时安全跳过。
+        """
+        state = self._diag_state()
+        snapshot = self.diagnostic_snapshot()
+        state["last_snapshot"] = snapshot
+        if state["recorded"]:
+            return
+        recorder = getattr(self, "_objective_evidence", None)
+        record_diagnostic = getattr(recorder, "record_diagnostic", None)
+        if not callable(record_diagnostic):
+            return
+        try:
+            record_diagnostic(snapshot)
+        except Exception:
+            logger.warning(
+                "MPCController: recorder.record_diagnostic 失败，诊断仅保留在内存",
+                exc_info=True,
+            )
+            return
+        state["recorded"] = True
+
+    def _record_plan_attempt(self, result: Any, step: int) -> int:
+        """记录一次已观察的规划尝试，返回本回合内稳定的 plan_id。
+
+        attempt 只登记真实观察到的规划结果（error/unreachable/正常返回）；
+        迟到/失效被丢弃的异步结果不进本记录（recorder 只收主线程事实）。
+        """
+        # 兼容测试替身：部分既有测试以 __new__ 构造控制器后只注入必要状态，
+        # 不经过 __init__，因此新增证据字段必须按缺省值惰性初始化。
+        self._plan_id_counter = int(getattr(self, "_plan_id_counter", 0)) + 1
+        plan_id = self._plan_id_counter
+        evidence = getattr(self, "_objective_evidence", None)
+        if evidence is None:
+            return plan_id
+        record: dict[str, object] = {
+            "plan_id": plan_id,
+            "request_step": int(getattr(result, "request_step", -1)),
+            "accepted_step": int(step),
+            "generation": int(getattr(result, "generation", 0) or 0),
+            "outcome": self._result_outcome(result),
+            "failure_reason": getattr(result, "failure_reason", None),
+            "control_origin": self._plan_control_origin(result),
+            "objective_id": str(getattr(result, "objective_id", "")),
+            "formula_version": str(getattr(result, "formula_version", "")),
+            "far_plan_policy": str(getattr(result, "far_plan_policy", "")),
+            "solver_step_policy": str(getattr(result, "solver_step_policy", "")),
+            "objective_report": self._objective_report_mapping(result),
+        }
+        evidence.record_plan_attempt(record)
+        return plan_id
+
+    def _accept_plan(
+        self,
+        result: Any,
+        step: int,
+        *,
+        plan_id: int,
+        accepted_prefix_len: int,
+        source_offset: int,
+        control_origin: str | None = None,
+    ) -> None:
+        """在控制序列真正安装进 buffer 后登记接受事实（不接受=不记录）。"""
+        origin = control_origin or self._plan_control_origin(result)
+        self._active_plan_id = int(plan_id)
+        self._active_plan_control_source = "accepted_plan"
+        # R1-E8：controller 侧接受计数（诊断快照用；不依赖 recorder 是否存在）。
+        diag_state = self._diag_state()
+        diag_state["accepted_plans"] = int(diag_state["accepted_plans"]) + 1
+        evidence = getattr(self, "_objective_evidence", None)
+        if evidence is None:
+            return
+        record: dict[str, object] = {
+            "plan_id": int(plan_id),
+            "request_step": int(getattr(result, "request_step", -1)),
+            "accepted_step": int(step),
+            "generation": int(getattr(result, "generation", 0) or 0),
+            "accepted_prefix_len": int(accepted_prefix_len),
+            "source_offset": int(source_offset),
+            "control_origin": origin,
+            "outcome": self._result_outcome(result),
+            "objective_id": str(getattr(result, "objective_id", "")),
+            "formula_version": str(getattr(result, "formula_version", "")),
+            "solver_control_hash": getattr(result, "solver_control_hash", None),
+            "installed_source_hash": getattr(result, "installed_source_hash", None),
+            "objective_report": self._objective_report_mapping(result),
+        }
+        evidence.accept_plan(record)
 
     def _build_replan_request(
         self, ball_pos: np.ndarray, ball_vel: np.ndarray,
@@ -946,6 +1409,22 @@ class MPCController:
         self._replan_state.v_ball_hit_new = self._v_ball_hit.copy()
         self._replan_state.current_n_des = self._n_des.copy()
         self._replan_state.U_prev = self._U_prev.copy()
+        # 目标/策略事实来自本次 PlanResult（冻结回合内唯一事实来源）
+        self._last_plan_far_policy = str(
+            getattr(result, "far_plan_policy", self._last_plan_far_policy)
+        )
+        self._last_plan_solver_step_policy = str(
+            getattr(
+                result, "solver_step_policy",
+                self._last_plan_solver_step_policy,
+            )
+        )
+        self._last_plan_objective_id = str(
+            getattr(result, "objective_id", self._last_plan_objective_id)
+        )
+        self._last_plan_formula_version = str(
+            getattr(result, "formula_version", self._last_plan_formula_version)
+        )
 
     def _result_outcome(self, result: Any) -> str:
         """读取 PlanResult.outcome，并对缺失/未知取值做兼容降级。
@@ -994,6 +1473,7 @@ class MPCController:
                 "plan_outcome": self._last_plan_outcome,
                 "planning_error": self._planning_error,
             },
+            control_source="hold",
         )
 
     def _apply_sync_result(
@@ -1001,6 +1481,13 @@ class MPCController:
         ball_pos: np.ndarray, ball_vel: np.ndarray,
     ) -> str:
         """应用同步重规划结果（refine 仅存建议，不覆写控制事实，B-007）。
+
+        R1-E4 同步语义：安装源固定为 ``result.U_buffer``——solver_ok 时它与
+        ``U_mpc_full`` 是同一已安装源序列的前缀（字节一致），degraded 时它就是
+        JT fallback 序列；因此 accepted 记录 ``source_offset=0``、
+        ``accepted_prefix_len=len(result.U_buffer)``，而
+        ``installed_source_hash``/``solver_control_hash``/``control_origin``
+        直接原样取 result（生产端按实际安装源填写），无需在 controller 侧重算。
 
         Args:
             result: PlanResult（SyncReplanMode.get_result）。
@@ -1019,6 +1506,7 @@ class MPCController:
         # 先消费终止 outcome（同步路径同样可见终止；不可达 k_hit_new 可能为 0）
         outcome = self._result_outcome(result)
         self._last_plan_outcome = outcome
+        plan_id = self._record_plan_attempt(result, step)
         if outcome == "error":
             self._planning_failed = True
             self._planning_error = (
@@ -1052,7 +1540,11 @@ class MPCController:
         refine_result = self._refiner.refine(
             p_hit=self._p_hit, k_hit=self._k_hit, remaining=remaining,
             env=self._env, arm_state=self._x_current,
-            robot_limits=self._robot_limits,
+            robot_limits=getattr(
+                self,
+                "_frozen_robot_limits",
+                getattr(self, "_robot_limits", None),
+            ),
         )
         self._refine_suggestion = refine_result
         logger.info(
@@ -1065,6 +1557,10 @@ class MPCController:
 
         self._U_buffer = result.U_buffer.copy()
         self._buffer_idx = 0
+        self._accept_plan(
+            result, step, plan_id=plan_id,
+            accepted_prefix_len=len(self._U_buffer), source_offset=0,
+        )
 
         logger.debug(
             "MPCController.step %d: replan k_hit=%d refine=%s buffer=%d",
@@ -1075,7 +1571,11 @@ class MPCController:
     def _apply_async_result(self, result: Any, step: int) -> str:
         """应用异步重规划结果（含 buffer 时间偏移，无 refine）。
 
-        异步结果可能来自若干步前的请求，需按 elapsed 偏移 U_mpc_full。
+        异步结果可能来自若干步前的请求，需按 elapsed 偏移安装源序列。
+
+        R1-E4：安装源按 ``result.solver_ok`` 选择——True 用 ``U_mpc_full``
+        （求解器/后处理真实序列），False（degraded）用 ``U_buffer``（生产端
+        写入的 JT fallback 序列）；不得把失败求解器序列标成 JT 安装。
 
         B-001：接受 1..N 行非空有效前缀（不再要求 >=replan_interval），buffer
         长度在 6/4/2/1 档位内取最大可满足档，不足一档时取整段（只取真实行，
@@ -1099,6 +1599,7 @@ class MPCController:
         result_generation = getattr(result, "generation", 0)
         current_generation = self._replanner_generation()
         if result_generation != current_generation:
+            self._record_async_rejection(result, step, "generation")
             logger.debug(
                 "ASYNC_IGNORE step=%d reason=generation result_gen=%s current_gen=%d",
                 step, result_generation, current_generation,
@@ -1109,6 +1610,7 @@ class MPCController:
         outcome = self._result_outcome(result)
         self._last_plan_outcome = outcome
         if outcome == "error":
+            self._record_plan_attempt(result, step)
             self._planning_failed = True
             self._planning_error = (
                 getattr(result, "error", None)
@@ -1122,6 +1624,7 @@ class MPCController:
             )
             return "error"
         if outcome == "unreachable" or bool(getattr(result, "ball_unreachable", False)):
+            self._record_plan_attempt(result, step)
             self._last_plan_outcome = "unreachable"
             self._ball_unreachable = True
             self._done = True
@@ -1131,28 +1634,52 @@ class MPCController:
             logger.warning("ASYNC_TERMINAL step=%d outcome=unreachable", step)
             return "unreachable"
 
-        # 有效性拒绝（D4：显式原因码，不再静默）
+        # 有效性拒绝（D4：显式原因码，不再静默；R1-E8：同时留结构化诊断）
         request_step = getattr(result, "request_step", -1)
         if request_step is None or request_step < 0:
+            self._record_async_rejection(result, step, "request_step")
             logger.debug("ASYNC_IGNORE step=%d reason=request_step", step)
             return "ignored"
         elapsed = step - request_step
         if elapsed < 0:
+            self._record_async_rejection(result, step, "negative_elapsed", elapsed=elapsed)
             logger.debug("ASYNC_IGNORE step=%d reason=negative_elapsed", step)
             return "ignored"
-        U_mpc_full = result.U_mpc_full
-        if elapsed >= len(U_mpc_full):
+        # R1-E4：安装源必须是“实际可安装的序列”，不能一律用 U_mpc_full。
+        # solver_ok=True 时 U_mpc_full 是求解器（或后处理）真实序列；
+        # solver_ok=False（degraded/early JT）时 U_mpc_full 仍是失败求解器
+        # 输出，真正可安装的是 replan_core 写入 U_buffer 的 JT fallback 序列。
+        # 同步路径本就安装 U_buffer，此处让异步路径与之一致；control_origin/
+        # hash 仍原样取自 result（生产端已按实际安装源填写）。
+        solver_ok = bool(getattr(result, "solver_ok", True))
+        source_kind = "solver" if solver_ok else "fallback"
+        source = result.U_mpc_full if solver_ok else result.U_buffer
+        source_len = len(source)
+        if elapsed >= source_len:
+            self._record_async_rejection(
+                result, step, "overrun", elapsed=elapsed,
+                source=source_kind, source_len=source_len,
+            )
             logger.debug(
-                "ASYNC_IGNORE step=%d reason=overrun elapsed=%d", step, elapsed,
+                "ASYNC_IGNORE step=%d reason=overrun elapsed=%d source=%s",
+                step, elapsed, source_kind,
             )
             return "ignored"
         if elapsed >= result.k_hit_new:
+            self._record_async_rejection(
+                result, step, "k_hit", elapsed=elapsed,
+                source=source_kind, source_len=source_len,
+            )
             logger.debug(
                 "ASYNC_IGNORE step=%d reason=k_hit elapsed=%d", step, elapsed,
             )
             return "ignored"
-        U_shifted = U_mpc_full[elapsed:]
+        U_shifted = source[elapsed:]
         if len(U_shifted) == 0:
+            self._record_async_rejection(
+                result, step, "empty_prefix", elapsed=elapsed,
+                source=source_kind, source_len=source_len,
+            )
             logger.debug("ASYNC_IGNORE step=%d reason=empty_prefix", step)
             return "ignored"
 
@@ -1164,6 +1691,7 @@ class MPCController:
                 if len(U_shifted) >= ri * mult:
                     applied_len = ri * mult
                     break
+        plan_id = self._record_plan_attempt(result, step)
         self._U_buffer = U_shifted[:applied_len].copy()
         self._buffer_idx = 0
         self._async_prefix_len = int(applied_len)
@@ -1173,6 +1701,10 @@ class MPCController:
         self._k_hit = max(1, result.k_hit_new - elapsed)
         self._last_applied_generation = int(result_generation)
         self._apply_plan_fields(result)
+        self._accept_plan(
+            result, step, plan_id=plan_id,
+            accepted_prefix_len=int(applied_len), source_offset=int(elapsed),
+        )
         logger.info(
             "ASYNC_APPLY step=%d k_hit=%d elapsed=%d prefix=%d short=%s",
             step, self._k_hit, elapsed, self._async_prefix_len,

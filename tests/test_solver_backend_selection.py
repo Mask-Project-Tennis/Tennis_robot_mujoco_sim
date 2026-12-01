@@ -538,3 +538,642 @@ def test_legacy_positional_call_still_works() -> None:
     """旧调用形态 build_solver()（零参）在签名扩展后不受影响。"""
     solver = build_solver()
     assert solver.horizon == 60
+
+
+# ---------- 7. T2 求解器新合同（B1 批独立测试作者追加；上方既有用例一律不改） ----------
+#
+# 覆盖的合同（plan Task 2 · 设计第一阶段第 5/10/11 条）：
+#   - 含控制差分增广 / general_symmetric 曲率的目标，``auto`` 必须整体落
+#     Python；显式 ``cpp`` 在进入 C++ 内核前就要 ``ValueError``；
+#   - 直接构造 ``CppILQTSolver`` + 不支持的目标同样在内核前拒绝；
+#   - 声明 ``psd_local_model`` 但联合 Hessian 显著非半正定的假声明必须
+#     在内核调用前 ``ValueError``（伪造内核为哨兵，被调用即 AssertionError）；
+#   - 固定步策略返回的 ``candidate_cost`` 是真实 ``objective.evaluate``，
+#     不是未计算的 0 哨兵；
+#   - 线搜索下降基线只来自有效轨迹：初值不可行时首个有效候选按
+#     ``feasibility_initialization`` 接受；
+#   - 合法的 PSD 局部模型（无增广）在 RM65 六维前缀兼容环境下仍保持
+#     C++ 能力（``auto`` → ``CppILQTSolver``）。
+
+# 直接构造 C++/Python 求解器时使用的完整配置。
+_T2_CONFIG = {
+    "max_iter": 3,
+    "tol": 1e-4,
+    "horizon": 2,
+    "mu_min": 1e-6,
+    "mu_max": 1e10,
+    "mu_init": 0.01,
+    "delta_0": 1.6,
+    "alpha_list": [1.0, 0.5],
+    "lin_eps": 1e-6,
+}
+
+
+class _T2SyntheticEnv:
+    """纯 numpy 线性假环境（非六维前缀布局，不可能进入 C++ 内核）。"""
+
+    def __init__(
+        self,
+        A: np.ndarray,
+        B: np.ndarray,
+        control_range: np.ndarray,
+        dt: float = 1.0,
+        nq: int | None = None,
+    ) -> None:
+        """构造假环境。"""
+        self.A = np.asarray(A, dtype=np.float64)
+        self.B = np.asarray(B, dtype=np.float64)
+        self.NX = int(self.A.shape[0])
+        self.NU = int(self.B.shape[1])
+        self.NQ = int(nq) if nq is not None else max(self.NX // 2, 1)
+        self.dt = float(dt)
+        self.control_range = np.asarray(control_range, dtype=np.float64)
+        self.model = types.SimpleNamespace(
+            actuator_ctrlrange=self.control_range.copy()
+        )
+        self.data = types.SimpleNamespace(
+            qpos=np.zeros(self.NQ),
+            qvel=np.zeros(self.NQ),
+            ctrl=np.zeros(self.NU),
+        )
+        self._x = np.zeros(self.NX)
+
+    def get_arm_state(self) -> np.ndarray:
+        """返回当前臂状态。"""
+        return self._x.copy()
+
+    def set_arm_state(self, x: np.ndarray) -> None:
+        """写入当前臂状态。"""
+        self._x = np.asarray(x, dtype=np.float64).copy()
+
+    def step_from_state(self, x: np.ndarray, u: np.ndarray) -> np.ndarray:
+        """从给定状态推进一步。"""
+        return self.A @ np.asarray(x, dtype=np.float64) + self.B @ np.asarray(
+            u, dtype=np.float64
+        )
+
+    def step(self, u: np.ndarray) -> np.ndarray:
+        """从当前状态推进一步。"""
+        self._x = self.step_from_state(self._x, u)
+        return self._x.copy()
+
+    def update_kinematics(self) -> None:
+        """无需更新运动学（假环境）。"""
+
+    def get_ee_pos(self) -> np.ndarray:
+        """返回末端位置占位值。"""
+        return np.zeros(3)
+
+    def get_ee_vel(self) -> np.ndarray:
+        """返回末端速度占位值。"""
+        return np.zeros(3)
+
+    def get_ee_jacp(self) -> np.ndarray:
+        """返回末端位置雅可比占位值。"""
+        return np.zeros((3, self.NX))
+
+    def get_ee_jacr(self) -> np.ndarray:
+        """返回末端旋转雅可比占位值。"""
+        return np.zeros((3, self.NX))
+
+    def get_ee_normal(self) -> np.ndarray:
+        """返回拍面法向占位值。"""
+        return np.array([0.0, 0.0, 1.0])
+
+    def solve_ik(self, target_pos: np.ndarray, **kwargs: object) -> np.ndarray:
+        """返回零位解占位值。"""
+        return np.zeros(self.NQ)
+
+
+class _T2CppCompatibleEnv:
+    """六维 RM65 前缀布局假环境（满足 ``is_cpp_kernel_compatible``）。
+
+    不加载 MuJoCo 模型；仅提供后端选择与内核能力判断所需属性：
+    ``NQ=6/NX=12/NU=6``、``init_q_left``、``_torque_ctrlrange``、``model``、
+    ``data`` 与控制盒。动力学为解耦双积分器。
+    """
+
+    def __init__(self) -> None:
+        """构造六维兼容假环境。"""
+        self.NQ = 6
+        self.NX = 12
+        self.NU = 6
+        self.dt = 0.01
+        self.control_range = np.tile(np.array([[-2.0, 2.0]]), (6, 1))
+        self.init_q_left = np.zeros(6)
+        self._torque_ctrlrange = np.tile(np.array([[-10.0, 10.0]]), (6, 1))
+        self.model = types.SimpleNamespace(
+            actuator_ctrlrange=self.control_range.copy()
+        )
+        self.data = types.SimpleNamespace(
+            qpos=np.zeros(6),
+            qvel=np.zeros(6),
+            ctrl=np.zeros(6),
+        )
+        eye = np.eye(6)
+        zeros = np.zeros((6, 6))
+        self.A = np.block([[eye, self.dt * eye], [zeros, eye]])
+        self.B = np.block([[zeros], [self.dt * eye]])
+        self._x = np.zeros(12)
+
+    def get_arm_state(self) -> np.ndarray:
+        """返回当前臂状态。"""
+        return self._x.copy()
+
+    def set_arm_state(self, x: np.ndarray) -> None:
+        """写入当前臂状态。"""
+        self._x = np.asarray(x, dtype=np.float64).copy()
+
+    def step_from_state(self, x: np.ndarray, u: np.ndarray) -> np.ndarray:
+        """从给定状态推进一步（解耦双积分器）。"""
+        return self.A @ np.asarray(x, dtype=np.float64) + self.B @ np.asarray(
+            u, dtype=np.float64
+        )
+
+    def step(self, u: np.ndarray) -> np.ndarray:
+        """从当前状态推进一步。"""
+        self._x = self.step_from_state(self._x, u)
+        return self._x.copy()
+
+    def update_kinematics(self) -> None:
+        """无需更新运动学（假环境）。"""
+
+    def get_ee_pos(self) -> np.ndarray:
+        """返回末端位置占位值。"""
+        return np.zeros(3)
+
+    def get_ee_vel(self) -> np.ndarray:
+        """返回末端速度占位值。"""
+        return np.zeros(3)
+
+    def get_ee_jacp(self) -> np.ndarray:
+        """返回末端位置雅可比占位值。"""
+        return np.zeros((3, self.NX))
+
+    def get_ee_jacr(self) -> np.ndarray:
+        """返回末端旋转雅可比占位值。"""
+        return np.zeros((3, self.NX))
+
+    def get_ee_normal(self) -> np.ndarray:
+        """返回拍面法向占位值。"""
+        return np.array([0.0, 0.0, 1.0])
+
+    def solve_ik(self, target_pos: np.ndarray, **kwargs: object) -> np.ndarray:
+        """返回零位解占位值。"""
+        return np.zeros(self.NQ)
+
+
+class _T2ControlCost:
+    """局部控制二次项：``Σ_k 0.5 (u_k - c_k)^T R (u_k - c_k)``。
+
+    曲率声明可配置：``psd_local_model`` 表示合法 PSD 局部模型（保留 C++
+    能力），``general_symmetric`` 表示通用对称曲率（只能整体 Python）。
+    """
+
+    def __init__(
+        self,
+        nx: int,
+        nu: int,
+        center: float | np.ndarray = 0.0,
+        R: np.ndarray | None = None,
+        curvature_contract: str = "psd_local_model",
+    ) -> None:
+        """初始化。"""
+        self.nx = int(nx)
+        self.nu = int(nu)
+        self.R = np.eye(nu) if R is None else np.asarray(R, dtype=np.float64)
+        self.center = np.asarray(center, dtype=np.float64)
+        self.curvature_contract = curvature_contract
+
+    def _center_at(self, k: int) -> np.ndarray:
+        """取第 k 步控制中心。"""
+        if self.center.ndim == 0:
+            return np.full(self.nu, float(self.center))
+        if self.center.ndim == 2:
+            return self.center[k]
+        return self.center
+
+    def running_cost(self, x: np.ndarray, u: np.ndarray, k: int = 0) -> float:
+        """运行代价。"""
+        diff = np.asarray(u, dtype=np.float64) - self._center_at(k)
+        return float(0.5 * diff @ self.R @ diff)
+
+    def running_derivatives(
+        self, x: np.ndarray, u: np.ndarray, k: int = 0
+    ) -> tuple[np.ndarray, ...]:
+        """运行代价导数。"""
+        diff = np.asarray(u, dtype=np.float64) - self._center_at(k)
+        return (
+            np.zeros(self.nx),
+            self.R @ diff,
+            np.zeros((self.nx, self.nx)),
+            np.zeros((self.nu, self.nx)),
+            self.R.copy(),
+        )
+
+    def terminal_cost(self, x: np.ndarray) -> float:
+        """终端代价为零。"""
+        return 0.0
+
+    def terminal_derivatives(
+        self, x: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """终端导数为零。"""
+        return np.zeros(self.nx), np.zeros((self.nx, self.nx))
+
+    def breakdown(self, X: np.ndarray, U: np.ndarray) -> dict[str, float]:
+        """局部目标分项和。"""
+        return {
+            "control": sum(
+                self.running_cost(X[k], U[k], k) for k in range(len(U))
+            )
+        }
+
+    def describe(self) -> tuple:
+        """术语描述为空。"""
+        return ()
+
+
+class _T2IndefiniteJointCost:
+    """声明 ``psd_local_model`` 但阶段联合 Hessian 显著非半正定的假目标。
+
+    对角块 ``lxx=I``、``luu=I`` 均为正定，但 ``lux=2*ones((nu, nx))`` 使联合
+    块 ``[[lxx, lux.T], [lux, luu]]`` 出现显著负特征值——用于验证 C++ 包装
+    必须检查联合块而不是只看对角块，并在内核前拒绝假声明。
+    """
+
+    curvature_contract = "psd_local_model"
+
+    def __init__(self, nx: int = 12, nu: int = 6) -> None:
+        """初始化。"""
+        self.nx = int(nx)
+        self.nu = int(nu)
+
+    def running_cost(self, x: np.ndarray, u: np.ndarray, k: int = 0) -> float:
+        """运行代价。"""
+        xx = np.asarray(x, dtype=np.float64)
+        uu = np.asarray(u, dtype=np.float64)
+        return float(0.5 * xx @ xx + 0.5 * uu @ uu)
+
+    def running_derivatives(
+        self, x: np.ndarray, u: np.ndarray, k: int = 0
+    ) -> tuple[np.ndarray, ...]:
+        """运行代价导数（联合块非半正定）。"""
+        return (
+            np.asarray(x, dtype=np.float64),
+            np.asarray(u, dtype=np.float64),
+            np.eye(self.nx),
+            2.0 * np.ones((self.nu, self.nx)),
+            np.eye(self.nu),
+        )
+
+    def terminal_cost(self, x: np.ndarray) -> float:
+        """终端代价。"""
+        xx = np.asarray(x, dtype=np.float64)
+        return float(0.5 * xx @ xx)
+
+    def terminal_derivatives(
+        self, x: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """终端导数（半正定）。"""
+        return np.asarray(x, dtype=np.float64), np.eye(self.nx)
+
+    def breakdown(self, X: np.ndarray, U: np.ndarray) -> dict[str, float]:
+        """局部目标分项和。"""
+        running = sum(
+            self.running_cost(X[k], U[k], k) for k in range(len(U))
+        )
+        return {"indefinite_joint": running + self.terminal_cost(X[-1])}
+
+    def describe(self) -> tuple:
+        """术语描述为空。"""
+        return ()
+
+
+@contextlib.contextmanager
+def _t2_cpp_backward_spy() -> Iterator[tuple[types.ModuleType, dict[str, int]]]:
+    """注入普通假 C++ 内核：线性化占位，后向/前向内核为哨兵。
+
+    与 ``cpp_importable`` 的区别：该上下文的假 ``linearize_analytical_batch``
+    不抛异常，而是按形状填入 A=I、B=0、next=X，使 C++ 包装能继续走到
+    “目标二阶导数校验”步骤；``backward_pass``/``forward_pass_single`` 一旦
+    被调用即 ``AssertionError``。用于证明假 ``psd_local_model`` 声明在任何
+    后向内核调用之前就被显式拒绝。
+
+    Yields:
+        ``(reload 后的 solver_cpp 模块, 三个内核调用次数计数器)``。
+    """
+    import src.cpp as cpp_pkg
+
+    calls = {"linearize": 0, "backward": 0, "forward": 0}
+    fake_core = types.ModuleType("src.cpp.iLQR_Core")
+
+    def _fake_linearize(
+        A_all: np.ndarray,
+        B_all: np.ndarray,
+        x_next_all: np.ndarray,
+        X: np.ndarray,
+        U: np.ndarray,
+        *args: object,
+        **kwargs: object,
+    ) -> None:
+        """按形状填入恒等占位线性化（不抛异常，继续走到 Hessian 校验）。"""
+        calls["linearize"] += 1
+        for k in range(int(A_all.shape[0])):
+            A_all[k] = np.eye(int(A_all.shape[1]))
+            B_all[k] = 0.0
+            x_next_all[k] = X[k]
+
+    def _fake_forward(*args: object, **kwargs: object) -> None:
+        """前向内核算子：被调用即证明拒绝顺序错误。"""
+        calls["forward"] += 1
+        raise AssertionError(
+            "C++ forward 内核被调用——目标假声明未被提前拒绝"
+        )
+
+    def _fake_backward(*args: object, **kwargs: object) -> None:
+        """后向内核算子：被调用即证明拒绝顺序错误。"""
+        calls["backward"] += 1
+        raise AssertionError(
+            "C++ backward 内核被调用——目标假声明未被提前拒绝"
+        )
+
+    fake_core.linearize_analytical_batch = _fake_linearize  # type: ignore[attr-defined]
+    fake_core.forward_pass_single = _fake_forward  # type: ignore[attr-defined]
+    fake_core.backward_pass = _fake_backward  # type: ignore[attr-defined]
+
+    core_name = "src.cpp.iLQR_Core"
+    prev_core = sys.modules.pop(core_name, None)
+    prev_attr = getattr(cpp_pkg, "iLQR_Core", None)
+    if prev_attr is not None:
+        delattr(cpp_pkg, "iLQR_Core")
+    sys.modules[core_name] = fake_core
+    try:
+        from src.cpp import solver_cpp
+
+        importlib.reload(solver_cpp)
+        assert solver_cpp._CPP_AVAILABLE is True, "模拟注入后应判定 C++ 可用"
+        yield solver_cpp, calls
+    finally:
+        sys.modules.pop(core_name, None)
+        if prev_core is not None:
+            sys.modules[core_name] = prev_core
+        if prev_attr is not None:
+            cpp_pkg.iLQR_Core = prev_attr  # type: ignore[attr-defined]
+        import src.cpp.solver_cpp as solver_cpp_restore
+
+        importlib.reload(solver_cpp_restore)
+
+
+class TestSolverContractT2:
+    """T2 求解器新公开合同的独立测试（只追加，不改上方既有用例）。"""
+
+    def test_objective_augmented_forces_python(self) -> None:
+        """active 控制差分增广目标：auto → Python；显式 cpp 在内核前拒绝。"""
+        from src.ilqt.objectives import (
+            ControlDifferencePenalty,
+            PlanningObjective,
+        )
+
+        env = _T2CppCompatibleEnv()
+        local = _T2ControlCost(nx=env.NX, nu=env.NU, center=0.5)
+        weights = np.ones((2, env.NU, env.NU))
+        objective = PlanningObjective(
+            local_cost=local,
+            control_difference=ControlDifferencePenalty(weights),
+        )
+        assert objective.requirements(2).needs_control_augmentation is True
+
+        with cpp_importable():
+            solver = build_solver(
+                env=env, backend="auto", objective=objective, horizon=2
+            )
+            assert type(solver) is PythonILQTSolver
+            # 增广目标不可能进入 C++ 内核；此假环境没有真实 MuJoCo 模型，
+            # 无法跑解析/全 FD 线性化，故类型判定即后端合同的证据。
+            assert solver.horizon == 2
+            # 显式强制 cpp 必须在 C++ 内核/导入前明确拒绝。
+            with pytest.raises(ValueError):
+                build_solver(
+                    env=env, backend="cpp", objective=objective, horizon=2
+                )
+
+    def test_objective_last_step_qdu_still_python(self) -> None:
+        """仅末步 Q_du 非零同样触发增广，auto 必须落 Python。"""
+        from src.ilqt.objectives import (
+            ControlDifferencePenalty,
+            PlanningObjective,
+        )
+
+        env = _T2CppCompatibleEnv()
+        local = _T2ControlCost(nx=env.NX, nu=env.NU, center=0.5)
+        weights = np.zeros((3, env.NU, env.NU))
+        weights[2] = np.eye(env.NU)
+        objective = PlanningObjective(
+            local_cost=local,
+            control_difference=ControlDifferencePenalty(weights),
+        )
+        assert objective.requirements(3).needs_control_augmentation is True
+        assert objective.requirements(2).needs_control_augmentation is False
+
+        with cpp_importable():
+            solver = build_solver(
+                env=env, backend="auto", objective=objective, horizon=3
+            )
+            assert type(solver) is PythonILQTSolver
+            with pytest.raises(ValueError):
+                build_solver(
+                    env=env, backend="cpp", objective=objective, horizon=3
+                )
+
+    def test_cpp_rejects_unsupported_objective(self) -> None:
+        """直接构造 CppILQTSolver + 不支持目标：内核前 ValueError。"""
+        from src.ilqt.objectives import (
+            ControlDifferencePenalty,
+            PlanningObjective,
+        )
+
+        env = _T2CppCompatibleEnv()
+        general = PlanningObjective(
+            local_cost=_T2ControlCost(
+                nx=env.NX,
+                nu=env.NU,
+                curvature_contract="general_symmetric",
+            )
+        )
+        weights = np.ones((2, env.NU, env.NU))
+        augmented = PlanningObjective(
+            local_cost=_T2ControlCost(nx=env.NX, nu=env.NU),
+            control_difference=ControlDifferencePenalty(weights),
+        )
+        with cpp_importable() as solver_cpp:
+            cls = getattr(solver_cpp, "CppILQTSolver", None)
+            assert cls is not None, (
+                "新合同要求 src.cpp.solver_cpp 暴露 CppILQTSolver"
+            )
+            for objective in (general, augmented):
+                with pytest.raises(ValueError):
+                    solver = cls(_T2_CONFIG, objective=objective, horizon=2)
+                    solver.solve_few_iters(
+                        env,
+                        objective,
+                        env.get_arm_state(),
+                        np.zeros((2, env.NU)),
+                        max_iter=1,
+                    )
+
+    def test_cpp_rejects_false_psd_declaration(self) -> None:
+        """假 psd_local_model 声明（联合块非半正定）必须在 C++ 后向内核前拒绝。"""
+        from src.ilqt.objectives import PlanningObjective
+
+        env = _T2CppCompatibleEnv()
+        # 假环境没有真实 MuJoCo 结构体：给 model/data 一个假的 _address，
+        # 使包装层的模型指针解析能通过；真正的线性化内核已被替换为占位。
+        env.model._address = 1  # type: ignore[attr-defined]
+        env.data._address = 1  # type: ignore[attr-defined]
+        objective = PlanningObjective(
+            local_cost=_T2IndefiniteJointCost(nx=env.NX, nu=env.NU)
+        )
+        assert objective.requirements(2).curvature_contract == "psd_local_model"
+        # 伪造内核函数为哨兵：线性化填占位，后向/前向一旦被调用即
+        # AssertionError，从而证明拒绝发生在内核之前而不是之后。
+        with _t2_cpp_backward_spy() as (solver_cpp, calls):
+            cls = getattr(solver_cpp, "CppILQTSolver", None)
+            assert cls is not None, (
+                "新合同要求 src.cpp.solver_cpp 暴露 CppILQTSolver"
+            )
+            with pytest.raises(ValueError):
+                solver = cls(_T2_CONFIG, objective=objective, horizon=2)
+                solver.solve_few_iters(
+                    env,
+                    objective,
+                    env.get_arm_state(),
+                    np.zeros((2, env.NU)),
+                    max_iter=1,
+                )
+            # 假声明在联合 Hessian 校验阶段被拒，后向/前向内核零调用。
+            assert calls["linearize"] >= 1
+            assert calls["backward"] == 0
+            assert calls["forward"] == 0
+
+    def test_fixed_step_cost_uses_real_evaluate(self) -> None:
+        """skip_linesearch=True 时 candidate_cost 是真实 evaluate，不是 0 哨兵。"""
+        from src.ilqt.objectives import PlanningObjective
+
+        horizon = 3
+        env = _T2SyntheticEnv(
+            A=np.array([[1.0, 1.0], [0.0, 1.0]]),
+            B=np.array([[0.0], [1.0]]),
+            control_range=np.array([[-2.0, 2.0]]),
+            dt=1.0,
+            nq=1,
+        )
+        objective = PlanningObjective(
+            local_cost=_T2ControlCost(
+                nx=env.NX, nu=env.NU, center=0.5
+            )
+        )
+        solver = build_solver(
+            env=env, backend="python", objective=objective, horizon=horizon
+        )
+        X, U, _, usable = solver.solve_few_iters(
+            env,
+            objective,
+            env.get_arm_state(),
+            np.zeros((horizon, env.NU)),
+            max_iter=1,
+            skip_linesearch=True,
+        )
+        assert usable is True
+        diag = solver.last_solve_diagnostics
+        assert diag.candidate_accepted is True
+        assert diag.candidate_cost is not None
+        expected = objective.evaluate(X, U)
+        np.testing.assert_allclose(
+            float(diag.candidate_cost), expected, rtol=1e-9, atol=1e-12
+        )
+        # 真实候选代价非零（旧实现固定步返回未计算的 0.0 哨兵）。
+        assert abs(float(diag.candidate_cost)) > 1e-6
+
+    def test_line_search_accepts_real_candidate_by_feasible_baseline(
+        self,
+    ) -> None:
+        """初值不可行时首个有效候选按 feasibility_initialization 接受。"""
+        from src.ilqt.objectives import PlanningObjective
+        from src.ilqt.robot_limits import RobotLimits
+
+        horizon = 2
+        env = _T2SyntheticEnv(
+            A=np.array([[1.0, 1.0], [0.0, 1.0]]),
+            B=np.array([[0.0], [1.0]]),
+            control_range=np.array([[-2.0, 2.0]]),
+            dt=1.0,
+            nq=1,
+        )
+        limits = RobotLimits(
+            q_lower=np.array([-2.0]),
+            q_upper=np.array([0.6]),
+            qdot_max=np.array([5.0]),
+            qddot_max=np.array([100.0]),
+            u_min=np.array([-2.0]),
+            u_max=np.array([2.0]),
+        )
+        objective = PlanningObjective(
+            local_cost=_T2ControlCost(
+                nx=env.NX, nu=env.NU, center=0.0
+            )
+        )
+        solver = build_solver(
+            env=env, backend="python", objective=objective, horizon=horizon
+        )
+        U0 = np.ones((horizon, env.NU))  # q_2=1.0 > 0.6，初值轨迹不可行
+        X, U, _, usable = solver.solve_few_iters(
+            env,
+            objective,
+            env.get_arm_state(),
+            U0,
+            max_iter=1,
+            skip_linesearch=False,
+            limits=limits,
+        )
+        assert usable is True
+        diag = solver.last_solve_diagnostics
+        assert diag.usable is True
+        assert diag.nominal_feasible is False
+        assert diag.acceptance_reason == "feasibility_initialization"
+        assert diag.candidate_accepted is True
+        assert diag.candidate_cost is not None
+        np.testing.assert_allclose(
+            float(diag.candidate_cost),
+            objective.evaluate(X, U),
+            rtol=1e-9,
+            atol=1e-12,
+        )
+        # 接受的是真实可行候选，而不是拿不可行初值当下降基线。
+        assert np.all(X[:, 0] <= 0.6 + 1e-9)
+        assert not np.allclose(U, U0, rtol=0.0, atol=1e-6)
+
+    def test_psd_local_model_keeps_cpp(self) -> None:
+        """合法 PSD 局部模型 + 六维兼容环境：auto 仍选择 C++ 类。"""
+        from src.ilqt.objectives import PlanningObjective
+
+        env = _T2CppCompatibleEnv()
+        objective = PlanningObjective(
+            local_cost=_T2ControlCost(nx=env.NX, nu=env.NU, center=0.5)
+        )
+        requirements = objective.requirements(2)
+        assert requirements.needs_control_augmentation is False
+        assert requirements.supports_cpp is True
+
+        with cpp_importable() as solver_cpp:
+            cls = getattr(solver_cpp, "CppILQTSolver", None)
+            assert cls is not None, (
+                "新合同要求 src.cpp.solver_cpp 暴露 CppILQTSolver"
+            )
+            solver = build_solver(
+                env=env, backend="auto", objective=objective, horizon=2
+            )
+            # 选择的就是本模块暴露的 C++ 类（以对象身份判定，不依赖类名）。
+            assert type(solver) is cls
+            assert not isinstance(solver, PythonILQTSolver)
+            assert solver.horizon == 2

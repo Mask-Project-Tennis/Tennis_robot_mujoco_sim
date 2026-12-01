@@ -25,6 +25,14 @@ import yaml
 
 from src.ilqt.tube_types import TubeConfig
 from src.robot.robot_profile import load_robot_profile
+from src.sim.artifacts.config_codec import config_from_dict, config_to_dict
+from src.sim.configuration.objectives import (
+    MOTION_WEIGHTS_VERSION,
+    MotionWeights,
+    PhaseMotionWeights,
+    resolve_motion_weights,
+)
+from src.sim.episode.assembly import _build_mpc_config
 from src.sim.v12_config import (
     R1D_V12_REGISTRY,
     R1DConfigRegistry,
@@ -826,3 +834,336 @@ def test_serve_box_derived_sources_track_cli_overrides() -> None:
         _args(serve_box=True), frozenset({"--serve-box"})
     )
     assert baseline.sources["serve.serve_box_center"] == "V12 字面量"
+
+
+# ---------------------------------------------------------------------------
+# B2/T4：resolved cost_config 携带规范化阶段运动权重（motion weights）
+# ---------------------------------------------------------------------------
+#
+# RM65 基线输入（configs/default.yaml + v5_active_hit.yaml）：
+#   dt=0.005, Q_qdot=0.001, Q_qddot=0.0005, stage_weights far/mid/near = 1/2/0
+# 手算：W_velocity = Q_qdot*m_dot + Q_qddot*m_ddot/dt²
+#   far = 20.001, mid = 40.002, near = 0.0
+#   W_control_difference = 0.001 / 0.002 / 0.0，W_acceleration = 0
+
+
+def test_cost_config_has_frozen_motion_weights_snapshot() -> None:
+    """解析后 cost_config 含有版本标记的规范化三阶段权重快照。"""
+    r = _resolve_rm65_snapshot()
+
+    assert r.cost_config["motion_weights_version"] == MOTION_WEIGHTS_VERSION
+    motion = r.cost_config["motion_weights"]
+    assert set(motion) == {"far", "mid", "near"}
+    assert motion["far"]["Q_velocity"] == pytest.approx(20.001)
+    assert motion["mid"]["Q_velocity"] == pytest.approx(40.002)
+    assert motion["near"]["Q_velocity"] == pytest.approx(0.0)
+    assert motion["far"]["Q_control_difference"] == pytest.approx(0.001)
+    assert motion["mid"]["Q_control_difference"] == pytest.approx(0.002)
+    assert motion["near"]["Q_control_difference"] == pytest.approx(0.0)
+    for phase in ("far", "mid", "near"):
+        assert motion[phase]["Q_acceleration"] == 0.0
+    # 旧键本批保留为兼容镜像（T5 消费端切换后删除；现有断言仍依赖）
+    assert r.cost_config["Q_qdot"] == pytest.approx(0.001)
+    assert r.cost_config["stage_weights"]["mid"]["Q_qddot_mult"] == 2.0
+    assert r.sources["cost.motion_weights"] == "V12 迁移"
+    assert r.sources["cost.motion_weights_version"] == "V12 迁移"
+
+
+def test_motion_weights_snapshot_reads_back_without_remigration() -> None:
+    """二次解析读取快照、不再迁移（幂等且与首次结果逐值一致）。"""
+    r = _resolve_rm65_snapshot()
+    replay, report = resolve_motion_weights(r.cost_config, {}, r.dt)
+
+    assert report.already_normalized is True
+    assert report.legacy_keys == ()
+    assert replay.to_dict() == {
+        phase: dict(values)
+        for phase, values in r.cost_config["motion_weights"].items()
+    }
+
+
+def test_task_overrides_apply_new_motion_weights_definition() -> None:
+    """task_overrides 可直接给新定义三阶段权重，迁移读取新值。"""
+    new_weights = {
+        "far": {
+            "Q_velocity": 1.5,
+            "Q_control_difference": 0.2,
+            "Q_acceleration": 0.0,
+        },
+        "mid": {
+            "Q_velocity": 2.5,
+            "Q_control_difference": 0.3,
+            "Q_acceleration": 0.0,
+        },
+        "near": {
+            "Q_velocity": 3.5,
+            "Q_control_difference": 0.4,
+            "Q_acceleration": 0.0,
+        },
+    }
+    r = resolve_v12_config(
+        _args(serve_box=True, task_overrides={"cost.motion_weights": new_weights}),
+        frozenset({"--serve-box", "--task-overrides"}),
+    )
+
+    assert r.cost_config["motion_weights"]["mid"]["Q_velocity"] == pytest.approx(2.5)
+    assert r.cost_config["motion_weights"]["near"]["Q_velocity"] == pytest.approx(3.5)
+    assert r.cost_config["motion_weights"]["far"]["Q_control_difference"] == (
+        pytest.approx(0.2)
+    )
+    assert r.sources["cost.motion_weights"] == "V12 迁移"
+    # 旧默认值来自 YAML，不算显式冲突；旧键保留为镜像
+    assert r.cost_config["Q_qdot"] == pytest.approx(0.001)
+
+
+def test_task_overrides_reject_partial_motion_weights() -> None:
+    """新定义必须三阶段完整；未知权重键走覆盖白名单早失败。"""
+    with pytest.raises(ValueError, match="缺少|完整"):
+        resolve_v12_config(
+            _args(
+                serve_box=True,
+                task_overrides={"cost.motion_weights.far.Q_velocity": 1.0},
+            ),
+            frozenset({"--serve-box", "--task-overrides"}),
+        )
+
+    with pytest.raises(ValueError, match="非法任务覆盖键"):
+        resolve_v12_config(
+            _args(
+                serve_box=True,
+                task_overrides={"cost.motion_weights.far.Q_jerk": 1.0},
+            ),
+            frozenset({"--serve-box", "--task-overrides"}),
+        )
+
+
+def test_task_overrides_accept_nonzero_acceleration_weight() -> None:
+    """Q_acceleration 允许显式非负有限值（生产默认仍为 0）。"""
+    new_weights = {
+        phase: {
+            "Q_velocity": 1.0,
+            "Q_control_difference": 0.0,
+            "Q_acceleration": 0.5,
+        }
+        for phase in ("far", "mid", "near")
+    }
+    r = resolve_v12_config(
+        _args(
+            serve_box=True,
+            task_overrides={"cost.motion_weights": new_weights},
+        ),
+        frozenset({"--serve-box", "--task-overrides"}),
+    )
+    weights = MotionWeights(
+        **{
+            phase: PhaseMotionWeights(**r.cost_config["motion_weights"][phase])
+            for phase in ("far", "mid", "near")
+        }
+    )
+    assert weights.far.Q_acceleration == pytest.approx(0.5)
+    assert weights.near.Q_acceleration == pytest.approx(0.5)
+
+    negative = {phase: dict(value) for phase, value in new_weights.items()}
+    negative["near"]["Q_acceleration"] = -0.5
+    with pytest.raises(ValueError, match="Q_acceleration"):
+        resolve_v12_config(
+            _args(
+                serve_box=True,
+                task_overrides={"cost.motion_weights": negative},
+            ),
+            frozenset({"--serve-box", "--task-overrides"}),
+        )
+
+
+def test_task_overrides_reject_mixed_legacy_and_new_motion_weights() -> None:
+    """新定义与显式旧平滑键同时提供时拒绝（避免双源）。"""
+    new_weights = {
+        phase: {
+            "Q_velocity": 1.0,
+            "Q_control_difference": 0.0,
+            "Q_acceleration": 0.0,
+        }
+        for phase in ("far", "mid", "near")
+    }
+    with pytest.raises(ValueError, match="同时"):
+        resolve_v12_config(
+            _args(
+                serve_box=True,
+                task_overrides={
+                    "cost.motion_weights": new_weights,
+                    "cost.Q_du": 0.002,
+                },
+            ),
+            frozenset({"--serve-box", "--task-overrides"}),
+        )
+
+
+# ---------------------------------------------------------------------------
+# A-P4：Task 6 两项规划策略必须能从 V12 配置选择并贯通到 MPCConfig
+# ---------------------------------------------------------------------------
+
+_POLICY_OVERRIDES = {
+    "mpc": {
+        "far_plan_policy": "optimize",
+        "solver_step_policy": "fixed",
+    }
+}
+
+
+def test_policy_defaults_are_v12_literals_and_recorded_in_sources() -> None:
+    """缺省 far_plan_policy=jt、solver_step_policy=line_search，来源入快照。"""
+    resolved = resolve_v12_config(_args(), frozenset())
+    assert resolved.mpc_config["far_plan_policy"] == "jt"
+    assert resolved.mpc_config["solver_step_policy"] == "line_search"
+    assert resolved.sources["mpc.far_plan_policy"] == "V12 字面量"
+    assert resolved.sources["mpc.solver_step_policy"] == "V12 字面量"
+
+
+def test_task_overrides_accept_nested_policy_enums() -> None:
+    """task_overrides 嵌套写法可以选择两项枚举并记录来源。"""
+    resolved = resolve_v12_config(
+        _args(task_overrides=_POLICY_OVERRIDES),
+        frozenset({"task_overrides"}),
+    )
+    assert resolved.mpc_config["far_plan_policy"] == "optimize"
+    assert resolved.mpc_config["solver_step_policy"] == "fixed"
+    assert resolved.sources["mpc.far_plan_policy"] == "task_overrides"
+    assert resolved.sources["mpc.solver_step_policy"] == "task_overrides"
+
+
+def test_task_overrides_accept_dotted_policy_enum_keys() -> None:
+    """task_overrides 点分写法与 YAML overrides 段一致，同样生效。"""
+    resolved = resolve_v12_config(
+        _args(
+            task_overrides={
+                "mpc.far_plan_policy": "optimize",
+                "mpc.solver_step_policy": "line_search",
+            }
+        ),
+        frozenset({"task_overrides"}),
+    )
+    assert resolved.mpc_config["far_plan_policy"] == "optimize"
+    assert resolved.mpc_config["solver_step_policy"] == "line_search"
+    assert resolved.sources["mpc.far_plan_policy"] == "task_overrides"
+
+
+@pytest.mark.parametrize(
+    ("key", "value", "allowed"),
+    (
+        ("mpc.far_plan_policy", "optimise", "jt, optimize"),
+        ("mpc.solver_step_policy", "newton", "line_search, fixed"),
+    ),
+)
+def test_illegal_policy_values_rejected_before_runtime(
+    key: str, value: str, allowed: str
+) -> None:
+    """错拼/非法枚举值必须在配置解析阶段失败，并列出允许值。"""
+    with pytest.raises(ValueError, match=f"必须是 {allowed} 之一"):
+        resolve_v12_config(
+            _args(task_overrides={key: value}),
+            frozenset({"task_overrides"}),
+        )
+
+
+def test_unknown_policy_like_override_key_rejected() -> None:
+    """策略字段附近拼错的键仍按未知覆盖键拒绝。"""
+    with pytest.raises(ValueError, match="非法任务覆盖键"):
+        resolve_v12_config(
+            _args(task_overrides={"mpc.far_plan_policyy": "jt"}),
+            frozenset({"task_overrides"}),
+        )
+
+
+def test_r1d_overlay_yaml_accepts_policy_enum_keys(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R1D V12 YAML 的 overrides 段（点分键）可声明两项规划策略。"""
+    from src.sim.configuration import selection as selection_module
+
+    task_path = tmp_path / "r1d_v12_policy_overlay.yaml"
+    task_path.write_text(
+        yaml.safe_dump(
+            {
+                "schema_version": 1,
+                "robot_id": "unitree_r1d",
+                "overrides": {
+                    "mpc.far_plan_policy": "optimize",
+                    "mpc.solver_step_policy": "fixed",
+                },
+            },
+            allow_unicode=True,
+        ),
+        encoding="utf-8",
+    )
+    right_profile = (ROBOTS_DIR / "r1d_right.yaml").resolve()
+    base = selection_module.R1D_V12_REGISTRY[right_profile]
+    monkeypatch.setattr(
+        selection_module,
+        "R1D_V12_REGISTRY",
+        {
+            **selection_module.R1D_V12_REGISTRY,
+            right_profile: R1DConfigRegistry(
+                side=base.side,
+                runtime_path=base.runtime_path,
+                task_path=task_path.resolve(),
+                racket_path=base.racket_path,
+            ),
+        },
+    )
+    resolved = resolve_v12_config(
+        _args(robot_config=ROBOTS_DIR / "r1d_right.yaml"),
+        frozenset({"--robot-config"}),
+    )
+    assert resolved.task_mode == "r1d_overlay"
+    assert resolved.mpc_config["far_plan_policy"] == "optimize"
+    assert resolved.mpc_config["solver_step_policy"] == "fixed"
+    # 来源记录任务覆盖文件名，可追溯到具体 YAML。
+    assert resolved.sources["mpc.far_plan_policy"] == task_path.name
+    assert resolved.sources["mpc.solver_step_policy"] == task_path.name
+
+
+def test_policy_fields_reach_mpc_config_without_manual_edits() -> None:
+    """解析结果经 assembly 原样贯通到 MPCConfig（不手改 MPCConfig 才生效）。"""
+    resolved = resolve_v12_config(
+        _args(task_overrides=_POLICY_OVERRIDES),
+        frozenset({"task_overrides"}),
+    )
+    mpc_config = _build_mpc_config(
+        resolved,
+        near_threshold=50,
+        shoulder_pos=np.zeros(3, dtype=np.float64),
+        workspace_center=None,
+        workspace_radius=float(resolved.workspace_radius),
+        tube_cfg=TubeConfig(),
+        async_mode=False,
+    )
+    assert mpc_config.far_plan_policy == "optimize"
+    assert mpc_config.solver_step_policy == "fixed"
+
+
+def test_policy_fields_parse_snapshot_roundtrip_is_idempotent() -> None:
+    """解析快照：两次解析逐字段一致，config_to_dict/from_dict 往返保真。"""
+    first = resolve_v12_config(
+        _args(task_overrides=_POLICY_OVERRIDES),
+        frozenset({"task_overrides"}),
+    )
+    second = resolve_v12_config(
+        _args(task_overrides=_POLICY_OVERRIDES),
+        frozenset({"task_overrides"}),
+    )
+    first_payload = config_to_dict(first)
+    second_payload = config_to_dict(second)
+    # 逐字段解析快照一致（含数组字段，故经 JSON 化快照比较）。
+    assert first_payload == second_payload
+    assert first.mpc_config["far_plan_policy"] == second.mpc_config["far_plan_policy"]
+    assert first.sources["mpc.solver_step_policy"] == "task_overrides"
+
+    payload = first_payload
+    assert payload["mpc_config"]["far_plan_policy"] == "optimize"
+    assert payload["mpc_config"]["solver_step_policy"] == "fixed"
+    assert payload["sources"]["mpc.far_plan_policy"] == "task_overrides"
+    rebuilt = config_from_dict(payload)
+    assert rebuilt.mpc_config["far_plan_policy"] == "optimize"
+    assert rebuilt.mpc_config["solver_step_policy"] == "fixed"
+    assert rebuilt.sources["mpc.far_plan_policy"] == "task_overrides"
+    assert config_to_dict(rebuilt) == payload

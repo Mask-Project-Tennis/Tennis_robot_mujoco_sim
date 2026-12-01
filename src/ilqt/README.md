@@ -19,8 +19,9 @@
 | 模块 | 职责 |
 |------|------|
 | `solver.py` | iLQR 后向-前向迭代主循环（`ILQTSolver.solve` / `solve_few_iters`）+ `build_solver` 后端工厂 |
-| `cost.py` | `CompositeCost` 聚合器、`FKContext`、`build_production_cost` 生产代价工厂、权重更新接口 |
-| `cost_terms.py` | 独立代价项：`ControlEffortTerm` / `SmoothnessTerm` / `QdotLimitTerm` / `TcpSoftTerm` / `TerminalHitTerm` / `JointLimitTerm` |
+| `cost.py` | `CompositeCost` 聚合器、`FKContext`、T4 生产目标装配（`build_production_terms` / `build_production_objective`）、旧代价显式适配（`build_legacy_objective`）、权重更新接口 |
+| `objectives/` | 纯目标合同与两阶段目标工厂：`PlanningObjective` 计值/导数/prepare、`ControlDifferencePenalty`、`DiscreteAccelerationPenalty`、`ObjectiveSpec/Inputs/BuildContext`、`DefaultObjectiveFactory`（`types.py` / `core.py` / `penalties.py` / `factory.py`）、网球与参考目标装配（`tennis.py` / `reference.py`） |
+| `cost_terms.py` | 独立代价项：`ControlEffortTerm` / `JointVelocityTerm` / `SmoothnessTerm`（旧口径）/ `QdotLimitTerm` / `TcpSoftTerm` / `TerminalHitTerm` / `JointLimitTerm` |
 | `utils.py` | 增益计算、前向传递与线搜索、约束检查、`apply_control_beta` |
 | `robot_limits.py` | 关节位置/速度/加速度/力矩约束与安全滤波（`RobotLimits`、`strict_braking_check`） |
 | `replan_core.py` | 单次重规划 `do_replan`：击打点/权重调度/迭代策略/求解/结果封装 |
@@ -50,6 +51,12 @@ from src.ilqt.solver import ILQTSolver, build_solver
 # 代价
 from src.ilqt.cost import CompositeCost, build_production_cost
 from src.ilqt.cost_terms import TerminalHitTerm
+# 统一规划目标（纯计值/导数合同 + 控制差分项）；求解器适配见 T2
+from src.ilqt.objectives import (
+    ControlDifferencePenalty,
+    LegacyRunningCostAdapter,
+    PlanningObjective,
+)
 # 单次重规划与 MPC
 from src.ilqt.replan_core import do_replan
 from src.ilqt.mpc_controller import MPCController, MPCConfig, MPCStepResult
@@ -67,6 +74,25 @@ from src.ilqt.robot_limits import RobotLimits, strict_braking_check
 from src.ilqt.tube_types import TubeConfig, HitWindow, HittingTube, BallTrajectoryTube
 from src.ilqt.tube_builder import build_hitting_tube, search_hit_window
 from src.ilqt.tube_cost import TubeHittingCostWrapper
+# 统一规划目标合同（纯计值/导数）与网球任务显式组合
+from src.ilqt.objectives import (
+    ABLATION_MODES,
+    ControlDifferencePenalty,
+    LegacyRunningCostAdapter,
+    PlanningObjective,
+)
+from src.ilqt.objectives.tennis import assemble_tennis_local_cost
+# T6 两阶段目标工厂（每回合 prepare 一次 → 每次 __call__ 独占目标）
+from src.ilqt.objectives.factory import (
+    DEFAULT_OBJECTIVE_FACTORY,
+    DefaultObjectiveFactory,
+    ObjectiveBuildContext,
+    build_objective,
+    default_objective_spec,
+    objective_settings_from_config,
+)
+# T7 关节参考目标（一次读取字节 + sha，窗口按绝对 request_step 切片）
+from src.ilqt.objectives.reference import JointReference, load_joint_reference
 # 球预测
 from src.ilqt.ball_predictor import BallPredictor
 ```
@@ -76,15 +102,50 @@ from src.ilqt.ball_predictor import BallPredictor
 ```python
 build_solver(*, env: RobotEnv | None = None,
              backend: Literal["auto", "python", "cpp"] = "auto",
-             config: dict | None = None) -> Any
+             config: dict | None = None,
+             objective: PlanningObjective | None = None,
+             horizon: int | None = None) -> Any
 
 ILQTSolver(config: dict, use_analytical: bool = True,
-           horizon_override: int | None = None)
+           horizon_override: int | None = None,
+           objective: PlanningObjective | None = None,
+           horizon: int | None = None)
+solve(env, cost_fn, x0, U_init=None, limits=None) -> (X, U, cost_history)
 solve_few_iters(env, cost_fn, x0, U_init, max_iter=3,
                 skip_linesearch=True, limits=None, use_fast_lin=False)
+    # 统一目标路径（cost_fn 可为 PlanningObjective）第 4 个返回值为 usable（非 converged）
+last_solve_diagnostics -> SolveDiagnostics  # 冻结诊断；legacy 路径与目标路径共用
+
+FKContext.velocity_jacobian(epsilon: float | None = None) -> NDArray[(3, NX)]
+    # ∂v_ee/∂x：qdot 块 = J_p，q 块由 v_ee 中心差分；返回只读视图
+
+assemble_tennis_local_cost(env, running_terms, hit_term, extra_terminal_terms,
+                           tube, tube_config, ablation_mode, *,
+                           horizon: int | None = None) -> LocalCost
+    # 四消融模式 none/tube_only/softmin_only/full；softmin 只替换击球终端，
+    # 额外终端项与 Q_du（在 running_terms 内）均保留
 
 build_production_cost(env, config, robot_limits, p_hit, v_hit, n_des,
                       Q_p_mat, Q_v_mat, *, cost_config: Mapping | None = None)
+    # 旧版 CompositeCost 局部代价构造：兼容/测试入口，V12 生产规划期不再调用
+    # （生产装配见 build_production_objective / build_production_terms）。
+    # 含 Q_du 时不得直接交给 legacy 求解入口（会显式报错），改用
+    # build_legacy_objective 或统一目标。
+
+build_production_terms(env, config, robot_limits, *, p_hit, v_hit, n_des,
+                       Q_p_mat, Q_v_mat, k_hit, horizon,
+                       cost_config=None, motion_weights=None, phase=None)
+    -> ProductionTerms  # 局部项 + ControlDifferencePenalty + 可选 TransitionPenalty
+    # R 退火 / Qp/Qv sigmoid 调度 / 阶段权重 / Tube 均由目标构建期固化
+
+build_production_objective(...) -> ProductionObjectiveBundle
+    # 返回 PlanningObjective + local_cost + terms；生产 replan 的默认装配入口
+
+DefaultObjectiveFactory.prepare(spec, *, dt, joint_names, actuator_mode,
+                                settings, base_dir) -> ObjectiveInputs
+    # 每回合一次：规范化 spec/settings、冻结声明输入（参考轨迹一次读字节+sha）
+DefaultObjectiveFactory.__call__(inputs, context, env) -> PlanningObjective
+    # 每次规划一次：只消费冻结 Inputs 与本次 ObjectiveBuildContext，不重读文件
 
 do_replan(request: PlanRequest, env_plan: "RobotEnv", state: ReplanState,
           config: "MPCConfig", robot_limits: "RobotLimits",
@@ -115,7 +176,8 @@ scripts/rm65_mpc_v12.py
       → src/ilqt/mpc_controller.MPCController.start/step
           → src/ilqt/replan_core.do_replan
               → solve_few_iters / build_solver
-              → cost.build_production_cost + cost_terms.*（含 tube_cost.TubeHittingCostWrapper）
+              → cost.build_production_objective / build_production_terms（目标项；
+                tube_cost.TubeHittingCostWrapper 仅测试/旧调用者）
       → src/ilqt/components/predictive_safety.PredictiveSafetyFilter
       → src/ilqt/robot_limits.RobotLimits
 ```
@@ -249,11 +311,37 @@ off 模式 KF 与无 KF 逐位一致，low 噪声下 KF 相对恢复为 -4.6~-5.
 - `src/ilqt/__init__.py` 为空：import 期不加载模型、不启动仿真、不写文件。
 - 求解器/代价/环境按 `env.NX/NQ/NU` 取维度，不在模块内硬编码 6/12；解析线性化仍依赖
   RM65 前缀布局假设，非前缀环境（R1D）由 `build_solver` 强制走有限差分路径。
+- 统一目标合同：`src/ilqt/objectives/` 提供 `PlanningObjective`（纯计值/导数，不依赖环境与
+  求解器）、`ControlDifferencePenalty`（整条控制序列差分 ½Σ(u_k-u_{k-1})ᵀW_k(u_k-u_{k-1})）、
+  转移惩罚协议与 `SolverReadyProblem`。`prepare` 在启用控制记忆时把 `z=[x,p]` 增广，并输出
+  离散增广动力学 `Abar=[[A,0],[0,0]]`、`Bbar=[[B],[I]]`、`p0=0`、`p(k+1)=u_k`；不启用时
+  维度保持不变。能力声明 `requirements(horizon)` 给出 `needs_control_augmentation`、
+  `needs_full_fd`、`supports_cpp` 与 `curvature_contract`（自定义目标默认 `general_symmetric`）。
 - `src/ilqt/solver.py`（Python）与 `src/cpp/solver_cpp.py`（C++ 同类实现）是同一接口的两套
-  实现，由 `build_solver` 按 `backend` 选择（`solver.py:495-545`）：`python` 在兼容环境用
-  解析线性化、非兼容环境强制 Python 有限差分；`cpp` 在环境不兼容、C++ 入口不可导入或扩展
-  不可用时一律显式 `ValueError`，不静默回退；`auto` 在非兼容环境强制 Python 有限差分
-  （不做导入尝试），兼容环境仅在 C++ 入口导入失败时回退 Python 类。
+  实现，由 `build_solver` 按 `backend` 选择：绑定 `objective` 时必须显式给出 `horizon`，
+  否则 `ValueError`。目标路径只有同时满足「无控制增广、无转移/full FD、声明
+  `psd_local_model`」的局部目标才可进入原 C++ 内核；`general_symmetric` 目标 `auto` 整次
+  走 Python，显式 `backend="cpp"` 在内核前拒绝。C++ 包装每轮先线性化，再对阶段联合 Hessian
+  `[[lxx,luxᵀ],[lux,luu]]` 与终端 Hessian 做 PSD 认证（容差 `1e-12·max(1,‖H‖₂)`）；舍入级
+  负特征值投影到零并记录修正范数，显著负曲率在内核前拒绝。Python 后向对每步
+  `Q_uu+mu·I` 做 Cholesky，失败时同迭代增 `mu` 并重做整趟后向（`mu∈[mu_min,mu_max]`），
+  计值与下降判断始终使用原目标。
+- 求解状态：`solve_few_iters` 第 4 个返回值与 `last_solve_diagnostics.usable` 表示「存在有效
+  候选轨迹」（动力学一致、成本有限、命令在范围内、通过本次启用的前向有效性检查），**不等价
+  于 `converged`**。`converged` 仅表示数值驻点/停止条件：整条控制序列约化梯度的盒内投影
+  `‖V-clip(V-eta·gV,0,1)‖∞/eta` 小于容差（按命令盒宽归一化，不除以总成本；固定分量不参与）。
+  快速/解析近似模型上的小梯度记为 `model_stationary`，不宣称完整目标收敛。下降基线只取
+  有效轨迹：不可行初值不用于拒绝有效候选；无有效基线时首个有效候选建立基线并记
+  `acceptance_reason="feasibility_initialization"`，此后要求严格下降。`limits=None` 只代表
+  命令盒与求解器内部检查，不等于完整安全验收。
+- 边界差分：`linearize_dynamics` 在环境暴露 `control_range` 时按可行 stencil 选步长——内点
+  用中心差分；距边界不足 `eps` 时用二阶内向单侧差分并限制 h，使两个采样点都在盒内；
+  `lo==hi` 的固定控制分量 `B=0` 且不采样。位置 PD 执行器内部饱和切换点不承诺唯一导数，
+  只测两侧定义与有限性；外层边界感知不消除内部非光滑。
+- `src/ilqt/objectives/tennis.py::assemble_tennis_local_cost` 是 Tube/Softmin 的唯一生产装配
+  入口（`src/ilqt/replan_core.py` 已改用）：击球终端显式声明为 `hit_term`（不再用
+  `hasattr(p_hit)` 猜角色），额外终端项四消融模式全部保留；softmin 仅替换候选化击球终端，
+  不重复计击球项；β/候选权重/候选点非有限在构造期显式失败。
   本目录没有复制实现式的兼容 facade；`robot_parameters.py` 是 RM65 旧参数适配器。
 
 ## 限制
@@ -261,8 +349,27 @@ off 模式 KF 与无 KF 逐位一致，low 噪声下 KF 相对恢复为 -4.6~-5.
 - 规划耗时属**离线仿真**量级，不得称实时；V12 固定案例的规划墙钟见
   [R1D×V12 使用文档](../../docs/r1d_v12_usage.md) 与带日期的实验报告。
 - Tube 只在存在候选窗口且 `ablation_mode` 启用时参与代价（`horizon_full > 5` 且
-  `search_hit_window` 成功）；`TubeConfig` 的 `Q_v_tube` / `Q_n_tube` 字段仍保留，
-  但当前 v8 走廊只使用位置 hinge（见 `src/ilqt/tube_cost.py`）。
+  `search_hit_window` 成功）；走廊/softmin 由 `assemble_tennis_local_cost` 按消融模式显式
+  组合（`none` / `tube_only` / `softmin_only` / `full`）。`TubeConfig` 的
+  `Q_v_tube` / `Q_n_tube` 字段仍保留，但走廊只使用位置 hinge（见 `src/ilqt/tube_cost.py`）。
+- 生产贯通：`do_replan` 统一经 `DefaultObjectiveFactory` 构建 `PlanningObjective`
+  （无 Inputs 的直接调用只支持无外部输入的默认 `tennis_hit` 目标；参考目标等自定义
+  目标必须由回合层 `prepare` 后传入 `objective_factory`/`objective_inputs`），每次规划按
+  `requirements` 重新选择后端；规划期不再调用 `set_R_schedule`/`set_smoothness_scale`
+  等运行时改评分接口。旧 `CompositeCost` 入口只保留显式适配：含 Q_du 时必须先
+  `build_legacy_objective`，求解器不会静默丢弃控制差分项。`set_q_des_traj` /
+  `set_midpoint_target` 已退役：任何调用都显式 `ValueError`；关节参考改用
+  `cost.objective=tennis_joint_reference` 的 `reference_path`（绝对时序 N+1 文件）。
+- 目标生命周期（T6）：`prepare` 每回合恰一次（锁定 dt/joint_names/actuator_mode 与全部静态
+  评分参数），`__call__` 每次规划返回独占目标；`MPCController`/`AsyncReplanner` 创建时冻结
+  配置与限位快照，异步 `submit` 深拷贝动态请求；`far_plan_policy`（默认 `jt` 捷径，`optimize`
+  才真实求解）与 `solver_step_policy`（默认 `line_search`，`fixed` 时仍按真实成本计值）由通用
+  规划层处理，并写入 `PlanResult` 与 `MPCStepResult.info`。
+- 关节参考目标（T7）：`load_joint_reference` 在 `prepare` 期一次读取 bytes+sha256 并冻结进
+  `ObjectiveInputs.sources`；`window(start_step, horizon, dt, joint_names)` 按绝对回合步切片、
+  不插值/不补帧；同回合源文件变化不影响已冻结快照，新回合重新读取。回合结果把加载时快照
+  转为中性 `ArtifactInputSnapshot`（role/sha256/raw_bytes/相对路径，不含源路径）交 artifacts
+  写盘，源文件删除后仍可从产物重建。
 - 异步重规划（`async_replanner.py`）：V12 默认 `async_mode=False`（同步）。R1D 的异步是
   显式支持路径，条件是同时 `async_mode=True` 且注入独立的 `planning_env_factory`
   （`MPCController.__init__`（`src/ilqt/mpc_controller.py`）；绑定环境开异步却未注入工厂
@@ -293,6 +400,17 @@ off 模式 KF 与无 KF 逐位一致，low 噪声下 KF 相对恢复为 -4.6~-5.
 - 多机器人回归：`tests/test_multi_robot_cost.py`、`tests/test_multi_robot_linearize.py`、
   `tests/test_multi_robot_mpc.py`、`tests/test_multi_robot_safety.py`、
   `tests/test_r1d_async_replanner.py`、`tests/test_r1d_closed_loop.py`。
+- 统一目标合同与生产装配：`tests/test_planning_objective.py`、
+  `tests/test_production_terms.py`、`tests/test_transition_objective.py`、
+  `tests/test_objective_factory.py`、`tests/test_joint_reference_objective.py`。
+- 目标工厂两阶段管线（生产入口/生命周期/参考目标）：`tests/test_objective_pipeline.py`、
+  `tests/test_async_submit_uses_episode_inputs.py`、`tests/test_configuration_objective_shell.py`。
+- 求解状态与共享诊断：`tests/test_control_difference_solver.py`、
+  `tests/test_solver_numerical_contract.py`、`tests/test_solver_diagnostics_coverage.py`、
+  `tests/test_solver_cpp_diagnostics.py`、`tests/test_augmented_rollout_fd.py`。
+- 回合目标接线与产物快照：`tests/test_episode_objective_wiring.py`、
+  `tests/test_episode_artifacts.py`、`tests/test_artifact_generation_binding.py`、
+  `tests/test_artifact_dependency_direction.py`。
 - 感知/噪声：`tests/test_noise.py`、`tests/test_ball_estimator.py`、
   `tests/test_estimator_pipeline.py`。
 

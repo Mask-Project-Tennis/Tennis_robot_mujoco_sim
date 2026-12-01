@@ -184,6 +184,8 @@ def test_facade_signature_unchanged() -> None:
         "evaluation_protocol",
         "physics_override",
         "cancellation",
+        # B3/T8：目标/执行证据记录器作为尾部 keyword-only 参数追加。
+        "objective_evidence",
     ]
     defaults = inspect.signature(v12_episode.run_v12_episode).parameters
     for name in (
@@ -1151,7 +1153,10 @@ def test_evaluation_control_then_recovery_respects_total_budget(
 
     def _deterministic_do_replan(*args: object, **kwargs: object) -> PlanResult:
         """规划计算确定性替身：只返回固定 PlanResult，不触碰 Controller 生命周期。"""
-        assert len(args) == 6 and not kwargs
+        # B2/T6：MPCController 现在总会把冻结的目标注入（factory + 冻结
+        # inputs）作为 keyword 透传给 do_replan；位置参数合同保持不变。
+        assert len(args) == 6
+        assert set(kwargs) <= {"objective_factory", "objective_inputs"}
         result = _make_s4_plan_result()
         stub_results.append(result)
         return result

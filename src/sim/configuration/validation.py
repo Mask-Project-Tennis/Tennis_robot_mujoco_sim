@@ -51,6 +51,45 @@ def _v_nonneg_num(value: Any) -> float:
     return number
 
 
+def _v_objective_shell(value: Any) -> dict[str, Any]:
+    """校验目标配置壳 ``cost.objective`` 的三键结构。
+
+    只做壳级校验（必须是映射、只允许 ``spec_version``/``id``/``params``、
+    ``params`` 必须是映射或 None）；ID 白名单、参数白名单、权重范围等严格
+    schema 由 ``src.ilqt.objectives.factory.objective_spec_from_mapping`` 在
+    ``resolution._finalize`` 解析期统一执行，避免校验逻辑出现第二份实现。
+
+    Args:
+        value: 覆盖层给出的 ``cost.objective`` 原始值。
+
+    Returns:
+        三键结构的浅拷贝字典（params 亦复制一层）。
+
+    Raises:
+        ValueError: 不是映射、含未知键或 params 结构非法。
+    """
+    # 与既有 V12 配置校验一致：结构非法统一抛 ValueError（非 TypeError）
+    if not isinstance(value, Mapping):
+        raise ValueError(  # noqa: TRY004
+            "cost.objective 必须是映射（spec_version/id/params 三键壳）"
+        )
+    unknown = sorted(
+        str(key) for key in value if key not in _OBJECTIVE_SHELL_KEYS
+    )
+    if unknown:
+        raise ValueError(
+            f"cost.objective 只允许键 {list(_OBJECTIVE_SHELL_KEYS)}，"
+            f"未知键: {unknown}"
+        )
+    shell: dict[str, Any] = dict(value)
+    params = shell.get("params")
+    if params is not None:
+        if not isinstance(params, Mapping):
+            raise ValueError("cost.objective.params 必须是映射（mapping）")
+        shell["params"] = dict(params)
+    return shell
+
+
 def _v_pos_int(value: Any) -> int:
     if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
         raise ValueError("必须是整数")  # noqa: TRY004
@@ -130,6 +169,9 @@ def _v_optional_vec3(value: Any) -> np.ndarray | None:
 
 _OVERRIDE_VALIDATORS: dict[str, Callable[[Any], Any]] = {}
 
+#: 目标配置壳允许的三键（严格 schema 由 objectives factory 解析期执行）。
+_OBJECTIVE_SHELL_KEYS: tuple[str, ...] = ("spec_version", "id", "params")
+
 
 def _register(path: str, validator: Callable[[Any], Any]) -> None:
     _OVERRIDE_VALIDATORS[path] = validator
@@ -197,6 +239,14 @@ _register(
     "mpc.spatial_perturb_target",
     _choice_validator("hitpoint", "ballstate"),
 )
+# A-P4：Task 6 两项新规划策略必须可从 V12 配置显式选择，不得只存在于
+# MPCConfig 构造器（否则用户只能绕过配置系统手改对象）。枚举值在此与
+# MPCConfig 的 Literal 保持一致；缺省值由 defaults 的 V12 字面量给出。
+_register("mpc.far_plan_policy", _choice_validator("jt", "optimize"))
+_register(
+    "mpc.solver_step_policy",
+    _choice_validator("line_search", "fixed"),
+)
 
 # 求解器
 _register("solver.backend", _choice_validator("auto", "python", "cpp"))
@@ -213,6 +263,17 @@ for _key in ("R", "Q_qdot", "Q_qddot", "Q_du"):
 for _stage in ("far", "mid", "near"):
     for _mult in ("Q_qdot_mult", "Q_qddot_mult", "Q_du_mult"):
         _register(f"cost.stage_weights.{_stage}.{_mult}", _v_num)
+# B2/T4：新定义阶段运动权重（旧平滑键仅经输入适配层迁移，新配置走这里）。
+# T6：Q_acceleration 允许显式非负有限值（本批生产默认仍为 0）；离散加速度
+# 惩罚是否可用由 objectives factory 在 prepare 期声明，配置层不再强制 0。
+for _stage in ("far", "mid", "near"):
+    _register(f"cost.motion_weights.{_stage}.Q_velocity", _v_nonneg_num)
+    _register(
+        f"cost.motion_weights.{_stage}.Q_control_difference", _v_nonneg_num
+    )
+    _register(f"cost.motion_weights.{_stage}.Q_acceleration", _v_nonneg_num)
+# T6 目标配置壳：整体子树校验（params 的严格内容由 objectives factory 解析）。
+_register("cost.objective", _v_objective_shell)
 for _key in (
     "window_half_ms",
     "Q_p_tube",
@@ -276,6 +337,12 @@ def _flatten_overrides(value: Any, prefix: str = "") -> dict[str, Any]:
         if not isinstance(raw_key, str) or not raw_key.strip():
             raise ValueError("非法任务覆盖键：键必须是非空字符串")
         path = f"{prefix}.{raw_key.strip()}" if prefix else raw_key.strip()
+        if path == "cost.objective":
+            # 目标配置壳是整体结构（id/spec_version/params 三键），不展开为
+            # 叶子点路径：params 的键（如 reference_path）由 objectives
+            # factory 在解析期按 ID 白名单校验，这里展开会被误判为未知覆盖键。
+            flat[path] = raw_value
+            continue
         if isinstance(raw_value, Mapping):
             flat.update(_flatten_overrides(raw_value, path))
         else:

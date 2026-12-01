@@ -1072,9 +1072,6 @@ def main() -> None:
     if fix_joint5_angle is not None:
         r_joint_scale[5] = 1000.0
 
-    # 关节空间跟踪权重（B 方案）— 设为 None，仅用后摆 warm-start 引导
-    Q_joint: dict[int, float] | None = None
-
     # 初始 R 退火调度
     R_schedule_init = (
         compute_r_schedule(k_hit_total, R, decay_ratio=r_decay_ratio)
@@ -1084,7 +1081,8 @@ def main() -> None:
     # 初始化代价函数
     # 终端位置用随挥点 p_follow（略偏球位前方），拍面自然穿越球而非停在球位
     # 组装：控制代价（含关节级缩放 + R 退火调度）+ 终端击打代价
-    # Q_joint=None 时关节跟踪本就为 no-op，故不组装 JointTrackingTerm
+    # 旧 JointTrackingTerm 已删除：关节参考只能经统一目标 tennis_joint_reference，
+    # 不再由脚本向 CompositeCost 注入在线轨迹。
     cost_fn = CompositeCost(
         env,
         running_terms=[
@@ -1226,34 +1224,14 @@ def main() -> None:
                     iters_plan = 8
 
                 if use_backswing:
-                    q_hit_new_ik = env.solve_ik(
-                        p_hit_new, q_init=x_current[:env.NQ],
-                        max_iter=150, eps=1e-3,
-                    )
-                    if fix_joint5_angle is not None:
-                        q_hit_new_ik[5] = fix_joint5_angle
-
-                    env.set_arm_state(np.concatenate([q_hit_new_ik, np.zeros(env.NQ)]))
-                    J_p_new = env.get_ee_jacp()
-                    qdot_hit_new = np.linalg.lstsq(J_p_new, v_hit_desired, rcond=None)[0]
-                    max_qdot = 3.0
-                    qdot_norm = np.linalg.norm(qdot_hit_new)
-                    if qdot_norm > max_qdot:
-                        qdot_hit_new *= max_qdot / qdot_norm
-
                     backswing_scale = horizon_plan / max(k_hit_total, 1)
-                    q_des_traj_new = np.zeros((horizon_plan, env.NQ))
-                    q_des_traj_new[:, 0] = compute_joint1_backswing_trajectory(
-                        x_current[0], x_current[env.NQ],
-                        q_hit_new_ik[0], qdot_hit_new[0],
-                        horizon_plan,
-                        backswing_offset=backswing_offset * backswing_scale,
-                        backswing_ratio=backswing_ratio,
-                    )
-                    for j in range(1, env.NQ):
-                        q_des_traj_new[:, j] = np.linspace(x_current[j], q_hit_new_ik[j], horizon_plan)
-
-                    cost_fn.set_q_des_traj(q_des_traj_new, Q_joint=Q_joint)
+                    # 旧在线关节参考（(horizon, NQ) 相对时序 + Q_joint 注入）已退役：
+                    # 它不是统一目标的绝对时序 N+1 参考文件（行 0 = 绝对控制步 0，
+                    # 不补帧/插值），且默认 Q_joint=None 时本就是 no-op，故此处不再
+                    # 构造/注入；后摆暖启动由下面的 generate_backswing_warm_start
+                    # 独立求解。需要关节参考时请在任务配置 cost.objective 声明
+                    # id=tennis_joint_reference，并通过 reference_path 提供
+                    # schema_version:1 的参考文件。
 
                     # 用后摆轨迹更新 Warm-start
                     if len(U_prev) >= horizon_plan // 2:

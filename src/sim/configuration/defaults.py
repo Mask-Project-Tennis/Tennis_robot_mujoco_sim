@@ -295,6 +295,10 @@ def _build_base_values(
         "Q_qdot": float(cost_cfg.get("Q_qdot", 0.0)),
         "Q_qddot": float(cost_cfg.get("Q_qddot", 0.0)),
         "Q_du": float(cost_cfg.get("Q_du", 0.0)),
+        # T6 目标配置壳：None 表示沿用旧语义（无目标配置）；具体壳由
+        # YAML 任务覆盖 / task_overrides 提供，解析在 resolution._finalize
+        # 于 cost 合并、dt 确定之后严格执行一次。
+        "objective": None,
         "stage_weights": {
             "far": far_stage,
             "mid": mid_stage,
@@ -329,6 +333,10 @@ def _build_base_values(
         "is_position_mode": False,
         "ablation_mode": "full",
         "solver_backend": "auto",
+        # A-P4：Task 6 两项规划策略。缺省值与 MPCConfig 字段缺省逐字节一致，
+        # 保证既有 V12 入口行为不变；枚举白名单见 validation.py。
+        "far_plan_policy": "jt",
+        "solver_step_policy": "line_search",
         "total_horizon": 200,
         "fixed_horizon": 40,
         "replan_interval": 30,
@@ -595,6 +603,21 @@ def _set_value(v: dict[str, Any], path: str, value: Any) -> None:
         return
     if path.startswith("hitting."):
         v["hitting_config"][path.split(".", 1)[1]] = value
+        return
+    if path.startswith("cost.motion_weights."):
+        # 新定义三阶段运动权重：基线草稿只含旧平滑键（基线走单次迁移），
+        # 显式覆盖时按需创建嵌套映射；键白名单与取值校验已在 validation 层完成。
+        parts = path.split(".")
+        motion_node: Any = v["cost"].setdefault("motion_weights", {})
+        for part in parts[2:-1]:
+            motion_node = motion_node.setdefault(part, {})
+        motion_node[parts[-1]] = float(value)
+        return
+    if path == "cost.objective":
+        # T6 目标配置壳整体写入（spec_version/id/params）；壳结构在
+        # validation 层做浅校验，严格 schema 由 resolution._finalize 统一
+        # 交给 DefaultObjectiveFactory 的解析函数执行。
+        v["cost"]["objective"] = copy.deepcopy(dict(value))
         return
     node: Any = v
     parts = path.split(".")

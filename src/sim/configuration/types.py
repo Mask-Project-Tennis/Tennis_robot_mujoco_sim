@@ -96,6 +96,10 @@ class ResolvedV12Config:
         solver_config: default.yaml ilqt 节深拷贝 + backend。
         mpc_config: MPC 参数（键名接近 MPCConfig 字段）。
         cost_config: 代价参数（Q_p/Q_v/R/平滑/阶段权重/Tube）。
+        objective_spec: 目标配置壳 ``cost.objective`` 的严格解析结果
+            （:class:`src.ilqt.objectives.types.ObjectiveSpec`）；未配置时为
+            None。构造时也接受中性 JSON 壳映射（产物反序列化路径），并立即按
+            目标模块 normalize 规则解析为 ``ObjectiveSpec``；其他类型抛 TypeError。
         perception_config: 观测门控与噪声配置。
         hitting_config: 击球参数（合并后的 hitting 节）。
         scene_config: 球/重力/发球反弹/肩点等场景参数。
@@ -137,6 +141,9 @@ class ResolvedV12Config:
     solver_config: _ConfigDict
     mpc_config: _ConfigDict
     cost_config: dict[str, Any]
+    # T6 配置壳：objective_spec 为关键字字段（默认 None），构造时校验类型；
+    # 不进入 dict_fields 深拷贝列表（ObjectiveSpec 本身冻结、参数映射只读）。
+    objective_spec: Any = field(default=None, kw_only=True)
     perception_config: dict[str, Any]
     hitting_config: dict[str, Any]
     scene_config: dict[str, Any]
@@ -155,6 +162,27 @@ class ResolvedV12Config:
 
     def __post_init__(self) -> None:
         """冻结数组并深拷贝所有可变容器，防止跨解析共享状态。"""
+        # T6：objective_spec 允许 None / ObjectiveSpec / 中性 JSON 壳映射。
+        # 映射分支服务于产物反序列化（artifacts 层不得 import 目标实现，
+        # 只落 spec_version/id/params），在此按目标模块的严格 normalize
+        # 规则解析一次；延迟导入保证 types 在 import 期不反向依赖 objectives。
+        if self.objective_spec is not None:
+            from collections.abc import Mapping
+
+            from src.ilqt.objectives.types import ObjectiveSpec
+
+            if isinstance(self.objective_spec, Mapping):
+                from src.ilqt.objectives.factory import (
+                    objective_spec_from_mapping,
+                )
+
+                normalized = objective_spec_from_mapping(self.objective_spec)
+                object.__setattr__(self, "objective_spec", normalized)
+            elif not isinstance(self.objective_spec, ObjectiveSpec):
+                raise TypeError(
+                    "objective_spec 必须是 ObjectiveSpec、JSON 壳映射或 None，实际 "
+                    f"{type(self.objective_spec).__name__}"
+                )
         dict_fields = (
             "solver_config",
             "mpc_config",

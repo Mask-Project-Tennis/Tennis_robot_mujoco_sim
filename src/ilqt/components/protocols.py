@@ -5,9 +5,16 @@
 """
 
 from __future__ import annotations
-from typing import Any, Protocol, runtime_checkable
-from numpy.typing import NDArray
+
+from collections.abc import Mapping
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
+
 import numpy as np
+from numpy.typing import NDArray
+
+if TYPE_CHECKING:
+    # 仅类型检查期导入，避免 protocols ↔ cost 运行期循环依赖。
+    from src.ilqt.cost import FKContext, RunningDerivatives, TerminalDerivatives
 
 
 @runtime_checkable
@@ -240,6 +247,63 @@ class TerminalCost(Protocol):
 
 
 @runtime_checkable
+class RunningTerm(Protocol):
+    """项级运行代价接口（四参数：多一个共享 FK 上下文）。
+
+    ``CompositeCost`` 负责把 solver-facing 的三参数 :class:`RunningCost`
+    适配到本接口；具体惩罚项按步接收同一 ``FKContext``，避免重复
+    ``mj_forward``。本接口与 :class:`TerminalTerm` 是项级组合接口，
+    不同于 ``objectives.types.LocalCost`` 的求解器三参数纯局部接口。
+
+    属性:
+        needs_fk: 该项是否需要末端 FK 上下文（False 表示纯关节空间项）。
+    """
+
+    needs_fk: bool
+
+    def running_cost(
+        self,
+        x: NDArray[np.floating],
+        u: NDArray[np.floating],
+        k: int | None,
+        fk: FKContext,
+    ) -> float:
+        """计算第 k 步该项运行代价。"""
+        ...
+
+    def running_derivatives(
+        self,
+        x: NDArray[np.floating],
+        u: NDArray[np.floating],
+        k: int | None,
+        fk: FKContext,
+    ) -> RunningDerivatives:
+        """返回该项运行导数贡献（Flyweight 容器，可能含 None 字段）。"""
+        ...
+
+
+@runtime_checkable
+class TerminalTerm(Protocol):
+    """项级终端代价接口（两参数：多一个共享 FK 上下文）。
+
+    属性:
+        needs_fk: 该项是否需要末端 FK 上下文。
+    """
+
+    needs_fk: bool
+
+    def terminal_cost(self, x: NDArray[np.floating], fk: FKContext) -> float:
+        """计算终端步该项代价。"""
+        ...
+
+    def terminal_derivatives(
+        self, x: NDArray[np.floating], fk: FKContext
+    ) -> TerminalDerivatives:
+        """返回该项终端导数贡献 (l_x, l_xx)。"""
+        ...
+
+
+@runtime_checkable
 class SmoothnessMixin(Protocol):
     """需要上一帧控制量的惩罚项接口。
 
@@ -295,3 +359,38 @@ class SmoothnessScaleUpdatable(Protocol):
     def set_smoothness_scale(
         self, qdot_scale: float, qddot_scale: float, du_scale: float,
     ) -> None: ...
+
+
+# ── B3/T8：执行调用证据窄协议（EpisodeRunner 唯一 execute 入口）──
+
+
+@runtime_checkable
+class ExecutionCallEvidence(Protocol):
+    """执行调用证据接收者（窄接口）。
+
+    仅声明 ``EpisodeRunner`` 在唯一 ``execute`` 调用点所需的最小写入面，
+    使通用编排器不依赖具体记录实现（``src.ilqt.objectives.reporting`` 的
+    ``ObjectiveEvidenceRecorder`` 满足本协议，并额外提供 ``record_consumed``）。
+
+    语义边界：
+
+    * ``begin_execute`` 在调用 ``execute`` 之前登记一次调用并分配 id；
+    * ``complete_execute`` 只表示 ``execute`` 已完整返回，不表示物理步一定
+      产生、更不等价于实际执行力矩；
+    * ``fail_execute`` 只表示 ``execute`` 自身抛出了异常；``execute`` 之后的
+      hook/停止判定异常不属于 raised（物理结果未知由实现侧语义承载）。
+    """
+
+    def begin_execute(self, record: Mapping[str, object]) -> int:
+        """登记一次即将发起的 execute 调用，返回本次调用 id。"""
+        ...
+
+    def complete_execute(self, call_id: int) -> None:
+        """标记 ``call_id`` 对应调用已完整返回。"""
+        ...
+
+    def fail_execute(
+        self, call_id: int, error_type: str, error_message: str,
+    ) -> None:
+        """标记 ``call_id`` 对应调用自身抛出异常（物理结果未知）。"""
+        ...

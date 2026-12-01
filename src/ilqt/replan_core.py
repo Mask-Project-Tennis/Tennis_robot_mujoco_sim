@@ -7,31 +7,35 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
-from typing import TYPE_CHECKING
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 
 from src.ilqt.async_replanner import PlanRequest, PlanResult
-from src.ilqt.cost import build_production_cost
-from src.ilqt.tube_types import ReplanState
 from src.ilqt.mpc_helpers import (
-    _is_bound_env,
-    _jt_init_dispatch,
     _backswing_dispatch,
     _fix_joint5_dispatch,
+    _jt_init_dispatch,
     resample_control_sequence,
-    compute_r_schedule,
 )
+from src.ilqt.objectives import PlanningObjective
+from src.ilqt.objectives.factory import (
+    DEFAULT_OBJECTIVE_FACTORY,
+    ObjectiveBuildContext,
+    default_objective_spec,
+    env_joint_names,
+    objective_settings_from_config,
+)
+from src.ilqt.objectives.tennis import ABLATION_MODES
+from src.ilqt.solver import build_solver
 from src.ilqt.tube_builder import (
-    search_hit_window,
     build_hitting_tube,
+    search_hit_window,
 )
-from src.ilqt.tube_cost import (
-    TubeHittingCostWrapper,
-    TubeOnlyCost,
-    SoftminOnlyCost,
-)
+from src.ilqt.tube_types import ReplanState
 from src.tennis.hitting import find_hitting_point_physics
 
 if TYPE_CHECKING:
@@ -41,6 +45,37 @@ if TYPE_CHECKING:
     from src.ilqt.solver import ILQTSolver
 
 logger = logging.getLogger(__name__)
+
+
+def _limit_snapshot(limits: RobotLimits) -> dict[str, object]:
+    """把本回合规划限位冻结为字符串键映射（目标构建 context 只读视图）。
+
+    只做只读快照，不改变安全/前向有效性判定所用对象；目标工厂按需读取
+    软约束阈值（max_tcp_speed/qdot_max 等），不得把 RobotLimits 对象本身
+    当作目标输入（参数层与目标层解耦）。
+
+    Args:
+        limits: 本回合 RobotLimits（调用方冻结副本）。
+
+    Returns:
+        字符串键只读映射（数组值由 ObjectiveBuildContext 再冻结）。
+    """
+    snapshot: dict[str, object] = {
+        "q_lower": np.asarray(limits.q_lower, dtype=np.float64).copy(),
+        "q_upper": np.asarray(limits.q_upper, dtype=np.float64).copy(),
+        "qdot_max": np.asarray(limits.qdot_max, dtype=np.float64).copy(),
+        "qddot_max": np.asarray(limits.qddot_max, dtype=np.float64).copy(),
+        "u_min": np.asarray(limits.u_min, dtype=np.float64).copy(),
+        "u_max": np.asarray(limits.u_max, dtype=np.float64).copy(),
+        "max_tcp_speed": float(limits.max_tcp_speed),
+        "forward_pass_margin": float(limits.forward_pass_margin),
+        "forward_pass_q_tol_rad": float(limits.forward_pass_q_tol_rad),
+        "terminal_exempt_steps": int(limits.terminal_exempt_steps),
+        "qddot_hard_reject": bool(limits.qddot_hard_reject),
+    }
+    if limits.dq_max is not None:
+        snapshot["dq_max"] = np.asarray(limits.dq_max, dtype=np.float64).copy()
+    return snapshot
 
 
 def _resolve_task_terminal_base(value: object) -> np.ndarray | None:
@@ -59,7 +94,7 @@ def _resolve_task_terminal_base(value: object) -> np.ndarray | None:
 
 
 def _resolve_cost_bases(
-    config: "MPCConfig",
+    config: MPCConfig,
     q_p_scale: float,
     q_v_scale: float,
 ) -> tuple[np.ndarray, np.ndarray, dict | None]:
@@ -106,13 +141,17 @@ def _resolve_cost_bases(
     return q_p_scale * base_p, q_v_scale * base_v, overrides
 
 
-def do_replan(
+def _do_replan_impl(
     request: PlanRequest,
-    env_plan: "RobotEnv",
+    env_plan: RobotEnv,
     state: ReplanState,
-    config: "MPCConfig",
-    robot_limits: "RobotLimits",
+    config: MPCConfig,
+    robot_limits: RobotLimits,
     solver: ILQTSolver,
+    *,
+    objective_factory: Any | None = None,
+    objective_inputs: Any | None = None,
+    trace: dict[str, Any] | None = None,
 ) -> PlanResult:
     """执行完整的重规划流程（同步调用；异步由 AsyncReplanner 后台执行）。
 
@@ -133,6 +172,11 @@ def do_replan(
     Returns:
         PlanResult: 规划结果（新控制序列、击打点等）。
     """
+    if trace is None:
+        trace = {}
+    trace["inputs"] = objective_inputs
+    trace["spec"] = getattr(objective_inputs, "spec", None)
+    trace["requested_backend"] = str(getattr(config, "solver_backend", "auto"))
     result = PlanResult()
     x_current = request.x_current.copy()
     ball_pos = request.ball_pos.copy()
@@ -200,6 +244,14 @@ def do_replan(
         result.outcome = "unreachable"
         result.failure_reason = "ball_unreachable"
         result.request_step = step
+        result.objective_report = _make_objective_report(
+            trace, "unreachable", "ball_unreachable",
+            {
+                "optimization_state": "not_run",
+                "cost_scope": "solver_rollout",
+                "far_plan_policy": str(getattr(config, "far_plan_policy", "jt")),
+            },
+        )
         return result
 
     k_hit_candidate = hit_info_new["k_hit"]
@@ -222,7 +274,7 @@ def do_replan(
     # 时间扰动（衰减式）
     if abs(config.time_perturb_s) > 1e-6:
         effective_perturb = config.time_perturb_s * decay_alpha
-        perturb_steps = int(round(effective_perturb / config.dt))
+        perturb_steps = round(effective_perturb / config.dt)
         if perturb_steps != 0:
             k_hit_candidate = k_hit_candidate - perturb_steps
             k_hit_candidate = max(5, min(k_hit_candidate, remaining_horizon - 1))
@@ -333,7 +385,16 @@ def do_replan(
     # v11: 远段 JT 控制（k_hit > far_threshold 且非首次规划时跳过 iLQR）
     # 对齐 V11 主循环 1679-1694 行：远段用雅可比转置初始控制，近段才用 iLQR
     far_threshold_jt = config.far_threshold
-    if k_hit_new > far_threshold_jt and not request.is_first_plan:
+    far_plan_policy = getattr(config, "far_plan_policy", "jt")
+    if far_plan_policy not in ("jt", "optimize"):
+        raise ValueError(
+            f"非法 far_plan_policy={far_plan_policy!r}；可选值为 ('jt', 'optimize')"
+        )
+    if (
+        far_plan_policy == "jt"
+        and k_hit_new > far_threshold_jt
+        and not request.is_first_plan
+    ):
         ball_pos_save_jt, ball_vel_save_jt = env_plan.get_ball_state()
         # B-002：JT 控制序列需要覆盖异步规划延迟（U_buffer 仍只取
         # replan_interval 步，U_mpc_full/U_prev 用 2*replan_interval 提供
@@ -366,42 +427,53 @@ def do_replan(
         # 远段 JT 是正常结果的降级路径之一，outcome 保持 ok
         result.outcome = "ok"
         result.failure_reason = None
+        result.control_origin = "jt"
+        # E4 安装源口径：solver_ok=True 的结果由 controller 安装 U_mpc_full
+        # （同步/异步一致），因此 installed hash 必须对应实际安装的
+        # U_mpc_full（远段 JT 全序列），而不是仅用于缓冲的 U_buffer 前缀。
+        result.installed_source_hash = _array_sha256(result.U_mpc_full)
+        result.objective_report = _make_objective_report(
+            trace, "not_run", "far_jt",
+            {
+                "optimization_state": "not_run",
+                "cost_scope": "solver_rollout",
+                "far_plan_policy": "jt",
+                "control_origin": "jt",
+                "installed_source_hash": result.installed_source_hash,
+            },
+        )
         logger.debug("FAR_JT step=%d k_hit=%d (JT gain=60, skip iLQR)", step, k_hit_new)
         return result
-
-    # 6. 位置误差 → 权重调度
-    env_plan.set_arm_state(x_current)
-    env_plan.update_kinematics()
-    pos_err_now = float(np.linalg.norm(env_plan.get_ee_pos() - p_hit_new))
-
-    _tc = 0.10
-    _tw = 0.03
-    _s = 1.0 / (1.0 + np.exp(-(pos_err_now - _tc) / _tw))
-    Q_p_scale = config.Q_p_scale_near + (config.Q_p_scale_far - config.Q_p_scale_near) * _s
-    Q_v_scale = config.Q_v_scale_near + (config.Q_v_scale_far - config.Q_v_scale_near) * _s
 
     # 7. 迭代策略（与主循环同步策略保持一致）
     near_threshold = config.near_threshold
     iters_plan = config.max_iter_per_plan
-    skip_ls = True
     fp_limits = robot_limits
     fast_lin = False
 
     if request.is_first_plan:
         iters_plan = config.first_plan_iters
-        skip_ls = True
         fp_limits = None
     elif k_hit_new <= near_threshold:
         iters_plan = config.near_plan_iters
-        if k_hit_new > 30:
-            fast_lin = True
-            fp_limits = None
-        else:
-            fast_lin = True
-            fp_limits = None
+        fast_lin = True
+        fp_limits = None
     else:
         iters_plan = config.max_iter_per_plan
         fast_lin = True
+
+    # A-P1 修复：solver_step_policy 只决定线搜索是否启用，不得被首规划/近段
+    # 的既有策略覆盖。line_search 必须把完整 alpha_list 交给 solver（真多步长
+    # 搜索）；fixed 沿用既有 α=0.5 固定步长语义（solver 内部 alphas=[0.5]）。
+    # 首规划/近段的迭代预算、fp_limits（首/近段不做硬约束前向过滤）与
+    # fast_lin 职责保持不变。
+    solver_step_policy = getattr(config, "solver_step_policy", "line_search")
+    if solver_step_policy not in ("line_search", "fixed"):
+        raise ValueError(
+            "非法 solver_step_policy="
+            f"{solver_step_policy!r}；可选值为 ('line_search', 'fixed')"
+        )
+    skip_ls = solver_step_policy == "fixed"
 
     # 8. 计算 warm start
     U_prev = request.U_prev.copy()
@@ -432,50 +504,42 @@ def do_replan(
             )
             U_warm = U_warm_full[:horizon_plan]
 
-    # 9. 构建 cost_fn（使用临时 cost_fn，env_plan 独立 MjData）
-    # v12: 使用配置中的 Q_p_base/Q_v_base（对齐 V11 base_cost_fn 的权重基底）
-    # Task 3.8: task cost_config 的 Q_p/Q_v 提取为终端基准（乘调度 scale），
-    # 其余键（R/Q_qdot_base/tube 等）透传工厂——Q_p_mat 与 cost_config
-    # 不同时给 Q_p/Q_v（3.6 单源纪律）
-    Q_p_mat, Q_v_mat, cost_overrides = _resolve_cost_bases(
-        config, Q_p_scale, Q_v_scale,
-    )
-    # 工厂函数仅组装代价项，不负责权重调度；R_schedule 在工厂返回后由下方设置
-    cost_fn_plan = build_production_cost(
-        env_plan, config, robot_limits,
-        p_hit=p_terminal_v5, v_hit=v_terminal_v5, n_des=n_des_new,
-        Q_p_mat=Q_p_mat, Q_v_mat=Q_v_mat,
-        cost_config=cost_overrides,
-    )
-
-    if config.use_r_decay and not config.is_position_mode:
-        # Task 3.8: R1D（绑定环境）均匀关节 R 比例（无关节 1 特殊衰减）；
-        # RM65 环境保持原值原行为（n=6 + joint1_extra_decay=10）。
-        # 退火基底 = 配置覆盖后的有效 R（task cost_config 的 R 优先于
-        # config.R，与 build_production_cost 的 R 解析同源；否则退火
-        # 调度会以 config.R 为基底覆盖机器人专属代价权重）
-        effective_R = (
-            float(cost_overrides.get("R", config.R))
-            if cost_overrides is not None else config.R
+    # 9. 先构建 Tube 候选（走廊/softmin 需要；随后作为目标构建上下文输入）
+    # A-P5 修复：ablation_mode="select_one" 是“场景选择”模式而非成本组合：
+    # 候选已在第 4.5 步硬选为单一目标，目标装配必须回落到基础组合 none，
+    # 不得把它塞进成本组合四模式白名单（否则直接 ValueError），也不得叠加
+    # 走廊/softmin 消融项。四模式白名单语义保持不变。
+    ablation_mode_config = config.ablation_mode
+    if ablation_mode_config == "select_one":
+        ablation_mode_replan = "none"
+        need_candidates_replan = False
+    else:
+        ablation_mode_replan = ablation_mode_config
+        if ablation_mode_replan not in ABLATION_MODES:
+            raise ValueError(
+                f"非法 ablation_mode={ablation_mode_replan!r}；"
+                f"可选值为 {ABLATION_MODES}"
+            )
+        need_candidates_replan = ablation_mode_replan in (
+            "full", "tube_only", "softmin_only",
         )
-        R_schedule = compute_r_schedule(
-            horizon_full, effective_R,
-            decay_ratio=config.r_decay_ratio,
-            n_joints=env_plan.NU,
-            uniform_decay=_is_bound_env(env_plan),
-        )[:horizon_plan]
-        cost_fn_plan.set_R_schedule(R_schedule)
-
-    # v11: do_replan 中也构建 Tube/Softmin 代价（与主循环一致）
-    ablation_mode_replan = config.ablation_mode
-    need_candidates_replan = ablation_mode_replan in ("full", "tube_only", "softmin_only")
-    if need_candidates_replan and horizon_full > 5:
-        tube_cfg_replan = config.tube_cfg
-        if tube_cfg_replan is not None:
-            # ballstate 口径：候选窗口同样由有偏球态生成（与击打点同源）；
-            # 有偏搜索失败时退回真值球态，避免走廊/softmin 因偏置被整段关闭。
+    hitting_tube_replan = None
+    tube_cfg_replan = config.tube_cfg
+    if need_candidates_replan and horizon_full > 5 and tube_cfg_replan is not None:
+        # ballstate 口径：候选窗口同样由有偏球态生成（与击打点同源）；
+        # 有偏搜索失败时退回真值球态，避免走廊/softmin 因偏置被整段关闭。
+        hit_window_replan = search_hit_window(
+            env_plan, ball_pos_goal, ball_vel,
+            config.effective_workspace_center, config.workspace_radius,
+            remaining_horizon, tube_cfg_replan,
+            ball_direction="y",
+            current_step=0,
+            robot_limits=robot_limits,
+            init_q=x_current[:env_plan.NQ].copy(),
+        )
+        if hit_window_replan is None and ball_pos_goal is not ball_pos:
             hit_window_replan = search_hit_window(
-                env_plan, ball_pos_goal, ball_vel,
+                env_plan, ball_pos, ball_vel,
                 config.effective_workspace_center, config.workspace_radius,
                 remaining_horizon, tube_cfg_replan,
                 ball_direction="y",
@@ -483,61 +547,160 @@ def do_replan(
                 robot_limits=robot_limits,
                 init_q=x_current[:env_plan.NQ].copy(),
             )
-            if hit_window_replan is None and ball_pos_goal is not ball_pos:
-                hit_window_replan = search_hit_window(
-                    env_plan, ball_pos, ball_vel,
-                    config.effective_workspace_center, config.workspace_radius,
-                    remaining_horizon, tube_cfg_replan,
-                    ball_direction="y",
-                    current_step=0,
-                    robot_limits=robot_limits,
-                    init_q=x_current[:env_plan.NQ].copy(),
-                )
-            if hit_window_replan is not None:
-                racket_speed_replan = config.racket_speed
-                hitting_tube_replan = build_hitting_tube(
-                    hit_window_replan, racket_speed_replan, d_follow, tube_cfg_replan,
-                )
-                if ablation_mode_replan == "full":
-                    cost_fn_plan = TubeHittingCostWrapper(
-                        env_plan, cost_fn_plan, hitting_tube_replan, k_hit_new, tube_cfg_replan,
-                    )
-                elif ablation_mode_replan == "tube_only":
-                    cost_fn_plan = TubeOnlyCost(
-                        env_plan, cost_fn_plan, hitting_tube_replan, k_hit_new, tube_cfg_replan,
-                    )
-                elif ablation_mode_replan == "softmin_only":
-                    cost_fn_plan = SoftminOnlyCost(
-                        env_plan, cost_fn_plan, hitting_tube_replan, k_hit_new, tube_cfg_replan,
-                    )
+        if hit_window_replan is not None:
+            hitting_tube_replan = build_hitting_tube(
+                hit_window_replan, config.racket_speed, d_follow, tube_cfg_replan,
+            )
+
+    # 候选化管道不可用（短地平线/搜索失败）时退化为基础组合：与历史实现
+    # “没有候选就不启用走廊/softmin”一致；显式声明 full 却传 None 会被
+    # 装配期合同拒绝，因此这里按实际可用管道选择生效消融模式。
+    ablation_mode_effective = (
+        ablation_mode_replan if hitting_tube_replan is not None else "none"
+    )
+
+    # 10. 构建统一目标：所有静态评分参数（R 退火、Qp/Qv 调度、阶段权重、
+    # Tube 走廊）都在目标构建期固化到目标对象；规划期不再调用
+    # set_R_schedule 等运行时改评分接口。目标由同一工厂入口装配。
+    factory = objective_factory
+    inputs = objective_inputs
+    if factory is None:
+        factory = DEFAULT_OBJECTIVE_FACTORY
+    if inputs is None:
+        spec = getattr(config, "objective_spec", None)
+        if spec is None:
+            spec = default_objective_spec()
+        if spec.id != "tennis_hit":
+            raise ValueError(
+                f"目标 {spec.id!r} 需要每回合 prepare 得到的 objective_inputs；"
+                "直接 do_replan 无 Inputs 时只支持无外部输入的默认 tennis_hit 目标"
+            )
+        default_joint_names = tuple(
+            str(n) for n in getattr(config, "joint_names", ()) or ()
+        )
+        if not default_joint_names:
+            default_joint_names = env_joint_names(env_plan)
+        default_settings = objective_settings_from_config(
+            config,
+            motion_weights=getattr(config, "motion_weights", None),
+            tube_config=config.tube_cfg,
+        )
+        inputs = factory.prepare(
+            spec,
+            dt=float(env_plan.dt),
+            joint_names=default_joint_names,
+            actuator_mode="position" if config.is_position_mode else "torque",
+            settings=default_settings,
+            base_dir=Path.cwd(),
+        )
+    joint_names = tuple(str(n) for n in getattr(config, "joint_names", ()) or ())
+    if not joint_names:
+        joint_names = env_joint_names(env_plan)
+    context = ObjectiveBuildContext(
+        request_step=step,
+        dt=float(env_plan.dt),
+        horizon=horizon_plan,
+        horizon_full=horizon_full,
+        nq=env_plan.NQ,
+        nx=env_plan.NX,
+        nu=env_plan.NU,
+        joint_names=joint_names,
+        actuator_mode="position" if config.is_position_mode else "torque",
+        k_hit=k_hit_new,
+        x_current=x_current,
+        # A-P3：调度目标用未随挥前移的生产 p_hit_new（含空间扰动/select_one
+        # 重选）；终端击球目标 p_hit 仍是随挥前移后的 p_terminal_v5。
+        p_schedule=p_hit_new,
+        p_hit=p_terminal_v5,
+        v_hit=v_terminal_v5,
+        n_des=n_des_new,
+        tube=hitting_tube_replan,
+        ablation_mode=ablation_mode_effective,
+        limits=cast(Any, _limit_snapshot(robot_limits)),
+    )
+    # A-P3 修复：目标工厂的 far/near 权重调度按 FK(env) 与调度目标计算。
+    # 第 2/4.5/9 步的 IK 检查、select_one 候选搜索与 Tube 搜索都会临时改写
+    # env_plan 的臂状态；构建目标前必须显式恢复到 replan 起点 x_current，
+    # 否则调度距离取的是残留 scratch 姿态。球状态与臂状态分别独立，
+    # 这里只恢复臂状态（球状态由后续初值成本块统一恢复）。
+    env_plan.set_arm_state(x_current)
+    env_plan.update_kinematics()
+    objective = factory(inputs, context, env_plan)
+    if not isinstance(objective, PlanningObjective):
+        raise TypeError(
+            "ObjectiveFactory 必须返回 PlanningObjective，实际 "
+            f"{type(objective).__name__}"
+        )
+    objective_id = str(inputs.spec.id)
+    formula_version = str(inputs.formula_version)
+    trace.update(
+        spec=inputs.spec,
+        inputs=inputs,
+        context=context,
+        objective=objective,
+        far_plan_policy=far_plan_policy,
+        solver_step_policy=solver_step_policy,
+        objective_id=objective_id,
+        formula_version=formula_version,
+    )
 
     # v6: 不设 midpoint（与 v2 一致，避免梯度冲突）
-
-    # 分阶段软平滑权重调度
-    if hasattr(cost_fn_plan, 'set_smoothness_scale'):
-        if k_hit_new > 50:
-            sq = config.smooth_far
-        elif k_hit_new > 20:
-            sq = config.smooth_mid
-        else:
-            sq = config.smooth_near
-        cost_fn_plan.set_smoothness_scale(
-            float(sq["Q_qdot_mult"]), float(sq["Q_qddot_mult"]), float(sq["Q_du_mult"]),
-        )
 
     # 10. 求解 iLQR
     ball_pos_save, ball_vel_save = env_plan.get_ball_state()
 
-    X_mpc, U_mpc, iter_costs, solver_ok = solver.solve_few_iters(
-        env_plan, cost_fn_plan, x_current, U_warm,
+    # 每次规划按目标 requirements 选择后端（Python/C++ 整次单后端）。
+    active_solver = build_solver(
+        env=env_plan,
+        backend=config.solver_backend,
+        config=config.solver_config,
+        objective=objective,
+        horizon=horizon_plan,
+    )
+    if solver is not None:
+        logger.debug(
+            "do_replan: 传入 solver 仅作兼容参数；实际后端按目标能力重新选择",
+        )
+    trace["solver"] = active_solver
+    actual_backend = _describe_solver_backend(active_solver)
+    requested_backend = str(getattr(config, "solver_backend", "auto"))
+    backend_reason = _backend_reason(objective, requested_backend, horizon_plan)
+    trace["actual_backend"] = actual_backend
+    trace["backend_reason"] = backend_reason
+
+    # 初值成本：用求解器同口径的标称 rollout（U_warm clip 后）真实求值。
+    # 不依赖 solver 内部状态，Python/C++ 后端都能给出同一语义。
+    cost_initial: float | None = None
+    breakdown_initial: Any | None = None
+    try:
+        U_nominal = _clip_controls(env_plan, U_warm)
+        X_nominal = _rollout_controls(env_plan, x_current, U_nominal)
+        cost_initial = float(objective.evaluate(X_nominal, U_nominal))
+        breakdown_initial = objective.breakdown(X_nominal, U_nominal)
+    except Exception:
+        logger.warning("do_replan: 初值真实成本求值失败（记为 unknown）", exc_info=True)
+    finally:
+        env_plan.set_ball_state(ball_pos_save, ball_vel_save)
+        env_plan.set_arm_state(x_current)
+
+    X_mpc, U_mpc, _iter_costs, solver_ok = active_solver.solve_few_iters(
+        env_plan, None, x_current, U_warm,
         max_iter=iters_plan,
         skip_linesearch=skip_ls,
         limits=fp_limits,
         use_fast_lin=fast_lin,
     )
 
-    env_plan.set_ball_state(ball_pos_save, ball_vel_save)
+    env_plan.set_ball_state(ball_pos_save, ball_vel_save)  # type: ignore[attr-defined]
     env_plan.set_arm_state(x_current)
+    U_solver_output = U_mpc.copy()
+    cost_final: float | None = None
+    breakdown_final: Any | None = None
+    try:
+        cost_final = float(objective.evaluate(X_mpc, U_solver_output))
+        breakdown_final = objective.breakdown(X_mpc, U_solver_output)
+    except Exception:
+        logger.warning("do_replan: 终值真实成本求值失败（记为 unknown）", exc_info=True)
 
     # 11. 构建 PlanResult
     result.request_step = step
@@ -558,6 +721,10 @@ def do_replan(
     result.horizon_plan = horizon_plan
     result.fast_lin = fast_lin
     result.fp_limits_was_none = (fp_limits is None)
+    result.far_plan_policy = far_plan_policy
+    result.solver_step_policy = solver_step_policy
+    result.objective_id = objective_id
+    result.formula_version = formula_version
     result.U_mpc_full = U_mpc.copy()
 
     if solver_ok:
@@ -590,4 +757,234 @@ def do_replan(
         result.U_buffer = u_jt[:config.replan_interval].copy()
         result.U_prev = np.zeros((0, env_plan.NU))
 
+    # T8：目标报告 + 安装来源元数据（真实初末成本/后端/曲率修正/哈希）。
+    solver_control_hash = _array_sha256(U_solver_output) if solver_ok else None
+    if solver_ok:
+        if fix_joint5_angle is not None:
+            control_origin = "solver_postprocessed"
+            postprocess: dict[str, object] | None = {
+                "name": "fix_joint5",
+                "fix_joint5_angle": float(fix_joint5_angle),
+            }
+            installed_source_hash: str | None = _array_sha256(result.U_mpc_full)
+        else:
+            control_origin = "solver"
+            postprocess = None
+            installed_source_hash = solver_control_hash
+    else:
+        control_origin = "jt"
+        postprocess = None
+        installed_source_hash = _array_sha256(result.U_buffer)
+
+    diagnostics: dict[str, object] = {}
+    last_diag = getattr(active_solver, "last_solve_diagnostics", None)
+    if last_diag is not None:
+        try:
+            from dataclasses import asdict
+
+            diagnostics.update(asdict(last_diag))
+        except (TypeError, ValueError):
+            logger.warning("do_replan: 求解诊断无法转为映射", exc_info=True)
+    else:
+        diagnostics["diagnostics_available"] = False
+    diagnostics.update(
+        {
+            "requested_backend": requested_backend,
+            "actual_backend": actual_backend,
+            "backend_reason": backend_reason,
+            "far_plan_policy": far_plan_policy,
+            "solver_step_policy": solver_step_policy,
+            "iterations_requested": int(iters_plan),
+            "initial_cost": cost_initial,
+            "final_cost": cost_final,
+            "initial_cost_breakdown": breakdown_initial,
+            "final_cost_breakdown": breakdown_final,
+            "cost_scope": "solver_rollout",
+            "control_origin": control_origin,
+            "solver_control_hash": solver_control_hash,
+            "installed_source_hash": installed_source_hash,
+            "postprocess": postprocess,
+            "postprocess_cost": None,
+        }
+    )
+    trace["diagnostics"] = diagnostics
+    result.control_origin = control_origin
+    result.solver_control_hash = solver_control_hash
+    result.installed_source_hash = installed_source_hash
+    result.objective_report = _make_objective_report(
+        trace,
+        "ok" if solver_ok else "degraded",
+        None if solver_ok else "solver_not_ok",
+    )
     return result
+
+
+def do_replan(
+    request: PlanRequest,
+    env_plan: RobotEnv,
+    state: ReplanState,
+    config: MPCConfig,
+    robot_limits: RobotLimits,
+    solver: ILQTSolver,
+    *,
+    objective_factory: Any | None = None,
+    objective_inputs: Any | None = None,
+) -> PlanResult:
+    """执行完整重规划流程（公开入口；异常时附带已构建的目标报告）。
+
+    与 ``_do_replan_impl`` 行为一致；额外把构建期/求解期异常包装为可审计的
+    ``ObjectiveReport``（挂在异常的 ``objective_report`` 属性上，再原样抛出，
+    不吞异常、不改异常类型/traceback）。
+
+    Args:
+        request: 规划请求。
+        env_plan: 独立规划环境。
+        state: 重规划状态快照。
+        config: MPC 配置。
+        robot_limits: 关节限位 + 安全滤波器。
+        solver: 兼容参数（实际后端按目标能力重新选择）。
+
+    Returns:
+        PlanResult（携带 objective_report/control_origin/哈希元数据）。
+    """
+    trace: dict[str, Any] = {}
+    try:
+        return _do_replan_impl(
+            request, env_plan, state, config, robot_limits, solver,
+            objective_factory=objective_factory,
+            objective_inputs=objective_inputs,
+            trace=trace,
+        )
+    except BaseException as exc:
+        _attach_failure_report(exc, trace)
+        raise
+
+
+def _report_api():
+    """延迟导入 reporting 公共 API（避免模块级循环依赖）。"""
+    from src.ilqt.objectives.reporting import (
+        build_objective_report,
+        objective_report_to_mapping,
+    )
+
+    return build_objective_report, objective_report_to_mapping
+
+
+def _make_objective_report(
+    trace: dict[str, Any],
+    status: str,
+    reason: str | None,
+    extra: dict[str, object] | None = None,
+) -> object | None:
+    """按当前 trace 构建目标报告；reporting 不可用或构建失败时返回 None。"""
+    try:
+        build, _ = _report_api()
+    except ImportError:
+        logger.debug("do_replan: objectives.reporting 不可用，跳过目标报告")
+        return None
+    # 构建/求解前失败也要能解释“请求了什么后端”：trace 在入口就冻结了
+    # requested_backend，必须先落入诊断再被 solve 阶段细节覆盖。
+    diagnostics: dict[str, object] = {
+        "requested_backend": str(trace.get("requested_backend", "unknown"))
+    }
+    diagnostics.update(dict(trace.get("diagnostics") or {}))
+    if extra:
+        diagnostics.update(extra)
+    diagnostics = {key: value for key, value in diagnostics.items() if value is not None}
+    spec = trace.get("spec")
+    if spec is None:
+        spec = getattr(trace.get("inputs"), "spec", None)
+    try:
+        return build(
+            spec,
+            trace.get("inputs"),
+            trace.get("context"),
+            trace.get("objective"),
+            diagnostics,
+            status,
+            reason,
+        )
+    except Exception:
+        logger.warning("do_replan: 目标报告构建失败", exc_info=True)
+        return None
+
+
+def _attach_failure_report(exc: BaseException, trace: dict[str, Any]) -> None:
+    """把构建失败的异常上下文固化为目标报告，挂到异常对象上（只读属性）。"""
+    reason = f"{type(exc).__name__}: {exc}"
+    report = _make_objective_report(
+        trace,
+        "failed",
+        reason,
+        {
+            "optimization_state": "failed",
+            "error_type": type(exc).__name__,
+            "error_message": str(exc),
+        },
+    )
+    if report is not None:
+        try:
+            exc.objective_report = report  # type: ignore[attr-defined]
+        except (AttributeError, TypeError):
+            logger.debug("do_replan: 异常对象不可写 objective_report")
+
+
+def _describe_solver_backend(solver: object) -> str:
+    """求解器实际 effective 后端标签；无法判定时返回 ``"unknown"``。"""
+    try:
+        from src.ilqt.mpc_controller import describe_solver_backend
+
+        return describe_solver_backend(solver)
+    except (ImportError, ValueError, TypeError):
+        return "unknown"
+
+
+def _backend_reason(
+    objective: object, requested_backend: str, horizon: int,
+) -> str:
+    """请求后端与实际选择之间的可解释原因。"""
+    supports_cpp: bool | None = None
+    try:
+        requirements = objective.requirements(horizon)  # type: ignore[attr-defined]
+        supports_cpp = bool(getattr(requirements, "supports_cpp", False))
+    except (AttributeError, TypeError, ValueError):
+        supports_cpp = None
+    if requested_backend == "cpp":
+        return "显式请求 cpp，目标能力允许" if supports_cpp else "cpp 被目标能力拒绝（需 Python）"
+    if requested_backend == "auto":
+        return "auto 按目标能力选择后端"
+    return f"显式请求 {requested_backend}"
+
+
+def _clip_controls(env: object, U: np.ndarray) -> np.ndarray:
+    """按环境执行器范围裁剪控制序列（求解器标称 rollout 同口径）。"""
+    ctrl_range = np.asarray(env.control_range, dtype=np.float64)  # type: ignore[attr-defined]
+    return np.clip(np.asarray(U, dtype=np.float64), ctrl_range[:, 0], ctrl_range[:, 1])
+
+
+def _rollout_controls(
+    env: object, x0: np.ndarray, U: np.ndarray,
+) -> np.ndarray:
+    """按环境步进函数做一次标称 rollout（与求解器前向同口径）。"""
+    has_collision = hasattr(env, "set_arm_collision")
+    if has_collision:
+        env.set_arm_collision(False)  # type: ignore[attr-defined]
+    n_steps = len(U)
+    nx = int(env.NX)  # type: ignore[attr-defined]
+    X = np.zeros((n_steps + 1, nx))
+    env.set_arm_state(x0)  # type: ignore[attr-defined]
+    X[0] = np.asarray(x0, dtype=np.float64).copy()
+    for k in range(n_steps):
+        X[k + 1] = env.step_from_state(X[k], U[k])  # type: ignore[attr-defined]
+    if has_collision:
+        env.set_arm_collision(True)  # type: ignore[attr-defined]
+    return X
+
+
+def _array_sha256(array: object) -> str:
+    """控制数组的稳定内容哈希（float64、C 序、含 shape）。"""
+    value = np.ascontiguousarray(np.asarray(array, dtype=np.float64))
+    digest = hashlib.sha256()
+    digest.update(np.asarray(value.shape, dtype=np.int64).tobytes())
+    digest.update(value.tobytes())
+    return digest.hexdigest()

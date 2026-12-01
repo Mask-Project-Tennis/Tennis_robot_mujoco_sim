@@ -2,32 +2,51 @@
 
 import numpy as np
 import pytest
+
+from src.ilqt.cost import FKContext
 from src.ilqt.cost_terms import (
     BodyAvoidanceTerm,
     ControlEffortTerm,
     JointLimitTerm,
     QdotLimitTerm,
     SmoothnessTerm,
-    TerminalHitTerm,
     TcpSoftTerm,
+    TerminalHitTerm,
     XWallTerm,
 )
 
 
 class MockFKContext:
-    """测试用 FKContext 替身，纯数据不依赖 MuJoCo。"""
+    """测试用 FKContext 替身，纯数据不依赖 MuJoCo。
+
+    新增 ``velocity_jacobian(epsilon=None)`` 接口（T3 合同）：返回
+    v_ee 对完整状态 x=[q, qdot] 的 (3, NX) 雅可比。默认 ``J_v`` 为
+    ``[0 | J_p]``，即 q 方向速度导数为零、qdot 方向等于位置雅可比，
+    与“v_ee = J_p·qdot 且 J_p 不随 q 变化”的简化模型一致；需要验证
+    速度 q 耦合（J_vq 非零）的用例显式传入 ``J_v``。
+    """
 
     def __init__(self, p_ee=None, v_ee=None, J_p=None, J_r=None,
-                 n_rack=None, J_n=None, NQ=6, NX=12):
+                 n_rack=None, J_n=None, J_v=None, NQ=6, NX=12):
         self._p_ee = p_ee if p_ee is not None else np.zeros(3)
         self._v_ee = v_ee if v_ee is not None else np.zeros(3)
         self._J_p = J_p if J_p is not None else np.zeros((3, NQ))
         self._J_r = J_r if J_r is not None else np.zeros((3, NQ))
         self._n_rack = n_rack if n_rack is not None else np.array([1.0, 0.0, 0.0])
         self._J_n = J_n if J_n is not None else np.zeros((3, NX))
+        self.velocity_epsilon = 1e-6
+        self._J_v = (
+            np.hstack([np.zeros((3, NQ)), self._J_p])
+            if J_v is None
+            else np.asarray(J_v, dtype=np.float64)
+        )
 
     def update(self, x):
         pass  # 测试中不需要真实 FK
+
+    def velocity_jacobian(self, epsilon=None):
+        """返回预置的速度雅可比（epsilon 在本替身中不参与计算）。"""
+        return self._J_v
 
     @property
     def p_ee(self):
@@ -315,25 +334,137 @@ def test_tcp_soft_disabled():
 
 
 def test_tcp_soft_derivatives_finite_difference():
-    """导数与有限差分一致（Gauss-Newton 近似）。"""
+    """导数与独立中心差分一致（全 NX；Gauss-Newton 近似）。
+
+    本用例的 MockFKContext 取 q 方向速度导数 J_vq=0（默认 ``J_v=[0|J_p]``），
+    故该项的 running_cost 作为 x 的函数不显式依赖 q，q 块解析梯度为零，
+    与成本对 q 的中心差分为零一致（q 块非零时的验证见
+    ``test_tcp_soft_uses_velocity_jacobian_q_block``）。
+    对 qdot 块用两档步长 1e-7 / 1e-6 的中心差分交叉核验：
+    步长 1e-7 时舍入误差放大（约 O(1e-16/1e-7)），1e-6 时截断误差仍可忽略，
+    两者在 atol=1e-4 内一致，说明差分结果不是由单一步长的截断/舍入支配。
+    """
     J_p = np.eye(3, 6)
     fk = MockFKContext(J_p=J_p)
     term = TcpSoftTerm(Q_tcp_soft=5000.0, tcp_threshold=0.5)
     x = np.zeros(12)
     x[6:] = [1.0, 0.5, -0.3, 0.0, 0.0, 0.0]
     d = term.running_derivatives(x, np.zeros(6), k=0, fk=fk)
-    # 有限差分验证 l_x（仅 qdot 部分）
-    eps = 1e-6
-    grad_fd = np.zeros(12)
-    for i in range(6):
-        xp = x.copy()
-        xp[6 + i] += eps
-        xm = x.copy()
-        xm[6 + i] -= eps
-        cp = term.running_cost(xp, np.zeros(6), k=0, fk=fk)
-        cm = term.running_cost(xm, np.zeros(6), k=0, fk=fk)
-        grad_fd[6 + i] = (cp - cm) / (2 * eps)
-    assert np.allclose(d.l_x, grad_fd, atol=1e-3)
+
+    # q 方向：成本不显式依赖 q（mock 的 J_p 恒定），解析 q 块与差分都应为零
+    assert np.allclose(d.l_x[:6], 0.0)
+
+    for eps in (1e-7, 1e-6):
+        grad_fd = np.zeros(12)
+        for i in range(12):
+            xp = x.copy()
+            xp[i] += eps
+            xm = x.copy()
+            xm[i] -= eps
+            cp = term.running_cost(xp, np.zeros(6), k=0, fk=fk)
+            cm = term.running_cost(xm, np.zeros(6), k=0, fk=fk)
+            grad_fd[i] = (cp - cm) / (2.0 * eps)
+        np.testing.assert_allclose(
+            d.l_x, grad_fd, atol=1e-4,
+            err_msg=f"eps={eps} 时 TCP 速度 hinge 梯度与中心差分不一致",
+        )
+
+
+def test_tcp_soft_uses_velocity_jacobian_q_block():
+    """TcpSoftTerm 导数使用完整速度雅可比 J_v=fk.velocity_jacobian()。
+
+    合同（全 NX，删掉旧实现的 /speed 因子）：
+        l_x   = Q·excess·(J_vᵀ·v̂)
+        l_xx  = Q·J_vᵀ·(v̂ v̂ᵀ)·J_v          （激活集；Gauss-Newton）
+    其中 v = J_p·qdot，v̂ = v/|v|，excess = |v| - threshold，v 只由 qdot 块
+    进入成本，但 v_ee 对 q 的依赖通过速度雅可比 q 块 J_vq 进入一阶与 Hessian。
+    期望值由合同公式独立手算（生产实现不参与生成期望）。
+    """
+    NQ, NX = 6, 12
+    J_p = np.eye(3, 6)
+    # 非零 q 块：J_vq[0,1]、J_vq[1,2]、J_vq[2,0] 打开耦合
+    J_vq = np.zeros((3, 6))
+    J_vq[0, 1] = 0.5
+    J_vq[1, 2] = -0.25
+    J_vq[2, 0] = 1.5
+    J_v = np.hstack([J_vq, J_p])
+    fk = MockFKContext(J_p=J_p, J_v=J_v, NQ=NQ, NX=NX)
+    Q = 5000.0
+    threshold = 0.5
+    term = TcpSoftTerm(Q_tcp_soft=Q, tcp_threshold=threshold, NQ=NQ, NX=NX)
+    x = np.zeros(NX)
+    x[NQ:] = [1.0, 0.5, -0.3, 0.0, 0.0, 0.0]
+
+    v = J_p @ x[NQ:]
+    speed = float(np.linalg.norm(v))
+    v_hat = v / speed
+    excess = speed - threshold
+    assert excess > 0.0  # 确保 hinge 激活
+
+    # 手算期望（合同公式；不调用生产导数生成期望）
+    expected_l_x = Q * excess * (J_v.T @ v_hat)
+    expected_l_xx = Q * (J_v.T @ np.outer(v_hat, v_hat) @ J_v)
+
+    d = term.running_derivatives(x, np.zeros(6), k=0, fk=fk)
+
+    np.testing.assert_allclose(d.l_x, expected_l_x, atol=1e-9)
+    np.testing.assert_allclose(d.l_xx, expected_l_xx, atol=1e-9)
+
+    # q 块必须非零（旧实现只有 qdot 块，缺少 J_vqᵀv̂ 的证据）
+    assert np.linalg.norm(d.l_x[:NQ]) > 1.0
+    # q 块与 qdot 块分开可手算核验
+    np.testing.assert_allclose(d.l_x[:NQ], Q * excess * (J_vq.T @ v_hat))
+    np.testing.assert_allclose(d.l_x[NQ:], Q * excess * (J_p.T @ v_hat))
+    # Hessian 结构：对称、PSD（GN 形式为 J_vᵀ(v̂v̂ᵀ)J_v 的半正定缩放）
+    assert np.allclose(d.l_xx, d.l_xx.T)
+    assert np.linalg.eigvalsh(d.l_xx).min() >= -1e-8 * np.linalg.norm(d.l_xx, 2)
+    # 本项不依赖控制
+    assert d.l_u is None
+    assert d.l_uu is None
+
+
+def test_tcp_soft_threshold_one_sided_and_finite():
+    """阈值处取单侧（未激活侧）定义，阈值两侧导数有限。
+
+    hinge 在 |v|=threshold 处不可微：实现取左侧（未激活）极限，
+    即 l_x=0、l_xx=0；紧邻阈值上方进入激活集后一阶/二阶导数有限。
+    """
+    J_p = np.eye(3, 6)
+    fk = MockFKContext(J_p=J_p)
+    Q = 5000.0
+    threshold = 1.0
+    term = TcpSoftTerm(Q_tcp_soft=Q, tcp_threshold=threshold)
+
+    # 恰好等于阈值：|v| = |qdot| = 1，取单侧零导数
+    x_at = np.zeros(12)
+    x_at[6] = threshold
+    assert term.running_cost(x_at, np.zeros(6), k=0, fk=fk) == 0.0
+    d_at = term.running_derivatives(x_at, np.zeros(6), k=0, fk=fk)
+    assert np.allclose(d_at.l_x, 0.0)
+    assert np.allclose(d_at.l_xx, 0.0)
+
+    # 阈值下方（未激活）：零导数
+    x_below = np.zeros(12)
+    x_below[6] = threshold - 1e-6
+    d_below = term.running_derivatives(x_below, np.zeros(6), k=0, fk=fk)
+    assert np.allclose(d_below.l_x, 0.0)
+    assert np.allclose(d_below.l_xx, 0.0)
+
+    # 阈值上方（激活）：代价与导数均有限且非零
+    x_above = np.zeros(12)
+    x_above[6] = threshold + 1e-4
+    d_above = term.running_derivatives(x_above, np.zeros(6), k=0, fk=fk)
+    assert np.all(np.isfinite(d_above.l_x))
+    assert np.all(np.isfinite(d_above.l_xx))
+    assert np.linalg.norm(d_above.l_x) > 0.0
+    assert term.running_cost(x_above, np.zeros(6), k=0, fk=fk) > 0.0
+    # 阈值处单侧定义的连续性：l_x 的模按 Q·excess 线性趋近 0
+    assert np.linalg.norm(d_above.l_x) == pytest.approx(Q * 1e-4, rel=1e-9)
+    x_near = np.zeros(12)
+    x_near[6] = threshold + 1e-8
+    d_near = term.running_derivatives(x_near, np.zeros(6), k=0, fk=fk)
+    assert np.linalg.norm(d_near.l_x) == pytest.approx(Q * 1e-8, rel=1e-9)
+    assert np.linalg.norm(d_near.l_x) < 1e-3
 
 
 # ── TerminalHitTerm 测试 ──
@@ -414,6 +545,84 @@ def test_terminal_hit_update_weights():
     cost_scaled = term.terminal_cost(np.zeros(12), fk)
     # Q_p 翻倍 → 位置代价翻倍（速度代价不变，但 v_ee=v_hit=0 所以速度代价=0）
     assert cost_scaled == pytest.approx(cost_base * 2.0)
+
+
+def test_terminal_hit_derivatives_include_jv_coupling():
+    """TerminalHitTerm 一阶/二阶导数包含 v_ee 对 q 的耦合项（T3 合同）。
+
+    残差 h=[p_ee-p_hit; v_ee-v_hit]，雅可比
+        J_h = [[J_p, 0], [J_vq, J_p]]   （J_vq 为速度雅可比 q 块）
+    与 Q=blkdiag(Q_p, Q_v) 组合后，合同中速度项对 q 的依赖给出：
+        l_x[:nq]      = J_pᵀQ_p·dp + J_vqᵀQ_v·dv
+        l_x[nq:]      = J_pᵀQ_v·dv
+        l_xx[:nq,:nq] = J_pᵀQ_p·J_p + J_vqᵀQ_v·J_vq
+        l_xx[:nq,nq:] = J_vqᵀQ_v·J_p （及转置，对称）
+        l_xx[nq:,nq:] = J_pᵀQ_v·J_p
+    旧实现缺 J_vq 项，速度残差对 q 的梯度恒为零；本用例用非零 J_vq 核对
+    全部四块（期望值直接由合同矩阵公式独立算出，不调用生产导数）。
+    """
+    NQ, NX = 6, 12
+    J_p = np.eye(3, NQ)
+    J_vq = np.array([
+        [0.3, 0.0, 0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.2, 0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, -0.5, 0.0, 0.0, 1.0],
+    ])
+    J_v = np.hstack([J_vq, J_p])
+    p_hit = np.array([0.4, -0.2, 0.9])
+    v_hit = np.array([0.0, -2.0, 1.0])
+    p_ee = np.array([0.5, -0.3, 1.0])
+    v_ee = np.array([0.0, -1.0, 0.0])
+    Q_p = np.eye(3) * 100.0
+    Q_v = np.diag([10.0, 20.0, 30.0])
+
+    fk = MockFKContext(
+        p_ee=p_ee, v_ee=v_ee, J_p=J_p, J_v=J_v, NQ=NQ, NX=NX
+    )
+    term = TerminalHitTerm(
+        p_hit, v_hit, Q_p, Q_v, Q_n=0.0, NQ=NQ, NX=NX
+    )
+    d = term.terminal_derivatives(np.zeros(NX), fk)
+
+    dp = p_ee - p_hit
+    dv = v_ee - v_hit
+
+    # 手算期望（合同公式，不含生产导数调用）
+    expected_l_x = np.concatenate([
+        J_p.T @ Q_p @ dp + J_vq.T @ Q_v @ dv,
+        J_p.T @ Q_v @ dv,
+    ])
+    expected_l_xx = np.zeros((NX, NX))
+    expected_l_xx[:NQ, :NQ] = J_p.T @ Q_p @ J_p + J_vq.T @ Q_v @ J_vq
+    expected_l_xx[:NQ, NQ:] = J_vq.T @ Q_v @ J_p
+    expected_l_xx[NQ:, :NQ] = J_p.T @ Q_v @ J_vq
+    expected_l_xx[NQ:, NQ:] = J_p.T @ Q_v @ J_p
+
+    np.testing.assert_allclose(d.l_x, expected_l_x, atol=1e-9)
+    np.testing.assert_allclose(d.l_xx, expected_l_xx, atol=1e-9)
+
+    # 交叉块必须非零（旧实现恒为零的证据），且 Hessian 对称
+    assert np.linalg.norm(d.l_xx[:NQ, NQ:]) > 0.0
+    assert np.allclose(d.l_xx, d.l_xx.T)
+
+    # 一阶位置块中速度耦合贡献必须出现：去掉 J_vq 后 l_x[:nq] 应改变
+    J_v_zero = np.hstack([np.zeros((3, NQ)), J_p])
+    fk_zero = MockFKContext(
+        p_ee=p_ee, v_ee=v_ee, J_p=J_p, J_v=J_v_zero, NQ=NQ, NX=NX
+    )
+    d_zero = term.terminal_derivatives(np.zeros(NX), fk_zero)
+    np.testing.assert_allclose(
+        d_zero.l_x[:NQ], J_p.T @ Q_p @ dp, atol=1e-9
+    )
+    # qdot 块与 q 块的耦合无关：两种 J_vq 下末尾块一致
+    np.testing.assert_allclose(
+        d.l_x[NQ:], d_zero.l_x[NQ:], atol=1e-12
+    )
+    np.testing.assert_allclose(
+        d.l_xx[NQ:, NQ:], d_zero.l_xx[NQ:, NQ:], atol=1e-12
+    )
+    assert np.allclose(d_zero.l_xx[:NQ, NQ:], 0.0)
+    assert np.allclose(d_zero.l_xx[NQ:, :NQ], 0.0)
 
 
 # ── JointLimitTerm 测试 ──
@@ -559,6 +768,213 @@ def test_xwall_stub_raises():
         XWallTerm(limit_x=-0.1, Q_x=1.0, body_names=["r_link3"])
 
 
+# ── FKContext.velocity_jacobian 合同测试（T3）──
+# 使用状态相关的 mock env：v_ee = A·qdot + g(q)，其中 g(q) 非线性，
+# 用于独立验证速度雅可比（qdot 块为 J_p，q 块为 g(q) 的中心差分）。
+
+
+def _default_velocity_x():
+    """velocity_jacobian 用例的固定状态 x=[q, qdot]。"""
+    return np.array(
+        [1.0, 0.5, 2.0, 0.3, -0.4, 0.7,
+         0.2, -0.1, 0.3, 0.0, 0.1, -0.2]
+    )
+
+
+class _MockVelocityEnv:
+    """非线性末端速度 mock env（无 MuJoCo）。
+
+    get_ee_vel = A·qdot + [q0³, q1²·q2, sin(q3)]：q 方向导数非平凡，
+    便于用独立中心差分核对 velocity_jacobian 的 q 块；同时记录调用次数，
+    用于验证“同状态重复调用命中缓存、不重复扰动环境”。
+    """
+
+    NX = 12
+    NQ = 6
+    NU = 6
+    A = np.array([
+        [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 2.0, 0.0, 0.0, 0.0],
+    ])
+    P0 = np.array([0.5, -0.3, 1.0])
+
+    def __init__(self):
+        self.state = np.zeros(12)
+        self.set_calls = 0
+        self.vel_calls = 0
+        self.fail_vel = False
+
+    def set_arm_state(self, x):
+        self.state = np.array(x, dtype=np.float64).copy()
+        self.set_calls += 1
+
+    def get_ee_pos(self):
+        q = self.state[:self.NQ]
+        return self.P0 + self.A @ q
+
+    def get_ee_vel(self):
+        self.vel_calls += 1
+        if self.fail_vel:
+            raise RuntimeError("注入的 get_ee_vel 异常")
+        q = self.state[:self.NQ]
+        qdot = self.state[self.NQ:]
+        nonlinear = np.array([q[0] ** 3, q[1] ** 2 * q[2], np.sin(q[3])])
+        return self.A @ qdot + nonlinear
+
+    def get_ee_jacp(self):
+        return self.A.copy()
+
+    def get_ee_jacr(self):
+        return np.zeros((3, self.NQ))
+
+    def get_ee_normal(self):
+        return np.array([1.0, 0.0, 0.0])
+
+
+def _independent_velocity_q_block(env, x, eps):
+    """独立中心差分：返回 v_ee 对 q 的 3×NQ 数值雅可比。"""
+    q_block = np.zeros((3, env.NQ))
+    for j in range(env.NQ):
+        xp = x.copy()
+        xp[j] += eps
+        env.set_arm_state(xp)
+        v_plus = env.get_ee_vel()
+        xm = x.copy()
+        xm[j] -= eps
+        env.set_arm_state(xm)
+        v_minus = env.get_ee_vel()
+        q_block[:, j] = (v_plus - v_minus) / (2.0 * eps)
+    env.set_arm_state(x)
+    return q_block
+
+
+def test_velocity_jacobian_contract_on_mock_env():
+    """FKContext.velocity_jacobian 合同：维度、qdot 块、q 块、缓存与状态恢复。
+
+    合同要点：
+      1) 必须先 update(x)，否则 RuntimeError；
+      2) 返回 (3, NX)：qdot 块（列 nq:2nq）等于 env.get_ee_jacp()；
+      3) q 块（列 0:nq）等于 v_ee 对 q 的中心差分（独立差分两档步长核验）；
+      4) 默认 epsilon 为 velocity_epsilon（1e-6）；
+      5) 调用结束后 env 恢复到调用前的 x，且同状态重复调用命中缓存。
+    """
+    env = _MockVelocityEnv()
+    fk = FKContext(env)
+    x = _default_velocity_x()
+
+    # 未 update 前应拒绝
+    with pytest.raises(RuntimeError):
+        fk.velocity_jacobian()
+
+    fk.update(x)
+    assert fk.velocity_epsilon == pytest.approx(1e-6)
+    # 复制一份：实现返回持久缓冲区，后续重算会原地覆盖
+    J = fk.velocity_jacobian().copy()
+
+    assert J.shape == (3, 12)
+    # qdot 块 == 位置雅可比（解析量，不应有数值误差）
+    np.testing.assert_allclose(J[:, 6:], env.get_ee_jacp(), atol=1e-12)
+    # q 块 == 独立中心差分（两档步长）
+    for eps in (1e-7, 1e-6):
+        q_block_fd = _independent_velocity_q_block(env, x, eps)
+        np.testing.assert_allclose(
+            J[:, :6], q_block_fd, atol=1e-8,
+            err_msg=f"eps={eps} 时 velocity_jacobian 的 q 块与独立中心差分不一致",
+        )
+    # 默认 epsilon 下的 q 块解析值（g(q) 的偏导，非对角结构）
+    expected_q_block = np.array([
+        [3.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        [0.0, 2.0, 0.25, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 0.9553364891256061, 0.0, 0.0],
+    ])
+    np.testing.assert_allclose(J[:, :6], expected_q_block, atol=1e-9)
+    # 调用后环境状态恢复（差分扰动不泄漏）
+    np.testing.assert_array_equal(env.state, x)
+
+    # 同状态重复调用：命中缓存，不再扰动 env / 调用 get_ee_vel
+    set_calls = env.set_calls
+    vel_calls = env.vel_calls
+    J_again = fk.velocity_jacobian().copy()
+    assert env.set_calls == set_calls
+    assert env.vel_calls == vel_calls
+    np.testing.assert_array_equal(J_again, J)
+
+    # update 新状态后缓存失效、重新计算且数值改变
+    x2 = x.copy()
+    x2[0] = -0.7
+    x2[3] = 0.9
+    fk.update(x2)
+    J_new = fk.velocity_jacobian()
+    assert J_new[0, 0] == pytest.approx(3.0 * (-0.7) ** 2, abs=1e-6)
+    assert not np.allclose(J_new[:, :6], J[:, :6])
+
+
+def test_velocity_jacobian_epsilon_override_and_validation():
+    """velocity_jacobian 支持 epsilon 覆盖，并拒绝非有限/非正步长。"""
+    env = _MockVelocityEnv()
+    x = _default_velocity_x()
+    # velocity_epsilon 属性可配置（立方项 g0=q0³ 的中心差分为 3q0²+eps²）
+    fk_custom = FKContext(env)
+    fk_custom.velocity_epsilon = 1e-2
+    fk_custom.update(x)
+    J_custom = fk_custom.velocity_jacobian()
+    assert J_custom[0, 0] == pytest.approx(3.0 + 1e-4, abs=1e-6)
+
+    # 显式 epsilon 覆盖默认值
+    env2 = _MockVelocityEnv()
+    fk_override = FKContext(env2)
+    fk_override.update(x)
+    J_override = fk_override.velocity_jacobian(epsilon=1e-2)
+    assert J_override[0, 0] == pytest.approx(3.0 + 1e-4, abs=1e-6)
+
+    # 显式默认步长与属性默认一致
+    env3 = _MockVelocityEnv()
+    fk_default = FKContext(env3)
+    fk_default.update(x)
+    J_default = fk_default.velocity_jacobian(epsilon=1e-6)
+    assert J_default[0, 0] == pytest.approx(3.0, abs=1e-9)
+
+    # 非法步长：0 / 负数 / NaN / inf 均应拒绝
+    for bad in (0.0, -1e-6, float("nan"), float("inf")):
+        env_bad = _MockVelocityEnv()
+        fk_bad = FKContext(env_bad)
+        fk_bad.update(x)
+        with pytest.raises(ValueError):
+            fk_bad.velocity_jacobian(epsilon=bad)
+
+
+def test_velocity_jacobian_returns_readonly_view():
+    """velocity_jacobian 返回只读视图（合同要求，防止调用方意外改写缓存）。"""
+    env = _MockVelocityEnv()
+    fk = FKContext(env)
+    fk.update(_default_velocity_x())
+    J = fk.velocity_jacobian()
+    assert not J.flags.writeable
+    with pytest.raises(ValueError):
+        J[0, 0] = 1.0
+
+
+def test_velocity_jacobian_restores_env_on_error():
+    """差分过程中 env 抛异常时，velocity_jacobian 仍恢复 env 状态（try/finally）。"""
+    env = _MockVelocityEnv()
+    fk = FKContext(env)
+    x = _default_velocity_x()
+    fk.update(x)
+
+    env.fail_vel = True
+    with pytest.raises(RuntimeError):
+        fk.velocity_jacobian()
+    # 异常路径也必须把 env 恢复到 x（不留下 +eps 扰动状态）
+    np.testing.assert_array_equal(env.state, x)
+
+    # 恢复后同一实例可继续正常计算
+    env.fail_vel = False
+    J = fk.velocity_jacobian()
+    assert np.all(np.isfinite(J))
+    np.testing.assert_array_equal(env.state, x)
+
+
 # ── TubeHittingCostWrapper 终端委托测试（C4）──
 # 验证 softmin 关闭/单候选时 terminal_cost/derivatives 委托给 base_cost，
 # softmin 开启多候选时走自身 softmin 路径。全部使用替身，不依赖 MuJoCo。
@@ -613,6 +1029,9 @@ class _RecordingBaseCost:
         self.Q_v = np.eye(3)
         self.Q_n = 0.0
         self.n_des = None
+        # CompositeCost 显式角色声明的兼容属性（T3 合同）
+        self.hit_term = None
+        self.extra_terminal_terms = ()
 
     def terminal_cost(self, x):
         self.terminal_calls += 1
@@ -687,7 +1106,7 @@ def test_tube_wrapper_delegates_terminal_derivatives_when_softmin_off():
 def test_tube_wrapper_delegates_when_softmin_on_but_single_candidate():
     """C4: softmin 开启但仅单候选（M<=1）时仍委托（len(candidates)>1 为 False）。"""
     from src.ilqt.tube_cost import TubeHittingCostWrapper
-    from src.ilqt.tube_types import TubeConfig, HittingTube
+    from src.ilqt.tube_types import HittingTube, TubeConfig
 
     single_tube = HittingTube(
         k_candidates=np.array([10]),
@@ -714,7 +1133,7 @@ def test_tube_wrapper_delegates_when_softmin_on_but_single_candidate():
 def test_tube_wrapper_uses_softmin_when_enabled_multi_candidate():
     """C4: softmin 开启且多候选（M>1）时不委托，走自身 softmin 路径。"""
     from src.ilqt.tube_cost import TubeHittingCostWrapper
-    from src.ilqt.tube_types import TubeConfig, HittingTube
+    from src.ilqt.tube_types import HittingTube, TubeConfig
 
     multi_tube = HittingTube(
         k_candidates=np.array([9, 10, 11]),

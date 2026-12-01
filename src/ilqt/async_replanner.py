@@ -28,9 +28,10 @@ import copy
 import logging
 import threading
 import time
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING
 
 import numpy as np
 
@@ -43,6 +44,9 @@ if TYPE_CHECKING:
     from src.ilqt.solver import ILQTSolver
 
 logger = logging.getLogger(__name__)
+
+# R1-E8：worker 侧丢弃明细的硬上限（防无限增长；超出部分只保留计数）。
+_DIAG_MAX_DISCARD_RECORDS = 256
 
 
 @dataclass
@@ -98,6 +102,16 @@ class PlanResult:
     error: str | None = None
     # 结果所属代际（AsyncReplanner 发布时回填 request.generation）
     generation: int = 0
+    # T6/T7 生产贯通诊断：本次规划实际采用的目标与策略（冻结回合事实）。
+    far_plan_policy: str = "jt"
+    solver_step_policy: str = "line_search"
+    objective_id: str = ""
+    formula_version: str = ""
+    # T8 执行证据（B3）：本次规划携带的目标报告与安装来源元数据。
+    objective_report: object = None
+    control_origin: str = "unknown"
+    solver_control_hash: str | None = None
+    installed_source_hash: str | None = None
 
     def __post_init__(self) -> None:
         """按 ``nu`` 归一化三条控制序列的形状。
@@ -163,6 +177,8 @@ class AsyncReplanner:
         state: object | None = None,
         model_path: "Path | None" = None,
         planning_env_factory: "Callable[[], RobotEnv] | None" = None,
+        objective_factory: object | None = None,
+        objective_inputs: object | None = None,
     ) -> None:
         """初始化异步重规划器（RM65 延迟构造 / R1D 工厂注入两条路径）。
 
@@ -193,12 +209,17 @@ class AsyncReplanner:
         self._replan_fn = replan_fn
         # 静态配置：MPCConfig + RobotLimits + ILQTSolver 直接注入，
         # 后台线程调用 do_replan(request, env_plan, state, config, robot_limits, solver)
-        self._config: "MPCConfig" = config
-        self._robot_limits: "RobotLimits" = robot_limits
+        # 回合冻结：配置/规划限位在重规划器创建时深拷贝，外部回合中途修改
+        # 不改变已提交请求的规划语义；目标工厂/Inputs 同样只读快照。
+        self._config: "MPCConfig" = copy.deepcopy(config)
+        self._robot_limits: "RobotLimits" = copy.deepcopy(robot_limits)
         self._solver: "ILQTSolver" = solver
         self._state = state
         self._env = env
         self._planning_env_factory = planning_env_factory
+        # 目标工厂/冻结输入（T6）：创建时快照，submit/换回合不重读。
+        self._objective_factory = objective_factory
+        self._objective_inputs = objective_inputs
 
         # 创建独立 MjData 的规划环境（RM65：共享 MjModel 只读/独立 MjData；
         # R1D：工厂交付完全独立实例，后台线程独占）
@@ -230,6 +251,16 @@ class AsyncReplanner:
         self._stop_join_timeout_s: float = 5.0
         # 迟到的非当代结果丢弃计数（诊断用）
         self._dropped_stale_count: int = 0
+        # R1-E8：后台线程自有诊断快照（worker 不写 recorder）。按代重置：
+        # start() 开启新一代时清空，保证 reset/代际隔离；记录本代
+        # 请求/发布/消费计数与 worker 侧丢弃明细（原因 + 请求步 + 代际）。
+        self._diag_requested: int = 0
+        self._diag_published: int = 0
+        self._diag_consumed: int = 0
+        self._diag_discarded: int = 0
+        self._diag_discard_reasons: dict[str, int] = {}
+        self._diag_discard_records: list[dict[str, object]] = []
+        self._diag_discard_overflow: int = 0
 
         # 请求/结果
         self._request: PlanRequest | None = None
@@ -300,6 +331,8 @@ class AsyncReplanner:
             self._result = None
             self._has_new_plan = False
             self._is_planning = False
+            # R1-E8：新一代清空 worker 诊断（reset / 代际隔离）。
+            self._reset_generation_diagnostics_locked()
         self._thread = threading.Thread(target=self._planner_loop, daemon=True)
         self._thread.start()
         logger.info("AsyncReplanner: 后台规划线程已启动（generation=%d）", self._epoch)
@@ -368,6 +401,8 @@ class AsyncReplanner:
             self._request = submitted
             self._is_planning = True
             self.submit_count += 1
+            # R1-E8：worker 侧请求计数（主线程在锁内累加，worker 只读）。
+            self._diag_requested += 1
         self._request_event.set()
         return True
 
@@ -387,6 +422,9 @@ class AsyncReplanner:
             result = self._result
             self._result = None
             self._has_new_plan = False
+            if result is not None:
+                # R1-E8：主线程真正取走结果才计消费（worker 不写记录）。
+                self._diag_consumed += 1
         if result is not None:
             self.complete_count += 1
             self.replan_durations_ms.append(result.plan_duration_ms)
@@ -397,6 +435,70 @@ class AsyncReplanner:
         """后台线程是否正在规划。"""
         with self._lock:
             return self._is_planning
+
+    def _reset_generation_diagnostics_locked(self) -> None:
+        """清空本代 worker 诊断（调用方必须持有 ``_lock``）。"""
+        self._diag_requested = 0
+        self._diag_published = 0
+        self._diag_consumed = 0
+        self._diag_discarded = 0
+        self._diag_discard_reasons = {}
+        self._diag_discard_records = []
+        self._diag_discard_overflow = 0
+
+    def _record_generation_discard_locked(self, request: PlanRequest, request_generation: int) -> None:
+        """记录一条跨代丢弃明细（调用方必须持有 ``_lock``）。"""
+        self._dropped_stale_count += 1
+        self._diag_discarded += 1
+        self._diag_discard_reasons["generation"] = (
+            int(self._diag_discard_reasons.get("generation", 0)) + 1
+        )
+        if len(self._diag_discard_records) < _DIAG_MAX_DISCARD_RECORDS:
+            self._diag_discard_records.append(
+                {
+                    "reason": "generation",
+                    "request_step": int(request.step),
+                    "request_generation": int(request_generation),
+                    "current_generation": int(self._epoch),
+                }
+            )
+        else:
+            self._diag_discard_overflow += 1
+
+    def diagnostic_snapshot(self) -> Mapping[str, object]:
+        """返回本代后台诊断快照（冻结深拷贝；worker 不直接写 recorder）。
+
+        结构（Task 8 诊断合同）：
+        - ``schema_version``：快照版本（当前 1）；
+        - ``generation``：当前规划代际；
+        - ``requested`` / ``published`` / ``consumed`` / ``discarded``：本代
+          submit / 发布 / 主线程取走 / worker 侧丢弃计数；
+        - ``discarded_by_reason``：丢弃原因计数（当前为 generation；
+          缺失 ``elapsed`` 等消费侧拒绝由 controller 记录）；
+        - ``discard_records``：丢弃明细（请求步、请求代际、当前代际）；
+        - ``pending`` / ``has_unconsumed_result`` / ``stop_timed_out``：状态。
+
+        返回结构为全新深拷贝：调用方修改不会影响内部状态，主线程可在收尾
+        （``MPCController.stop``）读取并写入 recorder，worker 自身不写。
+        """
+        with self._lock:
+            return {
+                "schema_version": 1,
+                "generation": int(self._epoch),
+                "requested": int(self._diag_requested),
+                "published": int(self._diag_published),
+                "consumed": int(self._diag_consumed),
+                "discarded": int(self._diag_discarded),
+                "discarded_by_reason": {
+                    str(reason): int(count)
+                    for reason, count in self._diag_discard_reasons.items()
+                },
+                "discard_records": [dict(record) for record in self._diag_discard_records],
+                "discard_overflow": int(self._diag_discard_overflow),
+                "pending": bool(self._is_planning),
+                "has_unconsumed_result": bool(self._has_new_plan),
+                "stop_timed_out": bool(self._stop_timed_out),
+            }
 
     def _ensure_env_plan(self) -> "RobotEnv":
         """确保独立规划环境就绪（线程安全，主线程/后台线程均可调用）。
@@ -477,9 +579,19 @@ class AsyncReplanner:
             request_generation = request.generation
 
             try:
+                injection: dict[str, object] = {}
+                if (
+                    self._objective_factory is not None
+                    or self._objective_inputs is not None
+                ):
+                    injection = {
+                        "objective_factory": self._objective_factory,
+                        "objective_inputs": self._objective_inputs,
+                    }
                 result = self._replan_fn(
                     request, env_plan, self._state,
                     self._config, self._robot_limits, self._solver,
+                    **injection,
                 )
             except Exception as e:
                 logger.error(f"AsyncReplanner: 规划异常: {e}", exc_info=True)
@@ -493,6 +605,8 @@ class AsyncReplanner:
                     error=f"{type(e).__name__}: {e}",
                     request_step=request.step,
                     generation=request_generation,
+                    objective_report=getattr(e, "objective_report", None),
+                    control_origin="unknown",
                 )
             finally:
                 t_dur = (time.perf_counter() - t_start) * 1000
@@ -509,7 +623,9 @@ class AsyncReplanner:
             # 写入结果，通知主线程；非当代结果直接丢弃，不置 _has_new_plan
             with self._lock:
                 if request_generation != self._epoch:
-                    self._dropped_stale_count += 1
+                    # R1-E8：丢弃明细只进 worker 自有诊断快照，不进入 accepted，
+                    # 也不写 recorder（主线程收尾统一读取）。
+                    self._record_generation_discard_locked(request, request_generation)
                     self._is_planning = False
                     logger.info(
                         "ASYNC_DISCARD generation=%d epoch=%d step=%d",
@@ -519,6 +635,7 @@ class AsyncReplanner:
                 self._result = result
                 self._has_new_plan = True
                 self._is_planning = False
+                self._diag_published += 1
 
             logger.info(
                 f"ASYNC_PLAN done: step={request.step} k_hit={result.k_hit_new} "

@@ -22,6 +22,7 @@ from typing import Any
 
 import numpy as np
 import pytest
+from test_execution_evidence_runner import _MemoryEvidence
 
 from src.ilqt import episode_runner as episode_runner_module
 from src.ilqt.episode_runner import EpisodeRunner
@@ -188,6 +189,7 @@ def _runner(
     executor: _RecordingExecutor,
     on_executed_hooks: list | None = None,
     post_exec_hooks: list | None = None,
+    objective_evidence: Any | None = None,
 ) -> EpisodeRunner:
     """构造真实 runner + 记录型组件替身。"""
     return EpisodeRunner(
@@ -197,6 +199,7 @@ def _runner(
         executor=executor,
         on_executed_hooks=on_executed_hooks,
         post_exec_hooks=post_exec_hooks,
+        objective_evidence=objective_evidence,
     )
 
 
@@ -417,3 +420,34 @@ def test_on_executed_hook_error_propagates_and_stops_once() -> None:
 
     assert len(executor.executed) == 1, "抛错发生在 1 次完整 execute 之后"
     assert mpc.stop_calls == 1, "异常路径仍只 stop 一次"
+
+
+# ---------------------------------------------------------------------------
+# 7. B3/T8：hook 抛错不得把 execute 的 completed 改成 raised
+# ---------------------------------------------------------------------------
+
+
+def test_on_executed_hook_error_keeps_execute_completed() -> None:
+    """hook 抛错后已完成的执行调用保持 completed，且不重复完成。"""
+    evidence = _MemoryEvidence()
+    mpc = _ScriptedMPC(done_after=99)
+    executor = _RecordingExecutor()
+
+    def _boom(ctx: Any) -> None:
+        raise RuntimeError("on_executed boom")
+
+    runner = _runner(
+        mpc=mpc,
+        executor=executor,
+        on_executed_hooks=[_boom],
+        objective_evidence=evidence,
+    )
+
+    with pytest.raises(RuntimeError, match="on_executed boom"):
+        runner.run(max_steps=5)
+
+    assert len(executor.executed) == 1, "抛错发生在 1 次完整 execute 之后"
+    assert mpc.stop_calls == 1, "异常路径仍只 stop 一次"
+    # 执行调用在 hook 之前已 complete，hook 异常不得改写为 failed/raised。
+    assert evidence.statuses == {0: "completed"}
+    assert [event[0] for event in evidence.log] == ["consumed", "begin", "complete"]

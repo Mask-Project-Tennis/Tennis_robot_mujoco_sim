@@ -35,6 +35,7 @@ from src.ilqt.tube_builder import build_hitting_tube, search_hit_window
 from src.ilqt.tube_types import HittingTube, HitWindow, TubeConfig
 from src.robot.constants import INIT_Q_LEFT
 from src.sim.configuration.types import ResolvedV12Config
+from src.sim.episode.objective_wiring import prepare_episode_objective
 from src.sim.episode.physics import PhysicsOverride, apply_physics_override
 from src.sim.episode_runtime import (
     UNSET,
@@ -522,6 +523,11 @@ class EpisodePreparation:
     workspace_center: np.ndarray | None = None
     # A-004/F-007：目标区域来源元数据（覆盖层声明 + 未声明 unknown）
     target_metadata: dict[str, Any] | None = None
+    # B2/T6：本回合目标工厂与冻结输入。准备阶段调用工厂 ``prepare`` 恰一次
+    # 后原样存入；组装阶段只做对象透传（同一对象身份），不重新 prepare、
+    # 不跨回合缓存。默认 None 仅用于兼容旧的准备替身/旧构造点。
+    objective_factory: Any = None
+    objective_inputs: Any = None
 
 
 # ---------------------------------------------------------------------------
@@ -630,6 +636,30 @@ def prepare_episode(
     target_offset = float(config.target_offset)
     g = scene_cfg.get("ball_gravity")
     tube_cfg = _build_tube_config(cost_cfg)
+
+    # B2/T6：每回合恰一次目标 prepare。必须放在任何早退分支（击打点搜索
+    # 失败 → hit_info is None）之前，保证“不可达/到期/取消”回合与正常回合
+    # 携带同一份冻结 Inputs；之后工厂/Inputs 原样进入 EpisodePreparation，
+    # 组装阶段只做对象透传，本回合不再读取声明输入文件、不跨回合缓存。
+    # 关节名优先取本回合 bundle（V12 生产路径）；极简/直接入口 bundle 未注入
+    # 时按规划环境模型推导（与工厂 build context 同源），两者都不可用时由
+    # 工厂明确报错——首次准备失败不得静默回退到默认目标。
+    objective_joint_names = tuple(
+        str(name) for name in getattr(bundle, "joint_names", ())
+    )
+    if not objective_joint_names:
+        from src.ilqt.objectives.factory import env_joint_names
+
+        objective_joint_names = env_joint_names(planning)
+    objective_factory, objective_inputs = prepare_episode_objective(
+        config=config,
+        mpc_config=mpc_cfg,
+        cost_config=cost_cfg,
+        tube_config=tube_cfg,
+        dt=dt,
+        joint_names=objective_joint_names,
+        actuator_mode="position" if is_position_mode else "torque",
+    )
 
     # P3 物理失配：必须在首次 reset/首步前应用，且只改执行模型。规划
     # 模型保持标称估计；快照同时记录两套数组供产物审计。R1-09：快照
@@ -763,6 +793,9 @@ def prepare_episode(
         "workspace_center": _mpc_explicit_workspace_center(config),
         # A-004/F-007：目标区域元数据随回合携带（产物层据此写 target_metadata）
         "target_metadata": config.target_metadata,
+        # B2/T6：本回合目标工厂/冻结输入（同一对象进入 assembly 与结果层）
+        "objective_factory": objective_factory,
+        "objective_inputs": objective_inputs,
     }
 
     # ── 3. 击打点 + IK 可达性后过滤（旧 L716-758）───────────────────────

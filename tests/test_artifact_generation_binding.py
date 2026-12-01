@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import csv
 import dataclasses
+import hashlib
+import json
 import shutil
 import sys
 import time
@@ -23,6 +25,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -52,6 +55,7 @@ from src.sim.artifacts import (
 )
 from src.sim.artifacts import replay as replay_module
 from src.sim.artifacts.consumer_io import has_protocol_signal
+from src.sim.artifacts.snapshot import write_episode_artifacts_with_projection
 from src.sim.configuration.resolution import resolve_v12_config
 
 
@@ -457,3 +461,278 @@ def test_validate_completed_artifacts_rejects_changed_generation(
     missing = resume_module._validate_completed_artifacts(
         case["resolved"], without_generation, case["run_root"])
     assert any("缺少 metrics 代际记录" in item for item in missing)
+
+
+# ---------------------------------------------------------------------------
+# B2/T7：可选目标输入快照（加载时 raw_bytes + sha256 中性数据）
+# ---------------------------------------------------------------------------
+#
+# 目标实现把“声明输入文件”的加载时原始字节与内容哈希作为中性数据交给
+# artifacts；产物层只负责持久化与复核，不知道 joint_reference 等目标语义。
+# 关键语义：源文件删除/改写后仍能从产物快照重建；篡改内容必须拒绝；同内容
+# 不同来源路径的语义哈希不变；历史产物没有该字段时按“未知”处理、不补填。
+
+_INPUT_SNAPSHOT_ROLE = "joint_reference"
+_INPUT_JOINT_NAMES: tuple[str, ...] = (
+    "r_joint1",
+    "r_joint2",
+    "r_joint3",
+    "r_joint4",
+    "r_joint5",
+    "r_joint6",
+)
+
+
+def _reference_yaml_bytes(rows: int = 6) -> bytes:
+    """构造 YAML 兼容的参考输入字节（JSON 是 YAML 子集，避免测试依赖转储差异）。"""
+    payload = {
+        "schema_version": 1,
+        "dt": 0.02,
+        "joint_names": list(_INPUT_JOINT_NAMES),
+        "q_ref": [
+            [0.01 * (row + 0.5 * column) for column in range(len(_INPUT_JOINT_NAMES))]
+            for row in range(rows)
+        ],
+    }
+    return json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+
+def _input_snapshot_entry(
+    raw_bytes: bytes,
+    source_path: Path | None = None,
+) -> dict[str, Any]:
+    """构造 artifacts 侧中性输入快照数据（role/sha256/raw_bytes/source_path）。"""
+    return {
+        "role": _INPUT_SNAPSHOT_ROLE,
+        "sha256": hashlib.sha256(raw_bytes).hexdigest(),
+        "raw_bytes": raw_bytes,
+        "source_path": source_path,
+    }
+
+
+def _publish_with_input_snapshot(
+    config: Any,
+    output_dir: Path,
+    *,
+    raw_bytes: bytes,
+    source_path: Path | None = None,
+) -> dict[str, Any]:
+    """经真实 writer 发布一回合产物，并携带一个中性输入快照。"""
+    return write_episode_artifacts_with_projection(
+        _fabricated_result(config, frames=3),
+        output_dir,
+        input_snapshots={
+            _INPUT_SNAPSHOT_ROLE: _input_snapshot_entry(raw_bytes, source_path)
+        },
+    )
+
+
+def _load_artifacts(output_dir: Path) -> Any:
+    """用公开读取入口加载产物（不做任何手写清单/哈希修复）。"""
+    return artifacts_package.load_episode_artifacts(output_dir)
+
+
+def test_input_snapshot_persisted_and_source_deletion_tolerated(
+    resolved_config: Any,
+    tmp_path: Path,
+) -> None:
+    """raw_bytes 原样落盘、名单登记，源文件删除后仍可读出相同字节与哈希。"""
+    config = dataclasses.replace(resolved_config, seed=110)
+    raw = _reference_yaml_bytes()
+    source = tmp_path / "joint_reference.yaml"
+    source.write_bytes(raw)
+    output = tmp_path / "episode"
+
+    payload = _publish_with_input_snapshot(
+        config, output, raw_bytes=raw, source_path=source
+    )
+    digest = hashlib.sha256(raw).hexdigest()
+    assert payload["input_sha256"][_INPUT_SNAPSHOT_ROLE] == digest
+
+    stored = (
+        output / "snapshot" / "files" / "inputs" / f"{_INPUT_SNAPSHOT_ROLE}.bin"
+    )
+    assert stored.is_file(), "输入快照必须按角色落盘到 snapshot/files/inputs/"
+    assert stored.read_bytes() == raw, "落盘必须是加载时原始字节（逐字节一致）"
+
+    manifest = json.loads(
+        (output / "snapshot" / "manifest.json").read_text(encoding="utf-8")
+    )
+    roles = {entry["role"] for entry in manifest["files"]}
+    assert _INPUT_SNAPSHOT_ROLE in roles, "输入快照角色必须登记在快照清单中"
+
+    # 源文件删除：仍然可以从产物快照读出加载时字节与哈希。
+    source.unlink()
+    snapshots = _load_artifacts(output).input_snapshots
+    assert set(snapshots) == {_INPUT_SNAPSHOT_ROLE}
+    snapshot = snapshots[_INPUT_SNAPSHOT_ROLE]
+    assert snapshot.role == _INPUT_SNAPSHOT_ROLE
+    assert snapshot.sha256 == digest
+    assert snapshot.raw_bytes == raw
+    assert snapshot.relative_path.endswith(f"{_INPUT_SNAPSHOT_ROLE}.bin")
+
+
+def test_input_snapshot_keeps_load_time_bytes_after_source_mutation(
+    resolved_config: Any,
+    tmp_path: Path,
+) -> None:
+    """加载与落盘之间改写源文件不能替换来源：产物保存加载时字节。"""
+    config = dataclasses.replace(resolved_config, seed=111)
+    raw = _reference_yaml_bytes()
+    source = tmp_path / "joint_reference.yaml"
+    source.write_bytes(raw)
+    output = tmp_path / "episode"
+    _publish_with_input_snapshot(config, output, raw_bytes=raw, source_path=source)
+
+    changed = raw.replace(b"0.01", b"9.99")
+    source.write_bytes(changed)
+    snapshot = _load_artifacts(output).input_snapshots[_INPUT_SNAPSHOT_ROLE]
+    assert snapshot.raw_bytes == raw, "产物不得保存落盘后源文件的当前内容"
+    assert snapshot.sha256 == hashlib.sha256(raw).hexdigest()
+
+
+def test_input_snapshot_rebuilds_joint_reference_after_source_deleted(
+    resolved_config: Any,
+    tmp_path: Path,
+) -> None:
+    """B2/T7 端到端：源文件删除后从产物快照字节重建关节参考目标窗口。"""
+    config = dataclasses.replace(resolved_config, seed=112)
+    raw = _reference_yaml_bytes()
+    source = tmp_path / "joint_reference.yaml"
+    source.write_bytes(raw)
+    output = tmp_path / "episode"
+    _publish_with_input_snapshot(config, output, raw_bytes=raw, source_path=source)
+    source.unlink()
+
+    from src.ilqt.objectives.reference import (
+        JointReference,
+        load_joint_reference_from_bytes,
+    )
+
+    snapshot = _load_artifacts(output).input_snapshots[_INPUT_SNAPSHOT_ROLE]
+    loaded = load_joint_reference_from_bytes(
+        snapshot.raw_bytes, source_path=Path(snapshot.relative_path)
+    )
+    reference = JointReference.from_snapshot(loaded)
+    assert reference.snapshot.sha256 == snapshot.sha256
+    window = reference.window(
+        start_step=2,
+        horizon=2,
+        dt=0.02,
+        joint_names=_INPUT_JOINT_NAMES,
+    )
+    expected = np.asarray(
+        json.loads(raw.decode("utf-8"))["q_ref"], dtype=np.float64
+    )[2:5]
+    np.testing.assert_array_equal(window, expected)
+
+
+@pytest.mark.parametrize(
+    "tamper",
+    (
+        pytest.param(lambda raw: raw[::-1], id="same-length-different-content"),
+        pytest.param(lambda raw: raw + b"\ntampered: true\n", id="appended-bytes"),
+    ),
+)
+def test_tampered_input_snapshot_rejected(
+    resolved_config: Any,
+    tmp_path: Path,
+    tamper: Any,
+) -> None:
+    """篡改产物快照内容（同长度或改长度）后读取必须抛 ArtifactIntegrityError。"""
+    config = dataclasses.replace(resolved_config, seed=113)
+    raw = _reference_yaml_bytes()
+    output = tmp_path / "episode"
+    _publish_with_input_snapshot(config, output, raw_bytes=raw)
+
+    stored = (
+        output / "snapshot" / "files" / "inputs" / f"{_INPUT_SNAPSHOT_ROLE}.bin"
+    )
+    stored.write_bytes(tamper(raw))
+    with pytest.raises(ArtifactIntegrityError):
+        _load_artifacts(output)
+
+
+def test_input_snapshot_declared_sha_mismatch_rejected_on_write(
+    resolved_config: Any,
+    tmp_path: Path,
+) -> None:
+    """声明 sha256 与实际字节不符：writer 在任何发布前就拒绝。"""
+    config = dataclasses.replace(resolved_config, seed=114)
+    raw = _reference_yaml_bytes()
+    output = tmp_path / "episode"
+    entry = _input_snapshot_entry(raw)
+    entry["sha256"] = "0" * 64
+    with pytest.raises(ArtifactIntegrityError):
+        write_episode_artifacts_with_projection(
+            _fabricated_result(config, frames=3),
+            output,
+            input_snapshots={_INPUT_SNAPSHOT_ROLE: entry},
+        )
+    assert not (output / "v12_episode.json").exists(), "失败写入不得发布产物"
+
+
+def test_unknown_input_snapshot_role_rejected(
+    resolved_config: Any,
+    tmp_path: Path,
+) -> None:
+    """未声明的输入角色不得进入产物（避免无合同的数据通道）。"""
+    config = dataclasses.replace(resolved_config, seed=115)
+    raw = _reference_yaml_bytes()
+    entry = _input_snapshot_entry(raw)
+    with pytest.raises(ValueError):
+        write_episode_artifacts_with_projection(
+            _fabricated_result(config, frames=3),
+            tmp_path / "episode",
+            input_snapshots={"not_a_declared_role": entry},
+        )
+
+
+def test_absent_input_snapshot_read_as_empty_mapping(
+    resolved_config: Any,
+    tmp_path: Path,
+) -> None:
+    """不携带输入快照时历史语义不变：payload 角色摘要为空、读取得到空映射。"""
+    config = dataclasses.replace(resolved_config, seed=116)
+    output = tmp_path / "episode"
+    payload = write_episode_artifacts(_fabricated_result(config, frames=3), output)
+    assert payload["input_sha256"].get(_INPUT_SNAPSHOT_ROLE) in (None, "")
+    assert _load_artifacts(output).input_snapshots == {}
+
+
+def test_input_snapshot_content_hash_survives_path_relocation(
+    resolved_config: Any,
+    tmp_path: Path,
+) -> None:
+    """同内容不同来源路径重定位：语义哈希（内容摘要）不变。"""
+    raw = _reference_yaml_bytes()
+    first_source = tmp_path / "first" / "joint_reference.yaml"
+    second_source = tmp_path / "second" / "joint_reference.yaml"
+    first_source.parent.mkdir()
+    second_source.parent.mkdir()
+    first_source.write_bytes(raw)
+    second_source.write_bytes(raw)
+
+    first = _publish_with_input_snapshot(
+        dataclasses.replace(resolved_config, seed=117),
+        tmp_path / "episode_first",
+        raw_bytes=raw,
+        source_path=first_source,
+    )
+    second = _publish_with_input_snapshot(
+        dataclasses.replace(resolved_config, seed=117),
+        tmp_path / "episode_second",
+        raw_bytes=raw,
+        source_path=second_source,
+    )
+    digest = hashlib.sha256(raw).hexdigest()
+    assert first["input_sha256"][_INPUT_SNAPSHOT_ROLE] == digest
+    assert second["input_sha256"][_INPUT_SNAPSHOT_ROLE] == digest
+    first_snapshot = _load_artifacts(tmp_path / "episode_first").input_snapshots[
+        _INPUT_SNAPSHOT_ROLE
+    ]
+    second_snapshot = _load_artifacts(tmp_path / "episode_second").input_snapshots[
+        _INPUT_SNAPSHOT_ROLE
+    ]
+    assert first_snapshot.raw_bytes == second_snapshot.raw_bytes == raw
+    assert first_snapshot.relative_path == second_snapshot.relative_path

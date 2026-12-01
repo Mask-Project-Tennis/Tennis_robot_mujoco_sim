@@ -27,7 +27,6 @@ from src.real.runner_factory import (
     build_solver,
 )
 
-
 # ── RED 4: PlanRequest 包含 d_hat/d_follow ──────────────────────────────
 
 
@@ -154,26 +153,31 @@ def test_do_replan_accepts_mpc_config() -> None:
 def test_q_tcp_soft_flows_to_production_cost(monkeypatch) -> None:
     """MPCConfig.Q_tcp_soft / Q_qdot_limit 通过 do_replan 到达生产路径代价项。
 
-    生产路径（build_production_cost）将 Q_tcp_soft 传入 TcpSoftTerm，
-    Q_qdot_limit 传入 QdotLimitTerm（替代旧 HittingCost 扁平参数的 CompositeCost 组装路径）。
+    生产路径（目标工厂 build_objective）将 Q_tcp_soft 传入 TcpSoftTerm、
+    Q_qdot_limit 传入 QdotLimitTerm（统一 PlanningObjective 装配路径）。
     """
-    from src.ilqt.cost_terms import TcpSoftTerm, QdotLimitTerm
+    from src.ilqt.cost_terms import QdotLimitTerm, TcpSoftTerm
     from src.ilqt.replan_core import do_replan
 
     tcp_captured: dict = {}
     orig_tcp_init = TcpSoftTerm.__init__
 
     def tcp_spy(self, *a, **kw):
-        tcp_captured["Q_tcp_soft"] = kw.get("Q_tcp_soft", 0.0)
-        tcp_captured["tcp_threshold"] = kw.get("tcp_threshold", 1.44)
+        # 生产目标工厂按位置参数构造：TcpSoftTerm(Q_tcp_soft, threshold, ...)。
+        tcp_captured["Q_tcp_soft"] = kw.get("Q_tcp_soft", a[0] if a else 0.0)
+        tcp_captured["tcp_threshold"] = kw.get(
+            "tcp_threshold", a[1] if len(a) > 1 else 1.44
+        )
         orig_tcp_init(self, *a, **kw)
 
     qdot_captured: dict = {}
     orig_qdot_init = QdotLimitTerm.__init__
 
     def qdot_spy(self, *a, **kw):
-        qdot_captured["Q_qdot_limit"] = kw.get("Q_qdot_limit", 0.0)
-        qdot_captured["qdot_limit_thresholds"] = kw.get("qdot_limit_thresholds", None)
+        qdot_captured["Q_qdot_limit"] = kw.get("Q_qdot_limit", a[0] if a else 0.0)
+        qdot_captured["qdot_limit_thresholds"] = kw.get(
+            "qdot_limit_thresholds", a[1] if len(a) > 1 else None
+        )
         orig_qdot_init(self, *a, **kw)
 
     monkeypatch.setattr(TcpSoftTerm, "__init__", tcp_spy)
@@ -181,6 +185,8 @@ def test_q_tcp_soft_flows_to_production_cost(monkeypatch) -> None:
 
     env_plan, state, config, robot_limits, solver, request = _build_plan_test_setup()
     assert config.Q_tcp_soft == 5000.0  # 测试前置条件
+    # 同时启用关节速度软限项，验证可选目标参数经工厂 settings 全链生效。
+    config.Q_qdot_limit = 3000.0
 
     do_replan(request, env_plan, state, config, robot_limits, solver)
 

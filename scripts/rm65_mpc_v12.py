@@ -31,6 +31,7 @@ import logging
 import traceback
 from collections.abc import Mapping, Sequence
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
@@ -52,7 +53,9 @@ from src.sim.v12_config import ResolvedV12Config, resolve_v12_config
 from src.sim.v12_episode import V12EpisodeResult, run_v12_episode
 
 # ── T6：统一 v2 产物（v12_episode_v2 JSON/NPZ + snapshot）──
-from src.sim.episode_artifacts import write_episode_artifacts
+# 产物写入走内部共享入口（携带目标输入快照；facade 只导出冻结 2 参版本）
+from src.sim.artifacts.snapshot import write_episode_artifacts_with_projection
+from src.sim.episode.objective_wiring import input_snapshots_by_role
 
 logging.basicConfig(
     level=logging.INFO,
@@ -744,8 +747,13 @@ def _dispatch_robot_selection(
     # R1D overlay（注册表任务 + serve 覆盖 provisional 球初态）→ 共享 V12 管线
     config = _config_or_error(parser, args, argv)
     runtime_explicit = _runtime_explicit_options(parser, args, argv)
+    # B3/T8：overlay 路径同样在调用前创建证据记录器；模块未就绪时保持旧调用。
+    objective_evidence = _new_objective_evidence()
+    run_kwargs: dict[str, Any] = {}
+    if objective_evidence is not None:
+        run_kwargs["objective_evidence"] = objective_evidence
     try:
-        result = run_v12_episode(config, **runtime_explicit)
+        result = run_v12_episode(config, **runtime_explicit, **run_kwargs)
     except KeyboardInterrupt as exc:
         # R2-05：overlay 路径真实中断同样尽力留 cancelled 记录；中断不写完整
         # overlay 产物/不伪造轨迹，写盘失败只记日志，中断原样重抛。
@@ -756,6 +764,7 @@ def _dispatch_robot_selection(
             robot_id="unitree_r1d",
             output_dir=Path(config.output_dir),
             outcome="cancelled",
+            objective_evidence=_objective_evidence_snapshot(objective_evidence),
         )
         logger.error(
             "episode_cancelled=true robot=unitree_r1d path=overlay "
@@ -771,6 +780,7 @@ def _dispatch_robot_selection(
             stage="run_v12_episode",
             robot_id="unitree_r1d",
             output_dir=Path(config.output_dir),
+            objective_evidence=_objective_evidence_snapshot(objective_evidence),
         )
         logger.error(
             "episode_failed=true robot=unitree_r1d stage=run_v12_episode "
@@ -1014,6 +1024,7 @@ def _record_execution_failure(
     robot_id: str,
     output_dir: Path | None,
     outcome: str = "failed",
+    objective_evidence: Mapping[str, object] | None = None,
 ) -> Path | None:
     """尽力写旁路失败记录 ``<output>/execution_failure.json``。
 
@@ -1028,6 +1039,9 @@ def _record_execution_failure(
         robot_id: ``rm65`` 或 ``unitree_r1d``。
         output_dir: 输出根目录；None 时尝试从 result 配置推导。
         outcome: attempt 结果枚举（``failed`` / ``timed_out`` / ``cancelled``）。
+        objective_evidence: 目标/执行证据快照（中性 dict）；非 None 时经结果
+            层冻结写入记录的 ``objective`` 段（B3/T8）。附带动作只作为次级
+            错误，任何异常都不改变原始退出语义。
 
     Returns:
         写出的记录路径；未写成功时为 None。
@@ -1061,14 +1075,116 @@ def _record_execution_failure(
                 "output_dir": str(resolved_dir),
                 "artifact_error_names": [],
             },
+            # B3/T8：目标/执行证据快照经结果层冻结进记录的 ``objective`` 段
+            # （中性 JSON-safe 数据，供审计已完成的执行前缀）。None 时不写键，
+            # 保持无目标证据时的产物字节稳定。
+            objective_evidence=objective_evidence,
+        )
+        # B3/T8：旁路失败记录同时固化目标实例 hash 与已接受计划控制 hash，
+        # 便于审查失败前缀对应的目标/控制序列；证据缺失时保留 null/空列表，
+        # 不伪造、也不改变既有退出语义。
+        evidence = (
+            objective_evidence
+            if isinstance(objective_evidence, dict)
+            else {}
+        )
+        attempts = evidence.get("plan_attempts")
+        first_report: object = None
+        if isinstance(attempts, list) and attempts:
+            first_attempt = attempts[0]
+            if isinstance(first_attempt, dict):
+                first_report = first_attempt.get("objective_report")
+        record["target_identity_hash"] = (
+            first_report.get("parameter_identity_hash")
+            if isinstance(first_report, dict)
+            else None
+        )
+        accepted_plans = evidence.get("accepted_plans")
+        record["accepted_plan_hashes"] = (
+            [
+                {
+                    "plan_id": entry.get("plan_id"),
+                    "solver_control_hash": entry.get("solver_control_hash"),
+                    "installed_source_hash": entry.get("installed_source_hash"),
+                }
+                for entry in accepted_plans
+                if isinstance(entry, dict)
+            ]
+            if isinstance(accepted_plans, list)
+            else []
         )
         path = resolved_dir / "execution_failure.json"
         write_attempt_record(path, record)
         logger.info("已写旁路失败记录：%s", path)
         return path
-    except Exception:
+    except BaseException:
+        # 保护原始异常语义：本函数只在失败旁路中以次级动作调用，其内部即使
+        # 抛出 KeyboardInterrupt/SystemExit 等 BaseException 也只能记日志，
+        # 绝不能覆盖调用方正在传播的原始异常（R1-E6）。
         logger.exception("写 execution_failure.json 失败（不改变原始失败语义）")
         return None
+
+
+def _new_objective_evidence() -> Any | None:
+    """创建本回合目标/执行证据记录器（模块未就绪时返回 None）。
+
+    B3/T8：CLI 在调用 ``run_v12_episode`` 前创建同一实例，由实现层装配给
+    MPC 与 runner；正常/异常出口都能从该实例读取快照。目标证据模块
+    （``src.ilqt.objectives.reporting``）由并行切片落地，尚未就绪时静默
+    跳过：不阻塞、不改变既有退出语义。
+
+    Returns:
+        新建的 ``ObjectiveEvidenceRecorder``；不可用时为 None。
+    """
+    try:
+        from src.ilqt.objectives.reporting import ObjectiveEvidenceRecorder
+    except ImportError:
+        logger.debug(
+            "目标证据记录器尚未实现，跳过 objective_evidence：import 失败"
+        )
+        return None
+    try:
+        return ObjectiveEvidenceRecorder()
+    except Exception:
+        logger.exception("创建目标证据记录器失败，跳过 objective_evidence")
+        return None
+
+
+def _objective_evidence_snapshot(
+    recorder: Any | None,
+) -> dict[str, object] | None:
+    """读取记录器的中性证据快照；不可用时返回 None。
+
+    读取失败只记日志并返回 None：证据是次级职责，绝不能覆盖原始失败
+    异常或改变退出码/退出类型。
+
+    Args:
+        recorder: 目标证据记录器；可为 None。
+
+    Returns:
+        JSON-safe 的中性快照 dict；不可用时为 None。
+    """
+    if recorder is None:
+        return None
+    snapshot = getattr(recorder, "snapshot", None)
+    if snapshot is None:
+        return None
+    try:
+        payload = snapshot()
+    except BaseException:
+        # 证据快照是次级职责：读取期间任何 BaseException（含 Ctrl-C）都由
+        # 失败旁路吞掉并记日志，保证原始失败异常/退出语义不被覆盖（R1-E6）。
+        logger.exception(
+            "读取目标证据快照失败，失败旁路不携带 objective 段"
+        )
+        return None
+    if not isinstance(payload, Mapping):
+        logger.warning(
+            "目标证据快照不是 Mapping（%r），失败旁路不携带 objective 段",
+            type(payload),
+        )
+        return None
+    return dict(payload)
 
 
 def _is_unformed_prepare_early_stop(result: V12EpisodeResult) -> bool:
@@ -1176,7 +1292,16 @@ def _write_rm65_episode_artifacts(result: V12EpisodeResult) -> None:
     Args:
         result: 共享管线回合结果（成功或失败均可）。
     """
-    payload = write_episode_artifacts(result, Path(result.config.output_dir))
+    # 目标输入快照必须随结果一起落盘（例如 tennis_joint_reference 的
+    # joint_reference 参考字节）；无目标输入时传 None，产物字节与旧行为逐字一致。
+    input_snapshots = input_snapshots_by_role(
+        getattr(result, "input_snapshots", ())
+    ) or None
+    payload = write_episode_artifacts_with_projection(
+        result,
+        Path(result.config.output_dir),
+        input_snapshots=input_snapshots,
+    )
     logger.info(
         "v2 产物已写出：%s（schema=%s, hit=%s, physical=%s）",
         result.config.output_dir,
@@ -1247,12 +1372,20 @@ def main() -> None:
     hooks = (step_timer.hook,) if step_timer is not None else ()
     dump_path = Path(args.dump_trajectory) if args.dump_trajectory else None
     runtime_explicit = _runtime_explicit_options(parser, args, argv)
+    # B3/T8：本回合目标/执行证据记录器在调用前创建；实现层把同一实例装配给
+    # MPC 与 runner，正常/异常出口都可从它取快照。模块未就绪时为 None，此时
+    # 保持旧调用形态（不追加关键字参数）。
+    objective_evidence = _new_objective_evidence()
+    run_kwargs: dict[str, Any] = {}
+    if objective_evidence is not None:
+        run_kwargs["objective_evidence"] = objective_evidence
     try:
         result = run_v12_episode(
             config,
             dump_trajectory=dump_path,
             post_exec_hooks=hooks,
             **runtime_explicit,
+            **run_kwargs,
         )
     except KeyboardInterrupt as exc:
         # R2-05：真实 Ctrl-C 中断也必须留下结构化 cancelled attempt 记录；
@@ -1266,6 +1399,7 @@ def main() -> None:
             robot_id="rm65",
             output_dir=Path(config.output_dir),
             outcome="cancelled",
+            objective_evidence=_objective_evidence_snapshot(objective_evidence),
         )
         logger.error(
             "episode_cancelled=true robot=rm65 stage=run_v12_episode "
@@ -1282,6 +1416,7 @@ def main() -> None:
             stage="run_v12_episode",
             robot_id="rm65",
             output_dir=Path(config.output_dir),
+            objective_evidence=_objective_evidence_snapshot(objective_evidence),
         )
         logger.error(
             "episode_failed=true robot=rm65 stage=run_v12_episode "

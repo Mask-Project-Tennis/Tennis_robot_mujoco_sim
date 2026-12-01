@@ -178,6 +178,18 @@ import 图必须无环，由 `tests/test_artifact_dependency_direction.py` 静�
 
 ## B2 产物提交协议（T1–T3）
 
+### 目标输入快照（T6/T7 中性合同）
+
+回合层可以把「目标准备期一次读取的声明输入」以中性数据交给产物层：
+`ArtifactInputSnapshot(role, sha256, raw_bytes, relative_path)`。writer 把每个
+输入写入 `snapshot/files/inputs/<role>.bin` 并登记 sha256，不记录源文件路径、
+不读取当前磁盘文件；读取侧按清单三方校验（manifest sha、文件 sha、期望 sha），
+源文件删除或改写后仍可从冻结字节重建，篡改则 `ArtifactIntegrityError`。
+产物实现模块只消费该中性合同，**不得 import 目标/回合/控制器实现**
+（`src.ilqt`、`src.sim.episode`、`src.sim.mpc_controller` 等），由
+`tests/test_artifact_dependency_direction.py` 静态校验。
+
+
 ### 受控文件与 `artifact_commit.json` v1
 
 “受控文件”= 由提交事务拥有、必须登记在同一份清单里的文件。目录内受控
@@ -250,11 +262,20 @@ artifact_commit_version=None)` 只在传入 `generation_id` 时向 payload 写�
 ### 写入流程与线性化点
 
 公开入口 `write_episode_artifacts(result, output_dir)` 保持冻结签名（无
-兼容投影）；内部共享入口
+兼容投影、不携带目标输入快照）；内部共享入口
 `write_episode_artifacts_with_projection(result, output_dir, *,
-compat_projection=None)` 不加入包聚合导出，供 `r1d_runner.
-write_v12_r1d_artifacts` 发布 R1D 兼容投影。两者是同一事务实现，不存在
-第二套写盘逻辑。
+compat_projection=None, input_snapshots=None)` 不加入包聚合导出，供
+`r1d_runner.write_v12_r1d_artifacts` 与脚本入口（`scripts/rm65_mpc_v12.py`、
+`scripts/exp/_run_r1d_tuning_episode.py`）发布兼容投影/目标输入快照。两者是同一
+事务实现，不存在第二套写盘逻辑。
+
+`input_snapshots` 是“角色 → 加载时 `raw_bytes` + sha256”的中性投影（角色集合见
+`types.py` 的 `INPUT_SNAPSHOT_ROLES`，当前仅 `joint_reference`），来源是结果对象
+`result.input_snapshots`（准备期冻结的原始字节）。传入后写入
+`snapshot/files/inputs/<role>.bin`，`v12_episode.json` 的 `input_sha256` 记录角色
+哈希；为空时不传（`None`），产物字节与冻结 2 参入口一致。脚本/runner 统一经
+`input_snapshots_by_role(result.input_snapshots) or None` 传入，避免启用
+`tennis_joint_reference` 时静默丢目标输入。
 
 一次写入的完整流程：
 

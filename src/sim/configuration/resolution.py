@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import logging
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
@@ -16,6 +17,11 @@ from typing import Any
 import numpy as np
 
 from src.sim.configuration.defaults import _arg, _build_base_values
+from src.sim.configuration.objectives import (
+    MOTION_WEIGHTS_VERSION,
+    resolve_motion_weights,
+    resolve_objective_spec,
+)
 from src.sim.configuration.overrides import (
     _apply_cli,
     _apply_overrides,
@@ -28,6 +34,8 @@ from src.sim.configuration.validation import (
     _TARGET_METADATA_PATHS,
     _validate_overrides,
 )
+
+_LOGGER = logging.getLogger(__name__)
 
 # 仓库根目录与配置目录：本文件位于 ``src/sim/configuration/``，向上三级才是
 # 仓库根（``configuration -> sim -> src -> repo``）。旧 ``v12_config.py`` 位于
@@ -61,6 +69,21 @@ def _finalize(
         raise ValueError("cost.Q_p/cost.Q_v 必须为 3 维")
     for key in ("R", "Q_qdot", "Q_qddot", "Q_du"):
         cost[key] = float(cost[key])
+    # B2/T4：旧平滑权重单次迁移为冻结三阶段运动权重。此处的 cost 已合并全部
+    # 默认与覆盖、dt 已确定，是整条解析链唯一迁移点；快照写回 cost_config，
+    # 旧键本批保留为兼容镜像（既有 MPC 消费端仍读），新代码只读 motion_weights。
+    motion_weights, migration_report = resolve_motion_weights(
+        cost, sources, float(v["dt"])
+    )
+    cost["motion_weights"] = motion_weights.to_dict()
+    cost["motion_weights_version"] = MOTION_WEIGHTS_VERSION
+    sources["cost.motion_weights"] = "V12 迁移"
+    sources["cost.motion_weights_version"] = "V12 迁移"
+    _LOGGER.debug(
+        "V12 运动权重迁移：already_normalized=%s W_velocity(far/mid/near)=%s",
+        migration_report.already_normalized,
+        [cost["motion_weights"][phase]["Q_velocity"] for phase in ("far", "mid", "near")],
+    )
     mpc["Q_p_base"] = np.array(cost["Q_p"], dtype=np.float64) * 2.0
     sources["mpc.Q_p_base"] = sources.get("cost.Q_p", "default.yaml")
     mpc["Q_v_base"] = np.array(cost["Q_v"], dtype=np.float64) * 2.0
@@ -102,6 +125,14 @@ def _finalize(
     # 时间步与来源
     mpc["dt"] = float(v["dt"])
     sources["mpc.dt"] = "default.yaml"
+
+    # T6 目标配置壳：cost 已合并、dt 已确定，此处是唯一解析点。严格 schema
+    # （内置 ID/参数白名单/权重范围）失败必须在 resolve 期暴露，不延后到
+    # 回合编排/工厂 prepare；default.yaml 的默认 None 不写来源标签。
+    objective_spec = resolve_objective_spec(cost)
+    v["objective_spec"] = objective_spec
+    if objective_spec is not None:
+        sources["cost.objective"] = "V12 配置"
 
     # 执行器：torque 下不得把 RM65 六维 PD 增益泄漏给 R1D；position 下
     # 解析 kp/kd（R1D 优先 runtime，RM65 用 default.yaml），并强制关闭 R 退火。
@@ -462,6 +493,7 @@ def resolve_v12_config(
         solver_config=_ConfigDict(values["solver"]),
         mpc_config=_ConfigDict(values["mpc"]),
         cost_config=values["cost"],
+        objective_spec=values.get("objective_spec"),
         perception_config=values["perception"],
         hitting_config=values["hitting_config"],
         scene_config=values["scene"],

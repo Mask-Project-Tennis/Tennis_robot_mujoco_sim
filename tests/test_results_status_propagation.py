@@ -213,6 +213,7 @@ def _build_episode_result(
     run_metrics: dict[str, Any],
     *,
     safety_evidence: dict[str, Any] | None = None,
+    objective_evidence: dict[str, Any] | None = None,
 ) -> Any:
     """用真实 ``build_result`` 从完整 run_metrics 构造结果对象。
 
@@ -220,6 +221,8 @@ def _build_episode_result(
         run_metrics: 模拟 ``EpisodeRunner.run`` 的完整运行指标（含终止事实）。
         safety_evidence: 模拟 ``_finalize_phase_safety`` 投影的安全证据；
             RM65 无观察器时为 None。
+        objective_evidence: T8 可选目标证据快照（JSON-safe 中性 mapping）；
+            ``None`` 表示旧调用形态，结果 metrics 不写 ``objective`` 键。
 
     Returns:
         ``V12EpisodeResult``（robot_id=rm65，跳过 R1D artifact 分支）。
@@ -235,6 +238,7 @@ def _build_episode_result(
         post_hit_skipped_reason=None,
         dump_trajectory=None,
         safety_evidence=safety_evidence,
+        objective_evidence=objective_evidence,
     )
 
 
@@ -870,6 +874,90 @@ def test_early_stop_result_without_safety_keeps_timeout_diagnostics() -> None:
     assert metrics["failure_reason"] == "wall_timeout"
     assert metrics["timed_out"] is True
     assert "safety_stop_count" not in metrics
+
+
+# ── T8：目标（objective）证据从构造入口到产物的纵向传播 ──────────────
+
+#: T8 用的一份 JSON-safe 中性目标证据快照（recorder 快照形态）。
+_OBJECTIVE_EVIDENCE: dict[str, Any] = {
+    "objective_id": "tennis_joint_reference",
+    "spec_version": 1,
+    "inputs": {
+        "joint_reference": {
+            "role": "joint_reference",
+            "sha256": "a" * 64,
+        }
+    },
+    "target": {"time_window": [0.1, 0.2], "hit_speed": 5.0, "enabled": True},
+}
+
+
+def _assert_objective_section(result: Any) -> None:
+    """断言结果 metrics 携带冻结后与输入一致的 ``objective`` 段。"""
+    section = result.metrics["objective"]
+    assert section["schema_version"] == 1
+    assert section["evidence"] == _OBJECTIVE_EVIDENCE
+    # 冻结必须是深拷贝：容器与叶子都不与调用方输入共享。
+    assert section["evidence"] is not _OBJECTIVE_EVIDENCE
+    assert section["evidence"]["inputs"] is not _OBJECTIVE_EVIDENCE["inputs"]
+    assert (
+        section["evidence"]["target"]["time_window"]
+        is not _OBJECTIVE_EVIDENCE["target"]["time_window"]
+    )
+
+
+def test_normal_path_carries_objective_evidence(tmp_path: Path) -> None:
+    """正常路径：build_result 携带证据，并经真实 writer 透传到 payload。"""
+    result = _build_episode_result(
+        _completed_run_metrics(),
+        objective_evidence=_OBJECTIVE_EVIDENCE,
+    )
+    _assert_objective_section(result)
+
+    payload = write_episode_artifacts(result, tmp_path)
+    assert payload["objective"] == {
+        "schema_version": 1,
+        "evidence": _OBJECTIVE_EVIDENCE,
+    }
+
+
+def test_early_stop_path_carries_objective_evidence() -> None:
+    """早退（timed_out）路径：同样携带 objective 证据段。"""
+    from src.sim.episode.results import build_early_stop_result
+
+    result = build_early_stop_result(
+        _make_early_stop_prep(),
+        cause="timed_out",
+        objective_evidence=_OBJECTIVE_EVIDENCE,
+    )
+    _assert_objective_section(result)
+
+
+def test_unreachable_path_carries_objective_evidence() -> None:
+    """不可达早退路径：同样携带 objective 证据段。"""
+    from src.sim.episode.results import build_unreachable_result
+
+    result = build_unreachable_result(
+        _make_early_stop_prep(),
+        objective_evidence=_OBJECTIVE_EVIDENCE,
+    )
+    _assert_objective_section(result)
+
+
+@pytest.mark.parametrize("entry", ["normal", "early_stop", "unreachable"])
+def test_missing_objective_evidence_writes_no_key(entry: str) -> None:
+    """三条路径缺省 evidence 时都不写 ``objective`` 键（旧产物兼容）。"""
+    if entry == "normal":
+        result = _build_episode_result(_completed_run_metrics())
+    elif entry == "early_stop":
+        from src.sim.episode.results import build_early_stop_result
+
+        result = build_early_stop_result(_make_early_stop_prep(), cause="timed_out")
+    else:
+        from src.sim.episode.results import build_unreachable_result
+
+        result = build_unreachable_result(_make_early_stop_prep())
+    assert "objective" not in result.metrics
 
 
 if __name__ == "__main__":  # pragma: no cover - 便于本地直接运行

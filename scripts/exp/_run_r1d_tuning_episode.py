@@ -15,7 +15,8 @@
 5. 执行回合；``V12EpisodeResult.evaluation_evidence`` 返回后**立即同步**写
    ``evidence.json`` / ``evidence.npz``（禁止后台 writer、禁止延迟到引用释放后）；
 6. 写 ``evaluation.json`` / ``physics_snapshot.json`` / ``trajectory.npz``，并用
-   ``write_episode_artifacts`` 把同一回合结果写成 attempt 内 ``v12_episode/`` 的
+   ``write_episode_artifacts_with_projection`` 把同一回合结果（含目标输入快照）
+  写成 attempt 内 ``v12_episode/`` 的
    v2 产物（JSON + NPZ + 快照，保存解析后配置、输入闭包与模型依赖闭包）；
 7. 原子写 ``completion.json``（artifacts 显式携带证据条目，含 v2 产物条目）。
 
@@ -73,9 +74,10 @@ from scripts.exp.r1d_tuning_schema import (
     sha256_file,
     sha256_payload,
 )
-from src.sim.artifacts import write_episode_artifacts
+from src.sim.artifacts.snapshot import write_episode_artifacts_with_projection
 from src.sim.artifacts.types import NonFiniteArtifactContentError
 from src.sim.configuration.resolution import resolve_v12_config
+from src.sim.episode.objective_wiring import input_snapshots_by_role
 from src.sim.episode.physics import PhysicsOverride
 from src.sim.v12_episode import run_v12_episode
 
@@ -214,7 +216,16 @@ def _write_v12_episode_artifacts(result: Any, attempt_dir: Path) -> dict[str, An
     """
     output_dir = attempt_dir / _V12_EPISODE_DIR_NAME
     output_dir.mkdir(parents=True, exist_ok=True)
-    write_episode_artifacts(result, output_dir)
+    # 目标输入快照必须随结果一起落盘（joint_reference 等）；空则传 None，
+    # 产物字节与旧 2 参入口逐字一致。
+    input_snapshots = input_snapshots_by_role(
+        getattr(result, "input_snapshots", ())
+    ) or None
+    write_episode_artifacts_with_projection(
+        result,
+        output_dir,
+        input_snapshots=input_snapshots,
+    )
     return {
         "v12_episode": _artifact_entry(
             output_dir / "v12_episode.json",

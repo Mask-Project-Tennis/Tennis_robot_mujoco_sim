@@ -349,7 +349,16 @@ def test_normal_unreachable_stays_completed_ok_and_unchanged(
         physics_snapshot=prep.physics_snapshot,
         safety_evidence=None,
     )
-    assert result.metrics == expected.metrics
+    # B3/T8：run_v12_episode_impl 现在总是创建本回合目标证据记录器，并在
+    # 结果层写入可选 ``objective`` 段（schema_version=1 + 空证据快照）。该段
+    # 是新增的纵向切片，不改变既有执行/结果语义；剔除后其余 metrics 仍要求
+    # 与既有构造逐字一致（不降低断言强度）。
+    actual_metrics = dict(result.metrics)
+    objective_section = actual_metrics.pop("objective", None)
+    assert objective_section is not None
+    assert objective_section["schema_version"] == 1
+    assert isinstance(objective_section["evidence"], dict)
+    assert actual_metrics == expected.metrics
     np.testing.assert_array_equal(result.X, expected.X)
     np.testing.assert_array_equal(result.U, expected.U)
     np.testing.assert_array_equal(result.ball_pos, expected.ball_pos)
@@ -415,3 +424,152 @@ def test_early_stop_with_evaluation_protocol_records_skipped_reason(
 
     _assert_early_stop_terminal(result, cause="timed_out", unreachable=True)
     assert result.metrics["evaluation_skipped_reason"] == "wall_timeout"
+
+
+# ──────────────────────────────────────────────────────────────────────
+# E7（R1-E7）：prepare 失败必须落一条 failed plan attempt
+# ──────────────────────────────────────────────────────────────────────
+def _config_with_missing_reference(tmp_path: Any) -> tuple[Any, Any]:
+    """真实解析配置 + 指向不存在文件的 joint reference 目标规格。
+
+    Args:
+        tmp_path: pytest 临时目录。
+
+    Returns:
+        ``(config, missing_path)``：修改了 ``objective_spec`` 的真实配置与
+        缺失的参考文件路径。
+    """
+    import argparse
+    import dataclasses
+
+    from src.ilqt.objectives.types import ObjectiveSpec
+
+    missing = tmp_path / "missing_joint_reference.yaml"
+    config = resolve_v12_config(argparse.Namespace(seed=42))
+    config = dataclasses.replace(
+        config,
+        objective_spec=ObjectiveSpec(
+            id="tennis_joint_reference",
+            params={"reference_path": str(missing)},
+            spec_version=1,
+        ),
+    )
+    return config, missing
+
+
+def _assert_prepare_failure_attempt(
+    snapshot: Any,
+    *,
+    error_type: str,
+    message_fragment: str,
+    objective_id: str = "tennis_joint_reference",
+    spec_version: Any = 1,
+) -> None:
+    """断言快照恰含一条 prepare 阶段的 failed attempt，其余证据为空。"""
+    attempts = snapshot["plan_attempts"]
+    assert len(attempts) == 1
+    attempt = attempts[0]
+    assert attempt["status"] == "failed"
+    assert attempt["outcome"] == "error"
+    assert attempt["stage"] == "prepare"
+    assert attempt["error_type"] == error_type
+    assert message_fragment in attempt["error_message"]
+    assert attempt["failure_reason"] == f"{error_type}: {attempt['error_message']}"
+    # requested spec 落盘；未形成的输入/公式/上下文保持 unknown。
+    assert attempt["objective_id"] == objective_id
+    assert attempt["spec_version"] == spec_version
+    assert attempt["inputs"] == "unknown"
+    assert attempt["formula_version"] == "unknown"
+    assert attempt["far_plan_policy"] == "unknown"
+    assert attempt["solver_step_policy"] == "unknown"
+    assert attempt["control_origin"] == "unknown"
+    assert attempt["plan_id"] is None
+    assert attempt["request_step"] is None
+    assert attempt["accepted_step"] is None
+    # 失败旁的 CLI 消费者按 attempt["objective_report"] 取 hash：键必须存在。
+    assert "objective_report" in attempt
+    assert attempt["objective_report"] is None
+    # 未形成任何接受计划/消费/执行调用事实。
+    assert snapshot["accepted_plans"] == []
+    assert snapshot["consumed"] == []
+    assert snapshot["execution_calls"] == []
+
+
+def test_real_missing_reference_prepare_failure_records_failed_attempt(
+    tmp_path: Any,
+) -> None:
+    """真实缺 reference 文件：原异常传播且记录一条 failed prepare attempt。"""
+    from src.ilqt.objectives.reporting import ObjectiveEvidenceRecorder
+
+    config, missing = _config_with_missing_reference(tmp_path)
+    recorder = ObjectiveEvidenceRecorder()
+
+    with pytest.raises(FileNotFoundError) as excinfo:
+        execution_module.run_v12_episode_impl(
+            config,
+            objective_evidence=recorder,
+        )
+
+    # API 原异常对象/属性保持：不包装、不降级为普通失败。
+    assert excinfo.value.filename == str(missing)
+    _assert_prepare_failure_attempt(
+        recorder.snapshot(),
+        error_type="FileNotFoundError",
+        message_fragment=missing.name,
+    )
+
+
+def test_prepare_validation_error_records_failed_attempt_and_reraises(
+    config: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """prepare 校验异常（ValueError）：记录真实原因、原异常原样传播、只记一次。"""
+    from src.ilqt.objectives.reporting import ObjectiveEvidenceRecorder
+
+    boom = ValueError("缺少 reference 输入")
+    recorder = ObjectiveEvidenceRecorder()
+
+    def _raising_prepare(*args: Any, **kwargs: Any) -> Any:
+        raise boom
+
+    monkeypatch.setattr(execution_module, "prepare_episode", _raising_prepare)
+
+    with pytest.raises(ValueError) as excinfo:
+        execution_module.run_v12_episode_impl(
+            config,
+            objective_evidence=recorder,
+        )
+
+    assert excinfo.value is boom
+    snapshot = recorder.snapshot()
+    _assert_prepare_failure_attempt(
+        snapshot,
+        error_type="ValueError",
+        message_fragment="缺少 reference 输入",
+        objective_id="unknown",
+        spec_version=None,
+    )
+    # 同一失败不得重复登记：快照只一条、原始记录器内部也只一条。
+    assert len(snapshot["plan_attempts"]) == 1
+
+
+def test_successful_prepare_adds_no_failed_attempt(
+    config: Any,
+) -> None:
+    """正常 prepare（不可达早退）不追加 failed attempt，保持既有空证据。"""
+    from src.ilqt.objectives.reporting import ObjectiveEvidenceRecorder
+
+    recorder = ObjectiveEvidenceRecorder()
+
+    result = execution_module.run_v12_episode_impl(
+        config,
+        ball_initial_state=_unreachable_ball(),
+        objective_evidence=recorder,
+    )
+
+    assert result.metrics["failure_reason"] == "ball_unreachable"
+    snapshot = recorder.snapshot()
+    assert snapshot["plan_attempts"] == []
+    assert snapshot["accepted_plans"] == []
+    assert snapshot["consumed"] == []
+    assert snapshot["execution_calls"] == []

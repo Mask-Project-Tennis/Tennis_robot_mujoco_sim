@@ -7,16 +7,27 @@ Phase 2 (C2): CompositeCost + 惩罚项组合化（替换旧 HittingCost）。
 from __future__ import annotations
 
 import logging
-from typing import Any, Mapping
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
+
 from src.ilqt.components.protocols import (
+    RScheduleUpdatable,
     SmoothnessMixin,
+    SmoothnessScaleUpdatable,
     TargetUpdatable,
     WeightUpdatable,
-    RScheduleUpdatable,
-    SmoothnessScaleUpdatable,
 )
+from src.ilqt.objectives.types import (
+    TermDescriptor,
+    TermRole,
+    validate_trajectory,
+)
+
+if TYPE_CHECKING:
+    from src.ilqt.components.protocols import TerminalTerm
 
 
 class RunningDerivatives:
@@ -29,7 +40,7 @@ class RunningDerivatives:
     例如 ControlEffortTerm.l_x = None，因为 R·u² 不依赖状态 x。
     """
 
-    __slots__ = ("l_x", "l_u", "l_xx", "l_ux", "l_uu")
+    __slots__ = ("l_u", "l_uu", "l_ux", "l_x", "l_xx")
 
     def __init__(
         self,
@@ -111,6 +122,11 @@ class FKContext:
         self._n_rack: np.ndarray = np.zeros(3)
         self._J_n: np.ndarray = np.zeros((3, env.NX))
         self._skew: np.ndarray = np.zeros((3, 3))
+        # 速度雅可比缓存：v_ee 对完整状态 x=[q, qdot] 的 (3, NX) Jacobian。
+        # 由 velocity_jacobian() 惰性计算；update(x) 刷新缓存后失效。
+        self.velocity_epsilon: float = 1e-6
+        self._J_v: np.ndarray = np.zeros((3, env.NX))
+        self._J_v_x: np.ndarray | None = None
 
     def update(self, x: np.ndarray) -> None:
         """设置机器人状态并缓存全部末端 FK 结果。
@@ -122,6 +138,8 @@ class FKContext:
         """
         if self._x_cached is not None and np.array_equal(x, self._x_cached):
             return
+        # 新状态：速度雅可比缓存失效（惰性重算）
+        self._J_v_x = None
         self._env.set_arm_state(x)
         self._p_ee = self._env.get_ee_pos()
         self._v_ee = self._env.get_ee_vel()
@@ -139,6 +157,79 @@ class FKContext:
             self._x_cached = x.copy()
         else:
             np.copyto(self._x_cached, x)
+
+    def velocity_jacobian(self, epsilon: float | None = None) -> np.ndarray:
+        """计算末端线速度 v_ee 对完整状态 x=[q, qdot] 的雅可比 (3, NX)。
+
+        v_ee = J_p(q)·qdot，故 qdot 块等于位置雅可比 J_p(q)；q 块用
+        固定 qdot 时对 v_ee 的中心差分求得（与直接差分 J_p 再乘 qdot
+        数学等价，但直接差分 v_ee 与终端项使用的 fk.v_ee 同源，误差更小）。
+
+        缓存：同一状态重复调用返回持久缓冲（只读视图，消费方不得原地修改）；
+        ``update(x)`` 换状态时失效，下一次调用重新计算。
+
+        Args:
+            epsilon: 关节角差分步长；None 时使用 ``self.velocity_epsilon``。
+
+        Returns:
+            (3, NX) 速度雅可比缓存。
+
+        Raises:
+            RuntimeError: 尚未调用 update(x)，或状态维数小于 2*NQ。
+            ValueError: epsilon 非有限正数。
+        """
+        if self._x_cached is None:
+            raise RuntimeError("velocity_jacobian 需先 update(x)：FK 缓存为空")
+        nq = self._J_p.shape[1]
+        nx = self._J_v.shape[1]
+        if nx < 2 * nq:
+            raise RuntimeError(
+                f"状态维数 {nx} 小于 2*NQ={2 * nq}，无法拆分 q/qdot 块"
+            )
+        if self._J_v_x is not None and np.array_equal(self._x_cached, self._J_v_x):
+            return self._velocity_jacobian_view()
+        eps = self.velocity_epsilon if epsilon is None else float(epsilon)
+        if not np.isfinite(eps) or eps <= 0.0:
+            raise ValueError(
+                f"velocity_jacobian 的 epsilon 必须为有限正数，实际 {eps}"
+            )
+        x_base = self._x_cached.copy()
+        self._J_v.fill(0.0)
+        self._J_v[:, nq:2 * nq] = self._J_p
+        try:
+            for j in range(nq):
+                x_plus = x_base.copy()
+                x_plus[j] += eps
+                self._env.set_arm_state(x_plus)
+                v_plus = np.asarray(
+                    self._env.get_ee_vel(), dtype=np.float64
+                ).copy()
+                x_minus = x_base.copy()
+                x_minus[j] -= eps
+                self._env.set_arm_state(x_minus)
+                v_minus = np.asarray(
+                    self._env.get_ee_vel(), dtype=np.float64
+                ).copy()
+                self._J_v[:, j] = (v_plus - v_minus) / (2.0 * eps)
+        finally:
+            # 规划线程独占环境：无论差分是否异常（如注入的 get_ee_vel 抛错），
+            # 都必须把环境恢复到调用前状态。
+            self._env.set_arm_state(x_base)
+        if self._J_v_x is None:
+            self._J_v_x = x_base.copy()
+        else:
+            np.copyto(self._J_v_x, x_base)
+        return self._velocity_jacobian_view()
+
+    def _velocity_jacobian_view(self) -> np.ndarray:
+        """返回速度雅可比的只读视图（共享内部缓存，消费方不得原地修改）。
+
+        返回视图而非缓存本体，使 ``J.flags.writeable`` 为 False；写入会抛
+        ``ValueError``，避免调用方破坏后续速度项复用的一致性。
+        """
+        view = self._J_v.view()
+        view.flags.writeable = False
+        return view
 
     @property
     def p_ee(self) -> np.ndarray:
@@ -179,7 +270,9 @@ class CompositeCost:
     1. FKContext 统一管理（每步只调一次 set_arm_state，避免冗余 mj_forward）
     2. 预分配累加器（Flyweight，零分配/步）
     3. MPC 动态更新委托（update_target / update_weights / set_u_prev /
-       set_R_schedule / set_q_des_traj / set_smoothness_scale / set_midpoint_target）
+       set_R_schedule / set_smoothness_scale）。已退役的旧在线入口
+       ``set_q_des_traj`` / ``set_midpoint_target`` 保留同名方法只为把旧调用
+       显式失败（``ValueError``），不再静默忽略。
 
     组合优于继承：惩罚项通过列表组合，新增项只需追加到列表，无需修改本类。
     各惩罚项实现 RunningCost 或 TerminalCost Protocol（或两者），通过本类聚合。
@@ -188,20 +281,44 @@ class CompositeCost:
     None（该项数学上不依赖该变量，如 ControlEffortTerm.l_x = None）。本类对每个
     字段单独做 None 守卫，跳过未贡献的项。
 
-    R1 修复：通过 @property 透传终端项的 p_hit / v_hit / Q_p / Q_v / Q_n / n_des，
-    TubeHittingCostWrapper 的 softmin 路径（tube_cost.py:195-204, 225-227）直接
-    读取这些属性。
+    击球终端角色：T3 起不再用 ``hasattr(p_hit)`` 猜测，必须通过 keyword-only 的
+    ``hit_term`` 显式声明（生产装配由 ``build_production_terms``（经
+    ``build_production_objective``）/ ``objectives.tennis.assemble_tennis_local_cost``
+    传入；本文件里的 :func:`build_production_cost` 仅保留给测试与旧调用者）。
+    ``p_hit`` / ``v_hit`` /
+    ``Q_p`` / ``Q_v`` / ``Q_n`` / ``n_des`` 属性读取该显式项；未声明时抛
+    ``RuntimeError``，避免把「额外终端项」误当击球项。``extra_terminal_terms`` 为
+    ``terminal_terms`` 中排除 ``hit_term`` 后的其余项。
     """
 
     needs_fk: bool  # 由 running_terms 的 needs_fk 决定
+    #: 生产局部代价只声明 psd_local_model：各项 Hessian 均为 PSD 或 PSD 的
+    #: GN 近似；是否真正允许进入 C++ 内核由求解器按目标能力与联合块 PSD
+    #: 校验再决定（本类不直接挑选后端）。
+    curvature_contract: str = "psd_local_model"
+    #: 生产局部项本身不要求完整有限差分动力学；跨步项由统一目标外层提供。
+    needs_full_fd: bool = False
 
-    def __init__(self, env, running_terms: list, terminal_terms: list) -> None:
+    def __init__(
+        self,
+        env,
+        running_terms: list,
+        terminal_terms: list,
+        *,
+        hit_term: TerminalTerm | None = None,
+    ) -> None:
         """初始化组合代价。
 
         Args:
             env: 满足 RobotEnv Protocol 的环境实例（提供 NQ/NX/NU 维度与 FK 接口）。
-            running_terms: 运行代价项列表（实现 RunningCost）。
-            terminal_terms: 终端代价项列表（实现 TerminalCost）。
+            running_terms: 运行代价项列表（实现 RunningTerm 项级协议）。
+            terminal_terms: 终端代价项列表（实现 TerminalTerm 项级协议）。
+            hit_term: 显式声明的击球终端项，必须是 ``terminal_terms`` 中的同一对象。
+                T3 起不再用 ``hasattr(p_hit)`` 猜测击球角色；未声明时
+                ``p_hit``/``Q_p`` 等 softmin 兼容属性访问抛 RuntimeError。
+
+        Raises:
+            ValueError: ``hit_term`` 非 None 但不在 ``terminal_terms`` 中（按身份匹配）。
         """
         self._env = env
         self._logger = logging.getLogger(__name__)
@@ -224,53 +341,59 @@ class CompositeCost:
         self._acc_l_uu = np.zeros((env.NU, env.NU))
         self._term_l_x = np.zeros(env.NX)
         self._term_l_xx = np.zeros((env.NX, env.NX))
-        # R1 修复：缓存首个含 p_hit 属性的终端项引用
-        # （Tube wrapper softmin 路径读 base_cost.Q_p / .Q_v / .Q_n / .p_hit / .v_hit / .n_des）
-        self._terminal_hit = next(
-            (t for t in terminal_terms if hasattr(t, "p_hit")), None
-        )
+        # T3：显式声明击球终端角色（禁止 hasattr 猜测）
+        if hit_term is not None and all(t is not hit_term for t in terminal_terms):
+            raise ValueError(
+                "hit_term 必须与 terminal_terms 中的某个项是同一对象（按身份匹配）"
+            )
+        self.hit_term = hit_term
+        self._terminal_hit = hit_term
 
-    # ── R1 修复：TubeHittingCostWrapper softmin 兼容属性 ──
-    # Tube wrapper softmin 路径直接读 base_cost.Q_p / .Q_v / .Q_n / .p_hit / .v_hit / .n_des
-    # （tube_cost.py:195-204, 225-227），CompositeCost 通过 @property 透传到 TerminalHitTerm。
+    # ── Softmin 兼容属性（显式 hit_term，不再 hasattr 猜测角色） ──
+
+    @property
+    def extra_terminal_terms(self) -> tuple:
+        """除显式 hit_term 之外的额外终端项（消融四种模式下都保留）。"""
+        return tuple(t for t in self.terminal_terms if t is not self.hit_term)
+
+    def _require_hit_term(self, name: str) -> Any:
+        """返回显式声明的击球终端项；未声明时抛出可操作的 RuntimeError。"""
+        if self.hit_term is None:
+            raise RuntimeError(
+                f"未声明 hit_term：CompositeCost.{name} 不可用；"
+                "请在装配时显式传入 hit_term=（不再用 hasattr 猜测击球角色）"
+            )
+        return self.hit_term
 
     @property
     def p_hit(self) -> np.ndarray:
         """终端击打位置（Tube wrapper softmin 路径读取）。"""
-        if self._terminal_hit is None:
-            raise AttributeError("CompositeCost 无含 p_hit 的终端代价项")
-        return self._terminal_hit.p_hit
+        return self._require_hit_term("p_hit").p_hit
 
     @property
     def v_hit(self) -> np.ndarray:
         """终端击打速度（Tube wrapper softmin 路径读取）。"""
-        if self._terminal_hit is None:
-            raise AttributeError("CompositeCost 无含 v_hit 的终端代价项")
-        return self._terminal_hit.v_hit
+        return self._require_hit_term("v_hit").v_hit
 
     @property
     def Q_p(self) -> np.ndarray:
         """位置权重矩阵（Tube wrapper softmin 路径读取）。"""
-        if self._terminal_hit is None:
-            raise AttributeError("CompositeCost 无含 Q_p 的终端代价项")
-        return self._terminal_hit.Q_p
+        return self._require_hit_term("Q_p").Q_p
 
     @property
     def Q_v(self) -> np.ndarray:
         """速度权重矩阵（Tube wrapper softmin 路径读取）。"""
-        if self._terminal_hit is None:
-            raise AttributeError("CompositeCost 无含 Q_v 的终端代价项")
-        return self._terminal_hit.Q_v
+        return self._require_hit_term("Q_v").Q_v
 
     @property
     def Q_n(self) -> float:
-        """法向量权重（无终端项时返回 0.0）。"""
-        return self._terminal_hit.Q_n if self._terminal_hit is not None else 0.0
+        """法向量权重。"""
+        return float(self._require_hit_term("Q_n").Q_n)
 
     @property
     def n_des(self) -> np.ndarray | None:
-        """期望法向量（无终端项时返回 None）。"""
-        return self._terminal_hit.n_des if self._terminal_hit is not None else None
+        """期望法向量。"""
+        return self._require_hit_term("n_des").n_des
 
     def running_cost(self, x, u, k=None) -> float:
         """计算运行代价 = 各运行项之和。
@@ -411,27 +534,47 @@ class CompositeCost:
             if isinstance(t, RScheduleUpdatable):
                 t.set_R_schedule(R_schedule)
 
-    # ── R3b 修复：活跃代码路径调用的额外方法（含 no-op 兼容存根） ──
+    # ── 已退役的旧在线改评分入口（任何调用都显式失败，禁止静默丢目标） ──
 
-    def set_q_des_traj(self, q_des_traj, Q_joint=None):
-        """显式 no-op（G5 修复：JointTrackUpdatable Protocol 已删除）。
+    def set_q_des_traj(
+        self,
+        q_des_traj: np.ndarray | None,
+        Q_joint: dict[str, Any] | None = None,
+    ) -> None:
+        """已退役：旧在线关节跟踪入口，任何调用都显式失败。
 
-        历史上有 JointTrackingTerm 通过 JointTrackUpdatable Protocol 接收
-        期望关节轨迹，当前无任何具体实现类。保留此方法为 no-op 以兼容
-        8+ 活跃脚本的调用（rm65_mpc_ilqr_5_5.py / rm65_evaluate.py /
-        run_20hits_video.py 等 MPC 循环中调用 set_q_des_traj 后摆关节跟踪）。
+        旧 ``JointTrackingTerm`` / ``JointTrackUpdatable`` 已删除。旧脚本传入的
+        在线数据是相对当前起点的 ``(horizon, NQ)`` 关节轨迹，不是统一目标合同
+        要求的**绝对时序** ``(N+1, NQ)`` 参考文件（行 0 = 绝对控制步 0，不补帧、
+        不插值），因此不能静默映射到参考目标。请改用统一目标：在任务配置的
+        ``cost.objective`` 中声明 ``id=tennis_joint_reference``，并通过
+        ``reference_path`` 提供 ``schema_version: 1`` 的参考文件（键：
+        ``schema_version`` / ``dt`` / ``joint_names`` / ``q_ref``，加载与校验见
+        :mod:`src.ilqt.objectives.reference`）。
 
         Args:
-            q_des_traj: 期望关节轨迹（忽略）。
-            Q_joint: 关节级权重（忽略）。
+            q_des_traj: 旧在线关节轨迹（不接受；保留形参只为显式报错）。
+            Q_joint: 旧关节级权重（不接受）。
+
+        Raises:
+            ValueError: 无条件抛出；本入口不再接受任何输入（含 None）。
         """
-        return
+        raise ValueError(
+            "set_q_des_traj 已退役：旧在线关节跟踪数据不是统一目标的绝对时序 "
+            "N+1 参考文件（(horizon+1, NQ)、行 0 = 绝对控制步 0，且不得补帧/"
+            "插值）。请在任务配置 cost.objective 使用 id=tennis_joint_reference，"
+            "并通过 reference_path 提供 schema_version:1 的参考文件"
+            "（schema_version/dt/joint_names/q_ref，见 src.ilqt.objectives.reference），"
+            "不要再从脚本向 CompositeCost 注入在线轨迹。"
+        )
 
     def set_smoothness_scale(self, qdot_scale, qddot_scale, du_scale):
         """委托平滑度缩放更新（SmoothnessTerm 实现 SmoothnessScaleUpdatable）。
 
-        活跃调用点：replan_core.py 分阶段平滑度调度。
-        注意：Tube wrapper 未委托此方法，Tube 模式下 hasattr 跳过（已有行为，保持一致）。
+        V12 生产规划期已不再调度平滑度缩放（统一目标在装配时确定权重）；
+        本入口只保留给旧脚本/Tube 包装的显式委托。注意：T3 起
+        ``TubeHittingCostWrapper`` 显式委托本方法（转调 base 代价），
+        Tube 模式下旧脚本的平滑度调度才能生效；本方法保持幂等/无历史。
 
         Args:
             qdot_scale: Q_qdot 缩放因子。
@@ -442,20 +585,121 @@ class CompositeCost:
             if isinstance(t, SmoothnessScaleUpdatable):
                 t.set_smoothness_scale(qdot_scale, qddot_scale, du_scale)
 
-    def set_midpoint_target(self, step, target, **kwargs):
-        """显式 no-op（G5 修复：MidpointUpdatable Protocol 已删除）。
+    def set_midpoint_target(
+        self,
+        step: int | None,
+        target: np.ndarray | None = None,
+        **kwargs: Any,
+    ) -> None:
+        """已退役：旧中途目标入口，任何调用都显式失败。
 
-        历史上有 MidpointTerm 通过 MidpointUpdatable Protocol 接收中途
-        目标，当前无任何具体实现类。保留此方法为 no-op 以兼容
-        run_20hits_video.py 等脚本在 Tube 包装前的 base_cost_fn 上调用
-        set_midpoint_target(None, None) 清除目标。
+        历史 ``MidpointTerm`` / ``MidpointUpdatable`` 已随旧 HittingCost 体系
+        删除（47170e1）；统一目标合同没有“运行中改写中途目标”的概念。击球
+        位置/速度目标请在目标项/任务配置中显式声明（例如 ``tennis_hit`` 的
+        ``p_hit`` / ``v_hit``，由目标工厂 prepare 后随回合固定），不要由脚本
+        在线改写。
 
         Args:
-            step: 目标生效的时间步索引（忽略）。
-            target: 期望中途目标位置（忽略）。
-            **kwargs: 额外参数（忽略）。
+            step: 旧目标生效时间步（不接受；保留形参只为显式报错）。
+            target: 旧中途目标位置（不接受）。
+            **kwargs: 旧额外参数（不接受）。
+
+        Raises:
+            ValueError: 无条件抛出；本入口不再接受任何输入（含 None）。
         """
-        return
+        raise ValueError(
+            "set_midpoint_target 已退役：旧 MidpointTerm 已删除，统一目标合同"
+            "没有运行中改写中途目标的能力。请在目标项/任务配置中显式声明击球"
+            "位置与速度目标（例如 tennis_hit 的 p_hit/v_hit），不要在脚本中"
+            "调用 set_midpoint_target（含 (None, None)）。"
+        )
+
+    # ── 目标描述 / 分项分解（T1 统一规划目标合同）──
+
+    @staticmethod
+    def _term_id(role: str, index: int, term: object) -> str:
+        """生成稳定项 ID：``role:index:类名``（报告与分解共用）。"""
+        return f"{role}:{index}:{type(term).__name__}"
+
+    @staticmethod
+    def _term_descriptor(role: TermRole, index: int, term: object) -> TermDescriptor:
+        """构造单项描述；权重只从项显式声明的属性读取，否则留空。
+
+        惩罚项可选择声明 ``weight_values``/``weight_shape``/``units``/
+        ``gradient_method``/``hessian_method`` 属性；未声明时描述保持
+        空权重与 ``analytic`` 默认值，不猜测内部权重。
+        """
+        raw_values = getattr(term, "weight_values", None)
+        if raw_values is None:
+            weight_values: tuple[float, ...] = ()
+        else:
+            flat = np.asarray(raw_values, dtype=np.float64).ravel()
+            weight_values = tuple(float(v) for v in flat)
+        raw_shape = getattr(term, "weight_shape", None)
+        weight_shape = tuple(int(v) for v in raw_shape) if raw_shape else ()
+        return TermDescriptor(
+            id=CompositeCost._term_id(role, index, term),
+            role=role,
+            enabled=True,
+            weight_values=weight_values,
+            weight_shape=weight_shape,
+            units=str(getattr(term, "units", "未声明")),
+            gradient_method=str(getattr(term, "gradient_method", "analytic")),
+            hessian_method=str(getattr(term, "hessian_method", "analytic")),
+        )
+
+    def describe(self) -> tuple[TermDescriptor, ...]:
+        """返回运行项与终端项的描述元组（顺序与内部列表一致）。
+
+        Returns:
+            每项一个 :class:`TermDescriptor`；ID 形如
+            ``running:0:ControlEffortTerm``。
+        """
+        descriptors: list[TermDescriptor] = []
+        for index, term in enumerate(self.running_terms):
+            descriptors.append(self._term_descriptor("running", index, term))
+        for index, term in enumerate(self.terminal_terms):
+            descriptors.append(self._term_descriptor("terminal", index, term))
+        return tuple(descriptors)
+
+    def breakdown(self, X, U) -> dict[str, float]:
+        """按项 ID 分解整条轨迹的局部代价（诊断/报告用）。
+
+        与 ``running_cost``/``terminal_cost`` 使用同一项级四参数接口与同一
+        FK 缓存规则；分解只做诊断，不改变求解计值路径。
+
+        Args:
+            X: 状态轨迹 ``(N+1, NX)``。
+            U: 控制轨迹 ``(N, NU)``。
+
+        Returns:
+            项 ID → 该项在整条轨迹上的代数和。
+
+        Raises:
+            ValueError: 轨迹形状/有限性不合法（与统一目标入口一致）。
+        """
+        Xa, Ua, n_steps, _nx, _nu = validate_trajectory(X, U)
+        values: dict[str, float] = {}
+        running_ids = [
+            self._term_id("running", index, term)
+            for index, term in enumerate(self.running_terms)
+        ]
+        for term_id in running_ids:
+            values[term_id] = 0.0
+        for k in range(n_steps):
+            if self.needs_fk:
+                self.fk.update(Xa[k])
+            for term_id, term in zip(running_ids, self.running_terms):
+                values[term_id] += float(
+                    term.running_cost(Xa[k], Ua[k], k, self.fk)
+                )
+        if self._terminal_needs_fk:
+            self.fk.update(Xa[n_steps])
+        for index, term in enumerate(self.terminal_terms):
+            values[self._term_id("terminal", index, term)] = float(
+                term.terminal_cost(Xa[n_steps], self.fk)
+            )
+        return values
 
 
 def build_production_cost(
@@ -470,12 +714,16 @@ def build_production_cost(
     *,
     cost_config: Mapping[str, Any] | None = None,
 ) -> CompositeCost:
-    """从 MPCConfig 构建生产路径代价（replan_core.py 调用，维度无关）。
+    """从 MPCConfig 构建旧版 CompositeCost 局部代价（兼容/测试入口，维度无关）。
 
     维度全部显式取自 env（NQ/NX/NU），不依赖各 cost term 的 RM65 缺省 6。
-    R2 修复：Q_p_mat/Q_v_mat 由调用方预计算（replan_core.py:256-269 基于
-    sigmoid 位置误差调度），工厂函数不负责权重调度计算。
-    R_schedule 同样由调用方在工厂返回后设置（replan_core.py:286-291 不动）。
+    生产装配已迁移到统一目标 ``build_production_objective``（内部
+    ``build_production_terms``），V12 规划期不再调用本工厂；本函数只保留给
+    测试与旧调用者。返回值含 ``Q_du`` 局部项时不得直接送 legacy 求解入口
+    （会显式抛 ``ValueError``），必须先 :func:`build_legacy_objective` 适配为
+    ``PlanningObjective``。Q_p_mat/Q_v_mat 由调用方预计算后以矩阵传入，
+    R_schedule 由调用方在工厂返回后设置（旧 replan_core 调度口径，已随 T6
+    迁出生产规划路径）。
 
     机器人专属权重（阶段 3 Task 3.6）：``cost_config`` 接收 task YAML 的
     cost_config 字典（``SimTaskConfig.cost_config``，3.1 交付），键名仅认
@@ -488,7 +736,7 @@ def build_production_cost(
     - 终端基准权重 ``Q_p`` / ``Q_v``（3.1 YAML 已有键）：标量 → ×I₃、
       (3,) → 对角、(3,3) → 原样；提供后可省 Q_p_mat/Q_v_mat（二者
       全缺时 ValueError，不静默零权重）。注意不收 ``Q_p_base``/``Q_v_base``
-      （那是 replan_core 的 sigmoid 调度口径，避免歧义）；
+      （那是旧 replan_core 的 sigmoid 调度口径，已退役；保留拒绝以免歧义）；
     - ``tube`` 子字典：仅校验键名须为 TubeConfig 字段（拼写错误快速
       失败），本工厂不消费——Tube 包装由 MPC 层按 ``config.tube_cfg`` 组装。
 
@@ -515,9 +763,9 @@ def build_production_cost(
     """
     from src.ilqt.cost_terms import (
         ControlEffortTerm,
+        QdotLimitTerm,
         SmoothnessTerm,
         TcpSoftTerm,
-        QdotLimitTerm,
         TerminalHitTerm,
     )
 
@@ -566,17 +814,15 @@ def build_production_cost(
         ),
     ]
 
-    terminal = [
-        TerminalHitTerm(
-            p_hit=p_hit, v_hit=v_hit,
-            Q_p=Q_p_final, Q_v=Q_v_final,
-            Q_n=float(overrides.get("normal_weight", config.normal_weight)),
-            n_des=n_des,
-            NX=NX, NQ=NQ,
-        ),
-    ]
+    hit_term = TerminalHitTerm(
+        p_hit=p_hit, v_hit=v_hit,
+        Q_p=Q_p_final, Q_v=Q_v_final,
+        Q_n=float(overrides.get("normal_weight", config.normal_weight)),
+        n_des=n_des,
+        NX=NX, NQ=NQ,
+    )
 
-    return CompositeCost(env, running, terminal)
+    return CompositeCost(env, running, [hit_term], hit_term=hit_term)
 
 
 # 工厂消费的 task cost_config 顶层键（MPCConfig 字段名 + 3.1 YAML 终端基准键）
@@ -594,6 +840,10 @@ _FACTORY_COST_KEYS: frozenset[str] = frozenset(
         "Q_p",
         "Q_v",
         "tube",
+        # T4 规范化快照键：由 resolve_mpc_config_motion_weights 直接消费，
+        # 只做配置层识别，不进入任何局部代价项。
+        "motion_weights",
+        "motion_weights_version",
     }
 )
 
@@ -674,4 +924,367 @@ def _resolve_terminal_weight(
     raise ValueError(
         f"终端权重 {name} 未提供：须传入 {name}_mat 或 cost_config['{name}']，"
         "不接受静默零权重"
+    )
+
+
+# ---------------------------------------------------------------------------
+# T4 生产目标装配：配置迁移入口 → 统一 PlanningObjective
+# ---------------------------------------------------------------------------
+
+_PHASE_NAMES: tuple[str, ...] = ("far", "mid", "near")
+
+
+def select_motion_phase(k_hit: int | None) -> str:
+    """按击球剩余步数选择运动权重阶段（委托配置迁移模块的唯一实现）。
+
+    阶段划分沿用既有平滑度调度规则（非规划 near_threshold）：
+    k_hit > 50 → far；k_hit > 20 → mid；其余 → near；None/非整数保持
+    既有入口的 ``ValueError`` 拒绝语义（不静默映射到某个阶段）。
+    """
+    from src.sim.configuration.objectives import (
+        select_motion_phase as _select_motion_phase,
+    )
+
+    # 唯一实现负责类型校验；这里用 cast 保留“None 交给实现拒绝”的旧行为。
+    return _select_motion_phase(cast(Any, k_hit))
+
+
+@dataclass(frozen=True)
+class ProductionTerms:
+    """生产目标的冻结装配结果（权重、活跃项与阶段）。
+
+    running_terms/hit_term 直接来自既有纯局部项；control_difference 与
+    transitions 是目标层的跨步骤惩罚，不在局部项内重复计入。
+    """
+
+    phase: str
+    motion_weights: Any
+    running_terms: tuple[Any, ...]
+    hit_term: Any
+    control_difference: Any | None
+    transitions: tuple[Any, ...]
+    horizon: int
+
+
+@dataclass(frozen=True)
+class ProductionObjectiveBundle:
+    """生产目标装配包：统一目标 + 局部代价（供 R 调度）+ 装配事实。"""
+
+    objective: Any
+    local_cost: CompositeCost
+    terms: ProductionTerms
+
+
+def _motion_weights_from_config(config: Any, *, dt: float) -> Any:
+    """从 MPCConfig 解析三阶段运动权重（单一公式入口在配置层）。
+
+    优先使用配置解析阶段已冻结的 ``config.motion_weights``；若缺失（程序化
+    构造的 MPCConfig），调用配置迁移入口 ``resolve_motion_weights`` 对
+    MPCConfig 字段做同一适配，禁止在本模块复制 Wv/Wdu 公式。
+    """
+    motion = getattr(config, "motion_weights", None)
+    if motion is not None:
+        return motion
+    try:
+        from src.sim.configuration.objectives import (
+            resolve_mpc_config_motion_weights,
+        )
+    except ImportError as exc:  # pragma: no cover - 仅在配置层缺失时触发
+        raise RuntimeError(
+            "MPCConfig 未携带运动权重，且配置迁移入口 "
+            "src.sim.configuration.objectives.resolve_mpc_config_motion_weights "
+            "不可用；禁止在 cost.py 复制运动权重公式。"
+        ) from exc
+    weights, _report = resolve_mpc_config_motion_weights(
+        config,
+        getattr(config, "cost_config", None),
+        dt=dt,
+    )
+    return weights
+
+
+def motion_weights_for_config(config: Any) -> Any:
+    """公开的运动权重解析入口（唯一公式在配置迁移模块，供目标工厂/接线复用）。"""
+    dt = getattr(config, "dt", None)
+    if dt is None:
+        raise ValueError("config 缺少 dt，无法解析运动权重")
+    return _motion_weights_from_config(config, dt=float(dt))
+
+
+def legacy_control_difference_weight(cost_fn: Any) -> float:
+    """返回旧 CompositeCost 中 SmoothnessTerm 的有效 Qdu 权重（无则 0）。"""
+    from src.ilqt.cost_terms import SmoothnessTerm
+
+    total = 0.0
+    for term in getattr(cost_fn, "running_terms", ()) or ():
+        if isinstance(term, SmoothnessTerm):
+            total += float(term.effective_control_difference_weight)
+    return total
+
+
+def raise_if_legacy_cost_drops_control_difference(cost_fn: Any) -> None:
+    """旧评分入口若含 Qdu 且未显式迁移，必须报错而不是静默丢弃。
+
+    B2-continuation：允许旧 ``CompositeCost`` 继续走 legacy 求解路径的前提是
+    它不含控制变化率局部项（Qdu）——含 Qdu 时必须显式适配到
+    :class:`PlanningObjective.control_difference`，否则统一目标路径的新增能力
+    会被静默绕过。
+    """
+    weight = legacy_control_difference_weight(cost_fn)
+    if weight > 0.0:
+        raise ValueError(
+            "legacy CompositeCost 含 Q_du 局部项（有效权重 "
+            f"{weight:.6g}）；旧评分入口不会静默丢弃控制差分。请显式适配为 "
+            "PlanningObjective（见 src.ilqt.cost.build_legacy_objective）或改用 "
+            "build_production_objective/目标工厂装配。"
+        )
+
+
+def build_legacy_objective(cost_fn: Any, *, horizon: int) -> Any:
+    """把旧 CompositeCost 显式适配为统一 PlanningObjective（含 Qdu 拆分）。
+
+    保留旧项的终端/软约束项与数值语义；把 ``SmoothnessTerm`` 中的速度项拆成
+    ``JointVelocityTerm``、Qdu 拆成 ``ControlDifferencePenalty``（仅 k=1..N-1），
+    因此旧入口的 Qdu 不再被静默丢弃。该适配函数不改变生产入口（生产必须走
+    目标工厂/``build_production_objective``）。
+    """
+    from src.ilqt.cost_terms import JointVelocityTerm, SmoothnessTerm
+    from src.ilqt.objectives.core import PlanningObjective
+    from src.ilqt.objectives.penalties import ControlDifferencePenalty
+
+    horizon = int(horizon)
+    if horizon < 1:
+        raise ValueError(f"horizon 必须 >= 1，实际 {horizon}")
+    env = getattr(cost_fn, "_env", None)
+    if env is None:
+        raise TypeError("build_legacy_objective 需要 CompositeCost（缺少 _env）")
+    nq = int(cost_fn._NQ)
+    nx = int(cost_fn._NX)
+    nu = int(cost_fn._NU)
+    terminal_terms = list(getattr(cost_fn, "terminal_terms", ()) or ())
+    hit_term = getattr(cost_fn, "hit_term", None)
+    running: list[Any] = []
+    velocity_weight = 0.0
+    control_difference_weight = 0.0
+    for term in getattr(cost_fn, "running_terms", ()) or ():
+        if isinstance(term, SmoothnessTerm):
+            velocity_weight += float(term.effective_velocity_weight)
+            control_difference_weight += float(term.effective_control_difference_weight)
+        else:
+            running.append(term)
+    if velocity_weight > 0.0:
+        running.append(JointVelocityTerm(velocity_weight, NQ=nq, NX=nx))
+    control_difference = None
+    if control_difference_weight > 0.0:
+        weights = np.zeros((horizon, nu, nu), dtype=np.float64)
+        for k in range(1, horizon):
+            weights[k] = control_difference_weight * np.eye(nu)
+        control_difference = ControlDifferencePenalty(weights)
+    local_cost = CompositeCost(
+        env,
+        running,
+        terminal_terms,
+        hit_term=hit_term,
+    )
+    return PlanningObjective(
+        local_cost=local_cost,
+        control_difference=control_difference,
+        transitions=(),
+    )
+
+
+def _phase_weights(motion_weights: Any, phase: str) -> Any:
+    """取出指定阶段的权重对象（字段：Q_velocity/Q_control_difference/Q_acceleration）。"""
+    if phase not in _PHASE_NAMES:
+        raise ValueError(f"未知运动权重阶段 {phase!r}；可用: {list(_PHASE_NAMES)}")
+    return getattr(motion_weights, phase)
+
+
+def build_production_terms(
+    env: Any,
+    config: Any,
+    robot_limits: Any,
+    *,
+    p_hit: np.ndarray,
+    v_hit: np.ndarray,
+    n_des: np.ndarray | None,
+    Q_p_mat: np.ndarray | None,
+    Q_v_mat: np.ndarray | None,
+    k_hit: int | None,
+    horizon: int,
+    cost_config: Mapping[str, Any] | None = None,
+    motion_weights: Any | None = None,
+    phase: str | None = None,
+) -> ProductionTerms:
+    """装配兼容/测试用目标项（生产装配入口为 objectives.factory.build_objective）。
+
+    本函数保留既有公开签名与行为，供旧脚本/独立测试构造与生产等价的项清单；
+    生产 replan 走 ``PlanningObjective`` 工厂（同一有效权重口径：
+    ``Q_p/Q_v`` 覆盖优先，其次 ``Q_p_mat/Q_v_mat``）。
+
+    - 局部运行项：控制代价 + 关节速度代价（Q_velocity 已合成 qdot/qddot）
+      + TCP 软限 + 关节速度软限；终端为击球项（显式 hit_term）。
+    - 控制变化率：目标层 ``ControlDifferencePenalty``（仅 k=1..N-1）。
+    - 离散加速度：仅当阶段 ``Q_acceleration > 0`` 时加入过渡惩罚；
+      生产默认 0，不改变后端能力。
+    """
+    from src.ilqt.cost_terms import (
+        ControlEffortTerm,
+        JointVelocityTerm,
+        QdotLimitTerm,
+        TcpSoftTerm,
+        TerminalHitTerm,
+    )
+
+    horizon = int(horizon)
+    if horizon < 1:
+        raise ValueError(f"horizon 必须 >= 1，实际 {horizon}")
+    overrides = _validate_task_cost_config(cost_config)
+    resolved_phase = phase if phase is not None else select_motion_phase(k_hit)
+    resolved_motion = (
+        motion_weights
+        if motion_weights is not None
+        else _motion_weights_from_config(config, dt=float(env.dt))
+    )
+    phase_weights = _phase_weights(resolved_motion, resolved_phase)
+
+    NU = env.NU
+    NQ = env.NQ
+    NX = env.NX
+    actuator_mode = 1 if config.is_position_mode else 0
+
+    Q_p_final = _resolve_terminal_weight(Q_p_mat, overrides.get("Q_p"), "Q_p")
+    Q_v_final = _resolve_terminal_weight(Q_v_mat, overrides.get("Q_v"), "Q_v")
+
+    running_terms = (
+        ControlEffortTerm(
+            R=float(overrides.get("R", config.R)),
+            actuator_mode=actuator_mode,
+            NU=NU,
+        ),
+        JointVelocityTerm(
+            float(getattr(phase_weights, "Q_velocity", 0.0)),
+            NQ=NQ,
+            NX=NX,
+        ),
+        TcpSoftTerm(
+            Q_tcp_soft=float(overrides.get("Q_tcp_soft", config.Q_tcp_soft)),
+            tcp_threshold=float(
+                overrides.get("tcp_soft_ratio", config.tcp_soft_ratio)
+            )
+            * robot_limits.max_tcp_speed,
+            NQ=NQ,
+            NX=NX,
+        ),
+        QdotLimitTerm(
+            Q_qdot_limit=float(overrides.get("Q_qdot_limit", config.Q_qdot_limit)),
+            qdot_limit_thresholds=float(
+                overrides.get("qdot_limit_ratio", config.qdot_limit_ratio)
+            )
+            * robot_limits.qdot_max,
+            NQ=NQ,
+            NX=NX,
+        ),
+    )
+
+    hit_term = TerminalHitTerm(
+        p_hit=p_hit,
+        v_hit=v_hit,
+        Q_p=Q_p_final,
+        Q_v=Q_v_final,
+        Q_n=float(overrides.get("normal_weight", config.normal_weight)),
+        n_des=n_des,
+        NX=NX,
+        NQ=NQ,
+    )
+
+    # 控制变化率：weights[k] = Wdu·I（k=1..N-1 有效；第 0 行不使用）。
+    W_du = float(getattr(phase_weights, "Q_control_difference", 0.0))
+    if W_du > 0:
+        from src.ilqt.objectives.penalties import ControlDifferencePenalty
+
+        du_weights = np.zeros((horizon, NU, NU), dtype=float)
+        for k in range(1, horizon):
+            du_weights[k] = W_du * np.eye(NU)
+        control_difference: Any | None = ControlDifferencePenalty(du_weights)
+    else:
+        control_difference = None
+
+    # 离散加速度过渡惩罚：生产默认 0，不触发 full-FD/后端能力变化。
+    W_acc = float(getattr(phase_weights, "Q_acceleration", 0.0))
+    if W_acc > 0:
+        from src.ilqt.objectives.penalties import DiscreteAccelerationPenalty
+
+        acc_weights = np.empty((horizon, NQ, NQ), dtype=float)
+        acc_weights[:] = W_acc * np.eye(NQ)
+        transitions: tuple[Any, ...] = (
+            DiscreteAccelerationPenalty(acc_weights, dt=float(env.dt), nq=NQ),
+        )
+    else:
+        transitions = ()
+
+    return ProductionTerms(
+        phase=resolved_phase,
+        motion_weights=resolved_motion,
+        running_terms=running_terms,
+        hit_term=hit_term,
+        control_difference=control_difference,
+        transitions=transitions,
+        horizon=horizon,
+    )
+
+
+def build_production_objective(
+    env: Any,
+    config: Any,
+    robot_limits: Any,
+    *,
+    p_hit: np.ndarray,
+    v_hit: np.ndarray,
+    n_des: np.ndarray | None,
+    Q_p_mat: np.ndarray | None,
+    Q_v_mat: np.ndarray | None,
+    k_hit: int | None,
+    horizon: int,
+    cost_config: Mapping[str, Any] | None = None,
+    motion_weights: Any | None = None,
+    phase: str | None = None,
+) -> ProductionObjectiveBundle:
+    """装配生产统一目标（LocalCost + 控制差分 + 过渡惩罚）。
+
+    返回的 ``local_cost`` 是 CompositeCost（保留 R 调度/描述接口），
+    ``objective`` 是送往 build_solver 的统一 PlanningObjective。
+    """
+    from src.ilqt.objectives import PlanningObjective
+
+    terms = build_production_terms(
+        env,
+        config,
+        robot_limits,
+        p_hit=p_hit,
+        v_hit=v_hit,
+        n_des=n_des,
+        Q_p_mat=Q_p_mat,
+        Q_v_mat=Q_v_mat,
+        k_hit=k_hit,
+        horizon=horizon,
+        cost_config=cost_config,
+        motion_weights=motion_weights,
+        phase=phase,
+    )
+    local_cost = CompositeCost(
+        env,
+        list(terms.running_terms),
+        [terms.hit_term],
+        hit_term=terms.hit_term,
+    )
+    objective = PlanningObjective(
+        local_cost,
+        control_difference=terms.control_difference,
+        transitions=terms.transitions,
+    )
+    return ProductionObjectiveBundle(
+        objective=objective,
+        local_cost=local_cost,
+        terms=terms,
     )

@@ -417,6 +417,44 @@ def test_rm65_main_interrupt_record_write_failure_still_reraises(
     assert blocker.read_text(encoding="utf-8") == "不是目录"
 
 
+def test_rm65_main_keyboard_interrupt_preserves_identity_and_evidence(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """RM65 main：中断对象原样传播，且取消记录携带 objective 证据快照。
+
+    中断发生在任何执行调用之前，因此快照中的 ``execution_calls`` 与
+    ``consumed`` 均为空；本用例只验证 CLI 确实把同一 recorder 的快照交给
+    失败旁路（B3/T8 接线），不伪造执行事实。
+    """
+    interrupt = KeyboardInterrupt("injected rm65 interrupt identity")
+    result = _rm65_result(
+        tmp_path,
+        {"execution_outcome": "completed", "status": "ok"},
+    )
+    _patch_rm65_main(monkeypatch, tmp_path, result=result)
+
+    def _interrupt(*args: Any, **kwargs: Any) -> Any:
+        raise interrupt
+
+    monkeypatch.setattr(cli, "run_v12_episode", _interrupt)
+
+    with pytest.raises(KeyboardInterrupt) as excinfo:
+        cli.main()
+
+    # 不包成 SystemExit、不换新异常：中断对象身份保持不变。
+    assert excinfo.value is interrupt
+    record = _read_attempt_record(tmp_path)
+    _assert_cancelled_attempt(record, robot_id="rm65", stage="run_v12_episode")
+    objective = record["objective"]
+    assert objective["schema_version"] == 1
+    evidence = objective["evidence"]
+    assert evidence["execution_calls"] == []
+    assert evidence["consumed"] == []
+    # TODO(B3/T8 lead 集成)：physical_outcome=unknown 与目标/接受计划 hash 由
+    # report 层补齐后在此追加断言；当前先按已落地的 recorder 快照字段断言。
+
+
 def test_r1d_overlay_records_cancelled_attempt_on_keyboard_interrupt(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

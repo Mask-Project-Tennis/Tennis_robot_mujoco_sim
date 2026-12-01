@@ -18,7 +18,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, fields
 from pathlib import Path
 from typing import Any
@@ -59,6 +59,8 @@ def _build_mpc_config(
     workspace_radius: float,
     tube_cfg: TubeConfig,
     async_mode: bool,
+    joint_names: tuple[str, ...] = (),
+    objective_spec: Any = None,
 ) -> MPCConfig:
     """从 ``ResolvedV12Config`` 构建 ``MPCConfig``。
 
@@ -72,6 +74,14 @@ def _build_mpc_config(
     * ``solver_config``：RM65 保持 ``MPCConfig`` 缺省（旧脚本未透传
       ``configs/default.yaml`` 的 ilqt 节，透传会改变 T0 行为）；R1D 必须
       透传解析后的 iLQT 配置（legacy R1D task solver_config 语义）。
+    * ``objective_spec``：配置壳解析出的目标外壳原样下传（B2/T6）。直接
+      MPC 入口未显式注入冻结 Inputs 时会按它自行 prepare，参数缺省时取
+      ``config.objective_spec``，保证 episode 层与直接入口的目标不分叉。
+    * ``cost_config``：只下传未被派生基底吸收的工厂可消费键（``R`` /
+      平滑基底 / ``tube`` / 运动权重快照）。V12 兼容镜像 ``Q_p``/``Q_v``
+      已由 ``configuration.resolution._finalize`` 吸收进派生基底
+      ``Q_p_base``/``Q_v_base``，不得再下传（R2-A1：否则控制器自 prepare
+      时工厂优先取未 ×2 的镜像，与 episode 准备链路终端权重分叉）。
     """
     allowed = {f.name for f in fields(MPCConfig)}
     unknown = sorted(
@@ -85,6 +95,36 @@ def _build_mpc_config(
     values: dict[str, Any] = {
         str(key): value for key, value in dict(config.mpc_config).items()
     }
+    # T4: 解析后的规范运动权重快照与工厂可消费覆盖进入 MPCConfig。
+    # V12 兼容镜像键（Q_qdot/Q_qddot/Q_du/stage_weights）不下传：其语义已由
+    # MPCConfig 字段与 motion_weights 快照表达；下传会被旧工厂键域拒绝。
+    # R2-A1：Q_p/Q_v 是 cost 段兼容镜像，resolution._finalize 已把它们 ×2
+    # 吸收为派生基底 mpc.Q_p_base/Q_v_base（V12 有效终端基底唯一来源）。
+    # 若把它们下传进 MPCConfig.cost_config，控制器自 prepare 时工厂会按旧
+    # task 优先级优先取未 ×2 的镜像，导致同一解析配置在 episode 与直接
+    # controller 两条链路上终端权重分叉（100000/400 vs 50000/200）。
+    # 因此该转换边界只下传未被派生基底吸收的工厂可消费键。
+    _factory_keys = frozenset(
+        {
+            "R",
+            "Q_qdot_base",
+            "Q_qddot_base",
+            "Q_du_base",
+            "Q_tcp_soft",
+            "Q_qdot_limit",
+            "normal_weight",
+            "tcp_soft_ratio",
+            "qdot_limit_ratio",
+            "tube",
+            "motion_weights",
+            "motion_weights_version",
+        }
+    )
+    merged_cost = {**dict(config.cost_config), **dict(values.get("cost_config") or {})}
+    values["cost_config"] = {
+        key: value for key, value in merged_cost.items() if key in _factory_keys
+    }
+    values["joint_names"] = tuple(str(name) for name in joint_names)
     values.update(
         near_threshold=int(near_threshold),
         shoulder_pos=np.asarray(shoulder_pos, dtype=np.float64).copy(),
@@ -97,11 +137,39 @@ def _build_mpc_config(
         tube_cfg=tube_cfg,
         async_mode=bool(async_mode),
     )
+    # B2/T6：配置壳解析出的目标外壳随 MPCConfig 下传。直接 MPC 入口在未
+    # 显式注入冻结 Inputs 时会按该字段自行 prepare 一次，因此不能让
+    # MPCConfig 与 episode 层使用不同目标（显式参数优先，缺省取 config）。
+    values["objective_spec"] = (
+        objective_spec
+        if objective_spec is not None
+        else getattr(config, "objective_spec", None)
+    )
     if config.robot_id != "rm65":
         solver_cfg = dict(config.solver_config)
         solver_cfg.pop("backend", None)
         values["solver_config"] = solver_cfg
     return MPCConfig(**values)
+
+
+def _mpc_joint_names(prep: EpisodePreparation) -> tuple[str, ...]:
+    """取本回合主动关节名（供 ``MPCConfig.joint_names`` 绑定顺序）。
+
+    优先使用机器人 bundle 显式注入的名字（V12 生产路径，RM65 6 / R1D 7）；
+    bundle 缺省时回退到准备阶段冻结的目标 ``robot`` 设置（工厂在 prepare
+    时已按 ``env_joint_names`` 推导同一组名字），两者都缺省才返回空元组，
+    由下游按自己的缺省规则处理——这里不猜测模型关节。
+    """
+    names = tuple(str(name) for name in getattr(prep.bundle, "joint_names", ()))
+    if names:
+        return names
+    inputs = getattr(prep, "objective_inputs", None)
+    settings = getattr(inputs, "settings", None)
+    if isinstance(settings, Mapping):
+        robot = settings.get("robot")
+        if isinstance(robot, Mapping):
+            return tuple(str(name) for name in robot.get("joint_names", ()))
+    return ()
 
 
 def _build_obs_gate(
@@ -281,6 +349,7 @@ def assemble_episode(
     sim_component_cls: Callable[..., Any] = SimComponent,
     dump_trajectory: Path | None = None,
     post_exec_hooks: tuple[Callable[[object], None], ...] = (),
+    objective_evidence: Any | None = None,
 ) -> EpisodeAssembly:
     """把准备阶段事实组装成可运行的 ``EpisodeRunner``。
 
@@ -297,6 +366,9 @@ def assemble_episode(
         dump_trajectory: 轨迹 npz 落盘路径；决定是否构造 recorder。
         post_exec_hooks: 调用方额外 hook（外部诊断/副作用回调），保持旧
             post_exec 语义；不与记录类 on_executed hook 同槽。
+        objective_evidence: 可选目标/执行证据记录器（同一实例同时交给
+            MPC 与 runner：控制器侧记录目标生效点/消费证据，runner 侧记录
+            执行调用 started/completed/raised）。``None``（默认）时保持旧行为。
 
     Returns:
         :class:`EpisodeAssembly`。
@@ -319,16 +391,27 @@ def assemble_episode(
         workspace_radius=prep.workspace_radius,
         tube_cfg=prep.tube_cfg,
         async_mode=bool(prep.mpc_cfg.get("async_mode", False)),
+        joint_names=_mpc_joint_names(prep),
+        # B2/T6：目标外壳随 MPCConfig 下传（与准备阶段冻结 Inputs 同源）。
+        objective_spec=getattr(config, "objective_spec", None),
     )
     # T4 适配器工厂对 RM65 已与 T0 逐位等价（见文件头说明）；R1D 亦复用
     # 同一 bundle 工厂，两个机器人不再有分支。
     planning_env_factory: Callable[[], object] | None = bundle.planning_env_factory
-    mpc = mpc_controller_cls(
-        prep.planning,
-        mpc_config,
-        robot_limits=limits,
-        planning_env_factory=planning_env_factory,
-    )
+    mpc_kwargs: dict[str, Any] = {
+        "robot_limits": limits,
+        "planning_env_factory": planning_env_factory,
+        # B2/T6：目标工厂/冻结输入在准备阶段恰准备一次，这里只透传同一
+        # 对象（不重新 prepare、不复制、不缓存）；MPCController 已在构造
+        # 签名中提供这两个仅关键字参数（缺省 None 保持旧行为）。
+        "objective_factory": prep.objective_factory,
+        "objective_inputs": prep.objective_inputs,
+        # B3/T8：同一证据记录器也交给控制器（目标生效点/消费证据由 MPC 侧
+        # 写入）。MPCController 构造签名已提供该仅关键字参数；测试替身统一
+        # 接受 **kwargs，因此这里无条件透传（模块未就绪时值为 None）。
+        "objective_evidence": objective_evidence,
+    }
+    mpc = mpc_controller_cls(prep.planning, mpc_config, **mpc_kwargs)
     # 求解器实际后端以构造出的实例为准（P2：旧实现只看环境兼容性，把已启用
     # 的 C++ 内核误记为 python-analytic）。早退路径仍用准备阶段的推断值。
     backend = _effective_backend(prep.planning, bundle, mpc)
@@ -447,6 +530,9 @@ def assemble_episode(
         executor=sim_component,
         on_executed_hooks=list(on_executed_hooks),
         post_exec_hooks=list(post_exec_hook_list),
+        # B3/T8：执行调用证据（started/completed/raised）由 runner 唯一执行
+        # 入口写入；None 时保持旧行为。
+        objective_evidence=objective_evidence,
     )
 
     return EpisodeAssembly(

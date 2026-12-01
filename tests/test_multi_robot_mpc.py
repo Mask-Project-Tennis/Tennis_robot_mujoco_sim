@@ -38,7 +38,11 @@ import numpy as np
 import pytest
 
 from src.ilqt.async_replanner import AsyncReplanner, PlanRequest
-from src.ilqt.cost import CompositeCost, build_production_cost
+from src.ilqt.cost import (
+    CompositeCost,
+    build_legacy_objective,
+    build_production_cost,
+)
 from src.ilqt.jt_init import (
     compute_jacobian_init_control_position,
     solve_ik_checked,
@@ -608,8 +612,13 @@ class TestSevenDimReplan:
         U_warm = compute_jacobian_init_control(
             env, x0, p_follow, horizon=6, gain=30.0,
         )[:6]
-        X1, U1, c1, ok1 = solver.solve_few_iters(
-            env, cost_fn, x0, U_warm, max_iter=2, use_fast_lin=False,
+        # 旧 CompositeCost 含 Q_du：必须显式适配为统一目标（不再静默丢弃）。
+        objective = build_legacy_objective(cost_fn, horizon=len(U_warm))
+        objective_solver = build_solver(
+            env=env, backend="python", objective=objective, horizon=len(U_warm),
+        )
+        X1, U1, c1, ok1 = objective_solver.solve_few_iters(
+            env, None, x0, U_warm, max_iter=2, use_fast_lin=False,
         )
         assert np.all(np.isfinite(X1)) and np.all(np.isfinite(U1))
         assert np.all(np.isfinite(c1))
@@ -913,18 +922,23 @@ class TestPermutationConsistency:
                 v_hit=np.array([1.0, 0.0, 0.0]), n_des=None,
                 Q_p_mat=np.eye(3) * 2000.0, Q_v_mat=np.eye(3) * 100.0,
             )
-            solver = build_solver(env=env, backend="python")
-            return x0, U_warm, cost, solver
+            # 旧 CompositeCost 含 Q_du：显式适配为统一目标（不静默丢弃）。
+            objective = build_legacy_objective(cost, horizon=len(U_warm))
+            solver = build_solver(
+                env=env, backend="python", objective=objective,
+                horizon=len(U_warm),
+            )
+            return x0, U_warm, objective, solver
 
-        x0_a, u_a, cost_a, solver_a = build_inputs(env_a)
-        x0_b, u_b, cost_b, solver_b = build_inputs(env_b)
+        x0_a, u_a, _objective_a, solver_a = build_inputs(env_a)
+        x0_b, u_b, _objective_b, solver_b = build_inputs(env_b)
 
         _, U_out_a, _, ok_a = solver_a.solve_few_iters(
-            env_a, cost_a, x0_a, u_a, max_iter=1, limits=None,
+            env_a, None, x0_a, u_a, max_iter=1, limits=None,
             use_fast_lin=True,
         )
         _, U_out_b, _, ok_b = solver_b.solve_few_iters(
-            env_b, cost_b, x0_b, u_b, max_iter=1, limits=None,
+            env_b, None, x0_b, u_b, max_iter=1, limits=None,
             use_fast_lin=True,
         )
         assert ok_a and ok_b
@@ -1008,14 +1022,26 @@ class TestFastLinFDFallback:
                 Q_p_mat=np.eye(3) * 2000.0, Q_v_mat=np.eye(3) * 100.0,
             )
 
-        solver = build_solver(env=env, backend="python")
-        assert solver.use_analytical is False
+        def make_solver() -> ILQTSolver:
+            """每个 cost 实例适配为独立目标（Q_du 显式进入统一目标）。"""
+            objective = build_legacy_objective(
+                make_cost(), horizon=len(U_warm),
+            )
+            return build_solver(
+                env=env, backend="python", objective=objective,
+                horizon=len(U_warm),
+            )
 
-        X_fast, U_fast, c_fast, ok_fast = solver.solve_few_iters(
-            env, make_cost(), x0, U_warm.copy(), max_iter=1, use_fast_lin=True,
+        solver_fast = make_solver()
+        solver_full = make_solver()
+        assert solver_fast.use_analytical is False
+        assert solver_full.use_analytical is False
+
+        X_fast, U_fast, c_fast, ok_fast = solver_fast.solve_few_iters(
+            env, None, x0, U_warm.copy(), max_iter=1, use_fast_lin=True,
         )
-        X_full, U_full, c_full, ok_full = solver.solve_few_iters(
-            env, make_cost(), x0, U_warm.copy(), max_iter=1, use_fast_lin=False,
+        X_full, U_full, c_full, ok_full = solver_full.solve_few_iters(
+            env, None, x0, U_warm.copy(), max_iter=1, use_fast_lin=False,
         )
         assert ok_fast and ok_full
         assert np.allclose(X_fast, X_full, atol=1e-12)
@@ -1089,7 +1115,7 @@ class TestCostConfigPassthrough:
         7 为基底——修复前以 config.R 为基底，七维全一控制代价 0.00035
         （正确值 24.5），机器人专属 R 被退火调度静默覆盖。
         """
-        import src.ilqt.replan_core as replan_core
+        from src.ilqt import mpc_helpers
         from src.ilqt.tube_types import ReplanState
 
         env = _planning_env()
@@ -1103,13 +1129,14 @@ class TestCostConfigPassthrough:
         request = _first_plan_request(env)
 
         captured: dict[str, float] = {}
-        real = replan_core.compute_r_schedule
+        real = mpc_helpers.compute_r_schedule
 
         def _spy(steps_remaining: int, base_R: float, **kwargs: object):
             captured.setdefault("base_R", float(base_R))
             return real(steps_remaining, base_R, **kwargs)
 
-        monkeypatch.setattr(replan_core, "compute_r_schedule", _spy)
+        # R 退火已移入目标构建期（工厂惰性 import 本模块函数）。
+        monkeypatch.setattr(mpc_helpers, "compute_r_schedule", _spy)
         result = do_replan(request, env, ReplanState(is_first_plan=True),
                            config, limits, solver)
         assert not result.ball_unreachable
@@ -1122,7 +1149,7 @@ class TestCostConfigPassthrough:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """RM65（cost_config=None）退火基底仍为 config.R（回归锁定）。"""
-        import src.ilqt.replan_core as replan_core
+        from src.ilqt import mpc_helpers
         from src.ilqt.tube_types import ReplanState
 
         env = _planning_env()
@@ -1132,13 +1159,13 @@ class TestCostConfigPassthrough:
         request = _first_plan_request(env)
 
         captured: dict[str, float] = {}
-        real = replan_core.compute_r_schedule
+        real = mpc_helpers.compute_r_schedule
 
         def _spy(steps_remaining: int, base_R: float, **kwargs: object):
             captured.setdefault("base_R", float(base_R))
             return real(steps_remaining, base_R, **kwargs)
 
-        monkeypatch.setattr(replan_core, "compute_r_schedule", _spy)
+        monkeypatch.setattr(mpc_helpers, "compute_r_schedule", _spy)
         result = do_replan(request, env, ReplanState(is_first_plan=True),
                            config, limits, solver)
         assert not result.ball_unreachable

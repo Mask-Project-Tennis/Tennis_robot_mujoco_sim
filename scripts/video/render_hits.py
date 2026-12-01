@@ -45,7 +45,7 @@ import mujoco
 from PIL import Image, ImageDraw, ImageFont
 
 from src.ilqt.async_replanner import AsyncReplanner, PlanRequest
-from src.ilqt.cost import CompositeCost
+from src.ilqt.cost import CompositeCost, build_legacy_objective
 from src.ilqt.cost_terms import ControlEffortTerm, SmoothnessTerm, TerminalHitTerm
 from src.ilqt.mpc_controller import MPCConfig
 from src.ilqt.replan_core import do_replan
@@ -61,11 +61,11 @@ except ImportError:
     from src.ilqt.solver import ILQTSolver
 from src.ilqt.mpc_helpers import (
     compute_jacobian_init_control,
-    compute_joint1_backswing_trajectory,
     compute_r_schedule,
     generate_backswing_warm_start,
     resample_control_sequence,
 )
+from src.ilqt.solver import build_solver
 from src.ilqt.tube_builder import build_hitting_tube, search_hit_window
 from src.ilqt.tube_cost import SoftminOnlyCost, TubeHittingCostWrapper, TubeOnlyCost
 from src.ilqt.tube_types import ReplanState, TubeConfig
@@ -511,7 +511,6 @@ def run_episode(args: argparse.Namespace) -> dict:
                 base_cost_fn.update_target(
                     p_hit_new + follow_through_length * d_follow,
                     v_hit_at_contact, n_des=current_n_des)
-                base_cost_fn.set_midpoint_target(None, None)
 
                 if need_candidates:
                     hw = search_hit_window(
@@ -569,27 +568,9 @@ def run_episode(args: argparse.Namespace) -> dict:
                 else:
                     fast_lin = True
 
-                if (not args.no_backswing) and k_hit_new > 0:
-                    q_hit_ik = env.solve_ik(p_hit_new, q_init=x_current[:NQ],
-                                            max_iter=150, eps=1e-3)
-                    env.set_arm_state(np.concatenate([q_hit_ik, np.zeros(NQ)]))
-                    qdot_hit_new = np.linalg.lstsq(
-                        env.get_ee_jacp(), v_hit_at_contact, rcond=None)[0]
-                    qd_n = np.linalg.norm(qdot_hit_new)
-                    if qd_n > 3.0:
-                        qdot_hit_new *= 3.0 / qd_n
-                    bs_scale_plan = k_hit_new / max(k_hit_total, 1)
-                    q_des_full = np.zeros((k_hit_new, NQ))
-                    q_des_full[:, 0] = compute_joint1_backswing_trajectory(
-                        x_current[0], x_current[NQ], q_hit_ik[0], qdot_hit_new[0],
-                        k_hit_new, backswing_offset=cur_backswing_offset * bs_scale_plan,
-                        backswing_ratio=args.bs_ratio)
-                    for j in range(1, NQ):
-                        q_des_full[:, j] = np.linspace(
-                            x_current[j], q_hit_ik[j], k_hit_new)
-                    cost_fn.set_q_des_traj(q_des_full[:min(k_hit_new, fixed_horizon)],
-                                           Q_joint=None)
-
+                # 旧 set_q_des_traj 在线关节轨迹入口已退役（不是统一目标的绝对
+                # 时序 N+1 参考文件），此处不再构造/注入；后摆暖启动由
+                # generate_backswing_warm_start 独立求解。
                 if len(U_prev) >= k_hit_new // 3:
                     U_warm = resample_control_sequence(U_prev, k_hit_new)[:fixed_horizon]
                 elif (not args.no_backswing) and k_hit_new > 0:
@@ -603,9 +584,28 @@ def run_episode(args: argparse.Namespace) -> dict:
                         fix_joint5_angle=None)[:fixed_horizon]
 
                 ball_save, ball_vel_save = env.get_ball_state()
-                _, U_mpc, _, _ = solver.solve_few_iters(
-                    env, cost_fn, x_current, U_warm, max_iter=iters_plan,
-                    skip_linesearch=skip_ls, limits=fp_limits, use_fast_lin=fast_lin)
+                if isinstance(cost_fn, CompositeCost):
+                    # 旧 CompositeCost 含 Q_du 局部项，禁止直接送 legacy 求解入口
+                    # （solver 会显式抛 ValueError）；适配为统一目标后 Q_du 转入
+                    # ControlDifferencePenalty，权重不丢、守卫不放宽。
+                    plan_objective = build_legacy_objective(
+                        cost_fn, horizon=len(U_warm))
+                    plan_solver = build_solver(
+                        env=env,
+                        backend="python",
+                        config=dict(config_dict["ilqt"]),
+                        objective=plan_objective,
+                        horizon=len(U_warm),
+                    )
+                    _, U_mpc, _, _ = plan_solver.solve_few_iters(
+                        env, None, x_current, U_warm, max_iter=iters_plan,
+                        skip_linesearch=skip_ls, limits=fp_limits,
+                        use_fast_lin=fast_lin)
+                else:
+                    _, U_mpc, _, _ = solver.solve_few_iters(
+                        env, cost_fn, x_current, U_warm, max_iter=iters_plan,
+                        skip_linesearch=skip_ls, limits=fp_limits,
+                        use_fast_lin=fast_lin)
                 env.set_ball_state(ball_save, ball_vel_save)
                 env.set_arm_state(x_current)
 

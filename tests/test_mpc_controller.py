@@ -283,6 +283,7 @@ def test_real_mpc_fallback_after_disabled_follow_through_horizon(
         cfg: object,
         robot_limits: object,
         solver: object,
+        **objective_injection: object,
     ) -> PlanResult:
         plan_first_flags.append(bool(getattr(request, "is_first_plan", False)))
         return _reachable_plan(buffer_len=int(config.total_horizon))
@@ -432,6 +433,7 @@ def test_synchronous_unreachable_hold_still_goes_through_runner_safety_execute(
         cfg: object,
         robot_limits: object,
         solver: object,
+        **objective_injection: object,
     ) -> PlanResult:
         is_first = bool(getattr(request, "is_first_plan", False))
         plan_first_flags.append(is_first)
@@ -511,6 +513,7 @@ def _install_fake_replan(
         cfg: object,
         robot_limits: object,
         solver: object,
+        **objective_injection: object,
     ) -> PlanResult:
         if queue:
             return queue.pop(0)

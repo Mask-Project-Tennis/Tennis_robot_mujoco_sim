@@ -69,6 +69,8 @@ _CONFIG_FIELDS = (
     "solver_config",
     "mpc_config",
     "cost_config",
+    # T6：目标配置壳解析后的冻结 ObjectiveSpec（kw_only，缺省 None）
+    "objective_spec",
     "perception_config",
     "hitting_config",
     "scene_config",
@@ -115,6 +117,8 @@ _EPISODE_FIELDS = (
     "evaluation",
     "physics_snapshot",
     "evaluation_evidence",
+    # B2/T7：目标声明输入的加载时中性快照（默认空元组，旧构造点兼容）
+    "input_snapshots",
 )
 
 
@@ -278,8 +282,13 @@ def test_resolved_v12_config_fields_and_defaults() -> None:
     assert tuple(fields) == _CONFIG_FIELDS
     # 尾部三个可选字段：runtime_overrides 用 dict 工厂，其余两个默认 None。
     for name in _CONFIG_FIELDS[:-3]:
+        if name == "objective_spec":
+            continue
         assert fields[name].default is dataclasses.MISSING
         assert fields[name].default_factory is dataclasses.MISSING
+    assert fields["objective_spec"].default is None
+    assert fields["objective_spec"].default_factory is dataclasses.MISSING
+    assert fields["objective_spec"].kw_only is True
     assert fields["runtime_overrides"].default is dataclasses.MISSING
     assert fields["runtime_overrides"].default_factory is dict
     assert fields["target_metadata"].default is None
@@ -394,6 +403,8 @@ def test_v12_episode_result_fields_and_default_factories() -> None:
     for name in ("evaluation", "physics_snapshot", "evaluation_evidence"):
         assert fields[name].default is None
         assert fields[name].default_factory is dataclasses.MISSING
+    assert fields["input_snapshots"].default == ()
+    assert fields["input_snapshots"].default_factory is dataclasses.MISSING
 
     first = _episode_result()
     second = _episode_result()
@@ -406,6 +417,7 @@ def test_v12_episode_result_fields_and_default_factories() -> None:
     assert first.evaluation is None
     assert first.physics_snapshot is None
     assert first.evaluation_evidence is None
+    assert first.input_snapshots == ()
 
     with pytest.raises(dataclasses.FrozenInstanceError):
         first.hit_step = 0  # type: ignore[misc]

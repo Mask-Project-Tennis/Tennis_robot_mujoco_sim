@@ -1330,3 +1330,45 @@ def test_no_aggregate_reexport_edges() -> None:
     assert not violations, "存在经包聚合入口的重导出名 import：\n" + "\n".join(
         f"- {violation}" for violation in violations
     )
+
+
+# ---------------------------------------------------------------------------
+# B2/T7：产物层只消费“中性数据合同”，不得反向依赖目标/回合/控制器实现
+# ---------------------------------------------------------------------------
+
+#: 产物实现模块运行期导入禁止指向的层（目标实现、回合编排、控制器/工厂）。
+#: 输入快照以 ``role/sha256/raw_bytes`` 中性数据传入，产物层不知道
+#: ``joint_reference`` 等目标语义，因此不得 import 目标或回合/控制实现。
+_FORBIDDEN_ARTIFACT_RUNTIME_PREFIXES: tuple[str, ...] = (
+    "src.ilqt",
+    "src.sim.episode",
+    "src.sim.mpc_controller",
+    "src.sim.v12_episode",
+    "src.sim.episode_artifacts",
+)
+
+
+def test_artifacts_do_not_import_objective_or_episode_layers() -> None:
+    """artifacts 运行期导入不得指向目标/回合/控制器层（TYPE_CHECKING 边除外）。"""
+    scans = scan_artifact_package()
+    assert set(scans) == set(IMPLEMENTATION_MODULES), (
+        "artifacts 目录存在未纳管模块或缺少实现模块："
+        f"{sorted(set(IMPLEMENTATION_MODULES) - set(scans))}"
+    )
+    violations: list[str] = []
+    for module_name, scan in scans.items():
+        for reference in scan.references:
+            if reference.type_only:
+                continue
+            for prefix in _FORBIDDEN_ARTIFACT_RUNTIME_PREFIXES:
+                if reference.target == prefix or reference.target.startswith(
+                    f"{prefix}."
+                ):
+                    violations.append(
+                        f"{module_name}.py:{reference.lineno} "
+                        f"{reference.statement} -> {reference.target}"
+                    )
+    assert not violations, (
+        "产物实现模块出现逆向依赖（只能消费中性数据合同）："
+        + "; ".join(violations)
+    )

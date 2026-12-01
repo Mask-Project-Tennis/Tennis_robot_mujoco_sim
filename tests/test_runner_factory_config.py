@@ -7,15 +7,22 @@
 from __future__ import annotations
 
 import numpy as np
+import pytest
 
+from src.ilqt.mpc_controller import MPCConfig
 from src.ilqt.planning_env import PlanningEnv
 from src.real.config import RealRobotConfig
+from src.real.rm65.runner_factory import build_real_robot_mpc_config
 from src.real.runner_factory import (
     INIT_Q,
     INIT_Q_LEFT,
     KD,
     KP,
     build_robot_limits,
+)
+from src.sim.configuration.objectives import (
+    MOTION_WEIGHTS_VERSION,
+    resolve_mpc_config_motion_weights,
 )
 
 
@@ -83,3 +90,59 @@ class TestBuildRobotLimitsFromConfig:
 
         # dt 翻倍 → dq_max 翻倍
         np.testing.assert_allclose(rl_custom.dq_max, rl_default.dq_max * 2, rtol=0.01)
+
+
+class TestMotionWeightsFromMpcConfig:
+    """直接 MPCConfig / 旧工厂调用者共用 configuration 包的迁移入口。
+
+    夹具数值是测试输入（dt=0.005、Q_qdot=0.001、Q_qddot=0.0005、倍率 1/2/0），
+    与生产默认无关；手算 W_velocity = [20.001, 40.002, 0]。
+    """
+
+    def test_adapter_reads_direct_mpc_config_fields(self) -> None:
+        """适配器从 MPCConfig 的旧平滑字段派生同一份三阶段权重。"""
+        cfg = MPCConfig(
+            dt=0.005,
+            Q_qdot_base=0.001,
+            Q_qddot_base=0.0005,
+            Q_du_base=0.001,
+            smooth_far={"Q_qdot_mult": 1.0, "Q_qddot_mult": 1.0, "Q_du_mult": 1.0},
+            smooth_mid={"Q_qdot_mult": 2.0, "Q_qddot_mult": 2.0, "Q_du_mult": 2.0},
+            smooth_near={"Q_qdot_mult": 0.0, "Q_qddot_mult": 0.0, "Q_du_mult": 0.0},
+        )
+        weights, report = resolve_mpc_config_motion_weights(cfg, None, dt=cfg.dt)
+
+        assert weights.far.Q_velocity == pytest.approx(20.001)
+        assert weights.mid.Q_velocity == pytest.approx(40.002)
+        assert weights.near.Q_velocity == pytest.approx(0.0)
+        assert weights.far.Q_control_difference == pytest.approx(0.001)
+        assert weights.mid.Q_control_difference == pytest.approx(0.002)
+        assert report.migration_version == MOTION_WEIGHTS_VERSION
+        assert report.dt == pytest.approx(0.005)
+
+    def test_cost_config_overrides_beat_mpc_config_bases(self) -> None:
+        """cost_config 覆盖（MPCConfig 字段名）优先于 config.Q_*_base。"""
+        cfg = MPCConfig(
+            dt=0.005,
+            Q_qdot_base=0.001,
+            Q_qddot_base=0.0005,
+            Q_du_base=0.001,
+            smooth_far={"Q_qdot_mult": 1.0, "Q_qddot_mult": 1.0, "Q_du_mult": 1.0},
+            smooth_mid={"Q_qdot_mult": 2.0, "Q_qddot_mult": 2.0, "Q_du_mult": 2.0},
+            smooth_near={"Q_qdot_mult": 0.0, "Q_qddot_mult": 0.0, "Q_du_mult": 0.0},
+        )
+        weights, _ = resolve_mpc_config_motion_weights(
+            cfg, {"Q_du_base": 0.002}, dt=cfg.dt
+        )
+        assert weights.far.Q_control_difference == pytest.approx(0.002)
+        assert weights.mid.Q_control_difference == pytest.approx(0.004)
+
+    def test_real_robot_mpc_config_zero_smoothness_base_stays_zero(self) -> None:
+        """真机旧路径平滑基底显式置 0：迁移后权重保持 0（行为保留）。"""
+        cfg = build_real_robot_mpc_config(RealRobotConfig())
+        weights, _ = resolve_mpc_config_motion_weights(cfg, None, dt=cfg.dt)
+        for phase in ("far", "mid", "near"):
+            phase_weights = getattr(weights, phase)
+            assert phase_weights.Q_velocity == 0.0
+            assert phase_weights.Q_control_difference == 0.0
+            assert phase_weights.Q_acceleration == 0.0

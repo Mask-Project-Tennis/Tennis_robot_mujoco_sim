@@ -736,3 +736,172 @@ class TestDoReplanContract:
         )
 
         assert result.k_hit_new == 180
+
+
+# ──────────────────────────────────────────────────────────────────────
+# S10-7：R1-E4 异步 degraded 安装源必须来自真实可安装序列
+# ──────────────────────────────────────────────────────────────────────
+class _CapturingEvidence:
+    """最小 recorder 替身：捕获主线程记录的 attempt / accepted 映射。"""
+
+    def __init__(self) -> None:
+        self.attempts: list[dict[str, object]] = []
+        self.accepted: list[dict[str, object]] = []
+
+    def record_plan_attempt(self, record: dict[str, object]) -> None:
+        self.attempts.append(dict(record))
+
+    def accept_plan(self, record: dict[str, object]) -> None:
+        self.accepted.append(dict(record))
+
+
+def _make_degraded_result(
+    *, request_step: int, k_hit_new: int = 20,
+) -> tuple[PlanResult, np.ndarray, np.ndarray]:
+    """构造生产语义的 degraded 结果：U_mpc_full=失败 solver 序列，U_buffer=JT。"""
+    solver_seq = np.full((10, _NU), 7.0, dtype=np.float64)
+    jt_seq = np.arange(5 * _NU, dtype=np.float64).reshape(5, _NU) + 100.0
+    result = PlanResult(
+        request_step=request_step,
+        k_hit_new=k_hit_new,
+        generation=1,
+        solver_ok=False,
+        outcome="degraded",
+        failure_reason="solver_not_ok",
+        U_mpc_full=solver_seq,
+        U_buffer=jt_seq,
+        control_origin="jt",
+        solver_control_hash=None,
+        installed_source_hash=replan_core._array_sha256(jt_seq),
+    )
+    return result, solver_seq, jt_seq
+
+
+class TestAsyncDegradedInstallSource:
+    """R1-E4：degraded（solver_ok=False）不得把失败 solver 序列当 JT 安装。"""
+
+    def test_degraded_installs_ubuffer_jt_not_failed_solver_sequence(self) -> None:
+        """degraded：安装 U_buffer（JT）的 elapsed 切片，accepted 身份一致。"""
+        controller = _make_controller(replan_interval=5)
+        evidence = _CapturingEvidence()
+        controller._objective_evidence = evidence
+        result, solver_seq, jt_seq = _make_degraded_result(request_step=3)
+
+        status = controller._apply_async_result(result, step=5)  # elapsed=2
+
+        assert status == "applied"
+        assert np.array_equal(controller._U_buffer, jt_seq[2:])
+        assert not np.array_equal(controller._U_buffer, solver_seq[2:7])
+        assert controller._async_prefix_len == 3
+        assert controller._async_short_prefix is True
+        assert controller._k_hit == 18
+        assert controller._last_applied_generation == 1
+        assert len(evidence.accepted) == 1
+        accepted = evidence.accepted[0]
+        assert accepted["source_offset"] == 2
+        assert accepted["accepted_prefix_len"] == 3
+        assert accepted["control_origin"] == "jt"
+        assert accepted["solver_control_hash"] is None
+        assert accepted["installed_source_hash"] == replan_core._array_sha256(jt_seq)
+        assert controller._active_plan_control_source == "accepted_plan"
+        assert controller._active_plan_id == accepted["plan_id"]
+
+    def test_degraded_elapsed_beyond_jt_horizon_is_rejected(self) -> None:
+        """elapsed 超出 JT 源长度 → 拒绝，不退化为安装失败 solver 序列。"""
+        controller = _make_controller(replan_interval=5)
+        evidence = _CapturingEvidence()
+        controller._objective_evidence = evidence
+        buffer_before = np.full((10, _NU), 0.5)
+        controller._U_buffer = buffer_before.copy()
+        result, solver_seq, _ = _make_degraded_result(request_step=0)
+
+        status = controller._apply_async_result(result, step=6)  # elapsed=6 >= 5
+
+        assert status == "ignored"
+        assert np.array_equal(controller._U_buffer, buffer_before)
+        assert controller._async_prefix_len == 0
+        assert controller._k_hit == 42
+        assert evidence.accepted == []
+        # 失败 solver 序列（10 行）不得被当作可安装源。
+        assert not np.array_equal(controller._U_buffer, solver_seq[:5])
+
+    def test_degraded_empty_ubuffer_is_rejected_even_with_solver_sequence(self) -> None:
+        """U_buffer 为空（无可安装 fallback）→ 拒绝，即使 U_mpc_full 非空。"""
+        controller = _make_controller(replan_interval=5)
+        buffer_before = np.full((10, _NU), 0.5)
+        controller._U_buffer = buffer_before.copy()
+        result = PlanResult(
+            request_step=0,
+            k_hit_new=30,
+            generation=1,
+            solver_ok=False,
+            outcome="degraded",
+            failure_reason="solver_not_ok",
+            U_mpc_full=np.full((10, _NU), 7.0),
+            U_buffer=np.zeros((0, _NU)),
+            control_origin="jt",
+        )
+
+        status = controller._apply_async_result(result, step=0)
+
+        assert status == "ignored"
+        assert np.array_equal(controller._U_buffer, buffer_before)
+
+    def test_solver_ok_still_installs_mpc_full_slice(self) -> None:
+        """solver_ok=True：仍安装 U_mpc_full 的 elapsed 切片，忽略 U_buffer。"""
+        controller = _make_controller(replan_interval=5)
+        evidence = _CapturingEvidence()
+        controller._objective_evidence = evidence
+        full = np.arange(10 * _NU, dtype=np.float64).reshape(10, _NU)
+        ubuffer = np.full((2, _NU), -1.0)
+        result = PlanResult(
+            request_step=3,
+            k_hit_new=20,
+            generation=1,
+            solver_ok=True,
+            U_mpc_full=full,
+            U_buffer=ubuffer,
+            control_origin="solver",
+            solver_control_hash=replan_core._array_sha256(full),
+            installed_source_hash=replan_core._array_sha256(full),
+        )
+
+        status = controller._apply_async_result(result, step=5)
+
+        assert status == "applied"
+        assert np.array_equal(controller._U_buffer, full[2:7])
+        assert controller._async_prefix_len == 5
+        accepted = evidence.accepted[0]
+        assert accepted["source_offset"] == 2
+        assert accepted["accepted_prefix_len"] == 5
+        assert accepted["control_origin"] == "solver"
+        assert accepted["solver_control_hash"] == replan_core._array_sha256(full)
+        assert accepted["installed_source_hash"] == replan_core._array_sha256(full)
+
+    def test_sync_degraded_uses_ubuffer_with_matching_identity(self) -> None:
+        """同步路径 degraded 已用 U_buffer；accepted 的 origin/hash/offset 吻合。"""
+        controller = _make_controller(generation=0)
+        evidence = _CapturingEvidence()
+        controller._objective_evidence = evidence
+        controller._refiner = SimpleNamespace(
+            refine=lambda **kwargs: SimpleNamespace(
+                p_hit=np.zeros(3), k_hit=0, log="ok",
+            )
+        )
+        controller._robot_limits = None
+        result, solver_seq, jt_seq = _make_degraded_result(request_step=0)
+
+        status = controller._apply_sync_result(
+            result, step=2, ball_pos=np.zeros(3), ball_vel=np.zeros(3),
+        )
+
+        assert status == "applied"
+        assert np.array_equal(controller._U_buffer, jt_seq)
+        assert not np.array_equal(controller._U_buffer, solver_seq)
+        assert len(evidence.accepted) == 1
+        accepted = evidence.accepted[0]
+        assert accepted["source_offset"] == 0
+        assert accepted["accepted_prefix_len"] == 5
+        assert accepted["control_origin"] == "jt"
+        assert accepted["solver_control_hash"] is None
+        assert accepted["installed_source_hash"] == replan_core._array_sha256(jt_seq)

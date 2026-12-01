@@ -13,16 +13,32 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import inspect
+import json
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
+import numpy as np
 import pytest
 
 import src.sim.configuration.types as configuration_types
 import src.sim.v12_config as legacy
+from src.ilqt.cost_terms import SmoothnessTerm
 from src.sim import configuration
 from src.sim.configuration import resolution, validation
+from src.sim.configuration.objectives import (
+    MOTION_WEIGHTS_VERSION,
+    MotionWeights,
+    PhaseMotionWeights,
+    WeightMigrationReport,
+    is_normalized_motion_weights_snapshot,
+    normalized_motion_weights_snapshot,
+    resolve_motion_weights,
+    resolve_mpc_config_motion_weights,
+    select_motion_phase,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CONFIGS_DIR = REPO_ROOT / "configs"
@@ -325,3 +341,433 @@ def test_types_module_has_no_upward_dependency() -> None:
     assert "from src.sim.v12_config" not in source
     assert "import src.sim.v12_config" not in source
     assert not hasattr(configuration_types, "resolve_v12_config")
+
+
+# ---------------------------------------------------------------------------
+# B2/T4：旧平滑权重 → 阶段运动权重（motion weights）单次迁移
+# ---------------------------------------------------------------------------
+#
+# 手算夹具是**测试输入，不是生产默认**（生产默认见 configs/default.yaml）：
+#   dt = 0.005
+#   Q_qdot = 0.001, Q_qddot = 0.0005, Q_du = 0.001
+#   far/mid/near 倍率 = 1/2/0（Q_qdot_mult / Q_qddot_mult / Q_du_mult 同阶段一致）
+#
+# 逐阶段公式（旧口径 Q_qddot 实际贡献 qdot/dt，故按 dt² 折算为速度权重）：
+#   W_velocity = Q_qdot*m_dot + Q_qddot*m_ddot/dt²
+#   far  = 0.001*1 + 0.0005*1/0.005² = 0.001 + 20.0 = 20.001
+#   mid  = 0.001*2 + 0.0005*2/0.005² = 0.002 + 40.0 = 40.002
+#   near = 0.001*0 + 0.0005*0/0.005² = 0.0
+#   W_control_difference = Q_du*m_du = 0.001 / 0.002 / 0.0
+#   W_acceleration = 0（本批次不启用离散加速度项）
+_DT_FIXTURE = 0.005
+_Q_QDOT_FIXTURE = 0.001
+_Q_QDDOT_FIXTURE = 0.0005
+_Q_DU_FIXTURE = 0.001
+_STAGE_MULTS_FIXTURE: dict[str, tuple[float, float, float]] = {
+    "far": (1.0, 1.0, 1.0),
+    "mid": (2.0, 2.0, 2.0),
+    "near": (0.0, 0.0, 0.0),
+}
+_EXPECTED_Q_VELOCITY = {"far": 20.001, "mid": 40.002, "near": 0.0}
+_EXPECTED_Q_CONTROL_DIFFERENCE = {"far": 0.001, "mid": 0.002, "near": 0.0}
+
+
+def _legacy_cost_fixture() -> dict[str, object]:
+    """构造旧平滑键的最小 cost 映射（测试输入，非生产默认）。"""
+    return {
+        "Q_qdot": _Q_QDOT_FIXTURE,
+        "Q_qddot": _Q_QDDOT_FIXTURE,
+        "Q_du": _Q_DU_FIXTURE,
+        "stage_weights": {
+            stage: {
+                "Q_qdot_mult": mults[0],
+                "Q_qddot_mult": mults[1],
+                "Q_du_mult": mults[2],
+            }
+            for stage, mults in _STAGE_MULTS_FIXTURE.items()
+        },
+    }
+
+
+def _baseline_sources_fixture() -> dict[str, str]:
+    """构造 V12 基线来源：旧默认来自 YAML，不是用户显式覆盖。"""
+    sources = {
+        "dt": "default.yaml",
+        "cost.Q_qdot": "v5_active_hit.yaml",
+        "cost.Q_qddot": "v5_active_hit.yaml",
+        "cost.Q_du": "v5_active_hit.yaml",
+    }
+    for stage in _STAGE_MULTS_FIXTURE:
+        for key in ("Q_qdot_mult", "Q_qddot_mult", "Q_du_mult"):
+            sources[f"cost.stage_weights.{stage}.{key}"] = "default.yaml"
+    return sources
+
+
+def _new_weights_fixture() -> dict[str, dict[str, float]]:
+    """构造完整新定义三阶段权重（测试输入，非生产默认）。"""
+    return {
+        stage: {
+            "Q_velocity": _EXPECTED_Q_VELOCITY[stage],
+            "Q_control_difference": _EXPECTED_Q_CONTROL_DIFFERENCE[stage],
+            "Q_acceleration": 0.0,
+        }
+        for stage in _STAGE_MULTS_FIXTURE
+    }
+
+
+def test_motion_weights_fixture_matches_hand_computation() -> None:
+    """手算夹具：旧键单次迁移得到冻结三阶段权重与可审计报告。"""
+    weights, report = resolve_motion_weights(
+        _legacy_cost_fixture(), _baseline_sources_fixture(), _DT_FIXTURE
+    )
+
+    assert isinstance(weights, MotionWeights)
+    for stage in _STAGE_MULTS_FIXTURE:
+        phase = getattr(weights, stage)
+        assert isinstance(phase, PhaseMotionWeights)
+        assert phase.Q_velocity == pytest.approx(_EXPECTED_Q_VELOCITY[stage])
+        assert phase.Q_control_difference == pytest.approx(
+            _EXPECTED_Q_CONTROL_DIFFERENCE[stage]
+        )
+        assert phase.Q_acceleration == 0.0
+
+    assert isinstance(report, WeightMigrationReport)
+    assert report.migration_version == MOTION_WEIGHTS_VERSION
+    assert report.dt == pytest.approx(_DT_FIXTURE)
+    assert report.already_normalized is False
+    assert len(report.phases) == 3
+    assert [phase.phase for phase in report.phases] == ["far", "mid", "near"]
+    # 报告记录逐阶段公式/输入/结果，且来源可追溯
+    for phase_report in report.phases:
+        assert "Q_qddot" in phase_report.velocity_formula
+        assert "dt" in phase_report.velocity_formula
+        assert phase_report.Q_velocity == pytest.approx(
+            _EXPECTED_Q_VELOCITY[phase_report.phase]
+        )
+        assert phase_report.qdot_multiplier == pytest.approx(
+            _STAGE_MULTS_FIXTURE[phase_report.phase][0]
+        )
+    assert report.sources["cost.Q_qdot"] == "v5_active_hit.yaml"
+    assert report.sources["cost.Q_qddot"] == "v5_active_hit.yaml"
+    assert report.sources["cost.Q_du"] == "v5_active_hit.yaml"
+    assert set(report.legacy_keys) >= {"cost.Q_qdot", "cost.Q_qddot", "cost.Q_du"}
+    # 报告必须可 JSON 序列化（供产物审计）
+    json.dumps(report.to_dict(), ensure_ascii=False)
+    assert report.to_dict()["migration_version"] == MOTION_WEIGHTS_VERSION
+
+
+def test_legacy_local_terms_equal_converted_single_velocity_weight() -> None:
+    """旧两个局部速度项（值/导数）与迁移后的单速度权重逐阶段等价。"""
+    rng = np.random.default_rng(20261130)
+    qdot = rng.normal(scale=0.5, size=3)
+    state = np.concatenate([np.zeros(3), qdot])
+    u = rng.normal(scale=0.1, size=3)
+    u_prev = rng.normal(scale=0.1, size=3)
+
+    for stage, mults in _STAGE_MULTS_FIXTURE.items():
+        m_dot, m_ddot, m_du = mults
+        legacy_term = SmoothnessTerm(
+            Q_qdot=_Q_QDOT_FIXTURE,
+            Q_qddot=_Q_QDDOT_FIXTURE,
+            Q_du=_Q_DU_FIXTURE,
+            NQ=3,
+            NX=6,
+            NU=3,
+            dt=_DT_FIXTURE,
+        )
+        legacy_term.set_smoothness_scale(m_dot, m_ddot, m_du)
+        legacy_term.set_u_prev(u_prev)
+        converted = SmoothnessTerm(
+            Q_qdot=_EXPECTED_Q_VELOCITY[stage],
+            Q_qddot=0.0,
+            Q_du=_EXPECTED_Q_CONTROL_DIFFERENCE[stage],
+            NQ=3,
+            NX=6,
+            NU=3,
+            dt=_DT_FIXTURE,
+        )
+        converted.set_u_prev(u_prev)
+
+        # 值等价：手工算出迁移后单速度权重 + 控制变化项
+        du = u - u_prev
+        manual = 0.5 * _EXPECTED_Q_VELOCITY[stage] * float(qdot @ qdot)
+        manual += 0.5 * _EXPECTED_Q_CONTROL_DIFFERENCE[stage] * float(du @ du)
+        assert converted.running_cost(state, u, 1, None) == pytest.approx(
+            manual, rel=1e-12, abs=0.0
+        )
+        assert legacy_term.running_cost(state, u, 1, None) == pytest.approx(
+            converted.running_cost(state, u, 1, None), rel=1e-12, abs=0.0
+        )
+
+        # 导数等价：旧 Q_qdot 项 + Q_qddot/dt² 项 = 新单 Q_velocity 项
+        legacy_derivs = legacy_term.running_derivatives(state, u, 1, None)
+        converted_derivs = converted.running_derivatives(state, u, 1, None)
+        legacy_l_x = np.zeros(6) if legacy_derivs.l_x is None else legacy_derivs.l_x
+        converted_l_x = (
+            np.zeros(6) if converted_derivs.l_x is None else converted_derivs.l_x
+        )
+        np.testing.assert_allclose(legacy_l_x, converted_l_x, rtol=1e-12, atol=1e-15)
+        legacy_l_xx = (
+            np.zeros((6, 6)) if legacy_derivs.l_xx is None else legacy_derivs.l_xx
+        )
+        converted_l_xx = (
+            np.zeros((6, 6)) if converted_derivs.l_xx is None else converted_derivs.l_xx
+        )
+        np.testing.assert_allclose(legacy_l_xx, converted_l_xx, rtol=1e-12, atol=1e-15)
+        legacy_l_u = np.zeros(3) if legacy_derivs.l_u is None else legacy_derivs.l_u
+        converted_l_u = (
+            np.zeros(3) if converted_derivs.l_u is None else converted_derivs.l_u
+        )
+        np.testing.assert_allclose(legacy_l_u, converted_l_u, rtol=1e-12, atol=1e-15)
+
+
+def test_motion_weights_are_frozen_and_validated() -> None:
+    """权重构建后不可变；负权重早失败，Q_acceleration 允许显式非负有限值。"""
+    phase = PhaseMotionWeights(
+        Q_velocity=1.0, Q_control_difference=0.5, Q_acceleration=0.0
+    )
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        phase.Q_velocity = 2.0  # type: ignore[misc]
+
+    weights = MotionWeights(far=phase, mid=phase, near=phase)
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        weights.far = phase  # type: ignore[misc]
+
+    with pytest.raises(ValueError, match="大于等于 0"):
+        PhaseMotionWeights(
+            Q_velocity=-1.0, Q_control_difference=0.0, Q_acceleration=0.0
+        )
+    # T6：离散加速度权重允许显式非负有限值（生产默认仍为 0，
+    # 后端可用性由 objectives 工厂在 prepare 期声明）。
+    accelerated = PhaseMotionWeights(
+        Q_velocity=1.0, Q_control_difference=0.0, Q_acceleration=0.25
+    )
+    assert accelerated.Q_acceleration == pytest.approx(0.25)
+    with pytest.raises(ValueError, match="Q_acceleration"):
+        PhaseMotionWeights(
+            Q_velocity=1.0, Q_control_difference=0.0, Q_acceleration=-0.25
+        )
+    with pytest.raises(ValueError, match="有限"):
+        PhaseMotionWeights(
+            Q_velocity=1.0, Q_control_difference=0.0, Q_acceleration=float("nan")
+        )
+
+
+@pytest.mark.parametrize("dt", [0.0, -0.005, float("nan"), float("inf"), True])
+def test_motion_weights_reject_invalid_dt(dt: object) -> None:
+    """dt 必须为有限正数（bool 不是合法 dt）。"""
+    with pytest.raises(ValueError, match="dt"):
+        resolve_motion_weights(_legacy_cost_fixture(), {}, dt)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("key", "value", "match"),
+    [
+        ("Q_qdot", -0.001, "大于等于 0"),
+        ("Q_qddot", float("nan"), "有限"),
+        ("Q_du", float("inf"), "有限"),
+    ],
+)
+def test_motion_weights_reject_invalid_legacy_weights(
+    key: str, value: float, match: str
+) -> None:
+    """旧权重为负/非有限时拒绝迁移。"""
+    cost = _legacy_cost_fixture()
+    cost[key] = value
+    with pytest.raises(ValueError, match=match):
+        resolve_motion_weights(cost, {}, _DT_FIXTURE)
+
+
+def test_motion_weights_new_definition_requires_complete_phases() -> None:
+    """新定义必须三阶段三键完整；未知阶段/键拒绝，非零加速度接受。"""
+    complete = _new_weights_fixture()
+
+    missing_phase = {k: dict(v) for k, v in complete.items() if k != "near"}
+    with pytest.raises(ValueError, match="near"):
+        resolve_motion_weights(
+            {"motion_weights": missing_phase}, {}, _DT_FIXTURE
+        )
+
+    missing_field = {k: dict(v) for k, v in complete.items()}
+    del missing_field["far"]["Q_acceleration"]
+    with pytest.raises(ValueError, match="Q_acceleration"):
+        resolve_motion_weights(
+            {"motion_weights": missing_field}, {}, _DT_FIXTURE
+        )
+
+    unknown_phase = {k: dict(v) for k, v in complete.items()}
+    unknown_phase["sideways"] = dict(complete["far"])
+    with pytest.raises(ValueError, match="未知"):
+        resolve_motion_weights(
+            {"motion_weights": unknown_phase}, {}, _DT_FIXTURE
+        )
+
+    unknown_field = {k: dict(v) for k, v in complete.items()}
+    unknown_field["far"]["Q_jerk"] = 1.0
+    with pytest.raises(ValueError, match="未知"):
+        resolve_motion_weights(
+            {"motion_weights": unknown_field}, {}, _DT_FIXTURE
+        )
+
+    nonzero_acceleration = {k: dict(v) for k, v in complete.items()}
+    nonzero_acceleration["mid"]["Q_acceleration"] = 0.5
+    accelerated_weights, _ = resolve_motion_weights(
+        {"motion_weights": nonzero_acceleration}, {}, _DT_FIXTURE
+    )
+    assert accelerated_weights.mid.Q_acceleration == pytest.approx(0.5)
+
+
+def test_motion_weights_reject_mixed_new_and_explicit_legacy() -> None:
+    """新定义与显式旧键同时提供时拒绝；旧 YAML 默认不算显式冲突。"""
+    cost = _legacy_cost_fixture()
+    cost["motion_weights"] = _new_weights_fixture()
+
+    explicit_sources = _baseline_sources_fixture()
+    explicit_sources["cost.Q_du"] = "task_overrides"
+    with pytest.raises(ValueError, match="同时"):
+        resolve_motion_weights(cost, explicit_sources, _DT_FIXTURE)
+
+    # 旧默认来源（default/v5_active_hit/mpc/V12 字面量）不是用户显式覆盖
+    weights, report = resolve_motion_weights(
+        cost, _baseline_sources_fixture(), _DT_FIXTURE
+    )
+    assert weights.far.Q_velocity == pytest.approx(
+        _new_weights_fixture()["far"]["Q_velocity"]
+    )
+    assert report.already_normalized is False
+
+    # 显式旧键但未同时给新定义：正常迁移
+    legacy_only = _legacy_cost_fixture()
+    explicit_legacy_sources = _baseline_sources_fixture()
+    explicit_legacy_sources["cost.Q_du"] = "task_overrides"
+    migrated, _ = resolve_motion_weights(
+        legacy_only, explicit_legacy_sources, _DT_FIXTURE
+    )
+    assert migrated.mid.Q_velocity == pytest.approx(40.002)
+
+
+def test_normalized_snapshot_is_idempotent_and_never_remigrates() -> None:
+    """规范化快照带版本标记；二次解析读取快照、不再迁移。"""
+    weights, _ = resolve_motion_weights(
+        _legacy_cost_fixture(), _baseline_sources_fixture(), _DT_FIXTURE
+    )
+    snapshot = normalized_motion_weights_snapshot(weights)
+    assert is_normalized_motion_weights_snapshot(snapshot)
+    assert snapshot["motion_weights_version"] == MOTION_WEIGHTS_VERSION
+    json.dumps(snapshot, ensure_ascii=False)
+
+    replayed, replay_report = resolve_motion_weights(snapshot, {}, _DT_FIXTURE)
+    assert replayed == weights
+    assert replay_report.already_normalized is True
+    assert replay_report.legacy_keys == ()
+    assert replay_report.to_dict()["already_normalized"] is True
+
+    # 版本标记错误必须早失败，不能把未知格式当旧键迁移
+    bad_version = dict(snapshot)
+    bad_version["motion_weights_version"] = "motion-weights-v0"
+    with pytest.raises(ValueError, match="版本"):
+        resolve_motion_weights(bad_version, {}, _DT_FIXTURE)
+
+
+@pytest.mark.parametrize(
+    ("k_hit", "expected"),
+    [(51, "far"), (50, "mid"), (21, "mid"), (20, "near"), (0, "near")],
+)
+def test_select_motion_phase_matches_replan_thresholds(
+    k_hit: int, expected: str
+) -> None:
+    """阶段选择沿用源码事实 k_hit>50 far / >20 mid / 其余 near。"""
+    assert select_motion_phase(k_hit) == expected
+
+
+def test_select_motion_phase_rejects_negative_hit_step() -> None:
+    """k_hit 必须为非负整数。"""
+    with pytest.raises(ValueError, match="k_hit"):
+        select_motion_phase(-1)
+
+
+def test_motion_weights_for_hit_step_selects_phase() -> None:
+    """MotionWeights.for_hit_step 与 select_motion_phase 同规则。"""
+    weights, _ = resolve_motion_weights(
+        _legacy_cost_fixture(), _baseline_sources_fixture(), _DT_FIXTURE
+    )
+    assert weights.for_hit_step(51) == weights.far
+    assert weights.for_hit_step(30) == weights.mid
+    assert weights.for_hit_step(3) == weights.near
+
+
+def _mpc_config_fixture() -> SimpleNamespace:
+    """构造直接 MPCConfig 等价字段（只取适配器需要的键）。"""
+    return SimpleNamespace(
+        Q_qdot_base=_Q_QDOT_FIXTURE,
+        Q_qddot_base=_Q_QDDOT_FIXTURE,
+        Q_du_base=_Q_DU_FIXTURE,
+        smooth_far={
+            "Q_qdot_mult": 1.0,
+            "Q_qddot_mult": 1.0,
+            "Q_du_mult": 1.0,
+        },
+        smooth_mid={
+            "Q_qdot_mult": 2.0,
+            "Q_qddot_mult": 2.0,
+            "Q_du_mult": 2.0,
+        },
+        smooth_near={
+            "Q_qdot_mult": 0.0,
+            "Q_qddot_mult": 0.0,
+            "Q_du_mult": 0.0,
+        },
+    )
+
+
+def test_mpc_config_adapter_uses_config_fields_and_cost_overrides() -> None:
+    """MPCConfig/旧工厂调用者的适配入口复用同一份公式与报告。"""
+    config = _mpc_config_fixture()
+
+    weights, report = resolve_mpc_config_motion_weights(
+        config, {"R": 0.0001, "tube": {"window_half_ms": 50.0}}, dt=_DT_FIXTURE
+    )
+    for stage in _STAGE_MULTS_FIXTURE:
+        phase = getattr(weights, stage)
+        assert phase.Q_velocity == pytest.approx(_EXPECTED_Q_VELOCITY[stage])
+        assert phase.Q_control_difference == pytest.approx(
+            _EXPECTED_Q_CONTROL_DIFFERENCE[stage]
+        )
+        assert phase.Q_acceleration == 0.0
+    assert report.migration_version == MOTION_WEIGHTS_VERSION
+    assert "cost.Q_qdot" in report.sources
+
+    # cost_config 覆盖（MPCConfig 字段名）优先于 config.Q_*_base
+    overridden, _ = resolve_mpc_config_motion_weights(
+        config, {"Q_du_base": 0.002}, dt=_DT_FIXTURE
+    )
+    assert overridden.far.Q_control_difference == pytest.approx(0.002)
+    assert overridden.mid.Q_control_difference == pytest.approx(0.004)
+
+    # 已规范化快照直接读取，不再迁移
+    snapshot = normalized_motion_weights_snapshot(weights)
+    replayed, replay_report = resolve_mpc_config_motion_weights(
+        config, snapshot, dt=_DT_FIXTURE
+    )
+    assert replayed == weights
+    assert replay_report.already_normalized is True
+
+    # 适配器与主入口必须给出同一结果（公式只有一份）
+    direct, _ = resolve_motion_weights(
+        {
+            "Q_qdot": _Q_QDOT_FIXTURE,
+            "Q_qddot": _Q_QDDOT_FIXTURE,
+            "Q_du": _Q_DU_FIXTURE,
+            "stage_weights": {
+                stage: {
+                    "Q_qdot_mult": 1.0,
+                    "Q_qddot_mult": 1.0,
+                    "Q_du_mult": 1.0,
+                }
+                for stage in _STAGE_MULTS_FIXTURE
+            },
+        },
+        {},
+        _DT_FIXTURE,
+    )
+    assert weights.far == direct.far

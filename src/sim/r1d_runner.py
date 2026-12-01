@@ -610,6 +610,7 @@ def write_v12_r1d_artifacts(
     # T1：兼容投影只构造内容，序列化/登记/发布由工件事务统一完成。
     from src.sim.artifacts.snapshot import write_episode_artifacts_with_projection
     from src.sim.artifacts.types import CompatProjection
+    from src.sim.episode.objective_wiring import input_snapshots_by_role
 
     output_dir = Path(output_dir)
     compat_payload = json.loads(json.dumps(artifact, ensure_ascii=False))
@@ -622,6 +623,13 @@ def write_v12_r1d_artifacts(
         "simulation_only": np.array(True),
         "schema": np.array(_OUTPUT_SCHEMA),
     }
+    # B2/T7：结果层已把准备阶段冻结的目标输入投影为中性快照，这里必须把
+    # 同一批快照交给写盘入口，加载时字节才会随产物冻结（源文件后续删除/
+    # 改写不影响回放重建）。无目标输入（RM65 默认 tennis_hit）时传 None，
+    # 产物字节与旧行为逐字一致。
+    input_snapshots = input_snapshots_by_role(
+        getattr(result, "input_snapshots", ())
+    ) or None
     write_episode_artifacts_with_projection(
         result,
         output_dir,
@@ -631,6 +639,7 @@ def write_v12_r1d_artifacts(
             payload=compat_payload,
             arrays=compat_arrays,
         ),
+        input_snapshots=input_snapshots,
     )
     logger.info(
         "R1D 共享管线产物写出: %s（X %s, U %s；含 r1d_episode.* 兼容投影）",

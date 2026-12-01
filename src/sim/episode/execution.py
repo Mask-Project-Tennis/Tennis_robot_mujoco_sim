@@ -19,6 +19,7 @@
 
 from __future__ import annotations
 
+import logging
 import math
 import os
 import time
@@ -67,6 +68,9 @@ if TYPE_CHECKING:  # 仅类型检查期导入，运行时零额外依赖
     from src.ilqt.run_control import CancellationToken
     from src.sim.episode.assessment.records import EvaluationEvidence
     from src.sim.episode.preparation import EpisodePreparation
+
+
+logger = logging.getLogger(__name__)
 
 
 # B5/S12：R1D 评价路径默认使用的评分合同版本（与 scoring 常量同值）。
@@ -517,6 +521,124 @@ def _run_after_main_phase(
     )
 
 
+def _create_objective_evidence() -> Any | None:
+    """为未显式传入记录器的调用创建本回合目标证据记录器。
+
+    目标证据模块（``src.ilqt.objectives.reporting``）由目标证据切片并行
+    落地；模块尚未就绪或构造失败时返回 ``None``，回合照常运行，不阻塞也
+    不改变既有结果（B3/T8）。
+
+    Returns:
+        新建的 ``ObjectiveEvidenceRecorder``；不可用时为 None。
+    """
+    try:
+        from src.ilqt.objectives.reporting import ObjectiveEvidenceRecorder
+    except ImportError:
+        logger.debug(
+            "目标证据记录器尚未实现，跳过 objective_evidence：import 失败"
+        )
+        return None
+    try:
+        return ObjectiveEvidenceRecorder()
+    except Exception:
+        logger.exception("创建目标证据记录器失败，跳过 objective_evidence")
+        return None
+
+
+def _objective_evidence_snapshot(
+    recorder: Any | None,
+) -> dict[str, Any] | None:
+    """读取记录器的中性快照（JSON-safe mapping）；不可用时返回 None。
+
+    结果层（``build_*_result``）负责把该快照冻结为 ``metrics["objective"]``
+    的 ``{"schema_version": 1, "evidence": ...}`` 段。证据是次级职责：记录器
+    缺失、无 ``snapshot`` 或读取失败都只记日志并返回 None，不得改变执行/
+    结果语义。
+
+    Args:
+        recorder: 目标证据记录器；可为 None。
+
+    Returns:
+        中性快照 dict；不可用时为 None（结果不写 objective 段）。
+    """
+    if recorder is None:
+        return None
+    snapshot = getattr(recorder, "snapshot", None)
+    if snapshot is None:
+        return None
+    try:
+        payload = snapshot()
+    except Exception:
+        logger.exception(
+            "读取目标证据快照失败，结果不携带 objective 段"
+        )
+        return None
+    if not isinstance(payload, dict):
+        logger.warning(
+            "目标证据快照不是 dict（%r），结果不携带 objective 段",
+            type(payload),
+        )
+        return None
+    return payload
+
+
+def _record_prepare_failure_attempt(
+    recorder: Any | None,
+    config: Any,
+    exc: BaseException,
+) -> None:
+    """准备阶段失败时写入一条独立 failed plan attempt（R1-E7）。
+
+    准备阶段（如缺 reference 输入、目标配置校验失败）在形成任何 plan 之前
+    抛错；由持有记录器的回合入口补写一条独立的失败 attempt，使失败可审计。
+    记录是次级职责：记录器缺失/不满足接口/自身抛错都只记日志，绝不覆盖
+    正在传播的原异常对象与 traceback。
+
+    未形成的字段一律写 ``"unknown"``（或 None），不伪造输入、公式、规划策略
+    或目标报告；未接受的计划保持空，留给失败入口自行判定。
+
+    Args:
+        recorder: 目标证据记录器；可为 None 或缺 ``record_plan_attempt``。
+        config: 回合配置，用于读取请求的目标 spec（可为 Any stub）。
+        exc: 触发准备失败的原始异常。
+    """
+    if recorder is None:
+        return
+    record_plan_attempt = getattr(recorder, "record_plan_attempt", None)
+    if record_plan_attempt is None:
+        return
+    spec = getattr(config, "objective_spec", None)
+    objective_id = getattr(spec, "id", None) or "unknown"
+    spec_version = getattr(spec, "spec_version", None)
+    error_message = str(exc)
+    record: dict[str, object] = {
+        "plan_id": None,
+        "request_step": None,
+        "accepted_step": None,
+        "generation": None,
+        "outcome": "error",
+        "status": "failed",
+        "stage": "prepare",
+        "failure_reason": f"{type(exc).__name__}: {error_message}",
+        "error_type": type(exc).__name__,
+        "error_message": error_message,
+        "control_origin": "unknown",
+        "objective_id": objective_id,
+        "spec_version": spec_version,
+        "formula_version": "unknown",
+        "far_plan_policy": "unknown",
+        "solver_step_policy": "unknown",
+        # 失败入口（CLI 旁路记录）会读取首个 attempt 的 objective_report 以
+        # 取 parameter_identity_hash；准备阶段未形成报告，显式写 None。
+        "objective_report": None,
+        "inputs": "unknown",
+    }
+    try:
+        record_plan_attempt(record)
+    except BaseException:
+        logger.exception("准备阶段失败 attempt 记录失败（保留原异常与退出语义）")
+
+
 def run_v12_episode_impl(
     config: ResolvedV12Config,
     *,
@@ -539,6 +661,7 @@ def run_v12_episode_impl(
     mpc_controller_cls: Callable[..., Any] = MPCController,
     sim_component_cls: Callable[..., Any] = SimComponent,
     cancellation: CancellationToken | None = None,
+    objective_evidence: Any | None = None,
 ) -> V12EpisodeResult:
     """执行一次 V12 共享闭环回合（阶段编排版）。
 
@@ -583,6 +706,11 @@ def run_v12_episode_impl(
             该令牌（R3-05）：已取消则在组装/首次规划之前返回 ``cancelled``
             终态结果。为 None 时不向既有调用追加关键字参数（保持冻结的调用
             快照不变）。
+        objective_evidence: 可选目标/执行证据记录器（B3/T8）。非 None 时同一
+            实例交给 assembly 的 MPC 与 runner；None 时本函数尝试创建本回合
+            实例（``src.ilqt.objectives.reporting`` 未就绪时静默跳过）。正常
+            结果在与结果层边界读取一次中性快照，经 ``build_*_result`` 冻结为
+            ``metrics["objective"]``（``schema_version=1``）段。
 
     Returns:
         :class:`V12EpisodeResult`。
@@ -621,21 +749,33 @@ def run_v12_episode_impl(
     # 绝对 monotonic 时刻，覆盖 prepare/assemble/runner 的墙钟。
     deadline_monotonic = _resolve_deadline_monotonic(soft_deadline_s)
 
-    prep = prepare_episode(
-        config,
-        first_plan_flight=first_plan_flight,
-        always_collision=always_collision,
-        ball_speed_perturb_pct=ball_speed_perturb_pct,
-        fixed_direction=fixed_direction,
-        hit_direction=hit_direction,
-        limits_config=limits_config,
-        max_tcp=max_tcp,
-        terminal_exempt_steps=terminal_exempt_steps,
-        dq_max_fraction=dq_max_fraction,
-        ball_initial_state=ball_initial_state,
-        physics_override=physics_override,
-        robot_builder=robot_builder,
-    )
+    # B3/T8：未显式传入记录器时创建本回合实例；目标证据模块未就绪时为
+    # None（不阻塞、不改变旧调用语义）。
+    if objective_evidence is None:
+        objective_evidence = _create_objective_evidence()
+
+    try:
+        prep = prepare_episode(
+            config,
+            first_plan_flight=first_plan_flight,
+            always_collision=always_collision,
+            ball_speed_perturb_pct=ball_speed_perturb_pct,
+            fixed_direction=fixed_direction,
+            hit_direction=hit_direction,
+            limits_config=limits_config,
+            max_tcp=max_tcp,
+            terminal_exempt_steps=terminal_exempt_steps,
+            dq_max_fraction=dq_max_fraction,
+            ball_initial_state=ball_initial_state,
+            physics_override=physics_override,
+            robot_builder=robot_builder,
+        )
+    except BaseException as exc:
+        # R1-E7：准备阶段失败（如缺 reference 输入导致 FileNotFoundError）在
+        # 形成任何 plan 前抛出，同样要留下独立 failed attempt 供审计；该记录
+        # 只作为次级职责，原异常对象/traceback 与既有退出语义保持不变。
+        _record_prepare_failure_attempt(objective_evidence, config, exc)
+        raise
     # R3-05：prepare 返回后立即用同一个绝对 deadline 与取消令牌判定终态
     # （取消优先于超时）。命中则在不可达早退、组装与首次规划之前返回锁存
     # 结果：不构造 assembly/MPC/runner/post_hit，不伪造轨迹与停止次数；保留
@@ -657,6 +797,7 @@ def run_v12_episode_impl(
             physics_snapshot=prep.physics_snapshot,
             safety_evidence=_finalize_unreachable_safety_evidence(prep),
             evaluation_skipped_reason=evaluation_skipped_reason,
+            objective_evidence=_objective_evidence_snapshot(objective_evidence),
         )
     # 评价协议不支持“首个规划期间让球飞行”：评价与恢复从规划完成后的真实球状态
     # 起算，飞球会挪动起算点且没有对应的预算/恢复口径。拒绝必须发生在这里——
@@ -681,6 +822,7 @@ def run_v12_episode_impl(
             evaluation=unreachable_eval,
             physics_snapshot=prep.physics_snapshot,
             safety_evidence=unreachable_safety,
+            objective_evidence=_objective_evidence_snapshot(objective_evidence),
         )
 
     assembly: EpisodeAssembly = assemble_episode(
@@ -689,6 +831,9 @@ def run_v12_episode_impl(
         sim_component_cls=sim_component_cls,
         dump_trajectory=dump_trajectory,
         post_exec_hooks=post_exec_hooks,
+        # B3/T8：同一证据记录器交给 MPC（目标生效点/消费）与 runner（执行
+        # 调用 started/completed/raised）。
+        objective_evidence=objective_evidence,
     )
 
     # ── 9. 运行回合（旧 L984-998）──────────────────────────────────────
@@ -751,6 +896,7 @@ def run_v12_episode_impl(
         t_total_start=t_total_start,
     )
 
+    objective_snapshot = _objective_evidence_snapshot(objective_evidence)
     x_current = np.asarray(prep.execution.get_arm_state(), dtype=np.float64).copy()
 
     return build_result(
@@ -767,4 +913,5 @@ def run_v12_episode_impl(
         physics_snapshot=prep.physics_snapshot,
         evaluation_evidence=evaluation_evidence,
         safety_evidence=safety_evidence,
+        objective_evidence=objective_snapshot,
     )

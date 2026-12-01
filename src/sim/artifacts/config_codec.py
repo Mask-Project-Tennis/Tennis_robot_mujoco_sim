@@ -37,6 +37,18 @@ def config_to_dict(config: Any) -> dict[str, Any]:
             payload[field.name] = {str(k): str(v) for k, v in value.items()}
         elif field.name == "explicit_options":
             payload[field.name] = sorted(str(v) for v in value)
+        elif field.name == "objective_spec":
+            # 目标壳（T6）在 resolved 配置中以 ObjectiveSpec 对象保存；
+            # 产物只落中性 JSON 外壳（spec_version/id/params），不写实现类型。
+            payload[field.name] = (
+                None
+                if value is None
+                else {
+                    "spec_version": int(value.spec_version),
+                    "id": str(value.id),
+                    "params": _jsonable(dict(value.params)),
+                }
+            )
         else:
             payload[field.name] = _jsonable(value)
     return payload
@@ -55,6 +67,10 @@ def config_from_dict(payload: Mapping[str, Any]) -> Any:
             kwargs[field.name] = None if value is None else np.asarray(value, dtype=float)
         elif field.name == "explicit_options":
             kwargs[field.name] = frozenset(value)
+        elif field.name == "objective_spec":
+            # 产物层只消费中性 JSON 壳；ObjectiveSpec 解析由
+            # ResolvedV12Config.__post_init__ 完成（artifacts 不 import 目标层）。
+            kwargs[field.name] = value
         else:
             kwargs[field.name] = value
     return ResolvedV12Config(**kwargs)

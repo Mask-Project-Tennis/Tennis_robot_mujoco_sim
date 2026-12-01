@@ -43,8 +43,9 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 pytest.importorskip("mujoco")
 
-import rm65_mpc_v12 as v12  # noqa: E402
-from src.ilqt.components.sim_component import (  # noqa: E402
+import rm65_mpc_v12 as v12
+
+from src.ilqt.components.sim_component import (
     LEGACY_HIT_RULE,
     PHYSICAL_HIT_RULE,
     ContactEvent,
@@ -52,9 +53,14 @@ from src.ilqt.components.sim_component import (  # noqa: E402
     classify_contact_hit_type,
     classify_surface_kind,
 )
-from src.ilqt.tube_types import TubeConfig  # noqa: E402
-from src.sim import episode_artifacts as artifacts  # noqa: E402
-from src.sim.v12_episode import V12EpisodeResult, run_v12_episode  # noqa: E402
+from src.ilqt.tube_types import TubeConfig
+from src.sim import episode_artifacts as artifacts
+from src.sim.artifacts import ArtifactIntegrityError
+from src.sim.artifacts.snapshot import (
+    write_episode_artifacts_with_projection,
+)
+from src.sim.artifacts.types import ArtifactInputSnapshot
+from src.sim.v12_episode import V12EpisodeResult, run_v12_episode
 
 # RM65 最短闭环参数（与 T5 回归冒烟一致，仅用于产物 schema 证据）
 _RM65_SHORT_ARGV = [
@@ -1146,3 +1152,200 @@ def test_hit_message_uses_robot_display_name() -> None:
 
     rm65 = artifacts._hit_section(_fake("rm65"))
     assert rm65["message"].startswith("RM-65 未命中")
+
+
+# ── T8：可选目标证据段随产物落盘/回读 ────────────────────────────────
+
+
+def test_write_episode_artifacts_carries_objective_evidence(
+    tmp_path: Path,
+) -> None:
+    """T8：objective 证据写盘→回读校验通过；缺失时旧字段与键集保持。"""
+    config = _parse_and_resolve(_RM65_SHORT_ARGV)
+    evidence = {
+        "objective_id": "tennis_joint_reference",
+        "spec_version": 1,
+        "inputs": {
+            "joint_reference": {
+                "role": "joint_reference",
+                "sha256": "a" * 64,
+                "relative_path": "inputs/joint_reference.bin",
+            }
+        },
+        "target": {"time_window": [0.1, 0.2], "hit_speed": 5.0},
+    }
+    base = _fabricated_result(
+        config, failure_reason="ball_unreachable", with_contacts=False,
+    )
+    metrics = dict(base.metrics)
+    metrics["objective"] = {"schema_version": 1, "evidence": evidence}
+    with_objective = replace(base, metrics=metrics)
+
+    out = tmp_path / "with_objective"
+    payload = artifacts.write_episode_artifacts(with_objective, out)
+
+    on_disk = json.loads(
+        (out / artifacts.ARTIFACT_JSON_NAME).read_text(encoding="utf-8")
+    )
+    assert on_disk["objective"] == {
+        "schema_version": 1,
+        "evidence": evidence,
+    }
+    # 失败回合的既有字段/小节不因新增可选段而丢失。
+    assert on_disk["episode"]["failure_reason"] == "ball_unreachable"
+    assert on_disk["hit"]["legacy_hit"] is False
+    json.dumps(on_disk, ensure_ascii=False, allow_nan=False)
+
+    loaded = artifacts.load_episode_artifacts(out)
+    assert loaded.payload["objective"] == payload["objective"]
+    assert loaded.payload["episode"]["failure_reason"] == "ball_unreachable"
+
+    # 无证据路径：不写 objective 键、不补填，既有键集与字段保持。
+    legacy_out = tmp_path / "without_objective"
+    legacy_result = _fabricated_result(
+        config, failure_reason="ball_unreachable", with_contacts=False,
+    )
+    legacy_payload = artifacts.write_episode_artifacts(legacy_result, legacy_out)
+    assert "objective" not in legacy_payload
+    assert legacy_payload["episode"]["failure_reason"] == "ball_unreachable"
+    loaded_legacy = artifacts.load_episode_artifacts(legacy_out)
+    assert "objective" not in loaded_legacy.payload
+
+
+# ── 8. R1-E9：公开 writer 必须消费 result.input_snapshots ─────────────
+
+
+def _frozen_joint_reference_bytes() -> bytes:
+    """构造一份已冻结的“加载时参考字节”（中性数据，不解析内容）。"""
+    return json.dumps(
+        {
+            "schema_version": 1,
+            "joint_names": list(_JOINT_NAMES_RM65),
+            "q_ref": [0.0, 0.1, 0.2],
+        },
+        ensure_ascii=False,
+    ).encode("utf-8")
+
+
+def _joint_reference_snapshot(raw_bytes: bytes) -> ArtifactInputSnapshot:
+    """按加载时字节构造真实冻结的中性输入快照。"""
+    return ArtifactInputSnapshot(
+        role="joint_reference",
+        sha256=hashlib.sha256(raw_bytes).hexdigest(),
+        raw_bytes=raw_bytes,
+        relative_path="files/inputs/joint_reference.bin",
+    )
+
+
+def test_public_writer_persists_result_input_snapshots(tmp_path: Path) -> None:
+    """R1-E9：公开 writer 写盘后输入快照字节/哈希可被读回（不得静默丢弃）。"""
+    config = _parse_and_resolve(_RM65_SHORT_ARGV)
+    raw_bytes = _frozen_joint_reference_bytes()
+    snapshot = _joint_reference_snapshot(raw_bytes)
+    result = replace(
+        _fabricated_result(config, frames=3),
+        input_snapshots=(snapshot,),
+    )
+    assert result.input_snapshots == (snapshot,)
+
+    out = tmp_path / "public_writer_input_snapshot"
+    payload = artifacts.write_episode_artifacts(result, out)
+    # 写盘结果必须声明该角色摘要；读回字节/哈希与冻结快照逐字节一致。
+    assert payload["input_sha256"]["joint_reference"] == snapshot.sha256
+
+    loaded = artifacts.load_episode_artifacts(out)
+    assert loaded.payload["input_sha256"]["joint_reference"] == snapshot.sha256
+    assert set(loaded.input_snapshots) == {"joint_reference"}
+    restored = loaded.input_snapshots["joint_reference"]
+    assert restored.role == "joint_reference"
+    assert restored.sha256 == snapshot.sha256
+    assert restored.raw_bytes == raw_bytes
+    # 读回的相对路径必须指向本代快照内的真实字节文件。
+    assert (out / "snapshot" / restored.relative_path).read_bytes() == raw_bytes
+
+    # 公开入口与内部共享入口对同一结果保存相同加载时字节/哈希。
+    internal_out = tmp_path / "internal_writer_input_snapshot"
+    write_episode_artifacts_with_projection(
+        result,
+        internal_out,
+        input_snapshots={
+            "joint_reference": {
+                "role": "joint_reference",
+                "sha256": snapshot.sha256,
+                "raw_bytes": raw_bytes,
+            }
+        },
+    )
+    internal_loaded = artifacts.load_episode_artifacts(internal_out)
+    internal_snapshot = internal_loaded.input_snapshots["joint_reference"]
+    assert internal_snapshot.sha256 == snapshot.sha256
+    assert internal_snapshot.raw_bytes == restored.raw_bytes
+    assert (
+        internal_loaded.payload["input_sha256"]["joint_reference"]
+        == snapshot.sha256
+    )
+
+
+def test_public_writer_without_input_snapshots_keeps_legacy_layout(
+    tmp_path: Path,
+) -> None:
+    """R1-E9：无 ``input_snapshots`` 的旧结果保持旧产物布局与读取语义。"""
+    config = _parse_and_resolve(_RM65_SHORT_ARGV)
+    result = _fabricated_result(config, frames=3)
+    assert result.input_snapshots == ()
+
+    out = tmp_path / "public_writer_without_input_snapshot"
+    payload = artifacts.write_episode_artifacts(result, out)
+    assert "joint_reference" not in payload["input_sha256"]
+    assert not (out / "snapshot" / "files" / "inputs").exists()
+
+    loaded = artifacts.load_episode_artifacts(out)
+    assert loaded.input_snapshots == {}
+    assert "joint_reference" not in loaded.payload["input_sha256"]
+
+
+def test_public_writer_rejects_inconsistent_result_snapshot(
+    tmp_path: Path,
+) -> None:
+    """R1-E9：result 中声明的摘要与字节不一致时必须在写盘前明确报错。"""
+    config = _parse_and_resolve(_RM65_SHORT_ARGV)
+    raw_bytes = _frozen_joint_reference_bytes()
+    inconsistent = ArtifactInputSnapshot(
+        role="joint_reference",
+        sha256="0" * 64,
+        raw_bytes=raw_bytes,
+        relative_path="files/inputs/joint_reference.bin",
+    )
+    result = replace(
+        _fabricated_result(config, frames=3),
+        input_snapshots=(inconsistent,),
+    )
+    out = tmp_path / "rejected_inconsistent_input_snapshot"
+    with pytest.raises(
+        ArtifactIntegrityError, match="声明 sha256 与加载时字节不一致"
+    ):
+        artifacts.write_episode_artifacts(result, out)
+    # 失败发生在发布前：不得留下半成品目录。
+    assert not out.exists()
+
+
+def test_public_writer_rejects_undeclared_result_snapshot_role(
+    tmp_path: Path,
+) -> None:
+    """R1-E9：result 携带未声明角色时明确拒绝，不得新增无合同数据通道。"""
+    config = _parse_and_resolve(_RM65_SHORT_ARGV)
+    raw_bytes = b"undeclared role payload"
+    undeclared = ArtifactInputSnapshot(
+        role="joint_reference_extra",
+        sha256=hashlib.sha256(raw_bytes).hexdigest(),
+        raw_bytes=raw_bytes,
+        relative_path="files/inputs/joint_reference_extra.bin",
+    )
+    result = replace(
+        _fabricated_result(config, frames=3),
+        input_snapshots=(undeclared,),
+    )
+    out = tmp_path / "rejected_undeclared_input_snapshot"
+    with pytest.raises(ValueError, match="未声明的输入快照角色"):
+        artifacts.write_episode_artifacts(result, out)
+    assert not out.exists()

@@ -8,6 +8,7 @@
 
 import numpy as np
 import pytest
+
 from src.ilqt.cost import CompositeCost
 from src.ilqt.cost_terms import ControlEffortTerm, SmoothnessTerm, TerminalHitTerm
 
@@ -62,15 +63,15 @@ U_TEST = np.array([0.5, -0.3, 0.0, 0.0, 0.0, 0.0])
 def _build_composite() -> CompositeCost:
     """构建标准 CompositeCost（ControlEffort + Smoothness + TerminalHit）。"""
     env = _KnownEnv()
+    hit = TerminalHitTerm(P_HIT, V_HIT, Q_P, Q_V, Q_n=0.0)
     return CompositeCost(
         env,
         running_terms=[
             ControlEffortTerm(R=2.0, NU=6),
             SmoothnessTerm(Q_qdot=3.0, Q_qddot=0.0, Q_du=0.0),
         ],
-        terminal_terms=[
-            TerminalHitTerm(P_HIT, V_HIT, Q_P, Q_V, Q_n=0.0),
-        ],
+        terminal_terms=[hit],
+        hit_term=hit,
     )
 
 
@@ -194,16 +195,16 @@ def test_terminal_cost_with_normal_vector() -> None:
       总计 = 11.5（位置+速度）+ 5.0（法向量）= 16.5
     """
     env = _KnownEnv()
+    hit = TerminalHitTerm(
+        P_HIT, V_HIT, Q_P, Q_V,
+        Q_n=5.0,
+        n_des=np.array([0.0, 1.0, 0.0]),
+    )
     composite = CompositeCost(
         env,
         running_terms=[],
-        terminal_terms=[
-            TerminalHitTerm(
-                P_HIT, V_HIT, Q_P, Q_V,
-                Q_n=5.0,
-                n_des=np.array([0.0, 1.0, 0.0]),
-            ),
-        ],
+        terminal_terms=[hit],
+        hit_term=hit,
     )
     cost = composite.terminal_cost(X_TEST)
     assert cost == pytest.approx(16.5)
@@ -222,12 +223,139 @@ def test_terminal_cost_zero_offset() -> None:
     p_hit/v_hit 设为 FK 输出值，dp=dv=0 → 代价=0。
     """
     env = _KnownEnv()
+    hit = TerminalHitTerm(P_EE, V_EE, Q_P, Q_V, Q_n=0.0)
     composite = CompositeCost(
         env,
         running_terms=[],
-        terminal_terms=[
-            TerminalHitTerm(P_EE, V_EE, Q_P, Q_V, Q_n=0.0),
-        ],
+        terminal_terms=[hit],
+        hit_term=hit,
     )
     cost = composite.terminal_cost(X_TEST)
     assert cost == pytest.approx(0.0)
+
+
+# ── T3：终端速度项对 q 的耦合（手算回归）──
+# 用 p_ee = P0 + A·q、v_ee = A·qdot + W·q 的固定 mock env，使速度雅可比的
+# q 块 J_vq = W 非零；TerminalHitTerm 的合同公式为
+#   l_x[:nq]      = J_pᵀQ_p·dp + J_vqᵀQ_v·dv
+#   l_x[nq:]      = J_pᵀQ_v·dv
+#   l_xx[:nq,:nq] = J_pᵀQ_p·J_p + J_vqᵀQ_v·J_vq
+#   l_xx[:nq,nq:] = J_vqᵀQ_v·J_p（及转置）
+#   l_xx[nq:,nq:] = J_pᵀQ_v·J_p
+# 下方期望值全部按上述公式手算成字面矩阵（不调用生产导数生成），
+# 另用复合终端代价的中心差分（步长 1e-7 / 1e-6 两档）交叉核验。
+
+
+class _VelocityCoupledEnv:
+    """速度 v_ee 依赖 q 的固定 FK mock env（无 MuJoCo）。
+
+    A = eye(3,6)（p_ee 与 qdot 方向的 v_ee 雅可比），W 给出 v_ee 对 q 的
+    线性耦合（J_vq = W），从而打开 TerminalHitTerm 的 q/v 交叉项。
+    """
+
+    NQ = 6
+    NX = 12
+    NU = 6
+    A = np.eye(3, 6)
+    W = np.array([
+        [0.5, 1.0, 0.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 2.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 0.0, 3.0, -1.0],
+    ])
+    P0 = np.array([0.5, -0.3, 1.0])
+
+    def __init__(self) -> None:
+        self.state = np.zeros(12)
+
+    def set_arm_state(self, x: np.ndarray) -> None:
+        self.state = np.array(x, dtype=np.float64).copy()
+
+    def get_ee_pos(self) -> np.ndarray:
+        return self.P0 + self.A @ self.state[:6]
+
+    def get_ee_vel(self) -> np.ndarray:
+        return self.A @ self.state[6:] + self.W @ self.state[:6]
+
+    def get_ee_jacp(self) -> np.ndarray:
+        return self.A.copy()
+
+    def get_ee_jacr(self) -> np.ndarray:
+        return np.zeros((3, 6))
+
+    def get_ee_normal(self) -> np.ndarray:
+        return np.array([1.0, 0.0, 0.0])
+
+
+# 耦合回归用例的固定状态：q=0，qdot=[1,2,0,0,0,0]
+X_COUPLED = np.array([0, 0, 0, 0, 0, 0, 1.0, 2.0, 0.0, 0.0, 0.0, 0.0])
+
+
+def test_terminal_derivatives_velocity_q_coupling_hand_computed() -> None:
+    """速度项对 q 的耦合导数与手算字面矩阵一致（T3 合同回归）。
+
+    手算（A=eye(3,6)，W 见 _VelocityCoupledEnv）：
+      dp = p_ee - p_hit = [0.1, -0.1, 0.1]，Q_p·dp = [10, -10, 10]
+      dv = v_ee - v_hit = [1, 4, -1]，Q_v·dv = [10, 40, -10]
+      terminal_cost = ½·100·0.03 + ½·10·18 = 1.5 + 90 = 91.5
+      l_x[:6] = AᵀQ_p dp + WᵀQ_v dv = [10,-10,10,0,0,0] + [5,10,40,80,-30,10]
+              = [15, 0, 50, 80, -30, 10]
+      l_x[6:] = AᵀQ_v dv = [10, 40, -10, 0, 0, 0]
+      l_xx[:6,:6] = 100·diag(1,1,1,0,0,0) + 10·WᵀW
+      l_xx[:6,6:] = J_vqᵀQ_v·J_p（6×6 字面矩阵，见下）
+      l_xx[6:,6:] = 10·diag(1,1,1,0,0,0)
+    """
+    env = _VelocityCoupledEnv()
+    hit = TerminalHitTerm(P_HIT, V_HIT, Q_P, Q_V, Q_n=0.0)
+    composite = CompositeCost(env, running_terms=[], terminal_terms=[hit], hit_term=hit)
+
+    # 终端代价（位置 1.5 + 速度 90）
+    assert composite.terminal_cost(X_COUPLED) == pytest.approx(91.5)
+
+    l_x, l_xx = composite.terminal_derivatives(X_COUPLED)
+
+    expected_l_x = np.array([
+        15.0, 0.0, 50.0, 80.0, -30.0, 10.0,
+        10.0, 40.0, -10.0, 0.0, 0.0, 0.0,
+    ])
+    np.testing.assert_allclose(l_x, expected_l_x, atol=1e-6)
+
+    # 左上块：位置项 100·diag(1,1,1,0,0,0) + 速度耦合 10·WᵀW
+    #   10·WᵀW = [[2.5,5,0,0,0,0],[5,10,0,0,0,0],[0,0,10,20,0,0],
+    #            [0,0,20,40,0,0],[0,0,0,0,90,-30],[0,0,0,0,-30,10]]
+    expected_l_xx = np.zeros((12, 12))
+    expected_l_xx[:6, :6] = np.array([
+        [102.5, 5.0, 0.0, 0.0, 0.0, 0.0],
+        [5.0, 110.0, 0.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 110.0, 20.0, 0.0, 0.0],
+        [0.0, 0.0, 20.0, 40.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 0.0, 90.0, -30.0],
+        [0.0, 0.0, 0.0, 0.0, -30.0, 10.0],
+    ])
+    # 交叉块 = J_vqᵀQ_v·J_p：第 i 行为 [10·W[0,i], 10·W[1,i], 10·W[2,i], 0,0,0]
+    expected_l_xx[:6, 6:] = np.array([
+        [5.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        [10.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        [0.0, 10.0, 0.0, 0.0, 0.0, 0.0],
+        [0.0, 20.0, 0.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 30.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, -10.0, 0.0, 0.0, 0.0],
+    ])
+    expected_l_xx[6:, :6] = expected_l_xx[:6, 6:].T
+    expected_l_xx[6:, 6:] = 10.0 * np.diag([1.0, 1.0, 1.0, 0.0, 0.0, 0.0])
+    np.testing.assert_allclose(l_xx, expected_l_xx, atol=1e-6)
+
+    # 独立中心差分核验（复合终端代价内部自动 FK.update），两档步长
+    for eps in (1e-7, 1e-6):
+        grad_fd = np.zeros(12)
+        for i in range(12):
+            xp = X_COUPLED.copy()
+            xp[i] += eps
+            xm = X_COUPLED.copy()
+            xm[i] -= eps
+            grad_fd[i] = (
+                composite.terminal_cost(xp) - composite.terminal_cost(xm)
+            ) / (2.0 * eps)
+        np.testing.assert_allclose(
+            l_x, grad_fd, atol=1e-6,
+            err_msg=f"eps={eps} 时终端耦合梯度与中心差分不一致",
+        )

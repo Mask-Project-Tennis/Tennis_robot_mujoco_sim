@@ -11,17 +11,40 @@ from __future__ import annotations
 import numpy as np
 
 from src.ilqt.cost import RunningDerivatives, TerminalDerivatives
+from src.ilqt.objectives.types import freeze_json_mapping
 
 __all__ = [
+    "BodyAvoidanceTerm",
     "ControlEffortTerm",
-    "SmoothnessTerm",
+    "JointLimitTerm",
+    "JointVelocityTerm",
     "QdotLimitTerm",
+    "SmoothnessTerm",
     "TcpSoftTerm",
     "TerminalHitTerm",
-    "JointLimitTerm",
-    "BodyAvoidanceTerm",
     "XWallTerm",
 ]
+
+
+def _finite_or_none(values: object) -> tuple[float | None, ...]:
+    """把数值数组展平为 JSON 安全的元组（±Inf/NaN 记为 None）。"""
+    flattened: list[float | None] = []
+    for value in np.asarray(values, dtype=np.float64).ravel():
+        numeric = float(value)
+        flattened.append(numeric if np.isfinite(numeric) else None)
+    return tuple(flattened)
+
+
+def _matrix_rows(matrix: object) -> tuple[tuple[float, ...], ...]:
+    """把权重矩阵/向量转换为嵌套有限数值元组（有效定义要求可查内容）。"""
+    array = np.asarray(matrix, dtype=np.float64)
+    rows: list[tuple[float, ...]] = []
+    for row in array:
+        values = tuple(float(value) for value in np.asarray(row).ravel())
+        if not all(np.isfinite(value) for value in values):
+            raise ValueError("effective_definition 不接受非有限权重元素")
+        rows.append(values)
+    return tuple(rows)
 
 
 class ControlEffortTerm:
@@ -35,6 +58,59 @@ class ControlEffortTerm:
     """
 
     needs_fk = False
+
+    #: 报告声明：权重单位与求导方法（reporting 经 CompositeCost.describe 只读）。
+    units = "control_weight"
+    gradient_method = "analytic"
+    hessian_method = "analytic"
+
+    @property
+    def weight_values(self) -> tuple[float, ...]:
+        """当前有效控制权重（调度存在时展平全部步，否则为常数 R 对角线）。"""
+        if self._actuator_mode == 1:
+            return (0.0,)
+        if self._R_schedule is not None:
+            schedule = np.asarray(self._R_schedule, dtype=np.float64)
+            return tuple(float(value) for value in schedule.ravel())
+        return tuple(float(value) for value in np.diag(self._R_mat))
+
+    @property
+    def weight_shape(self) -> tuple[int, ...]:
+        """有效控制权重的声明形状（常数 R 记为对角线长度）。"""
+        if self._actuator_mode == 1:
+            return (1,)
+        if self._R_schedule is not None:
+            return tuple(int(size) for size in np.shape(self._R_schedule))
+        return (int(self._R_mat.shape[0]),)
+
+    @property
+    def effective_definition(self) -> object:
+        """实际生效定义：执行器模式、R 矩阵内容与（可选）R 调度内容。"""
+        r_schedule = (
+            None
+            if self._R_schedule is None
+            else tuple(
+                float(value)
+                for value in np.asarray(self._R_schedule, dtype=np.float64).ravel()
+            )
+        )
+        return freeze_json_mapping(
+            {
+                "kind": "quadratic_control_effort",
+                "cost_function": "0.5 * u^T R u",
+                "actuator_mode": "torque" if int(self._actuator_mode) == 0 else "position",
+                "R_matrix": _matrix_rows(self._R_mat),
+                "R_schedule": r_schedule,
+                "R_schedule_shape": (
+                    None
+                    if self._R_schedule is None
+                    else tuple(int(size) for size in np.shape(self._R_schedule))
+                ),
+                "gradient_method": self.gradient_method,
+                "hessian_method": self.hessian_method,
+            },
+            name="ControlEffortTerm.effective_definition",
+        )
 
     def __init__(
         self,
@@ -114,15 +190,76 @@ class SmoothnessTerm:
 
     needs_fk = False（纯关节空间，不需要末端 FK）。
     实现 SmoothnessMixin（仅此项需要 set_u_prev）与 SmoothnessScaleUpdatable
-    （MPC far/mid/near 阶段动态缩放）。
+    （旧脚本/Tube 包装的显式缩放入口；V12 生产规划期不再调度）。
 
-    移植来源：src/ilqt/cost.py:1075-1134（_add_smoothness_cost / _derivatives）。
+    统一目标装配：生产路径经 ``build_production_terms`` 将本项拆成
+    ``JointVelocityTerm``（Q_qdot/Q_qddot）+ ``ControlDifferencePenalty``
+    （Q_du 跨步项）；旧 ``HittingCost`` 体系里的内联平滑实现已删除，
+    本类即唯一实现。
 
     None 语义（对齐 ControlEffortTerm）：Q_qdot=Q_qddot=0 时 l_x=l_xx=None；
     Q_du=0 时 l_u=l_uu=None。基于基础权重判定（0*scale 恒为 0，稳定）。
     """
 
     needs_fk = False
+
+    #: 报告声明：三项有效平滑权重展平与求导方法。
+    units = "smoothness_weight"
+    gradient_method = "analytic"
+    hessian_method = "analytic"
+
+    @property
+    def weight_values(self) -> tuple[float, ...]:
+        """当前有效平滑权重 ``(Q_qdot_eff, Q_qddot_eff, Q_du_eff)``。"""
+        return (
+            float(self._Q_qdot_eff),
+            float(self._Q_qddot_eff),
+            float(self._Q_du_eff),
+        )
+
+    @property
+    def weight_shape(self) -> tuple[int, ...]:
+        """三项平滑权重的声明形状。"""
+        return (3,)
+
+    @property
+    def effective_definition(self) -> object:
+        """实际生效定义：三项基础/有效权重、dt、差分语义与作用范围。
+
+        声明必须忠实于 :meth:`running_cost` 的旧兼容实现：``Q_qddot_eff`` 项在
+        ``k is not None`` 时按 ``qddot = qdot / dt`` 计（并入速度等效权重
+        ``Q_qdot_eff + Q_qddot_eff/dt²``），而不是相邻速度差分；``Q_du`` 项只在
+        ``k>0`` 且上一帧控制量存在时生效。正常 V12 使用 ``JointVelocityTerm``，
+        本项保持旧兼容语义不变。
+        """
+        return freeze_json_mapping(
+            {
+                "kind": "quadratic_smoothness",
+                "cost_function": (
+                    "0.5*(Q_qdot_eff + Q_qddot_eff/dt^2)*||qdot||^2 "
+                    "+ 0.5*Q_du_eff*||u_k-u_{k-1}||^2"
+                ),
+                "qddot_definition": "qdot / dt",
+                "qddot_definition_note": (
+                    "旧兼容语义：仅 Q_qddot_eff>0 且 k 非 None 时生效；加速度按"
+                    "速度除以 dt 近似，其贡献并入速度等效权重"
+                ),
+                "velocity_equivalent_weight": float(self.effective_velocity_weight),
+                "qdot_term_scope": "所有 k（Q_qdot_eff>0 时）",
+                "qddot_term_scope": "k is not None 且 Q_qddot_eff>0（qdot/dt 近似）",
+                "du_term_scope": "k>0 且上一帧控制量存在 且 Q_du_eff>0",
+                "dt": float(self._dt),
+                "Q_qdot_base": float(self._Q_qdot),
+                "Q_qddot_base": float(self._Q_qddot),
+                "Q_du_base": float(self._Q_du),
+                "Q_qdot_effective": float(self._Q_qdot_eff),
+                "Q_qddot_effective": float(self._Q_qddot_eff),
+                "Q_du_effective": float(self._Q_du_eff),
+                "gradient_method": self.gradient_method,
+                "hessian_method": self.hessian_method,
+            },
+            name="SmoothnessTerm.effective_definition",
+        )
 
     def __init__(
         self,
@@ -182,13 +319,24 @@ class SmoothnessTerm:
         """
         self._u_prev = u_prev.copy()
 
+    @property
+    def effective_velocity_weight(self) -> float:
+        """有效速度权重 ``Q_qdot_eff + Q_qddot_eff/dt²``（含阶段缩放）。"""
+        return float(self._Q_qdot_eff) + float(self._Q_qddot_eff) / (float(self._dt) ** 2)
+
+    @property
+    def effective_control_difference_weight(self) -> float:
+        """有效控制变化率权重 ``Q_du_eff``（含阶段缩放）。"""
+        return float(self._Q_du_eff)
+
     def set_smoothness_scale(
         self, qdot_scale: float, qddot_scale: float, du_scale: float
     ) -> None:
-        """动态调整软平滑项权重（MPC far/mid/near 阶段策略用）。
+        """动态调整软平滑项权重（旧脚本/Tube 包装的显式调度入口）。
 
         实现 SmoothnessScaleUpdatable Protocol。
-        活跃调用点：replan_core.py 分阶段平滑度调度。
+        V12 生产规划期已不再调度平滑度缩放（统一目标在装配时确定权重）；
+        本入口只服务旧脚本与 ``TubeHittingCostWrapper`` 的显式委托。
 
         Args:
             qdot_scale: Q_qdot 缩放因子。
@@ -275,6 +423,117 @@ class SmoothnessTerm:
         return self._derivs
 
 
+class JointVelocityTerm:
+    """统一迁移后的关节速度代价 l = ½·Q_velocity·||qdot||²。
+
+    T4 迁移的生产运行项：``Q_velocity`` 由配置迁移入口
+    :func:`src.sim.configuration.objectives.resolve_motion_weights` 直接给出，
+    已把旧 Q_qdot 与 Q_qddot/dt² 等价合成为一个权重；因此本项不再计算 dt
+    或 qddot 近似，也不再消费 u/u_prev。控制变化率代价由目标层
+    ``ControlDifferencePenalty`` 承担，本项内不重复计入。
+
+    needs_fk = False（纯关节空间，不需要末端 FK）。
+    """
+
+    needs_fk = False
+
+    #: 报告声明：权重单位与求导方法。
+    units = "velocity_weight"
+    gradient_method = "analytic"
+    hessian_method = "analytic"
+
+    @property
+    def weight_values(self) -> tuple[float, ...]:
+        """当前有效关节速度权重（单标量）。"""
+        return (float(self._Q_velocity),)
+
+    @property
+    def weight_shape(self) -> tuple[int, ...]:
+        """关节速度权重的声明形状。"""
+        return (1,)
+
+    @property
+    def effective_definition(self) -> object:
+        """实际生效定义：权重、状态速度切片与代价形式。"""
+        return freeze_json_mapping(
+            {
+                "kind": "quadratic_joint_velocity",
+                "cost_function": "0.5 * Q_velocity * ||qdot||^2",
+                "weight": float(self._Q_velocity),
+                "state_velocity_slice": (self._NQ, 2 * self._NQ),
+                "gradient_method": self.gradient_method,
+                "hessian_method": self.hessian_method,
+            },
+            name="JointVelocityTerm.effective_definition",
+        )
+
+    def __init__(self, Q_velocity: float, *, NQ: int = 6, NX: int = 12) -> None:
+        """初始化关节速度代价项。
+
+        Args:
+            Q_velocity: 速度平滑权重（0=禁用；等价旧 Q_qdot + Q_qddot/dt²）。
+            NQ: 关节维度（keyword-only；缺省 6 为 RM65 兼容值）。
+            NX: 状态维度（keyword-only；缺省 12 为 RM65 兼容值）。
+        """
+        self._Q_velocity = max(0.0, float(Q_velocity))
+        self._NQ = NQ
+        self._NX = NX
+        self._eye_nq = np.eye(NQ)
+        if self._Q_velocity > 0:
+            self._derivs = RunningDerivatives(
+                l_x=np.zeros(NX),
+                l_xx=np.zeros((NX, NX)),
+            )
+        else:
+            # 权重为零：明确不依赖状态，保持 None 语义（与其它项一致）。
+            self._derivs = RunningDerivatives()
+
+    @property
+    def Q_velocity(self) -> float:
+        """当前速度权重（只读）。"""
+        return self._Q_velocity
+
+    def running_cost(self, x, u, k, fk) -> float:
+        """计算关节速度代价。
+
+        Args:
+            x: 臂状态 [q(NQ), qdot(NQ)]，形状 (NX,)。
+            u: 控制量，形状 (NU,)（本项不使用）。
+            k: 当前时间步索引（本项无时间依赖）。
+            fk: 末端 FK 上下文（本项不使用，保持接口一致）。
+
+        Returns:
+            关节速度代价值。
+        """
+        qdot = x[self._NQ:]
+        return 0.5 * self._Q_velocity * float(qdot @ qdot)
+
+    def running_derivatives(self, x, u, k, fk) -> RunningDerivatives:
+        """计算关节速度代价导数。原地更新预分配容器，返回持久引用。
+
+        Args:
+            x: 臂状态 [q(NQ), qdot(NQ)]，形状 (NX,)。
+            u: 控制量，形状 (NU,)（本项不使用）。
+            k: 当前时间步索引（本项无时间依赖）。
+            fk: 末端 FK 上下文（本项不使用，保持接口一致）。
+
+        Returns:
+            RunningDerivatives；权重为零时各项为 None。
+        """
+        nq = self._NQ
+        d = self._derivs
+        l_x = d.l_x
+        l_xx = d.l_xx
+        if self._Q_velocity <= 0 or l_x is None or l_xx is None:
+            return d
+        qdot = x[nq:]
+        l_x.fill(0.0)
+        l_xx.fill(0.0)
+        l_x[nq:] = self._Q_velocity * qdot
+        l_xx[nq:, nq:] = self._Q_velocity * self._eye_nq
+        return d
+
+
 class QdotLimitTerm:
     """关节速度阈值软惩罚 l = ½·Q·Σⱼ max(0, |qdot_j| - threshold_j)²。
 
@@ -287,6 +546,50 @@ class QdotLimitTerm:
 
     needs_fk = False
 
+    #: 报告声明：权重单位与求导方法。
+    units = "velocity_limit_weight"
+    gradient_method = "analytic"
+    hessian_method = "analytic"
+
+    @property
+    def weight_values(self) -> tuple[float, ...]:
+        """当前有效速度限位权重（单标量）。"""
+        return (float(self._Q),)
+
+    @property
+    def weight_shape(self) -> tuple[int, ...]:
+        """速度限位权重的声明形状。"""
+        return (1,)
+
+    @property
+    def effective_definition(self) -> object:
+        """实际生效定义：权重、各关节阈值及其来源（ratio×原始限位等）。"""
+        return freeze_json_mapping(
+            {
+                "kind": "quadratic_velocity_limit_hinge",
+                "cost_function": (
+                    "0.5 * weight * sum_j max(0, |qdot_j| - threshold_j)^2"
+                ),
+                "weight": float(self._Q),
+                "thresholds": _finite_or_none(self._thresholds),
+                "threshold_shape": tuple(int(size) for size in np.shape(self._thresholds)),
+                "threshold_definition": self._threshold_definition,
+                "threshold_scale": self._threshold_scale,
+                "raw_thresholds": (
+                    None
+                    if self._raw_thresholds is None
+                    else _finite_or_none(self._raw_thresholds)
+                ),
+                "state_velocity_slice": (self._NQ, 2 * self._NQ),
+                "hinge_definition": (
+                    "excess_j = max(0, |qdot_j| - threshold_j)；weight<=0 时恒为 0"
+                ),
+                "gradient_method": self.gradient_method,
+                "hessian_method": self.hessian_method,
+            },
+            name="QdotLimitTerm.effective_definition",
+        )
+
     def __init__(
         self,
         Q_qdot_limit: float,
@@ -294,6 +597,9 @@ class QdotLimitTerm:
         *,
         NQ: int = 6,
         NX: int = 12,
+        threshold_definition: str = "explicit",
+        threshold_scale: float | None = None,
+        raw_thresholds: np.ndarray | None = None,
     ) -> None:
         """初始化关节速度限制项。
 
@@ -302,10 +608,28 @@ class QdotLimitTerm:
             qdot_limit_thresholds: 各关节速度阈值 (NQ,)。
             NQ: 关节维度（keyword-only；缺省 6 为 RM65 兼容值）。
             NX: 状态维度（keyword-only；缺省 12 为 RM65 兼容值）。
+            threshold_definition: 阈值来源声明（"explicit" 直接给出 /
+                "ratio_times_limit" = ratio×动态限位）。
+            threshold_scale: 阈值缩放系数（ratio×动态限位时给出）。
+            raw_thresholds: 缩放前的原始动态限位（可查证据）。
         """
         self._Q = max(0.0, Q_qdot_limit)
         self._thresholds = np.asarray(qdot_limit_thresholds, dtype=float).copy()
         self._NQ = NQ
+        if threshold_definition not in {"explicit", "ratio_times_limit"}:
+            raise ValueError(
+                "threshold_definition 必须是 'explicit' 或 'ratio_times_limit'，"
+                f"实际 {threshold_definition!r}"
+            )
+        self._threshold_definition = threshold_definition
+        self._threshold_scale = (
+            None if threshold_scale is None else float(threshold_scale)
+        )
+        self._raw_thresholds = (
+            None
+            if raw_thresholds is None
+            else np.asarray(raw_thresholds, dtype=float).copy()
+        )
         # Flyweight：预分配导数容器（此项仅依赖状态 x，不依赖控制 u）
         self._derivs = RunningDerivatives(
             l_x=np.zeros(NX),
@@ -345,6 +669,8 @@ class QdotLimitTerm:
         Returns:
             RunningDerivatives，l_u/l_uu 为 None（不依赖控制）。
         """
+        assert self._derivs.l_x is not None
+        assert self._derivs.l_xx is not None
         self._derivs.l_x.fill(0)
         self._derivs.l_xx.fill(0)
         if self._Q <= 0:
@@ -367,20 +693,61 @@ class QdotLimitTerm:
 class TcpSoftTerm:
     """TCP 速度软惩罚 l = ½·Q·max(0, |v_tcp| - threshold)²。
 
-    v_tcp = J_p @ qdot，末端线速度（位置雅可比作用于关节速度）。
+    v_tcp = J_p(q) @ qdot，末端线速度（位置雅可比作用于关节速度）。
     超过阈值时二次惩罚，鼓励求解器在代价层面约束 TCP 速度。
     Q=0 时禁用。
 
-    needs_fk = True（需要 FK 位置雅可比 J_p）。
+    needs_fk = True（需要位置雅可比与速度雅可比）。
     移植来源：src/ilqt/cost.py:566-572（cost）+ :735-746（derivatives）。
 
-    导数采用与 cost.py:744-746 一致的近似（非标准 Gauss-Newton）：
-        ∂l/∂qdot = Q·excess·J_pᵀ·v̂
-        ∂²l/∂qdot² = J_pᵀ·(Q·v̂v̂ᵀ/speed)·J_p   （无 excess 因子）
-    其中 v̂ = v_tcp/|v_tcp|，仅在 excess>0 且 speed>1e-8 时贡献。
+    T3 修正：导数使用完整速度雅可比 J_v = ∂v_ee/∂x（含 q 块与 qdot 块）：
+        ∂l/∂x   = Q·excess·J_vᵀ·v̂
+        ∂²l/∂x² ≈ Q·J_vᵀ·v̂v̂ᵀ·J_v   （局部 PSD 的 Gauss-Newton 近似）
+    hinge 激活集由 |v_tcp|>threshold 判定，阈值面不可微，实现取单侧定义。
     """
 
     needs_fk = True
+
+    #: 报告声明：Hessian 为速度雅可比 GN 近似（一阶精确、二阶近似），不称 analytic。
+    units = "tcp_speed_weight"
+    gradient_method = "analytic"
+    hessian_method = "gauss_newton"
+
+    @property
+    def weight_values(self) -> tuple[float, ...]:
+        """当前有效 TCP 速度软惩罚权重（单标量）。"""
+        return (float(self._Q),)
+
+    @property
+    def weight_shape(self) -> tuple[int, ...]:
+        """TCP 速度软惩罚权重的声明形状。"""
+        return (1,)
+
+    @property
+    def effective_definition(self) -> object:
+        """实际生效定义：权重、TCP 速度阈值及其来源、GN Hessian 说明。"""
+        return freeze_json_mapping(
+            {
+                "kind": "quadratic_tcp_speed_hinge",
+                "cost_function": (
+                    "0.5 * weight * max(0, ||J_p(q) @ qdot|| - threshold)^2"
+                ),
+                "weight": float(self._Q),
+                "threshold": (
+                    float(self._threshold) if np.isfinite(self._threshold) else None
+                ),
+                "threshold_unbounded": not np.isfinite(self._threshold),
+                "threshold_definition": self._threshold_definition,
+                "threshold_scale": self._threshold_scale,
+                "tcp_speed_definition": "||J_p(q) @ qdot||（末端线速度欧氏范数）",
+                "gradient_method": self.gradient_method,
+                "hessian_method": self.hessian_method,
+                "hessian_derivation": (
+                    "Gauss-Newton: weight * J_v^T (v_hat v_hat^T) J_v"
+                ),
+            },
+            name="TcpSoftTerm.effective_definition",
+        )
 
     def __init__(
         self,
@@ -389,6 +756,8 @@ class TcpSoftTerm:
         *,
         NQ: int = 6,
         NX: int = 12,
+        threshold_definition: str = "explicit",
+        threshold_scale: float | None = None,
     ) -> None:
         """初始化 TCP 软惩罚项。
 
@@ -397,10 +766,22 @@ class TcpSoftTerm:
             tcp_threshold: TCP 速度阈值（m/s）。
             NQ: 关节维度（keyword-only；缺省 6 为 RM65 兼容值）。
             NX: 状态维度（keyword-only；缺省 12 为 RM65 兼容值）。
+            threshold_definition: 阈值来源声明（"explicit" 直接给出 /
+                "ratio_times_limit" = ratio×动态限位）。
+            threshold_scale: 阈值缩放系数（ratio×动态限位时给出）。
         """
         self._Q = max(0.0, Q_tcp_soft)
         self._threshold = float(tcp_threshold)
         self._NQ = NQ
+        if threshold_definition not in {"explicit", "ratio_times_limit"}:
+            raise ValueError(
+                "threshold_definition 必须是 'explicit' 或 'ratio_times_limit'，"
+                f"实际 {threshold_definition!r}"
+            )
+        self._threshold_definition = threshold_definition
+        self._threshold_scale = (
+            None if threshold_scale is None else float(threshold_scale)
+        )
         # Flyweight：预分配导数容器（此项仅依赖状态 x，不依赖控制 u）
         self._derivs = RunningDerivatives(
             l_x=np.zeros(NX),
@@ -431,17 +812,25 @@ class TcpSoftTerm:
         return 0.5 * self._Q * excess * excess
 
     def running_derivatives(self, x, u, k, fk) -> RunningDerivatives:
-        """计算 TCP 速度超限导数（与 cost.py:744-746 一致的近似）。原地更新，返回持久引用。
+        """计算 TCP 速度超限导数（全状态 Gauss-Newton 近似）。原地更新，返回持久引用。
+
+        v_tcp(x) = J_p(q)·qdot，其一阶导数使用完整速度雅可比
+        ``J_v = ∂v_ee/∂x``（由 ``fk.velocity_jacobian`` 提供，含 q 块与 qdot 块）：
+            ∂l/∂x   = Q·excess·J_vᵀ·v̂
+            ∂²l/∂x² ≈ Q·J_vᵀ·(v̂ v̂ᵀ)·J_v   （局部 PSD 的 Gauss-Newton 近似）
+        hinge 激活集（|v|>threshold）在阈值面不可微，本实现取单侧定义。
 
         Args:
             x: 臂状态 [q(NQ), qdot(NQ)]，形状 (NX,)。
             u: 控制量（本项不使用）。
             k: 当前时间步索引（本项不使用）。
-            fk: 末端 FK 上下文，提供位置雅可比 J_p (3, NQ)。
+            fk: 末端 FK 上下文，提供位置雅可比与速度雅可比。
 
         Returns:
             RunningDerivatives，l_u/l_uu 为 None（不依赖控制）。
         """
+        assert self._derivs.l_x is not None
+        assert self._derivs.l_xx is not None
         self._derivs.l_x.fill(0)
         self._derivs.l_xx.fill(0)
         if self._Q <= 0:
@@ -453,13 +842,13 @@ class TcpSoftTerm:
         if tcp_speed <= self._threshold or tcp_speed < 1e-8:
             return self._derivs
         excess = tcp_speed - self._threshold
-        # ∂l/∂qdot = Q·excess·J_pᵀ·v̂（与 cost.py:744 一致）
         v_hat = tcp_vel / tcp_speed
-        self._derivs.l_x[self._NQ:] = self._Q * excess * (J_p.T @ v_hat)
-        # Hessian：与 cost.py:745-746 一致（非标准 Gauss-Newton，无 excess 因子）
-        #   H_tcp = Q·(v̂ v̂ᵀ)/speed（3×3），l_xx = J_pᵀ H_tcp J_p
-        H_tcp = (self._Q / tcp_speed) * np.outer(v_hat, v_hat)
-        self._derivs.l_xx[self._NQ:, self._NQ:] = J_p.T @ H_tcp @ J_p
+        # 完整速度雅可比：q 块来自速度对关节角的差分，qdot 块来自 J_p
+        J_v = fk.velocity_jacobian(fk.velocity_epsilon)  # (3, NX)
+        self._derivs.l_x[:] = self._Q * excess * (J_v.T @ v_hat)
+        # Gauss-Newton：Q·J_vᵀ·v̂v̂ᵀ·J_v（旧实现误用位置雅可比与 /speed 因子）
+        H_tcp = self._Q * np.outer(v_hat, v_hat)
+        self._derivs.l_xx[:] = J_v.T @ H_tcp @ J_v
         return self._derivs
 
 
@@ -470,17 +859,75 @@ class TerminalHitTerm:
     速度代价：末端速度偏离期望击打速度。
     法向量代价：拍面法向量偏离期望方向（Q_n=0 时禁用）。
 
-    needs_fk = True（需要末端位置/速度/法向量/雅可比）。
+    needs_fk = True（需要末端位置/速度/法向量/位置与速度雅可比）。
     实现 TargetUpdatable + WeightUpdatable（MPC 动态更新）。
 
     移植来源：src/ilqt/cost.py:603-648（terminal_cost）+ :850-865（terminal_derivatives）。
-    Gauss-Newton 近似与原实现一致：
-        J_h ≈ [J_p,  0 ]        h = [p_ee; v_ee]
-              [ 0,  J_p]
-    故 l_x[:NQ]=J_pᵀQ_p·dp，l_x[NQ:]=J_pᵀQ_v·dv，l_xx 对角块化。
+
+    T3 修正：速度残差 v_ee-v_hit 对 q 的依赖不可丢弃。v_ee = J_p(q)·qdot，
+    故完整一阶雅可比为
+        J_h = [[J_p,   0 ],        h = [p_ee - p_hit; v_ee - v_hit]
+               [J_vq, J_p]]
+    其中 J_vq = ∂v_ee/∂q（速度雅可比的 q 块）。Hessian 采用局部 PSD 的
+    Gauss-Newton 近似 J_hᵀ·diag(Q_p,Q_v)·J_h：一阶导数精确，二阶项丢弃
+    （忽略残差二阶导、J_vq 对状态的导数与法向量项的高阶项），不宣称精确 Hessian。
     """
 
     needs_fk = True
+
+    #: 报告声明：Hessian 为 GN 近似（一阶精确、二阶近似），不称 analytic。
+    units = "terminal_hit_weight"
+    gradient_method = "analytic"
+    hessian_method = "gauss_newton"
+
+    @property
+    def weight_values(self) -> tuple[float, ...]:
+        """当前终端权重展平：Q_p 全部元素、Q_v 全部元素与法向量权重 Q_n。"""
+        q_p = np.asarray(self.Q_p, dtype=np.float64).ravel()
+        q_v = np.asarray(self.Q_v, dtype=np.float64).ravel()
+        return (
+            *[float(value) for value in q_p],
+            *[float(value) for value in q_v],
+            float(self.Q_n),
+        )
+
+    @property
+    def weight_shape(self) -> tuple[int, ...]:
+        """展平后的终端权重长度（Q_p 元素数 + Q_v 元素数 + 1）。"""
+        return (
+            int(np.asarray(self.Q_p).size + np.asarray(self.Q_v).size + 1),
+        )
+
+    @property
+    def effective_definition(self) -> object:
+        """实际生效定义：期望击打目标、终端权重矩阵与 GN Hessian 说明。"""
+        return freeze_json_mapping(
+            {
+                "kind": "terminal_hit_target",
+                "cost_function": (
+                    "0.5*(p_ee-p_hit)^T Q_p (p_ee-p_hit) "
+                    "+ 0.5*(v_ee-v_hit)^T Q_v (v_ee-v_hit) "
+                    "+ 0.5*Q_n*||n_rack-n_des||^2"
+                ),
+                "p_hit": _finite_or_none(self.p_hit),
+                "v_hit": _finite_or_none(self.v_hit),
+                "n_des": (
+                    None if self.n_des is None else _finite_or_none(self.n_des)
+                ),
+                "Q_p": _matrix_rows(self.Q_p),
+                "Q_v": _matrix_rows(self.Q_v),
+                "Q_n": float(self.Q_n),
+                "position_definition": "p_ee - p_hit",
+                "velocity_definition": "v_ee - v_hit，v_ee = J_p(q) @ qdot",
+                "normal_definition": "n_rack - n_des（Q_n=0 或 n_des=None 时不计）",
+                "gradient_method": self.gradient_method,
+                "hessian_method": self.hessian_method,
+                "hessian_derivation": (
+                    "Gauss-Newton: J_h^T diag(Q_p, Q_v) J_h（一阶精确、二阶近似）"
+                ),
+            },
+            name="TerminalHitTerm.effective_definition",
+        )
 
     def __init__(
         self,
@@ -545,19 +992,23 @@ class TerminalHitTerm:
         return cost
 
     def terminal_derivatives(self, x, fk) -> TerminalDerivatives:
-        """计算终端击打代价导数（Gauss-Newton 近似）。原地更新预分配容器，返回持久引用。
+        """计算终端击打代价导数（速度残差含 q 依赖的 Gauss-Newton 近似）。
 
-        数学：
-            l_x[:NQ]  = J_pᵀ Q_p dp           （位置部分对 q 求导）
-            l_x[NQ:]  = J_pᵀ Q_v dv           （速度部分对 qdot 求导，v_ee=J_p·qdot）
-            l_xx[:NQ,:NQ] = J_pᵀ Q_p J_p
+        数学：h=[p_ee-p_hit; v_ee-v_hit]，J_h=[[J_p,0],[J_vq,J_p]]，Q=diag(Q_p,Q_v)
+            l_x[:NQ]      = J_pᵀ Q_p dp + J_vqᵀ Q_v dv
+            l_x[NQ:]      = J_pᵀ Q_v dv
+            l_xx[:NQ,:NQ] = J_pᵀ Q_p J_p + J_vqᵀ Q_v J_vq
+            l_xx[:NQ,NQ:] = J_vqᵀ Q_v J_p（及其转置，保持对称）
             l_xx[NQ:,NQ:] = J_pᵀ Q_v J_p
-            法向量贡献：l_x += Q_n·J_nᵀ·n_err，l_xx += Q_n·J_nᵀ·J_n
-        其中 J_n (3, NX) = skew(-n)·J_ω（仅前 NQ 列非零，法向量不依赖 qdot）。
+        其中 J_vq = ∂v_ee/∂q（速度雅可比的 q 块）。
+        法向量贡献：l_x += Q_n·J_nᵀ·n_err，l_xx += Q_n·J_nᵀ·J_n，
+        J_n (3, NX)=skew(-n)·J_ω（仅前 NQ 列非零）。
+        上述 Hessian 为局部 PSD 的 Gauss-Newton 近似：一阶导数精确，二阶项丢弃
+        （忽略残差二阶导、J_vq 对状态的导数与法向量项高阶项），不宣称精确 Hessian。
 
         Args:
             x: 臂状态 [q(NQ), qdot(NQ)]，形状 (NX,)（本项不直接读 x）。
-            fk: 末端 FK 上下文，提供 J_p/J_n/n_rack/p_ee/v_ee。
+            fk: 末端 FK 上下文，提供 J_p/J_n/n_rack/p_ee/v_ee 与速度雅可比。
 
         Returns:
             TerminalDerivatives，l_x (NX,) + l_xx (NX,NX)。
@@ -569,6 +1020,8 @@ class TerminalHitTerm:
         dv = fk.v_ee - self.v_hit
 
         # 原地清零（Flyweight 模式）
+        assert self._derivs.l_x is not None
+        assert self._derivs.l_xx is not None
         self._derivs.l_x.fill(0)
         self._derivs.l_xx.fill(0)
 
@@ -576,9 +1029,18 @@ class TerminalHitTerm:
         self._derivs.l_x[:n_q] = J_p.T @ self.Q_p @ dp
         self._derivs.l_xx[:n_q, :n_q] = J_p.T @ self.Q_p @ J_p
 
-        # 速度部分：v_ee = J_p·qdot，l_x[n_q:] = J_pᵀ Q_v dv，l_xx[n_q:,n_q:] = J_pᵀ Q_v J_p
-        self._derivs.l_x[n_q:] = J_p.T @ self.Q_v @ dv
-        self._derivs.l_xx[n_q:, n_q:] = J_p.T @ self.Q_v @ J_p
+        # 速度部分：v_ee = J_p(q)·qdot；q 依赖经 J_vq 进入一阶与交叉块
+        if np.any(self.Q_v):
+            J_v = fk.velocity_jacobian(fk.velocity_epsilon)  # (3, NX)
+            J_vq = J_v[:, :n_q]
+            Qv_dv = self.Q_v @ dv
+            self._derivs.l_x[:n_q] += J_vq.T @ Qv_dv
+            self._derivs.l_x[n_q:] = J_p.T @ Qv_dv
+            Jvq_Qv_Jp = J_vq.T @ self.Q_v @ J_p
+            self._derivs.l_xx[:n_q, :n_q] += J_vq.T @ self.Q_v @ J_vq
+            self._derivs.l_xx[:n_q, n_q:] = Jvq_Qv_Jp
+            self._derivs.l_xx[n_q:, :n_q] = Jvq_Qv_Jp.T
+            self._derivs.l_xx[n_q:, n_q:] = J_p.T @ self.Q_v @ J_p
 
         # 法向量部分（Q_n=0 或 n_des=None 时禁用）
         if self.n_des is not None and self.Q_n > 0:
@@ -678,6 +1140,47 @@ class JointLimitTerm:
 
     needs_fk = False
 
+    #: 报告声明：权重单位与分段精确求导方法。
+    units = "joint_limit_weight"
+    gradient_method = "analytic"
+    hessian_method = "analytic"
+
+    @property
+    def weight_values(self) -> tuple[float, ...]:
+        """当前有效关节限位权重（单标量）。"""
+        return (float(self._Q),)
+
+    @property
+    def weight_shape(self) -> tuple[int, ...]:
+        """关节限位权重的声明形状。"""
+        return (1,)
+
+    @property
+    def effective_definition(self) -> object:
+        """实际生效定义：权重、逐关节上下界（无边为 None）、hinge 形式。"""
+        bounded_lower = tuple(bool(flag) for flag in self._active_lo.ravel())
+        bounded_upper = tuple(bool(flag) for flag in self._active_hi.ravel())
+        return freeze_json_mapping(
+            {
+                "kind": "quadratic_joint_limit_hinge",
+                "cost_function": (
+                    "0.5*weight*sum_j [max(0, lower_j - q_j)^2 + "
+                    "max(0, q_j - upper_j)^2]"
+                ),
+                "weight": float(self._Q),
+                "lower_bounds": _finite_or_none(self._lo),
+                "upper_bounds": _finite_or_none(self._hi),
+                "bounded_lower": bounded_lower,
+                "bounded_upper": bounded_upper,
+                "hinge_definition": (
+                    "无界侧记 None 且不参与计值；仅超界关节产生二次惩罚"
+                ),
+                "gradient_method": self.gradient_method,
+                "hessian_method": self.hessian_method,
+            },
+            name="JointLimitTerm.effective_definition",
+        )
+
     def __init__(
         self,
         joint_limits: dict[int, tuple[float | None, float | None]],
@@ -747,6 +1250,8 @@ class JointLimitTerm:
         Returns:
             RunningDerivatives，l_u/l_uu 为 None（不依赖控制）。
         """
+        assert self._derivs.l_x is not None
+        assert self._derivs.l_xx is not None
         self._derivs.l_x.fill(0)
         self._derivs.l_xx.fill(0)
         q = x[:self._NQ]

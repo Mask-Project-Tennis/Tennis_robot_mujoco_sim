@@ -23,6 +23,12 @@ from types import SimpleNamespace
 from typing import Any, Self
 
 import pytest
+from test_execution_evidence_runner import (
+    _FakeExecutor,
+    _FakeMPC,
+    _FakePerception,
+    _FakeSafety,
+)
 
 from scripts import rm65_mpc_v12 as cli
 from scripts.exp import _run_r1d_tuning_episode as worker_module
@@ -32,6 +38,7 @@ from scripts.exp.r1d_tuning_schema import (
     TaskSpec,
     compute_task_id,
 )
+from src.ilqt.episode_runner import EpisodeRunner
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 _R1D_PROFILE = REPO_ROOT / "configs" / "robots" / "r1d_right.yaml"
@@ -267,9 +274,10 @@ class TestRm65CliFailurePaths:
                 metrics={}, config=SimpleNamespace(output_dir=str(tmp_path))
             ),
         )
+        # B3/T9：产物入口已迁移到带目标输入快照的投影写盘函数。
         monkeypatch.setattr(
             cli,
-            "write_episode_artifacts",
+            "write_episode_artifacts_with_projection",
             lambda *args, **kwargs: (_ for _ in ()).throw(OSError("disk full")),
         )
 
@@ -301,6 +309,128 @@ class TestRm65CliFailurePaths:
         cli.main()
 
         assert not (tmp_path / "execution_failure.json").exists()
+
+    def test_failure_record_preserves_completed_execute_prefix(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """真实 runner：两次 execute 完整返回、第三次抛错，失败旁路保留完成前缀。
+
+        CLI 层用真实 ``EpisodeRunner``（内存替身组件）驱动，而不是用内存 hook
+        伪证：先两次 ``execute`` 完整返回、第三次推进 fake 状态后抛
+        ``RuntimeError``，断言写出的 ``execution_failure.json`` 的 objective
+        证据恰含两次 completed + 一条 raised（status=failed）。
+        """
+        boom = RuntimeError("第三次 execute 失败")
+        captured: dict[str, Any] = {}
+
+        def _run_impl(config: Any, **kwargs: Any) -> Any:
+            captured.update(kwargs)
+            evidence = kwargs.get("objective_evidence")
+            if evidence is not None:
+                # 真实 episode 中 attempt/accepted 由 MPC/异步层写入；本用例
+                # 走真实 EpisodeRunner 但无规划器，故按同一 recorder 合同预置
+                # 一条带 hash 的规划证据，验证 CLI 失败旁路确实把目标实例 hash
+                # 与已接受计划控制 hash 固化进 execution_failure.json。
+                evidence.record_plan_attempt(
+                    {
+                        "plan_id": 0,
+                        "request_step": 0,
+                        "accepted_step": 0,
+                        "generation": 0,
+                        "outcome": "ok",
+                        "control_origin": "solver",
+                        "objective_id": "tennis_hit",
+                        "formula_version": "2",
+                        "far_plan_policy": "jt",
+                        "solver_step_policy": "line_search",
+                        "objective_report": {
+                            "parameter_identity_hash": "target-hash-abc",
+                            "instance_identity_hash": "instance-hash-def",
+                        },
+                    }
+                )
+                evidence.accept_plan(
+                    {
+                        "plan_id": 0,
+                        "request_step": 0,
+                        "accepted_step": 0,
+                        "generation": 0,
+                        "outcome": "ok",
+                        "control_origin": "solver",
+                        "objective_id": "tennis_hit",
+                        "formula_version": "2",
+                        "far_plan_policy": "jt",
+                        "solver_step_policy": "line_search",
+                        "accepted_prefix_len": 6,
+                        "source_offset": 0,
+                        "solver_control_hash": "solver-hash-abc",
+                        "installed_source_hash": "installed-hash-def",
+                    }
+                )
+            runner = EpisodeRunner(
+                _FakeMPC(done_after=None),
+                _FakePerception(),
+                _FakeSafety(),
+                _FakeExecutor(fail_on_call=3, fail_exc=boom),
+                objective_evidence=kwargs.get("objective_evidence"),
+            )
+            return runner.run(max_steps=10)
+
+        _patch_cli_main(monkeypatch, tmp_path, run_impl=_run_impl)
+
+        with caplog.at_level("ERROR"), pytest.raises(SystemExit) as excinfo:
+            cli.main()
+
+        # 普通异常退出合同：exit 1 且以原异常为 __cause__。
+        assert excinfo.value.code == 1
+        assert excinfo.value.__cause__ is boom
+        # CLI 必须把同一 recorder 交给 run_v12_episode（而非事后另造空证据）。
+        assert captured["objective_evidence"] is not None
+        record = json.loads(
+            (tmp_path / "execution_failure.json").read_text(encoding="utf-8")
+        )
+        objective = record["objective"]
+        assert objective["schema_version"] == 1
+        evidence = objective["evidence"]
+        calls = evidence["execution_calls"]
+        assert [call["call_id"] for call in calls] == [0, 1, 2]
+        assert [call["status"] for call in calls] == [
+            "completed",
+            "completed",
+            "failed",
+        ]
+        assert calls[2]["error_type"] == "RuntimeError"
+        assert calls[2]["error_message"] == "第三次 execute 失败"
+        assert [item["call_status"] for item in evidence["consumed"]] == [
+            "called",
+            "called",
+            "called",
+        ]
+        # 执行器物理结果不可由 runner 观测：完成与抛错调用都明确记 unknown。
+        assert [call["physical_outcome"] for call in calls] == [
+            "unknown",
+            "unknown",
+            "unknown",
+        ]
+        # 失败旁路固化目标实例 hash 与已接受计划控制 hash（真实 episode 由
+        # MPC/异步层写入 attempt/accepted；本用例用同一 recorder 合同预置）。
+        assert record["target_identity_hash"] == "target-hash-abc"
+        assert record["accepted_plan_hashes"] == [
+            {
+                "plan_id": 0,
+                "solver_control_hash": "solver-hash-abc",
+                "installed_source_hash": "installed-hash-def",
+            }
+        ]
+        assert record["artifact_committed"] is False
+        assert record["record_kind"] == "cli_execution_failure"
+        assert record["robot_id"] == "rm65"
+        assert record["failure_reason"] == "run_v12_episode"
+        assert record["error"] == "RuntimeError: 第三次 execute 失败"
+        assert "episode_failed=true robot=rm65" in caplog.text
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -933,3 +1063,179 @@ def test_batch_parser_missing_result_line_is_error_not_miss() -> None:
     assert fields == {"error": "no_result"}
     assert "hit_type" not in fields
     assert "hit" not in fields
+
+
+# ──────────────────────────────────────────────────────────────────────
+# R1-E6/E7 CLI 边界：次级证据异常不覆盖原异常、prepare 失败落 attempt
+# ──────────────────────────────────────────────────────────────────────
+class _SecondaryFailEvidence:
+    """包装真实记录器：``fail_execute`` 抛次级异常（E6 CLI 反例）。"""
+
+    def __init__(self, inner: Any, exc: BaseException) -> None:
+        self.inner = inner
+        self._exc = exc
+
+    def begin_execute(self, record: dict[str, object]) -> int:
+        return self.inner.begin_execute(record)
+
+    def complete_execute(self, call_id: int) -> None:
+        self.inner.complete_execute(call_id)
+
+    def fail_execute(self, call_id: int, error_type: str, error_message: str) -> None:
+        raise self._exc
+
+    def record_consumed(self, record: dict[str, object]) -> None:
+        self.inner.record_consumed(record)
+
+
+def _patch_cli_main_real_run(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    *,
+    config: Any,
+) -> None:
+    """把 cli.main 的解析/配置替换掉，但保留真实 ``run_v12_episode``。"""
+    args = _cli_args(tmp_path)
+    fake_parser = SimpleNamespace(parse_args=lambda argv: args)
+    fake_parser.error = lambda message: (_ for _ in ()).throw(
+        AssertionError(f"不应触发 parser.error：{message}")
+    )
+    monkeypatch.setattr(sys, "argv", ["rm65_mpc_v12.py"])
+    monkeypatch.setattr(cli, "_build_parser", lambda: fake_parser)
+    monkeypatch.setattr(cli, "_parse_task_overrides", lambda raw: {})
+    monkeypatch.setattr(cli, "_dispatch_robot_selection", lambda parser, args_, argv: None)
+    monkeypatch.setattr(cli, "_config_or_error", lambda parser, args_, argv: config)
+    monkeypatch.setattr(cli, "_runtime_explicit_options", lambda parser, args_, argv: {})
+    monkeypatch.setattr(cli, "_print_rm65_summary", lambda result: None)
+    monkeypatch.setattr(cli, "_plot_rm65_episode", lambda config_, result: None)
+
+
+def _rm65_config_with_missing_reference(tmp_path: Path) -> tuple[Any, Path]:
+    """真实 RM65 配置：输出目录指向 tmp_path、目标引用不存在的文件。"""
+    import argparse
+    import dataclasses
+
+    from src.ilqt.objectives.types import ObjectiveSpec
+    from src.sim.configuration import resolve_v12_config
+
+    missing = tmp_path / "missing_joint_reference.yaml"
+    config = resolve_v12_config(argparse.Namespace(seed=42))
+    config = dataclasses.replace(
+        config,
+        output_dir=str(tmp_path),
+        objective_spec=ObjectiveSpec(
+            id="tennis_joint_reference",
+            params={"reference_path": str(missing)},
+            spec_version=1,
+        ),
+    )
+    return config, missing
+
+
+def test_secondary_evidence_interrupt_keeps_original_cause(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """证据层 fail_execute 抛 KeyboardInterrupt：CLI 仍以原异常为 cause 退出 1。"""
+    boom = RuntimeError("original execute")
+    secondary = KeyboardInterrupt("secondary recorder")
+
+    def _run_impl(config: Any, **kwargs: Any) -> Any:
+        recorder = kwargs.get("objective_evidence")
+        evidence = _SecondaryFailEvidence(recorder, secondary)
+        executor = _FakeExecutor(fail_on_call=1, fail_exc=boom)
+        runner = EpisodeRunner(
+            _FakeMPC(done_after=None),
+            _FakePerception(),
+            _FakeSafety(),
+            executor,
+            objective_evidence=evidence,
+        )
+        return runner.run(max_steps=10)
+
+    _patch_cli_main(monkeypatch, tmp_path, run_impl=_run_impl)
+
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main()
+
+    assert excinfo.value.code == 1
+    assert excinfo.value.__cause__ is boom
+    record = json.loads(
+        (tmp_path / "execution_failure.json").read_text(encoding="utf-8")
+    )
+    assert record["failure_reason"] == "run_v12_episode"
+    assert record["error"] == "RuntimeError: original execute"
+    assert record["error_type"] == "RuntimeError"
+    assert record["artifact_committed"] is False
+
+
+class _SnapshotInterruptEvidence:
+    """证据记录器：``snapshot()`` 抛 KeyboardInterrupt（E6 CLI 反例）。
+
+    该场景模拟失败旁路读取证据快照时被次级 Ctrl-C 打断：CLI 必须吞掉次级
+    异常并保持原始运行期异常为 ``SystemExit.__cause__``。
+    """
+
+    def snapshot(self) -> dict[str, object]:
+        raise KeyboardInterrupt("secondary snapshot")
+
+
+def test_secondary_snapshot_interrupt_keeps_original_cause(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """失败旁路读取证据快照抛 KeyboardInterrupt：CLI 仍以原异常退出 1。"""
+    boom = RuntimeError("original run failure")
+
+    def _run_impl(config: Any, **kwargs: Any) -> Any:
+        raise boom
+
+    _patch_cli_main(monkeypatch, tmp_path, run_impl=_run_impl)
+    monkeypatch.setattr(
+        cli, "_new_objective_evidence", lambda: _SnapshotInterruptEvidence()
+    )
+
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main()
+
+    assert excinfo.value.code == 1
+    assert excinfo.value.__cause__ is boom
+    record = json.loads(
+        (tmp_path / "execution_failure.json").read_text(encoding="utf-8")
+    )
+    assert record["error_type"] == "RuntimeError"
+    assert "objective" not in record
+
+
+def test_prepare_failure_exit_one_and_objective_attempt_persisted(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """真实缺 reference：CLI exit 1 且失败记录携带 failed prepare attempt。"""
+    config, missing = _rm65_config_with_missing_reference(tmp_path)
+    _patch_cli_main_real_run(monkeypatch, tmp_path, config=config)
+
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main()
+
+    assert excinfo.value.code == 1
+    assert isinstance(excinfo.value.__cause__, FileNotFoundError)
+    assert excinfo.value.__cause__.filename == str(missing)
+    record = json.loads(
+        (tmp_path / "execution_failure.json").read_text(encoding="utf-8")
+    )
+    assert record["outcome"] == "failed"
+    assert record["failure_reason"] == "run_v12_episode"
+    assert record["error_type"] == "FileNotFoundError"
+    assert missing.name in record["error_message"]
+    evidence = record["objective"]["evidence"]
+    attempts = evidence["plan_attempts"]
+    assert len(attempts) == 1
+    attempt = attempts[0]
+    assert attempt["status"] == "failed"
+    assert attempt["outcome"] == "error"
+    assert attempt["stage"] == "prepare"
+    assert attempt["error_type"] == "FileNotFoundError"
+    assert attempt["objective_id"] == "tennis_joint_reference"
+    assert record["accepted_plan_hashes"] == []
+    assert record["target_identity_hash"] is None

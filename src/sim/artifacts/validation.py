@@ -42,6 +42,7 @@ from src.sim.artifacts.types import (
     ARTIFACT_COMMIT_VERSION as ARTIFACT_COMMIT_VERSION,
     ARTIFACT_JSON_NAME as ARTIFACT_JSON_NAME,
     ARTIFACT_NPZ_NAME as ARTIFACT_NPZ_NAME,
+    ArtifactInputSnapshot as ArtifactInputSnapshot,
     ArtifactIntegrityError as ArtifactIntegrityError,
     ASSET_XML_TAGS as ASSET_XML_TAGS,
     DEPENDENCY_ASSET_ROLES as DEPENDENCY_ASSET_ROLES,
@@ -50,6 +51,7 @@ from src.sim.artifacts.types import (
     EpisodeArtifacts as EpisodeArtifacts,
     INCOMPLETE_MARKER_NAME as INCOMPLETE_MARKER_NAME,
     INPUT_SHA_ROLES as INPUT_SHA_ROLES,
+    INPUT_SNAPSHOT_ROLES as INPUT_SNAPSHOT_ROLES,
     SNAPSHOT_DIR_NAME as SNAPSHOT_DIR_NAME,
     SNAPSHOT_MANIFEST_NAME as SNAPSHOT_MANIFEST_NAME,
     SNAPSHOT_ROLES as SNAPSHOT_ROLES,
@@ -98,6 +100,8 @@ _ARRAY_KEYS: tuple[str, ...] = (
     "racket_pos",
 )
 _NEW_PROTOCOL_FLAG_KEY = "artifact_commit_version"
+#: 可选 ``objective`` 段（T8）支持的外层 schema 版本。
+_OBJECTIVE_SECTION_SCHEMA_VERSION = 1
 
 
 # ---------------------------------------------------------------------------
@@ -194,15 +198,108 @@ def _scene_snapshot_problems(payload: Mapping[str, Any]) -> list[str]:
     return problems
 
 
+def _objective_value_problems(value: Any, path: str) -> list[str]:
+    """递归校验一个值是否为 JSON-safe 原生值（T8 目标证据可选段）。
+
+    允许类型：``None``/``bool``/``str``/``int``/有限 ``float``/字符串键
+    ``Mapping``/``list``/``tuple``。拒绝 numpy 标量/数组、非有限浮点数、
+    非字符串键与其它自定义对象——这些值即使能被 Python 内存对象保存，也不能
+    写入 ``allow_nan=False`` 的 JSON 产物。
+
+    Args:
+        value: 待校验值（目标证据的任意一层）。
+        path: 当前值的逻辑路径（用于问题信息定位）。
+
+    Returns:
+        问题描述列表；空列表表示该值 JSON-safe。
+    """
+    if value is None or isinstance(value, (bool, str)):
+        return []
+    if isinstance(value, np.ndarray):
+        return [f"{path} 是 numpy 数组（shape={value.shape}），不是 JSON 原生列表"]
+    if isinstance(value, np.generic):
+        return [f"{path} 是 numpy 标量（dtype={value.dtype}），不是 JSON 原生类型"]
+    if isinstance(value, float):
+        if not np.isfinite(value):
+            return [f"{path} 是非有限浮点数（NaN/Infinity），不可写入 JSON 产物"]
+        return []
+    if isinstance(value, int):
+        return []
+    if isinstance(value, Mapping):
+        problems: list[str] = []
+        for key, item in value.items():
+            if not isinstance(key, str):
+                problems.append(f"{path} 的键 {key!r} 不是字符串")
+                continue
+            problems.extend(_objective_value_problems(item, f"{path}.{key}"))
+        return problems
+    if isinstance(value, (list, tuple)):
+        problems = []
+        for index, item in enumerate(value):
+            problems.extend(_objective_value_problems(item, f"{path}[{index}]"))
+        return problems
+    return [f"{path} 的类型 {type(value).__name__} 不是 JSON 原生类型"]
+
+
+def _objective_section_problems(payload: Mapping[str, Any]) -> list[str]:
+    """校验可选 ``objective`` 段，返回问题列表（缺失返回空，兼容旧产物）。
+
+    存在时必须满足：``objective`` 是 Mapping；``schema_version`` 是整数 ``1``
+    （布尔 ``True`` 不算）；``evidence`` 是 Mapping 且递归 JSON-safe（数值
+    有限、数组已编码为列表、键均为字符串）。缺失时**不补填、不报错**——旧
+    产物保持旧键集，读取方按“无目标证据”处理。
+
+    Args:
+        payload: 已解析的 ``v12_episode_v2`` payload。
+
+    Returns:
+        问题描述列表；空列表表示通过（含“缺失”这一兼容路径）。
+    """
+    if "objective" not in payload:
+        return []
+    section = payload["objective"]
+    if not isinstance(section, Mapping):
+        return [(
+            "payload.objective 必须是对象，"
+            f"收到 {type(section).__name__}"
+        )]
+    problems: list[str] = []
+    version = section.get("schema_version")
+    if isinstance(version, bool) or not isinstance(version, int):
+        problems.append(
+            "payload.objective.schema_version 必须是整数 1，"
+            f"收到 {version!r}"
+        )
+    elif version != _OBJECTIVE_SECTION_SCHEMA_VERSION:
+        problems.append(
+            "payload.objective.schema_version 必须是 1，"
+            f"收到 {version!r}"
+        )
+    evidence = section.get("evidence")
+    if not isinstance(evidence, Mapping):
+        problems.append(
+            "payload.objective.evidence 必须是对象，"
+            f"收到 {type(evidence).__name__}"
+        )
+    else:
+        problems.extend(
+            _objective_value_problems(evidence, "payload.objective.evidence")
+        )
+    return problems
+
+
 def _validate_new_protocol_payload(
     payload: Mapping[str, Any],
     output_dir: Path,
 ) -> list[str]:
-    """校验新协议 payload 的安全证据，返回问题列表（空表示通过）。
+    """校验新协议 payload 的安全与目标证据，返回问题列表（空表示通过）。
 
     与旧格式的差别：旧产物缺字段只按兼容规则告警（见
     :func:`_verify_and_resolve_sources` legacy 分支），**不得**把新协议空摘要
     当作 legacy 跳过。错误信息带产物目录，便于定位是哪一代被破坏。
+
+    ``objective``（T8）是可选段：缺失表示旧产物/未采集目标证据，不补填也
+    不报错；存在时按 :func:`_objective_section_problems` 严格校验。
     """
     problems: list[str] = []
     sha_table = payload.get("input_sha256")
@@ -214,6 +311,7 @@ def _validate_new_protocol_payload(
             if not isinstance(value, str) or not value.strip():
                 problems.append(f"payload.input_sha256 缺少必需角色摘要：{role}")
     problems.extend(_scene_snapshot_problems(payload))
+    problems.extend(_objective_section_problems(payload))
     if problems:
         _LOGGER.warning(
             "新协议产物安全证据不完整（目录 %s）：%s",
@@ -228,17 +326,23 @@ def _validate_new_protocol_payload(
 # ---------------------------------------------------------------------------
 
 
-def _snapshot_entries(output_dir: Path) -> dict[str, dict[str, Any]]:
-    """读取快照 manifest，返回 ``role -> entry`` 映射（缺失则空）。"""
-    manifest_path = Path(output_dir) / SNAPSHOT_DIR_NAME / SNAPSHOT_MANIFEST_NAME
-    if not manifest_path.is_file():
-        return {}
-    manifest = _read_json(manifest_path)
+def _snapshot_entries_from_manifest(
+    manifest: Mapping[str, Any],
+) -> dict[str, dict[str, Any]]:
+    """从快照清单对象提取 ``role -> entry`` 映射（磁盘/会话内读取共用）。"""
     entries: dict[str, dict[str, Any]] = {}
     for entry in manifest.get("files", []):
         if isinstance(entry, Mapping) and entry.get("role"):
             entries[str(entry["role"])] = dict(entry)
     return entries
+
+
+def _snapshot_entries(output_dir: Path) -> dict[str, dict[str, Any]]:
+    """读取快照 manifest，返回 ``role -> entry`` 映射（缺失则空）。"""
+    manifest_path = Path(output_dir) / SNAPSHOT_DIR_NAME / SNAPSHOT_MANIFEST_NAME
+    if not manifest_path.is_file():
+        return {}
+    return _snapshot_entries_from_manifest(_read_json(manifest_path))
 def _external_source_for_role(
     payload: Mapping[str, Any], role: str
 ) -> Path | None:
@@ -896,13 +1000,126 @@ def _artifacts_from_view(view: Any, directory: Path) -> EpisodeArtifacts:
         directory=directory,
         generation_id=view.generation_id,
     )
+def _load_input_snapshots(
+    payload: Mapping[str, Any],
+    output_dir: Path,
+    *,
+    session: ArtifactReadSession | None = None,
+) -> dict[str, ArtifactInputSnapshot]:
+    """读取 payload 声明的输入快照原始字节（B2/T7，中性数据合同）。
+
+    只读取 ``input_sha256`` 中声明过的 :data:`INPUT_SNAPSHOT_ROLES` 角色：
+    从快照清单找到登记条目、按读取端同一套“非符号链接/不越界”规则解析
+    路径、读回字节并复核 ``清单 sha256 == payload sha256 == 实算 sha256``。
+    历史产物无该字段时返回空映射（语义为“未知”，不补填、不猜测）。
+
+    R1-E10：传入 ``session`` 时，快照清单与输入字节都在**同一**受控读取
+    会话内读取（新协议按提交清单复核 sha256/size），从而保证输入字节与
+    payload/NPZ 同代；不传时保持旧行为（仅当调用方已自行持有会话，或产物
+    为纯旧格式时使用）。
+
+    Args:
+        payload: 已读取的产物 payload。
+        output_dir: 产物目录（用于定位 ``snapshot/``）。
+        session: 可选的同代 :class:`ArtifactReadSession`；新协议必须传入，
+            否则锁释放后二次读盘会与并发发布形成混代窗口。
+
+    Returns:
+        角色到 :class:`ArtifactInputSnapshot` 的映射（未声明时为空）。
+
+    Raises:
+        ArtifactIntegrityError: 声明摘要非字符串、清单缺登记、路径非法或
+            文件字节/大小与声明不一致。
+    """
+    sha_section = payload.get("input_sha256")
+    if not isinstance(sha_section, Mapping):
+        return {}
+    declared: dict[str, str] = {}
+    for role in INPUT_SNAPSHOT_ROLES:
+        value = sha_section.get(role)
+        if value is None or value == "":
+            continue
+        if not isinstance(value, str):
+            raise ArtifactIntegrityError(
+                f"产物 payload.input_sha256[{role!r}] 不是字符串：{type(value)!r}"
+            )
+        declared[role] = value
+    if not declared:
+        return {}
+    directory = Path(output_dir)
+    # 新协议在受控会话内读取：清单与字节都经提交清单复核，避免锁释放后
+    # 二次读盘拿到下一代字节（R1-E10 混代窗口）。
+    in_session = session is not None and not session.load_view().legacy
+    if in_session:
+        assert session is not None  # 供类型检查收窄；运行时已由上面的条件保证
+        entries = _snapshot_entries_from_manifest(
+            session.read_registered_json(
+                f"{SNAPSHOT_DIR_NAME}/{SNAPSHOT_MANIFEST_NAME}"
+            )
+        )
+    else:
+        entries = _snapshot_entries(directory)
+    snapshots: dict[str, ArtifactInputSnapshot] = {}
+    for role, digest in declared.items():
+        entry = entries.get(role)
+        if entry is None:
+            raise ArtifactIntegrityError(
+                f"产物声明了输入快照 {role!r}，但快照清单缺少该角色登记（目录 {directory}）"
+            )
+        relative = entry.get("relative_path")
+        if not isinstance(relative, str):
+            raise ArtifactIntegrityError(
+                f"输入快照 {role!r} 的清单登记缺少 relative_path（目录 {directory}）"
+            )
+        path, problems = _strict_snapshot_path(directory, relative, role)
+        if path is None or problems:
+            raise ArtifactIntegrityError(
+                f"输入快照 {role!r} 路径不可信：{'; '.join(problems)}"
+                f"（相对路径 {relative!r}，目录 {directory}）"
+            )
+        if in_session:
+            assert session is not None
+            raw_bytes = session.read_registered_bytes(
+                f"{SNAPSHOT_DIR_NAME}/{relative}"
+            )
+        else:
+            raw_bytes = path.read_bytes()
+        actual = _sha256_bytes(raw_bytes)
+        if entry.get("sha256") != digest or actual != digest:
+            raise ArtifactIntegrityError(
+                f"输入快照 {role!r} 内容与声明摘要不一致："
+                f"清单 {entry.get('sha256')!r} / 实算 {actual!r} / 声明 {digest!r}"
+            )
+        size = entry.get("size")
+        if not isinstance(size, int) or size != len(raw_bytes):
+            raise ArtifactIntegrityError(
+                f"输入快照 {role!r} 文件大小与清单登记不一致："
+                f"{size!r} != {len(raw_bytes)}"
+            )
+        snapshots[role] = ArtifactInputSnapshot(
+            role=role,
+            sha256=digest,
+            raw_bytes=raw_bytes,
+            relative_path=relative,
+        )
+    return snapshots
+
+
 def load_episode_artifacts(output_dir: Path) -> EpisodeArtifacts:
     """读取 ``v12_episode_v2`` 产物（JSON + NPZ）。
 
     新协议（T3/T5）：通过 :class:`ArtifactReadSession` 单会话持锁读取——
     先按 ``artifact_commit.json`` 校验全部登记文件（缺失/符号链接/大小/
     哈希），再完整物化 JSON/NPZ 数组；返回的 :class:`EpisodeArtifacts`
-    带 ``generation_id``（与清单同代），供回放侧做跨代绑定。
+    带 ``generation_id``（与清单同代），供回放侧做跨代绑定；若 payload 声明
+    了输入快照角色（B2/T7），同时按角色物化加载时原始字节到
+    :attr:`EpisodeArtifacts.input_snapshots`，源文件删除/改写不影响读取。
+
+    R1-E10：payload/NPZ 与输入快照字节必须在本代**同一**会话内一次性物化。
+    调用 :func:`load_artifact_view`（返回即释放锁）后再读输入快照字节会让
+    并发发布的新代字节与上一代 payload 摘要相撞；因此这里持锁读完快照字节
+    才返回。合法 A→B 覆盖后，本函数要么返回完整 A（已物化），要么在目标
+    被占用时抛 :class:`ArtifactBusyError`，绝不返回混代内容。
 
     纯旧格式（无清单、payload 无版本字段、无中断标记）保持原入口语义：缺
     JSON/NPZ 抛 ``FileNotFoundError``，schema/NPZ 键错误抛 ``ValueError``，
@@ -911,9 +1128,22 @@ def load_episode_artifacts(output_dir: Path) -> EpisodeArtifacts:
 
     Raises:
         FileNotFoundError: 旧格式 JSON 或 NPZ 缺失。
+        ArtifactBusyError: 目标目录正被其它受控操作占用（写入/发布/读取）。
         IncompleteArtifactError: 目录存在发布中断标记。
         ArtifactIntegrityError: 新协议清单/文件/安全证据不一致。
         ValueError: schema 不是 ``v12_episode_v2`` 或 NPZ 缺键。
     """
     directory = Path(output_dir)
-    return _artifacts_from_view(load_artifact_view(directory), directory)
+    with ArtifactReadSession(directory) as session:
+        artifacts = _artifacts_from_view(session.load_view(), directory)
+        # B2/T7 + R1-E10：输入快照字节与 payload/NPZ 在同一会话内物化；
+        # ``input_snapshots`` 是 init=False 的受控读取附加字段，不改变构造
+        # 签名；冻结 dataclass 用 object.__setattr__ 写入一次，之后视为只读。
+        object.__setattr__(
+            artifacts,
+            "input_snapshots",
+            _load_input_snapshots(
+                artifacts.payload, directory, session=session
+            ),
+        )
+        return artifacts

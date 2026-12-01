@@ -5,14 +5,15 @@
 确保测试覆盖实际运行时的矩阵尺度与数值范围。
 """
 
-import numpy as np
-import pytest
 from pathlib import Path
 
-from src.sim.rm65_env import RM65Env
+import numpy as np
+import pytest
+
+from src.cpp.solver_cpp import ILQTSolver, _backward_pass_numpy
 from src.ilqt.cost import CompositeCost
 from src.ilqt.cost_terms import ControlEffortTerm, SmoothnessTerm, TerminalHitTerm
-from src.cpp.solver_cpp import ILQTSolver, _backward_pass_numpy
+from src.sim.rm65_env import RM65Env
 
 # 本文件全部用例都在验证 C++ backward_pass 的语义。C++ 扩展未构建时必须显式
 # 失败并给出构建命令：整文件 skip 会把“未编译”伪装成通过，属静默全绿。
@@ -68,8 +69,11 @@ def _make_cost(env: RM65Env, N: int) -> CompositeCost:
                 actuator_mode=0,
                 NU=env.NU,
             ),
+            # B2-continuation：Q_du 已迁入统一 PlanningObjective 的
+            # ControlDifferencePenalty；legacy 评分入口只承载纯局部项，
+            # 含 Qdu 的旧 CompositeCost 会被显式守卫拒绝（见 cost.py）。
             SmoothnessTerm(
-                Q_qdot=0.001, Q_qddot=0.0005, Q_du=0.001,
+                Q_qdot=0.001, Q_qddot=0.0005, Q_du=0.0,
                 NQ=env.NQ, NX=env.NX, NU=env.NU, dt=env.dt,
             ),
         ],

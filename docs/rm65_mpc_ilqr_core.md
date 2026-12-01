@@ -70,8 +70,14 @@ l_terminal(x) = ½·‖p_ee(x) - p_hit‖²_{Q_p}
 - `Q_n = normal_weight`，默认 **5×10⁵**（`MPCConfig.normal_weight`，由
   `src/sim/configuration/defaults.py` 的 `normal_weight=500000.0` 覆盖）；`Q_n=0`
   或 `n_des=None` 时法向项禁用（源码条件分支）。
-- 一阶/二阶项用 Gauss-Newton 近似：位置/速度用末端位置雅可比 `J_p`（6×NQ 中取
-  线速度 3 行），法向用 `J_n = skew(-n)·J_ω`（`J_ω` 为角速度雅可比）。
+- 一阶导数对状态精确：位置残差用末端位置雅可比 `J_p`；速度残差对 qdot 用 `J_p`、对 q
+  用 `J_v,q = ∂(J_p·qdot)/∂q`（`FKContext.velocity_jacobian` 对 q 的中心差分，qdot 块严格
+  等于 `J_p`）。完整一阶导数：
+  `l_x[:nq] = J_pᵀQ_p·dp + J_v,qᵀQ_v·dv`、`l_x[nq:] = J_pᵀQ_v·dv`。
+- 二阶项为局部 **Gauss-Newton** 近似：`l_xx` 用
+  `[[J_pᵀQ_pJ_p + J_v,qᵀQ_vJ_v,q,  J_v,qᵀQ_vJ_p], [J_pᵀQ_vJ_v,q,  J_pᵀQ_vJ_p]]`
+  组装，丢弃残差二阶导与 `J_v,q` 对状态的导数；交叉块一般非零。不宣称精确 Hessian。
+- 法向项用 `J_n = skew(-n)·J_ω`（`J_ω` 为角速度雅可比）。
 - 终端权重基底：`Q_p_base = 2 × cost.Q_p`、`Q_v_base = 2 × cost.Q_v`
   （`src/sim/configuration/resolution.py` 的 V12 语义），默认
   `Q_p_base = diag(1.0×10⁵, 1.0×10⁵, 1.0×10⁵)`、`Q_v_base = diag(400, 400, 400)`。
@@ -79,32 +85,39 @@ l_terminal(x) = ½·‖p_ee(x) - p_hit‖²_{Q_p}
 
 ### 2.2 运行代价
 
-现行生产代价由 `src/ilqt/cost.py::build_production_cost` 组装（`cost.py:517-560`），
-活跃项为：
+现行生产目标由 `src/ilqt/cost.py::build_production_objective`（内部
+`build_production_terms`）装配；`build_production_cost` 仅保留给测试与旧调用者的
+`CompositeCost` 兼容入口（V12 规划期不再调用；含 Q_du 的旧代价不得直接送 legacy
+求解器，必须先 `build_legacy_objective`）。
+活跃运行项为：
 
 | 代价项 | 作用 | 配置键 |
 |--------|------|--------|
 | `ControlEffortTerm` | 控制力矩二次型 ½uᵀRu | `R` |
-| `SmoothnessTerm` | 关节平滑 ½(Q_qdot·‖qdot‖² + Q_qddot·‖qdot/dt‖² + Q_du·‖Δu‖²) | `Q_qdot_base` / `Q_qddot_base` / `Q_du_base` |
+| `JointVelocityTerm` | 关节速度平滑 ½·W_velocity·‖qdot‖²（T4 迁移后无 dt 近似） | `cost.motion_weights.*.Q_velocity` |
+| `ControlDifferencePenalty` | 控制差分 ½Σ(u_k-u_{k-1})ᵀW_du(u_k-u_{k-1})（目标外层统一项） | `cost.motion_weights.*.Q_control_difference` |
 | `QdotLimitTerm` | 关节速度越限软惩罚 | `Q_qdot_limit` |
-| `TcpSoftTerm` | TCP 速度软惩罚（默认权重 0 禁用） | `Q_tcp_soft` |
+| `TcpSoftTerm` | TCP 速度 hinge 软惩罚（默认权重 0 禁用；全 `J_v` 一阶梯度 + GN Hessian `J_vᵀ(Q·v̂v̂ᵀ)J_v`，q 块与交叉块非零） | `Q_tcp_soft` |
 | `TerminalHitTerm` | 终端击打代价 | `Q_p/Q_v/normal_weight` |
 
 注：`JointLimitTerm`（`src/ilqt/cost_terms.py:665`）是存在的普通代价类，但
-`build_production_cost`（`cost.py:517-578`）**未装配**它；生产路径的关节位置
+`build_production_cost`（`cost.py:668-784`，兼容/测试入口）**未装配**它；生产路径的关节位置
 硬限位由 `RobotLimits` 在求解/执行侧独立执行，不应把 `JointLimitTerm` 当作活跃代价项。
 
-- 关节加速度项用 `qddot ≈ qdot/dt` 近似（`SmoothnessTerm` docstring），默认权重
-  `Q_qdot=0.001`、`Q_qddot=0.0005`、`Q_du=0.001`（`configs/default.yaml` 的 `cost` 节）。
-- 平滑项按 `stage_weights` 再乘 far/mid/near 系数：far=1.0、mid=2.0、near=0.0
-  （near 段不压制挥拍，`configs/default.yaml`）。
+- 旧 `Q_qddot` 不再以 `qdot/dt` 项出现在生产运行代价中：T4 按等价公式
+  `W_velocity = Q_qdot·m_dot + Q_qddot·m_ddot/dt²` 一次性迁移到三阶段
+  `cost.motion_weights`，`W_du = Q_du·m_du`；`Q_acceleration` 默认 0（显式非零时装配为
+  离散平均加速度转移惩罚，整次走 Python full-FD）。
+- 三阶段权重（far/mid/near）与旧 `stage_weights` 倍率在 T4 迁移时已折算进
+  `Q_velocity/Q_control_difference`；旧键只作为 resolved cost_config 迁移镜像保留。
 - 因此「运行代价 = 控制力矩 + 关节加速度 + 控制变化率」的旧表述方向正确，但完整
   生产代价还包括关节速度软平滑、TCP 软惩罚、关节速度越限项与终端代价。
 
 ### 2.3 权重调度与 R 退火
 
-- 位置/速度终端权重按当前末端-击打点位置误差做 **sigmoid 调度**
-  （`src/ilqt/replan_core.py::do_replan` 内的 sigmoid 权重调度，`Q_p_scale/Q_v_scale`）：
+- 位置/速度终端权重按当前末端-击打点位置误差做 **sigmoid 调度**，自 T6 起在
+  `src/ilqt/objectives/factory.py::build_objective` 的目标构建期计算（静态参数随回合
+  `ObjectiveInputs` 冻结，规划期不再改权重）：
 
   ```
   s = 1 / (1 + exp(-(pos_err - 0.10) / 0.03))
@@ -116,7 +129,9 @@ l_terminal(x) = ½·‖p_ee(x) - p_hit‖²_{Q_p}
   （`MPCConfig` / `defaults.py`）。即误差大时用 far 权重、误差小时用 near 权重。
   旧 `5_5` 脚本/旧文档写的是「pos_err>0.10 → (5,3)，<0.05 → (5,50)，中间线性插值」，
   属历史口径。
-- **R 退火**（`src/ilqt/mpc_helpers.py::compute_r_schedule`）：
+- **R 退火**（`src/ilqt/mpc_helpers.py::compute_r_schedule`；自 T6 起由
+  `DefaultObjectiveFactory` 在构建期调用并固化为 `ControlEffortTerm.R_schedule`，
+  规划期不再 `set_R_schedule`）：
   `decay_start = ⌊steps_remaining·(1-decay_ratio)⌋`，末段 `ramp = 1 - linspace(0,1,L)`；
   RM65 上除关节 1 外 `R_j = base_R·ramp`，关节 1 为 `base_R·ramp^10`
   （`joint1_extra_decay=10.0`，`uniform_decay=False`）；R1D 绑定环境用
@@ -163,18 +178,32 @@ tube_cost_k = ½ · s_k · Q_p_tube · max(0, ‖P_⊥(p_ee - p_ball,ref)‖ - r
   `cost = -log(Σ w_i·exp(-β·c_i)) / β`（`tube_cost.py::terminal_cost`）。
 - 速度方向与法向对齐**由终端承担，不在走廊项内**；softmin 让规划器可容忍时间不确定性
   地「选择」候选击球时刻。
-- 消融变体：`TubeOnlyCost`（关闭 softmin）与 `SoftminOnlyCost`（清空走廊步），
-  由 `ablation_mode` 选择。
+- 消融变体：`TubeOnlyCost`（关闭 softmin）与 `SoftminOnlyCost`（清空走廊步），由
+  `ablation_mode` 选择；生产装配统一走
+  `src/ilqt/objectives/tennis.py::assemble_tennis_local_cost`（四模式
+  `none/tube_only/softmin_only/full`）。softmin **只替换候选化击球终端**，独立额外终端项
+  在四种模式下全部保留且不重复计入击球项；`β≤0`、候选权重非法/总和≤0、候选点非有限
+  在构造期显式 `ValueError`，不再用 `log(w+1e-30)`。
+- softmin 一阶梯度用精确候选权重 `α_i` 加权；Hessian 为 weighted-GN
+  `Σα_i·J_iᵀQJ_i`（丢弃 `β·Cov` 与候选 Jacobian 的导数），不宣称精确 Hessian。
 
 ---
 
 ## 三、iLQR 求解器与正则化（G-046）
 
 - 入口：`src/ilqt/solver.py::ILQTSolver`（Python 参考实现）与
-  `src/cpp/solver_cpp.py`（C++ 同类实现，同接口）；工厂 `build_solver` 按
-  `backend="auto"|"python"|"cpp"` 选择。C++ 入口为
+  `src/cpp/solver_cpp.py::CppILQTSolver`（C++ 同类实现，同接口；保留
+  `ILQTSolver` 兼容别名）；工厂 `build_solver(*, env, backend, config, objective,
+  horizon)` 按 `backend="auto"|"python"|"cpp"` 选择。C++ 入口为
   `src/cpp/core_ext.cpp` 的 `linearize_analytical_batch` / `backward_pass` /
   `forward_pass_single` / `forward_pass_linesearch`。
+- 统一目标 `PlanningObjective`：绑定 `objective` 时必须显式给出 `horizon`（控制步数 N），
+  否则 `ValueError`。只有「无控制记忆增广、无转移/full FD、声明 `psd_local_model`」的
+  局部目标可进入原 C++ 内核；`general_symmetric` 目标 `auto` 整次 Python、显式
+  `backend="cpp"` 在内核前拒绝；`auto` 对不支持目标整次回退 Python，不做运行期混合。
+  C++ 包装每轮在线性化后、后向内核算子前对阶段联合 Hessian
+  `[[lxx,luxᵀ],[lux,luu]]` 与终端 Hessian 做 PSD 认证（`1e-12·max(1,‖H‖₂)`）；舍入级
+  负特征值投影到零并记录修正，显著负曲率在内核前 `ValueError`。
 - 求解器超参来自 `configs/default.yaml` 的 `ilqt` 节：
   `max_iter=300`、`tol=1e-4`、`horizon=80`、`mu_min=1e-6`、`mu_max=1e10`、
   `mu_init=0.01`、`delta_0=1.6`、`alpha_list=[1.0,0.5,0.25,0.1,0.05,0.01]`、
@@ -182,12 +211,39 @@ tube_cost_k = ½ · s_k · Q_p_tube · max(0, ‖P_⊥(p_ee - p_ball,ref)‖ - r
 - MPC 调用：`solve_few_iters(env, cost_fn, x0, U_init, max_iter=iters_plan,
   skip_linesearch=True, limits=..., use_fast_lin=...)`（`do_replan` 的求解器调用，
   参数以源码为准）。
-  `skip_linesearch=True` → `forward_pass_single(alpha=0.5)`。
-- 正则化：Levenberg-Marquardt 风格，`mu` 在 `[mu_min, mu_max]` 内按 `delta_0` 调整；
-  迭代被硬约束拒绝时增大正则并重试，连续失败置 `success=False`。
-- 终端/运行代价结构见第二节；求解器本身只消费 `CompositeCost` 提供的
-  `cost/derivatives` 与 `RunningCost/TerminalCost/SmoothnessMixin` Protocol
-  （`src/ilqt/components/protocols.py`）。
+  `skip_linesearch=True` 时两条路径都沿用既有 MPC 固定步长语义 `alpha=0.5`
+  （legacy 走 `forward_pass_single(alpha=0.5)`，统一目标路径 `alphas=[0.5]`，无回溯），
+  失败仍按预算/停滞/正则化上限返回。B2 曾误改为完整 Newton 步 `alpha=1.0`，已按批准的
+  Task2 合同恢复为 0.5 并按实际步长更新收敛测试。
+- 正则化：Levenberg-Marquardt 风格。Python 后向对每步 `Q_uu+mu·I` 做 Cholesky 分解，
+  失败时在**同一迭代内**按 `delta_0` 增大 `mu` 并重做整趟后向，直到 `mu_max`；C++ 内核
+  同语义。正则化二次子问题为局部 `½mu‖δu‖²`，但轨迹计值、接受与下降判断始终使用原目标。
+  正则化重试不消耗优化迭代预算。
+- 求解状态与下降基线：`solve_few_iters` 第 4 个返回值与
+  `last_solve_diagnostics.usable` 表示存在**有效候选轨迹**（动力学一致、成本有限、命令在
+  范围内、通过本次启用的前向有效性检查），不等价于 `converged`。`converged` 只在有效基线
+  上按整条控制序列约化梯度的盒内投影驻点判定：
+  `V=(U-lo)/d`、`gV=d·gU`、`‖V-clip(V-η·gV,0,1)‖∞/η ≤ stationarity_tol`（不除以总成本，
+  固定分量不参与）；快速/解析近似模型上的小梯度记 `model_stationary`，不宣称完整目标收敛。
+  不可行初值不参与下降比较：无有效基线时首个有效候选建立基线并记
+  `feasibility_initialization`，此后严格下降。预算耗尽/搜索停滞/正则化上限但有有效候选时
+  `usable=True, converged=False`；全部候选与初始轨迹无效时
+  `usable=False, converged=False, termination="no_usable_candidate"`。
+- 诊断：`ILQTSolver.last_solve_diagnostics` 为冻结 `SolveDiagnostics`
+  （usable/converged/termination/stationarity_kind/projected_gradient_norm/
+  nominal_feasible/feasibility_scope/裁剪与正则化计数/曲率修正/后端/线性化/候选成本与
+  下降检查等），每次 `solve`/`solve_few_iters` 重置。C++ 包装（`CppILQTSolver`）自 B2
+  起也把同一合同的 `SolveDiagnostics` 写入 `last_solve_diagnostics`（内部 13 键 dict 保留在
+  `last_backend_diagnostics`）：共享终止词表 `TERMINATION_VALUES` 与
+  `normalize_backend_termination`（C++ 相对改进停止 `converged` 映射为 `stationarity` 且
+  `stationarity_kind="not_checked"`、不宣称驻点），C++ 无法判定的字段保持 dataclass 默认、
+  不编造；能力门/环境门拒绝在抛错前写 `termination="rejected"`。注：C++ 目标模式
+  `forward_pass.cpp` 的相对 Python 发散属既有缺陷（未在本任务修改），真实 C++ solve 的
+  `converged` 映射由映射层单元测试覆盖。
+- 终端/运行代价结构见第二节；统一目标路径消费 `LocalCost` Protocol
+  （`src/ilqt/components/protocols.py` 的项级 `RunningTerm/TerminalTerm` 与
+  `src/ilqt/objectives/types.py` 的 `LocalCost`），legacy 路径继续消费
+  `RunningCost/TerminalCost/SmoothnessMixin` Protocol。
 
 ---
 
@@ -197,7 +253,11 @@ tube_cost_k = ½ · s_k · Q_p_tube · max(0, ‖P_⊥(p_ee - p_ball,ref)‖ - r
   - **解析线性化**（MPC 默认）：`mj_fullM` 求质量矩阵 `M`，`mj_rne(flq_acc=0)` 多次求
     `h = C·qdot + g(q)` 及其中心差分偏导 `H_q, H_qdot`，再按执行器模式组装
     `A_c, B_c`。**不是**直接对 `mj_jac` 做动力学线性化；末端雅可比是代价/FK 侧另取的。
-  - **有限差分**（`linearize_dynamics`，中心差分 `eps=1e-5`）：开发初期路径，较慢但更鲁棒；
+  - **有限差分**（`linearize_dynamics`，`eps=1e-5`）：开发初期路径，较慢但更鲁棒；环境
+    暴露 `control_range` 时改为**可行 stencil**：内点中心差分，距边界不足 `eps` 时用二阶
+    内向单侧差分并把 h 限制到两个采样点均在盒内；`lo==hi` 的固定控制分量 `B=0` 且不采样。
+  位置 PD 执行器的内部饱和切换点不承诺唯一导数（只测两侧定义与有限性）；外层边界感知
+  不消除内部非光滑。
     仅旧 `5_5` 脚本实际消费 `--fd`（`use_analytical = not args.fd`）。V12 CLI 虽仍解析
     `--fd`（`scripts/rm65_mpc_v12.py`），但未传入求解器，开启前后均走解析线性化，不能
     用于对照实验。
@@ -235,14 +295,21 @@ tube_cost_k = ½ · s_k · Q_p_tube · max(0, ‖P_⊥(p_ee - p_ball,ref)‖ - r
 - `do_replan` 决策顺序（`src/ilqt/replan_core.py`）：
   1. 由当前球态搜索击打点，更新 `k_hit_new / p_hit_new / v_ball_hit_new / n_des_new`；
   2. 计算 `horizon_full = k_hit_new`、`horizon_plan = min(horizon_full, fixed_horizon)`；
-  3. 远段（`k_hit_new > far_threshold` 且非首次）→ `iters_plan=0`、只返回 JT 控制，
-     并令 `U_buffer = u_jt[:replan_interval]`、`U_prev` 沿用请求值；
-  4. 计算 sigmoid 权重 scale 与迭代策略（首次/near/其他），选 warm-start：
+  3. 远段（`k_hit_new > far_threshold` 且非首次）按 `far_plan_policy` 处理：默认 `"jt"`
+     → `iters_plan=0`、只返回 JT 控制（`far_jt` 捷径），`U_buffer = u_jt[:replan_interval]`、
+     `U_prev` 沿用请求值；显式 `"optimize"` 时照常走真实求解；
+  4. 迭代策略（首次/near/其他）与 `solver_step_policy`（默认 `line_search`；`fixed` 强制
+     固定步长且仍按真实成本计值），选 warm-start：
      `U_prev` 长度 ≥ `horizon_full // 3` 时按 `horizon_full` 重采样并取前
      `horizon_plan` 步；否则用 JT 初始化（gain=30）或后摆模式的后摆轨迹
      （`do_replan` 的 warm-start 分支，`_jt_init_dispatch(..., gain=30.0)`）；
-  5. `build_production_cost` 组装代价、设置 R 退火、构建候选窗口与 Tube 代价；
-  6. `solve_few_iters` 求解；
+  5. 先构建 Tube 候选（消融模式显式），再由统一目标工厂构建 `PlanningObjective`：
+     生产路径用 `DEFAULT_OBJECTIVE_FACTORY`，注入 `objective_factory`/`objective_inputs`
+     时用回合层每回合 `prepare` 的冻结 Inputs；R 退火、Qp/Qv sigmoid、阶段权重、Tube
+     消融全部在目标构建期固化（规划期不调用 `set_R_schedule`/`set_smoothness_scale`；
+     `set_q_des_traj`/`set_midpoint_target` 已退役为显式 `ValueError`）；
+  6. 每次规划按 `objective.requirements` 选择后端 `build_solver(objective=...,horizon=...)`，
+     再 `solve_few_iters` 求解（传入的 solver 仅兼容参数）；
   7. 成功则 `fix_joint5` 后更新 `U_prev`：`len(U_mpc) > replan_interval` 取
      `U_mpc[replan_interval:]`，否则取 `U_mpc[1:]`（短序列，`do_replan` 的
      `result.U_prev = U_mpc[...]` 分支）；
@@ -253,6 +320,29 @@ tube_cost_k = ½ · s_k · Q_p_tube · max(0, ‖P_⊥(p_ee - p_ball,ref)‖ - r
   `k_hit_new ≤ 30` 且 `≥ 2×` 取 2×；否则取 `min(len(U_mpc), interval)`
   （`do_replan` 的 `buffer_interval` 分档）。远段 JT 分支固定取 `replan_interval` 步。
   `U_prev` 作为下一次 warm-start，见第 4、7 条。
+### 5.1 目标工厂与目标生命周期（T4–T7）
+
+- 配置壳：YAML `cost.objective` 只接受 `spec_version: 1` 与两个内置 ID
+  （`tennis_hit`、`tennis_joint_reference`）；目标专属参数在目标模块的纯 normalize 函数中
+  严格校验（`src/ilqt/objectives/factory.py`），配置层只负责外壳/优先级/来源，未知键或未知
+  ID 在配置解析期即失败。
+- 两阶段工厂：`DefaultObjectiveFactory.prepare(spec, dt, joint_names, actuator_mode,
+  settings, base_dir)` 每回合恰一次，规范化并冻结静态评分参数（R/终端基底/终端调度/
+  三阶段权重/R 退火/Tube 设置）与声明输入（参考轨迹一次读 bytes+sha256），产出不可变
+  `ObjectiveInputs`；`__call__(inputs, context, env)` 每次规划构建独占 `PlanningObjective`，
+  不重读文件、不缓存回合状态。新回合必须重新 `prepare`（dt/joint_names/actuator_mode
+  与 Inputs 不一致会显式报错）。
+- 生产接线：V12 的 `prepare_episode` 每回合准备一次并把同一 factory/Inputs 交给
+  `assemble_episode` → `MPCController`（构造期无显式 Inputs 时用默认 `tennis_hit` 准备一次）；
+  `AsyncReplanner` 创建时冻结配置/限位快照，`submit` 深拷贝动态请求；直接调用
+  `do_replan` 且无 Inputs 时只支持无外部输入的默认 `tennis_hit`。
+- 关节参考目标：`tennis_joint_reference` 在 `prepare` 期一次读取 YAML（schema_version/dt/
+  joint_names/q_ref），`window(start_step,horizon,dt,joint_names)` 按绝对回合步取 N+1 帧、
+  不插值不补帧；运行项 ½QrΣ‖q_k-qref_k‖²、终端项 ½Qf‖q_N-qref_N‖²，四种 Tube 消融均保留。
+- 结果/产物：回合结果显式携带冻结 `input_snapshots`（role/sha256/raw_bytes/相对路径），
+  artifacts 写盘不读源路径、不回读当前文件；源文件删除后仍可重建，篡改被拒绝，同内容
+  路径重定位不改变语义哈希。
+
 - 终止：`mpc_done`（击打/随挥完成）、`max_steps`、`no_ball`、`unsafe`
   （`EpisodeRunner.run` 的 `stop_reason`）。
 - 旧 `5_5` 脚本的单步 10 步流程、`k_hit≤10` 解析碰撞窗口属于 **历史脚本口径**；

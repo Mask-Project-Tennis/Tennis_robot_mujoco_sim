@@ -29,7 +29,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
@@ -124,6 +124,7 @@ def run_v12_episode(
     evaluation_protocol: EvaluationProtocol | None = None,
     physics_override: PhysicsOverride | None = None,
     cancellation: CancellationToken | None = None,
+    objective_evidence: Any | None = None,
 ) -> V12EpisodeResult:
     """运行一次 V12 共享闭环回合。
 
@@ -162,6 +163,10 @@ def run_v12_episode(
             各协作检查点停止新增普通步，且签名支持 ``cancellation`` 的
             ``advance_ball`` 会在首次规划期间逐物理步检查取消（R3-03），
             取消后立即停止并保留已完成步证据。
+        objective_evidence: 可选目标/执行证据记录器（B3/T8）；``None``（默认）
+            时实现层尝试创建本回合实例。类型为
+            ``src.ilqt.objectives.reporting.ObjectiveEvidenceRecorder``（该模块
+            由目标证据切片并行落地，本层不硬依赖，注解用 ``Any`` 保持兼容）。
 
     Returns:
         :class:`V12EpisodeResult`：轨迹、击球事实与指标。
@@ -189,6 +194,7 @@ def run_v12_episode(
         evaluation_protocol=evaluation_protocol,
         physics_override=physics_override,
         cancellation=cancellation,
+        objective_evidence=objective_evidence,
         robot_builder=build_v12_robot,
         mpc_controller_cls=MPCController,
         sim_component_cls=SimComponent,

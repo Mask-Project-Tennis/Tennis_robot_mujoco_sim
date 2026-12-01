@@ -20,9 +20,9 @@ from __future__ import annotations
 import logging
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol, runtime_checkable
 
 import numpy as np
 
@@ -125,6 +125,13 @@ INPUT_SHA_ROLES: tuple[str, ...] = (
     "assets",
     "scene_snapshot",
 )
+
+#: 可随回合结果一起落盘的“输入快照”角色（B2/T7）。
+#: 目标实现（如 ``joint_reference``）只把加载时的原始字节与内容哈希作为
+#: 中性数据投影进来；产物层不解释其内部格式，也不 import 目标实现。
+INPUT_SNAPSHOT_ROLES: tuple[str, ...] = ("joint_reference",)
+#: 输入快照在 ``snapshot/files/`` 下的子目录名。
+SNAPSHOT_INPUTS_DIRNAME = "inputs"
 EOL_NORMALIZED_ROLES: tuple[str, ...] = (
     "robot_profile",
     "runtime",
@@ -175,6 +182,27 @@ _CONFIG_PATH_FIELDS = (
 )
 _CONFIG_ARRAY_FIELDS = ("target_center", "kp", "kd")
 @dataclass(frozen=True)
+class ArtifactInputSnapshot:
+    """产物快照中保存的输入原始字节（中性数据合同，B2/T7）。
+
+    目标实现把“声明输入文件”的加载时字节与内容哈希交给 artifacts 落盘；
+    读取端按角色还原该字节，可用于在源文件删除/改写后重建目标。产物层
+    只校验 ``sha256`` 与 ``raw_bytes`` 一致，不解析内容、不依赖目标类型。
+
+    Attributes:
+        role: 输入角色（取值必须属于 :data:`INPUT_SNAPSHOT_ROLES`）。
+        sha256: 加载时内容摘要（十六进制小写）。
+        raw_bytes: 加载时原始字节（逐字节原样保存）。
+        relative_path: 快照内相对路径（``snapshot/`` 下，posix 形式）。
+    """
+
+    role: str
+    sha256: str
+    raw_bytes: bytes
+    relative_path: str
+
+
+@dataclass(frozen=True)
 class EpisodeArtifacts:
     """已落盘的 v2 产物（payload + 数组 + 目录 + 提交代）。
 
@@ -187,6 +215,12 @@ class EpisodeArtifacts:
     arrays: dict[str, np.ndarray]
     directory: Path
     generation_id: str | None = None
+    #: 本次产物登记的输入快照（按角色索引）；历史产物无该字段时为空映射，
+    #: 语义为“未知”，读取端不得补填或猜测来源。``init=False``：该映射由
+    #: 受控读取在构造后附加，不改变 p0 冻结的构造签名（B2/T7）。
+    input_snapshots: Mapping[str, ArtifactInputSnapshot] = field(
+        default_factory=dict, init=False, compare=False, repr=False
+    )
 
     #: 便捷访问（与 NPZ 键一一对应）
     @property
@@ -238,3 +272,34 @@ class CompatProjection:
     npz_name: str
     payload: Mapping[str, Any]
     arrays: Mapping[str, Any]
+
+@runtime_checkable
+class EpisodeResultLike(Protocol):
+    """写盘所依赖的回合结果**中性结构合同**（B2/T7，结构化子类型）。
+
+    artifacts 只消费下列公开字段；真实结果类型
+    ``src.sim.episode.types.V12EpisodeResult`` 天然满足该协议。使用结构化
+    检查而不是 ``isinstance(实现类)``，产物层因此不必在运行期反向 import
+    回合实现层（依赖方向：artifacts 只消费中性数据合同）。
+    """
+
+    config: Any
+    robot_id: str
+    mode: str
+    joint_names: tuple[str, ...]
+    racket_id: str
+    X: np.ndarray
+    U: np.ndarray
+    ball_pos: np.ndarray
+    ball_vel: np.ndarray
+    time: np.ndarray
+    racket_pos: np.ndarray
+    hit_type: str
+    hit_step: int | None
+    active_contact: bool
+    passive_contact: bool
+    v_ee_at_hit: np.ndarray
+    ball_out_speed: float
+    ball_out_vy: float
+    model_dependency_manifest: Any
+    metrics: Any

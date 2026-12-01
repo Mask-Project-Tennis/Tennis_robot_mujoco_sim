@@ -235,10 +235,12 @@ post_exec_hooks                            # 诊断/外部副作用：仅判定�
      由 runner 下一步停止，**不做 PD 推回、也不补步**（一次 execute 只推进一个 `dt`，
      C-003/C-008）；仅 `x_wall_enabled` 且 `hard_x_body_ids` 非空时检查（`assemble_episode`
      按 `V12RobotBundle.x_wall` 注入），R1D 两参数缺省、不触发 X 墙。
-   - 运行代价「控制力矩 + 关节加速度 + 控制变化率」方向正确但不完整：现行生产代价为
-     `ControlEffort + Smoothness(Q_qdot/Q_qddot/Q_du) + QdotLimit + TcpSoft + TerminalHit`
-     （`src/ilqt/cost.py::build_production_cost`），其中 qddot 用 `qdot/dt` 近似，
-     平滑项还乘 `stage_weights` 的 far/mid/near 系数。
+   - 运行代价「控制力矩 + 关节加速度 + 控制变化率」方向正确但不完整：现行生产目标由
+     `src/ilqt/cost.py::build_production_objective`（内部 `build_production_terms`）装配为
+     `ControlEffort + JointVelocity + ControlDifferencePenalty + QdotLimit + TcpSoft +
+     TerminalHit`，控制差分是目标外层统一项；旧 `CompositeCost` 工厂
+     `build_production_cost` 仅兼容/测试入口，含 Q_du 时必须先 `build_legacy_objective`，
+     平滑项乘 `stage_weights` 的 far/mid/near 系数。
    - 线性化「mj_jac + mj_rne」：A/B 组装实际用 `mj_fullM` + `mj_rne` +
      `mj_forward`（`src/dynamics/linearize.py`），`mj_jac` 用于末端雅可比。
    - 「Tube 仅评估/监控、不注入代价」：现行已注入（见 §6 与第 1 部分 §0.4）。
