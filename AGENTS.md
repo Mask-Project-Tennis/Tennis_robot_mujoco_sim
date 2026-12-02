@@ -46,6 +46,7 @@
   G4 全部确认项冻结前禁止 tracking 运动；阶段 3 NPZ（`simulation_only=true`）未经阶段 5 转换校验不得直接送真机。
   RM65 真机按既有安全流程执行（`--limits-config configs/real_robot.yaml`、只读脚本前置等）；本文件不新增、不取消
   任何工作流授权；现场规程见 `docs/experiments/reports/2026-11-17-r1d-field-standby-protocol.md`。
+- **左臂击球验收范围（2026-12-02 用户决策）**：左臂击球兼容验收已退出范围；左臂固定案例测试、`configs/scenarios/r1d_stage3_left_reachable.yaml` 与 `_FROZEN_LEFT_*` 已删除，stage3 击球兼容硬验收只覆盖右臂。左侧模型/配置/渲染/映射/硬件与通用安全保留，但不承诺左臂击球结果兼容；这是退出支持范围，不是修复左臂行为、也不表示左臂测试通过。恢复基点 `72cdbda`，详见 [docs/r1d_v12_usage.md §5.1.1](docs/r1d_v12_usage.md#511-右臂固定案例2026-12-02-起仅右臂承担击球兼容验收)。
 - **历史结果引用**：历史测试数量/命中率/性能数字必须附日期或指向 `docs/experiments/reports/` 下的报告；
   已失效/无法逐项复核的历史数字不新增、不扩展，引用时以可核实报告为准；确需保留的迁移历史必须显式标注
   “未核实/待确认”并说明不代表当前复测结果。
