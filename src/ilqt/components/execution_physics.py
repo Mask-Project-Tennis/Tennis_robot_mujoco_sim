@@ -1,0 +1,509 @@
+"""执行层物理语义的单一实现（供执行组件与隔离预测共用）。
+
+本模块只包含被 ``SimComponent.execute`` 与 ``PredictiveSafetyFilter`` 共同
+依赖的常量和小型纯函数，不持有任何组件实例；它不导入 ``src.sim``，避免
+依赖方向倒置。
+
+R1-S04：预测侧必须复用执行层同一碰撞窗口、球—拍接触判据与 X 墙比较，而
+不是复制阈值。执行组件负责指标/history 记账；这里只表达物理语义。
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any
+
+import numpy as np
+from numpy.typing import NDArray
+
+# 碰撞窗口阈值（与 V11/执行层一致；执行组件从这里单一引用）。
+BALL_NEAR_DISTANCE_M: float = 0.35
+COLLISION_WINDOW_NEAR_K_HIT: int = 30
+COLLISION_WINDOW_ALWAYS_K_HIT: int = 10
+# 球—拍弹性反弹恢复系数（与地面弹跳系数不同；见 replay.compute_rebound_velocity）。
+REBOUND_RESTITUTION: float = 0.8
+# 主动/被动击球判据（拍面速度阈值，m/s）。
+ACTIVE_HIT_FACE_SPEED_THRESHOLD: float = 0.3
+
+
+def refresh_kinematic_queries(env: Any) -> None:
+    """刷新 FK/雅可比查询所需运动学量，且不改变积分器状态。
+
+    官方 ``mj_jac`` 依赖 ``mj_kinematics`` 与 ``mj_comPos`` 共同建立的
+    ``xpos/site_xpos/cdof``；只调用 ``mj_kinematics`` 会使雅可比使用陈旧
+    ``cdof``。本函数显式补齐这两步并失效 Python 侧雅可比缓存，不调用
+    ``mj_forward``，因此不改 ``qacc``/``qfrc_applied``/求解器热启动、不
+    推进物理步，也不重建已发生的接触事实。
+
+    Args:
+        env: 含真实 ``model``/``data`` 的环境；测试替身回退到其
+            ``update_kinematics`` 并尽力清缓存。
+    """
+    model = getattr(env, "model", None)
+    data = getattr(env, "data", None)
+    refreshed = False
+    if model is not None and data is not None:
+        import mujoco  # type: ignore[import-untyped]
+
+        # 测试替身可能只伪造 model.nq 而 data 并非 MjData；此时必须回退到
+        # 环境自己的 update_kinematics，不能把伪对象传给 mujoco.mj_kinematics。
+        if isinstance(model, mujoco.MjModel) and isinstance(data, mujoco.MjData):
+            mujoco.mj_kinematics(model, data)
+            mujoco.mj_comPos(model, data)
+            refreshed = True
+    if not refreshed:
+        update = getattr(env, "update_kinematics", None)
+        if callable(update):
+            update()
+    invalidate = getattr(env, "_invalidate_jacobian_cache", None)
+    if callable(invalidate):
+        invalidate()
+
+
+@dataclass(frozen=True)
+class ExecutionPhysicsFacts:
+    """单次执行步开始前的执行层只读物理事实（R1-S04）。"""
+
+    k_hit: int
+    """执行层当前动态击球倒计时（``mpc._k_hit``，本步尚未递减）。"""
+
+    step: int
+    """执行层物理步计数（``SimComponent._step_count``）。"""
+
+    ball_was_hit: bool
+    """本回合是否已发生球—拍命中。"""
+
+    always_collision: bool
+    """是否启用 ``--always-collision`` 常开对照。"""
+
+    ball_geom_id: int | None
+    """球 geom id（R1D 显式；RM65 由 name 匹配时为 None）。"""
+
+    racket_geom_ids: tuple[int, ...] | None
+    """拍面 geom id（R1D 显式；RM65 为 None 时用 name 判据）。"""
+
+
+def arm_qpos_qvel_indices(env: Any, nq: int) -> tuple[NDArray[np.int64], NDArray[np.int64]]:
+    """返回被执行器/模型绑定的臂 qpos/qvel 索引（没有绑定时取前 ``nq`` 个）。
+
+    该函数只读取环境绑定元数据，不修改环境；RM65 的右臂固定位于
+    ``qpos[0:NQ]``/``qvel[0:NQ]``，R1D 使用绑定给出的显式索引。
+
+    Args:
+        env: 机器人执行/预测环境。
+        nq: 臂关节数。
+
+    Returns:
+        ``(qpos_indices, qvel_indices)``，长度均为 ``nq``。
+    """
+    qpos = getattr(env, "_qpos_indices", None)
+    qvel = getattr(env, "_qvel_indices", None)
+    if qpos is not None and qvel is not None:
+        return (
+            np.asarray(qpos, dtype=np.int64),
+            np.asarray(qvel, dtype=np.int64),
+        )
+    indices = np.arange(int(nq), dtype=np.int64)
+    return indices, indices
+
+
+def gravity_feedforward(
+    env: Any,
+    arm_state: NDArray[np.floating],
+    *,
+    scratch: Any | None = None,
+) -> NDArray[np.floating]:
+    """计算臂在当前构型下的广义重力力矩 ``qfrc_bias``（关节空间）。
+
+    该值是**广义关节力矩**，不是执行器 ``ctrl``。用于控制前必须通过
+    :func:`gravity_control_feedforward` 按 actuator transmission/gain/gear
+    映射；未绑定 V12 的历史调用不得把本函数返回值直接当 ctrl。
+
+    这里用独立 ``MjData`` 快照调用 ``mj_forward`` 后读取 ``qfrc_bias``
+    （qvel/qacc 置零，仅剩重力项）；输入环境不被修改。轻量测试替身无
+    真实 ``MjModel`` 时返回零向量并声明能力边界。
+
+    Args:
+        env: 提供 ``model``/``data`` 的机器人环境。
+        arm_state: 臂状态 ``[q, qdot]``，形状 ``(2*nq,)``。
+        scratch: 可选复用的 ``MjData``。
+
+    Returns:
+        关节空间重力力矩，长度 ``nq``（执行前需映射为 ctrl）。
+    """
+    state = np.asarray(arm_state, dtype=np.float64)
+    if state.ndim != 1 or state.size % 2 != 0:
+        raise ValueError(f"arm_state 形状应为 (2*nq,)，实际 {state.shape}")
+    nq = int(state.size // 2)
+    model = getattr(env, "model", None)
+    data = getattr(env, "data", None)
+    if model is None or not hasattr(model, "nq"):
+        return np.zeros(nq, dtype=np.float64)
+    import mujoco  # type: ignore[import-untyped]
+
+    if scratch is None:
+        scratch = mujoco.MjData(model)
+    try:
+        mujoco.mj_copyData(scratch, model, data)
+        qpos_idx, qvel_idx = arm_qpos_qvel_indices(env, nq)
+        scratch.qpos[qpos_idx] = state[:nq]
+        scratch.qvel[:] = 0.0
+        scratch.qacc[:] = 0.0
+        scratch.qfrc_applied[:] = 0.0
+        mujoco.mj_forward(model, scratch)
+        tau = np.asarray(scratch.qfrc_bias[qvel_idx], dtype=np.float64).copy()
+    except mujoco.FatalError as exc:  # pragma: no cover - 真实模型损坏路径
+        raise RuntimeError(f"重力力矩计算失败：{exc}") from exc
+    return tau
+
+
+def gravity_control_feedforward(
+    env: Any,
+    arm_state: NDArray[np.floating],
+    *,
+    scratch: Any | None = None,
+) -> NDArray[np.floating]:
+    """把重力广义力矩按真实执行器模型映射为控制空间 ``ctrl``。
+
+    R5-02：``qfrc_bias`` 与 actuator ``ctrl`` 不是同一个量。仅支持可被
+    精确验证的执行器配置：每个臂关节恰有一个 ``joint`` transmission 的
+    motor（``dyntype=none``、``biastype=none``）执行器、单位传动比
+    （``moment=1``）、有限正 ``gear`` 与 ``gainprm``；此时
+    ``ctrl_i = tau_j / (gear_i * gain_i)``。其他模型（position/slider/
+    tendon transmission、非 motor bias/dyn、非有限或零增益、关节与执行器
+    数量不匹配）显式拒绝，绝不把关节力矩默认当 ctrl。
+
+    Args:
+        env: 真实执行环境（须有 ``model``/``data`` 与臂索引）。
+        arm_state: 臂状态 ``[q, qdot]``，形状 ``(2*nq,)``。
+        scratch: 可选复用的 ``MjData``。
+
+    Returns:
+        执行器顺序的重力补偿 ``ctrl``，长度 ``nq``。
+
+    Raises:
+        ValueError: 执行器模型不受支持（无法精确映射）。
+        RuntimeError: 真实模型计算失败。
+    """
+    state = np.asarray(arm_state, dtype=np.float64)
+    if state.ndim != 1 or state.size % 2 != 0 or not np.isfinite(state).all():
+        raise ValueError("重力前馈 ctrl 映射需要有限、形状 (2*nq,) 的 arm_state")
+    nq = int(state.size // 2)
+    model = getattr(env, "model", None)
+    if model is None or not hasattr(model, "nq"):
+        # 轻量测试替身：无真实执行器可映射，显式拒绝而不是猜 first-nq。
+        raise ValueError("重力前馈 ctrl 映射需要真实 MjModel（测试替身不支持）")
+    import mujoco  # type: ignore[import-untyped]
+
+    nu = int(getattr(model, "nu", 0))
+    if nu < nq:
+        raise ValueError(
+            f"重力前馈 ctrl 映射执行器不足：nu={nu}, nq={nq}"
+        )
+    qpos_idx, _qvel_idx = arm_qpos_qvel_indices(env, nq)
+    # 由臂 qpos 地址反查 1-DoF joint id（R1D 的球 free joint 在前，不能用
+    # ``range(nq)`` 假设关节 id 与臂局部索引相同）。
+    joint_ids = np.empty(nq, dtype=np.int64)
+    for local, qpos_addr in enumerate(np.asarray(qpos_idx, dtype=np.int64)):
+        matches = [
+            joint
+            for joint in range(int(model.njnt))
+            if int(model.jnt_qposadr[joint]) == int(qpos_addr)
+            and int(model.jnt_type[joint])
+            in (
+                int(mujoco.mjtJoint.mjJNT_HINGE),
+                int(mujoco.mjtJoint.mjJNT_SLIDE),
+            )
+        ]
+        if len(matches) != 1:
+            raise ValueError(
+                f"重力前馈 ctrl 映射无法确定 qpos {qpos_addr} 对应的臂关节：{matches}"
+            )
+        joint_ids[local] = matches[0]
+    tau = gravity_feedforward(env, arm_state, scratch=scratch)
+    ctrl = np.zeros(nq, dtype=np.float64)
+    used = np.zeros(nq, dtype=bool)
+    actuator_for_local = np.full(nq, -1, dtype=np.int64)
+    for act in range(nu):
+        trntype = int(model.actuator_trntype[act])
+        if trntype != int(mujoco.mjtTrn.mjTRN_JOINT):
+            if act < nq:
+                raise ValueError(
+                    f"重力前馈 ctrl 映射不支持 actuator {act} transmission={trntype}"
+                )
+            continue
+        joint_id = int(model.actuator_trnid[act, 0])
+        if joint_id not in joint_ids:
+            if act < nq:
+                raise ValueError(
+                    f"重力前馈 ctrl 映射 actuator {act} 关节 {joint_id} 不在臂关节集合"
+                )
+            continue
+        local = int(np.where(joint_ids == joint_id)[0][0])
+        dyntype = int(model.actuator_dyntype[act])
+        biastype = int(model.actuator_biastype[act])
+        gaintype = int(model.actuator_gaintype[act])
+        if gaintype != int(mujoco.mjtGain.mjGAIN_FIXED):
+            raise ValueError(
+                f"重力前馈 ctrl 映射不支持 actuator {act} gaintype={gaintype}"
+                "（仅支持固定线性 motor）"
+            )
+        if dyntype != int(mujoco.mjtDyn.mjDYN_NONE) or biastype != int(
+            mujoco.mjtBias.mjBIAS_NONE
+        ):
+            raise ValueError(
+                f"重力前馈 ctrl 映射不支持 actuator {act} dyntype={dyntype} "
+                f"biastype={biastype}（仅支持 motor）"
+            )
+        gear = float(model.actuator_gear[act, 0])
+        gain = float(model.actuator_gainprm[act, 0])
+        if not np.isfinite(gear) or not np.isfinite(gain) or gear == 0.0 or gain == 0.0:
+            raise ValueError(
+                f"重力前馈 ctrl 映射 actuator {act} gear/gain 非法：{gear}/{gain}"
+            )
+        if used[local]:
+            raise ValueError(
+                f"重力前馈 ctrl 映射非双射：关节 {joint_id} 被多个执行器驱动"
+            )
+        used[local] = True
+        actuator_for_local[local] = act
+        ctrl[local] = tau[local] / (gear * gain)
+    if not used.all():
+        missing = np.flatnonzero(~used).tolist()
+        raise ValueError(f"重力前馈 ctrl 映射缺少臂执行器：局部索引 {missing}")
+    # 饱和会破坏精确补偿语义：不得把部分补偿冒充完整前馈。
+    limited = np.asarray(
+        model.actuator_ctrllimited[list(actuator_for_local)], dtype=np.int32
+    ) != 0
+    lo = np.asarray(model.actuator_ctrlrange[list(actuator_for_local), 0], dtype=np.float64)
+    hi = np.asarray(model.actuator_ctrlrange[list(actuator_for_local), 1], dtype=np.float64)
+    saturated = limited & ((ctrl < lo) | (ctrl > hi))
+    if bool(np.any(saturated)):
+        raise ValueError("重力前馈 ctrl 映射在 actuator ctrlrange 处饱和，无法精确补偿")
+    return ctrl
+
+
+class ActuatorGravityPolicy:
+    """按调用时环境状态计算 actuator 空间重力补偿的窄策略对象。
+
+    R6-B：上下文 fork/worker 必须保留重力策略语义而不是共享单个绑定 live
+    环境的闭包。本对象不绑定任何 live 环境或共享 ``MjData``：每次调用用
+    传入环境的完整 ``data`` 快照在**按模型隔离的 scratch** 上计算
+    ``qfrc_bias`` 并映射为 ctrl；``fork()`` 返回独立 scratch 的新实例，
+    供后台 worker 独占使用。
+
+    仅支持可精确映射的固定线性 joint-motor（见
+    :func:`gravity_control_feedforward`）；不支持模型在计算时抛
+    ``ValueError``（fail-closed），不静默退化为零。
+    """
+
+    def __init__(self) -> None:
+        self._scratch: dict[int, Any] = {}
+
+    def fork(self) -> ActuatorGravityPolicy:
+        """创建拥有独立 scratch 的策略副本（不共享可变状态）。"""
+        return ActuatorGravityPolicy()
+
+    def __call__(
+        self, env: Any, arm_state: NDArray[np.floating]
+    ) -> NDArray[np.floating]:
+        model = getattr(env, "model", None)
+        if model is None or not hasattr(model, "nq"):
+            raise ValueError("重力前馈策略需要真实 MjModel 环境状态")
+        import mujoco  # type: ignore[import-untyped]
+
+        key = id(model)
+        scratch = self._scratch.get(key)
+        if scratch is None:
+            scratch = mujoco.MjData(model)
+            self._scratch[key] = scratch
+        return gravity_control_feedforward(env, arm_state, scratch=scratch)
+
+
+def make_gravity_feedforward(
+    env: Any,
+) -> Callable[[NDArray[np.floating]], NDArray[np.floating]]:
+    """构造复用 ``MjData`` 的 actuator 空间 ``g_ctrl(q)`` 闭包。
+
+    闭包返回**控制空间**重力补偿，可直接叠加到力矩控制；不支持的执行器
+    模型在调用时抛 ``ValueError``（fail-closed），不静默退化为零。
+    """
+    import mujoco  # type: ignore[import-untyped]
+
+    model = getattr(env, "model", None)
+    scratch = mujoco.MjData(model) if hasattr(model, "nq") else None
+
+    def _feedforward(arm_state: NDArray[np.floating]) -> NDArray[np.floating]:
+        return gravity_control_feedforward(env, arm_state, scratch=scratch)
+
+    return _feedforward
+
+
+def collision_gate_enabled(
+    *,
+    ball_was_hit: bool,
+    always_collision: bool,
+    k_hit: int,
+    distance: float,
+) -> bool:
+    """执行层球—拍碰撞窗口判定（唯一实现）。
+
+    Args:
+        ball_was_hit: 本回合是否已命中。
+        always_collision: always-collision 对照开关。
+        k_hit: 执行层动态击球倒计时。
+        distance: 拍面中心到球的世界距离（米）。
+
+    Returns:
+        是否启用球—拍碰撞。
+    """
+    if ball_was_hit:
+        return False
+    return bool(
+        always_collision
+        or (int(k_hit) <= COLLISION_WINDOW_NEAR_K_HIT and float(distance) < BALL_NEAR_DISTANCE_M)
+        or int(k_hit) <= COLLISION_WINDOW_ALWAYS_K_HIT
+    )
+
+
+def compute_rebound_velocity(
+    v_ball_pre: NDArray[np.floating],
+    v_ee: NDArray[np.floating],
+    n_racket: NDArray[np.floating],
+    e: float = REBOUND_RESTITUTION,
+) -> NDArray[np.floating]:
+    """球—拍弹性反弹速度（执行层唯一实现，R2-S01）。
+
+    与旧 ``src.sim.replay.compute_rebound_velocity`` 逐位一致，包括分母
+    ``norm + 1e-8`` 的数值语义；旧入口保留为同一函数对象别名，执行与
+    预测必须共同调用本函数，不得复制公式。
+
+    ``v_ball_new = v_ball_pre - (1+e) * v_rel_n * n_hat``。
+    """
+    n_arr = np.asarray(n_racket, dtype=np.float64).reshape(3)
+    n_hat = n_arr / (np.linalg.norm(n_arr) + 1e-8)
+    v_rel_n = float(
+        np.dot(
+            np.asarray(v_ball_pre, dtype=np.float64)
+            - np.asarray(v_ee, dtype=np.float64),
+            n_hat,
+        )
+    )
+    return (
+        np.asarray(v_ball_pre, dtype=np.float64)
+        - (1.0 + float(e)) * v_rel_n * n_hat
+    )
+
+
+# 旧名兼容：``src.sim.replay`` 以同一对象别名导出。
+rebound_velocity = compute_rebound_velocity
+
+
+def is_ball_racket_contact(
+    contact: Any,
+    *,
+    ball_geom_id: int | None,
+    racket_geom_ids: tuple[int, ...] | None,
+    model: Any,
+) -> bool:
+    """球—拍命中接触判据（执行层与预测共用的唯一实现，R2-S01）。
+
+    - R1D（两个 geom ID 事实均存在）：按解析 geom ID 匹配，并要求
+      ``contact.dist <= 0``（真实物理接触；拒绝 pair_margin 正距离幽灵点）。
+    - 旧 RM65（无解析 ID）：geom 名子串 ``ball``/``racket``，不追加
+      ``dist`` 过滤，保持 V11 逐位语义。
+    """
+    g1 = int(contact.geom1)
+    g2 = int(contact.geom2)
+    if ball_geom_id is not None and racket_geom_ids is not None:
+        racket_set = {int(v) for v in racket_geom_ids}
+        return bool(
+            ((g1 == int(ball_geom_id) and g2 in racket_set)
+             or (g2 == int(ball_geom_id) and g1 in racket_set))
+            and float(contact.dist) <= 0.0
+        )
+    return bool(
+        (
+            _geom_name_matches(model, g1, ("ball",))
+            and _geom_name_matches(model, g2, ("racket",))
+        )
+        or (
+            _geom_name_matches(model, g2, ("ball",))
+            and _geom_name_matches(model, g1, ("racket",))
+        )
+    )
+
+
+def contact_face_speed(env: Any, facts: ExecutionPhysicsFacts) -> float:
+    """命中接触的拍面速度标量（执行层唯一实现，保持两条路径原语义）。"""
+    if facts.ball_geom_id is not None and facts.racket_geom_ids is not None:
+        speed_fn = getattr(env, "get_racket_face_speed", None)
+        if callable(speed_fn):
+            return float(speed_fn())
+    vel_fn = getattr(env, "get_ee_vel", None)
+    if callable(vel_fn):
+        return float(np.linalg.norm(np.asarray(vel_fn(), dtype=np.float64)))
+    return 0.0
+
+
+def find_ball_racket_contact(env: Any, facts: ExecutionPhysicsFacts) -> float | None:
+    """在 ``env.data.contact`` 中查找首个球—拍接触，返回拍面速度（m/s）。
+
+    只读；不修改接触缓存/观察器。``env`` 为隔离预测环境或真实执行环境。
+    """
+    data = getattr(env, "data", None)
+    if data is None:
+        return None
+    model = getattr(env, "model", None)
+    ncon = int(getattr(data, "ncon", 0))
+    if ncon <= 0:
+        return None
+    for ci in range(ncon):
+        contact = data.contact[ci]
+        if not is_ball_racket_contact(
+            contact,
+            ball_geom_id=facts.ball_geom_id,
+            racket_geom_ids=facts.racket_geom_ids,
+            model=model,
+        ):
+            continue
+        return contact_face_speed(env, facts)
+    return None
+
+
+def _geom_name_matches(model: Any, geom_id: int, tokens: tuple[str, ...]) -> bool:
+    name: str | None = None
+    try:
+        import mujoco  # type: ignore[import-untyped]
+
+        name = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_GEOM, int(geom_id))
+    except Exception:  # noqa: BLE001  # pragma: no cover - 防御性
+        name = None
+    if not name:
+        # 测试/轻量替身可能只提供 ``model.geom(id).name``（无真实 MjModel），
+        # 与旧 RM65 路径的读取方式一致；真实 MuJoCo 优先走 mj_id2name。
+        try:
+            fetched = model.geom(int(geom_id))
+            name = str(getattr(fetched, "name", "") or "")
+        except Exception:  # noqa: BLE001  # pragma: no cover - 防御性
+            return False
+    if not name:
+        return False
+    # R3-S01：恢复 R2-S01 之前的 RM65 名称语义——大小写敏感、只匹配
+    # ``ball``/``racket`` 原词，不扩展 paddle/blade 等别名。
+    return any(token in name for token in tokens)
+
+
+def x_wall_violation_reason(
+    env: Any, body_ids: tuple[int, ...] | list[int], limit: float
+) -> str | None:
+    """检查给定状态下的 X 平面墙（只读；返回首个违规原因）。"""
+    data = getattr(env, "data", None)
+    if data is None or not body_ids:
+        return None
+    for bid in body_ids:
+        value = float(data.xpos[int(bid), 0])
+        if value > float(limit):
+            return f"x wall violated, body_id={int(bid)} x={value:.6f} > {float(limit)}"
+    return None

@@ -33,9 +33,80 @@ python -m pytest tests/ -q -W default::RuntimeWarning
 - **C++ 扩展必须在当前工作树真实构建**：`python setup.py build_ext --inplace`；
   禁止跨工作树共享/链接 `.so`。未构建时 `tests/test_cpp_*` 只对“确有 C++ 语义”的用例明确报错
   （不静默跳过），纯 Python 回退用例照常运行。
-- **历史等价性/安全证据用例需要冻结历史 checkout**：
-  `EPISODE_ASSESSMENT_LEGACY_BASE=/path/to/legacy/worktree python -m pytest ...`；
-  未设置时相关测试直接 fail 并给出修法，不 skip、不 xfail。
+- **历史等价性/安全证据用例需要冻结历史 checkout（H2 oracle）**：用
+  `EPISODE_ASSESSMENT_LEGACY_BASE=<ORACLE_DIR>` 指定历史 checkout 的绝对路径。
+  未设置、路径不存在、HEAD 不符、工作区不干净或缺少仓库标记时，相关用例**直接 fail 并给出修法，
+  不 skip、不 xfail**（`EPISODE_ASSESSMENT_BASE` 是 H1 旧变量，不能替代它）。
+  受影响用例：
+  - `tests/test_episode_assessment_equivalence.py::test_legacy_scoring_parent_vs_new`
+  - `tests/test_episode_safety_evidence.py::test_legacy_v1_output_matches_frozen_implementation`
+
+  `tests/test_episode_assessment_baseline_contract.py` 的 gate 用例用假仓库校验上述失败语义
+  （缺失/空白/无效/错 HEAD/脏树/旧变量等），其 `test_frozen_commit_objects_match_pinned_shas`、
+  `test_frozen_commit_is_ancestor_of_current_head` 还要求**当前仓库对象库**含冻结提交
+  （正常克隆或 `git fetch origin main` 即满足）；`test_episode_assessment_current_behavior.py`
+  不依赖该变量。未设置环境变量时：equivalence 用例明确 fail 要求设置，safety_evidence 用例会尝试
+  回退到 `<ROOT>/.worktrees/r1d-sim-integrity-history`，该目录不存在时同样 fail。
+
+  冻结 oracle 身份由测试常量固定，**不得用当前实现或其它提交冒充**：
+
+  | 项 | 值 |
+  |---|---|
+  | commit / `HEAD` | `e8416ef05e24a6757bbf778615ed07c17c79134f` |
+  | tree | `fef010f1730d2393fe9beb722fdb199f9b685d34` |
+  | 仓库标记文件 | `src/sim/v12_episode.py` |
+  | `src/sim/episode/execution.py` sha256 | `ea42c9d816c030f7b2fee409e72df901d698b3abc11c855267399f90b49ea3ab` |
+  | `src/sim/episode/evaluation.py` sha256 | `4fe09548811d829c365d6519f8cb51638aa76f1d858dcbe45f0134f2fd4653c9` |
+  | 工作区 | `git status --porcelain --untracked-files=all` 必须为空 |
+
+  获取方式（不依赖他机固定路径；该提交是 `origin/main` 的历史祖先，完整克隆 /
+  `git fetch origin main` 即已含该对象）：
+
+  ```bash
+  REPO=/path/to/Tennis_robot_mujoco_sim
+  ORACLE="$REPO/.worktrees/r1d-sim-integrity-history"   # 可为任意绝对路径，下面配成同一路径
+  FROZEN=e8416ef05e24a6757bbf778615ed07c17c79134f
+
+  git -C "$REPO" fetch origin main
+  git -C "$REPO" worktree add --detach "$ORACLE" "$FROZEN"
+
+  # 校验身份（全部必须满足）
+  git -C "$ORACLE" rev-parse HEAD                       # 必须等于 $FROZEN
+  git -C "$ORACLE" rev-parse 'HEAD^{tree}'              # fef010f1730d2393fe9beb722fdb199f9b685d34
+  git -C "$ORACLE" status --porcelain --untracked-files=all   # 输出必须为空
+  sha256sum "$ORACLE/src/sim/episode/execution.py" \
+            "$ORACLE/src/sim/episode/evaluation.py"     # 等于上表两个 sha256
+
+  export EPISODE_ASSESSMENT_LEGACY_BASE="$ORACLE"
+  python -m pytest tests/test_episode_assessment_equivalence.py \
+      tests/test_episode_safety_evidence.py -q
+  ```
+
+  - 也可复用既有的只读 oracle checkout（例如共享仓库的
+    `<ROOT>/.worktrees/r1d-sim-integrity-history`）：只读取，不修改、不切分支、不推送。
+  - 若目标机器对象库不含该提交且远端不可用，可传输**单 ref 可恢复包**（自包含；只导出
+    `refs/tags/frozen-oracle` 一个 ref，不导出其它 refs，也不推任何 ref）。在一台已有该提交
+    对象的机器上创建、在目标机器恢复：
+
+  ```bash
+  # 创建（临时 seed 仓库承接 ref，不修改源仓库 refs）
+  TMP=$(mktemp -d)
+  git clone -q --shared --no-checkout "$REPO" "$TMP/seed"
+  git -C "$TMP/seed" tag frozen-oracle "$FROZEN"
+  git -C "$TMP/seed" bundle create "$TMP/frozen-oracle-e8416ef.bundle" refs/tags/frozen-oracle
+
+  # 恢复（bundle 只含该 ref；克隆后 HEAD 即冻结提交）
+  git clone -b frozen-oracle "$TMP/frozen-oracle-e8416ef.bundle" "$ORACLE"
+  git -C "$ORACLE" rev-parse HEAD                       # 必须等于 $FROZEN
+  ```
+
+    本机实测：包约 104–105 MB，含该提交可达的 293 个 commit；`git bundle create` **不能**
+    用 `--depth=1` 浅包（恢复时报缺父对象），必须用自包含包。
+  - H1 历史逐字命令（见 `tests/test_episode_assessment_equivalence.py` 模块 docstring）除本
+    oracle 外还要求 base-e3 checkout `148a921fca64452cd9b551ff3c1313bdff454cef`
+    （`EPISODE_ASSESSMENT_BASE=<ROOT>/.worktrees/r1d-sim-integrity-base-e3`，且 cwd 必须是历史
+    checkout）；`EPISODE_ASSESSMENT_BASE` 不被 H2/H3 oracle 测试接受，不要用它替代
+    `EPISODE_ASSESSMENT_LEGACY_BASE`。
 - **Linux 建议先设置 MuJoCo 动态库路径**：命令唯一维护在
   [AGENTS.md §构建与环境](../AGENTS.md#构建与环境)，本文件只引用、不重复展开。
   该设置用于让运行、模型加载与 C++ 扩展使用同一套 MuJoCo 动态库并保证扩展加载；

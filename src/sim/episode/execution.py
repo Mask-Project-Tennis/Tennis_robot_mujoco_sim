@@ -860,6 +860,11 @@ def run_v12_episode_impl(
         )
     else:
         max_steps = int(prep.total_steps)
+    # T5：把本回合真正生效的主段预算写入装配的有限恢复窗口状态；主段 hook
+    # 每步据此生成剩余的 main+post_hit 预算（不在组件层复制 270/20 常量）。
+    window_state = getattr(assembly, "recovery_window_state", None)
+    if isinstance(window_state, dict):
+        window_state["max_steps"] = int(max_steps)
     t_total_start = time.perf_counter()
     # R2-05：取消令牌只在显式提供时透传，避免改变既有调用参数快照；
     # runner 内部的协作边界由 run_control 原语统一判定。

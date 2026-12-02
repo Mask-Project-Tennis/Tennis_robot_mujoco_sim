@@ -675,7 +675,8 @@ class TestPredictiveSafetyInjection:
         safe_u, is_safe = safety.filter(np.full(7, 2.0), arm_state)
         assert not is_safe
         assert safety.emergency_stop_count == 1
-        # 力矩模式紧急制动 = -20*qdot（零速 → 零力矩）
+        # 力矩模式紧急制动 = -20*qdot（历史 API 默认无重力前馈；V12 装配
+        # 才通过 gravity_control 显式绑定 actuator 映射策略）。
         np.testing.assert_allclose(safe_u, np.zeros(7))
 
     def test_predicted_contact_verifies_every_candidate_torque(self) -> None:
@@ -695,8 +696,9 @@ class TestPredictiveSafetyInjection:
         assert not is_safe, "全部候选预测穿透时不得返回安全"
         assert safety.emergency_stop_count == 1
         np.testing.assert_allclose(safe_u, -20.0 * qdot)
-        # 初态 1 次 + 6 个候选（beta=1.0 + 5 档递降）逐一经预测态验证
-        assert len(stub.calls) == 7
+        # 初态 1 次 + 6 个候选（beta=1.0 + 5 档递降）+ I2 制动候选 1 次，
+        # 全部逐一经预测态验证；制动候选同样预测穿透，不得放行。
+        assert len(stub.calls) == 8
         predicted = stub.calls[1:]
         distinct = {tuple(np.round(q, 9)) for q in predicted}
         assert len(distinct) >= 3, "力矩 beta 候选应产生多个不同预测态"
@@ -719,7 +721,8 @@ class TestPredictiveSafetyInjection:
         assert not is_safe
         assert safety.emergency_stop_count == 1
         np.testing.assert_allclose(safe_u, q)  # 位置模式紧急制动 = hold q
-        assert len(stub.calls) == 7
+        # 初态 + 6 个插值候选 + I2 制动候选（hold q）逐一路预测验证。
+        assert len(stub.calls) == 8
         predicted = stub.calls[1:]
         distinct = {tuple(np.round(x, 9)) for x in predicted}
         assert len(distinct) >= 3, "位置插值候选应产生多个不同预测态"
@@ -775,3 +778,132 @@ class TestPredictiveSafetyInjection:
                 env, _r1d_limits("left"),
                 is_position_mode=False, arm_nq=7, enable_x_wall=True,
             )
+
+
+class TestExecutionSafetyFacts:
+    """I1：规划候选准入使用组装期真实执行安全事实（TCP/X 墙/保护对）。"""
+
+    def test_tcp_from_execution_limits_rejects_where_legacy_fallback_passes(
+        self,
+    ) -> None:
+        """执行 TCP 事实生效：旧回退（env=None）放过，执行安全 context 拒绝。"""
+        from dataclasses import replace
+
+        from src.ilqt.replan_core import _make_execution_candidate_validator
+        from src.sim.episode.execution_safety import ExecutionSafetyFacts
+
+        env = _exec_env("left", "torque")
+        limits = _r1d_limits("left")
+        # 把 TCP 上限压到极小，构造“qdot 本身合法但 TCP 超限”的候选步。
+        tcp_limits = replace(limits, max_tcp_speed=1e-6)
+        facts = ExecutionSafetyFacts(
+            env, tcp_limits, is_position_mode=False, enable_x_wall=False
+        )
+        fallback = _make_execution_candidate_validator(env, tcp_limits)
+        x0 = env.reset()
+        nq, nu = env.NQ, env.NU
+        x1 = x0.copy()
+        x1[nq:] += 5.0
+        X = np.vstack([x0, x1])
+        U = np.zeros((1, nu))
+        assert fallback(X, U) == ""
+        reason = facts.validate_trajectory(X, U)
+        assert "tcp speed" in reason.lower()
+
+    def test_forbidden_contact_fact_rejects_penetrating_candidate(self) -> None:
+        """保护对事实来自 execution.model：穿透构型候选必须被拒绝。"""
+        from src.sim.collision_checks import ForbiddenContactChecker
+        from src.sim.episode.execution_safety import ExecutionSafetyFacts
+
+        env = _exec_env("left", "torque")
+        limits = _r1d_limits("left")
+        checker = ForbiddenContactChecker.from_env(env, _scene("left").protected_geom_pairs)
+        facts = ExecutionSafetyFacts(
+            env,
+            limits,
+            is_position_mode=False,
+            enable_x_wall=False,
+            contact_checker=checker,
+        )
+        q = np.array(_scene("left").robot.parameters.init_q, dtype=np.float64)
+        q[0] = _PEN_PITCH
+        q[3] = _PEN_ELBOW
+        x0 = env.reset().copy()
+        x0[:7] = q
+        X = np.vstack([x0, x0])
+        U = np.zeros((1, env.NU))
+        assert "forbidden contact" in facts.validate_trajectory(X, U)
+
+    def test_missing_x_wall_body_fails_construction(self) -> None:
+        """X 墙 body 名在 execution.model 中缺失 → 构造失败，不空真放行。"""
+        from src.sim.episode.execution_safety import ExecutionSafetyFacts
+
+        env = _exec_env("left", "torque")
+        with pytest.raises(ValueError, match="X 墙 body 名缺失"):
+            ExecutionSafetyFacts(
+                env,
+                _r1d_limits("left"),
+                is_position_mode=False,
+                enable_x_wall=True,
+                x_wall_body_names=("no_such_body_name",),
+            )
+
+
+class TestPhysicalRecoverySnapshot:
+    """I3：有限恢复用隔离完整物理快照，不污染 live 状态/观察器/时间。"""
+
+    def test_full_physics_recovery_isolated_from_live_env(self) -> None:
+        from src.ilqt.components.predictive_safety import (
+            PredictiveSafetyFilter,
+            RecoveryWindow,
+        )
+        from src.sim.profile_sim_env import ProfileSimEnv
+
+        scene = _scene("left")
+        env = ProfileSimEnv(scene)
+        env.set_initial_ball_state(
+            _task("left").initial_ball_position,
+            _task("left").initial_ball_velocity,
+        )
+        limits = RobotLimits.from_runtime_parameters(
+            scene.robot.parameters, env.control_range
+        )
+
+        class _ObserverStub:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def on_step(self, *, t_before: float, t_after: float) -> None:
+                self.calls += 1
+
+        observer = _ObserverStub()
+        env._contact_observer = observer  # type: ignore[attr-defined]
+        safety = PredictiveSafetyFilter(
+            env,
+            limits,
+            is_position_mode=False,
+            arm_nq=7,
+            enable_x_wall=False,
+            recovery_tail_control=lambda state: np.zeros(7, dtype=np.float64),
+        )
+        arm_state = env.reset()
+        qpos_before = env.data.qpos.copy()
+        qvel_before = env.data.qvel.copy()
+        time_before = float(env.data.time)
+        ball_before = env.get_ball_state()
+        safety.set_recovery_window(
+            RecoveryWindow(
+                physical_step=0,
+                remaining_main_steps=2,
+                remaining_post_hit_steps=2,
+            )
+        )
+        _, is_safe = safety.filter(np.zeros(7), arm_state)
+        assert is_safe
+        assert observer.calls == 0
+        np.testing.assert_array_equal(env.data.qpos, qpos_before)
+        np.testing.assert_array_equal(env.data.qvel, qvel_before)
+        assert float(env.data.time) == time_before
+        ball_after = env.get_ball_state()
+        np.testing.assert_array_equal(ball_after[0], ball_before[0])
+        np.testing.assert_array_equal(ball_after[1], ball_before[1])

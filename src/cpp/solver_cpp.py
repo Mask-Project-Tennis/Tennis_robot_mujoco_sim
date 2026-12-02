@@ -219,6 +219,9 @@ else:
             horizon_override: int | None = None,
             objective: Any | None = None,
             horizon: int | None = None,
+            *,
+            candidate_validator: Any | None = None,
+            candidate_initializer: Any | None = None,
         ) -> None:
             """初始化求解器。
 
@@ -231,11 +234,30 @@ else:
                     None 表示继续使用旧 ``RunningCost`` 合同。
                 horizon: 目标模式下的规划时域，必须显式给出，用于
                     ``objective.requirements(horizon)``（决定控制差分是否激活等）。
+                candidate_validator: 可选执行层候选准入回调
+                    ``(X, U) -> str``；空串通过。C++ 包装层对名义轨迹、
+                    每个前向候选与最终返回计划调用同一回调（与 Python
+                    目标路径同源），拒绝候选不进入真实成本/基线。
+                candidate_initializer: 可选初值修复回调，签名
+                    ``(x0, U_init) -> U_repaired | None``；仅当名义轨迹被
+                    执行层准入拒绝时用于生成可行初始猜测。不改变目标、
+                    预算或安全阈值。
 
             Raises:
                 ValueError: objective 非空但 horizon 为 None。
-                TypeError: objective 缺少 PlanningObjective 的必要方法。
+                TypeError: candidate_validator / candidate_initializer 不可调用。
             """
+            if candidate_validator is not None and not callable(candidate_validator):
+                raise TypeError(
+                    "candidate_validator 必须可调用（(X, U) -> str），实际 "
+                    f"{type(candidate_validator).__name__}"
+                )
+            self.candidate_validator = candidate_validator
+            if candidate_initializer is not None and not callable(
+                candidate_initializer
+            ):
+                raise TypeError("candidate_initializer 必须可调用")
+            self.candidate_initializer = candidate_initializer
             self.max_iter = int(config["max_iter"])
             self.tol = float(config["tol"])
             self.mu_min = float(config["mu_min"])
@@ -881,6 +903,18 @@ else:
                         "rejection": "non_finite_state",
                     })
                     continue
+                execution_reject = self._candidate_validation_reason(
+                    X_new, U_new
+                )
+                if execution_reject:
+                    records.append({
+                        "cost": None,
+                        "accepted": False,
+                        "rejection": (
+                            "candidate_rejected: " f"{execution_reject}"
+                        ),
+                    })
+                    continue
                 cost_new = float(objective.evaluate(X_new, U_new))
                 if not np.isfinite(cost_new):
                     records.append({
@@ -1051,6 +1085,30 @@ else:
                     f"实际 {self.delta_0}"
                 )
 
+        def _candidate_validation_reason(self, X, U) -> str:
+            """调用执行层候选准入回调并规范化返回值（与 Python 路径同语义）。
+
+            未绑定回调时返回空串。回调必须返回 ``str``；其他返回类型视为
+            合同违反并抛 ``TypeError``，不得把异常静默当成通过。
+
+            Args:
+                X: 候选状态轨迹，形状 (N+1, NX)。
+                U: 候选控制序列，形状 (N, NU)。
+
+            Returns:
+                空串表示通过；否则为拒绝原因。
+            """
+            validator = self.candidate_validator
+            if validator is None:
+                return ""
+            reason = validator(X, U)
+            if not isinstance(reason, str):
+                raise TypeError(
+                    "candidate_validator 必须返回 str，实际 "
+                    f"{type(reason).__name__}"
+                )
+            return reason
+
         def _solve_objective_cpp(
             self,
             env: RobotEnv,
@@ -1103,8 +1161,39 @@ else:
             clipped_steps = int(np.count_nonzero(np.abs(U - U_raw) > 0.0))
             X = self._rollout(env, x0, U)
             reject = trajectory_reject_reason(env, X, U, limits)
+            nominal_execution_reject = self._candidate_validation_reason(X, U)
+            if (
+                nominal_execution_reject
+                and self.candidate_initializer is not None
+            ):
+                repaired = self.candidate_initializer(x0, U)
+                if repaired is not None:
+                    repaired_arr = np.array(
+                        repaired, dtype=np.float64, copy=True
+                    )
+                    if repaired_arr.shape == (int(U.shape[0]), int(env.NU)):
+                        U = np.clip(repaired_arr, lo, hi)
+                        X = self._rollout(env, x0, U)
+                        reject = trajectory_reject_reason(env, X, U, limits)
+                        nominal_execution_reject = (
+                            self._candidate_validation_reason(X, U)
+                        )
+            if nominal_execution_reject:
+                reject = (
+                    f"{reject}; {nominal_execution_reject}"
+                    if reject else nominal_execution_reject
+                )
             nominal_feasible = reject == ""
-            cost0 = float(self._total_cost(env, objective, None, X, U))
+            # R1-S05：被拒绝的名义轨迹不进优化历史；仅在可行时计值，
+            # 避免“仅可行域”目标在拒绝路径上被强制 evaluate 而伪造失败。
+            if nominal_feasible:
+                cost0 = float(self._total_cost(env, objective, None, X, U))
+                cost_history: list[float] = (
+                    [cost0] if np.isfinite(cost0) else []
+                )
+            else:
+                cost0 = float("inf")
+                cost_history = []
             baseline: float | None = (
                 cost0 if nominal_feasible and np.isfinite(cost0) else None
             )
@@ -1115,7 +1204,6 @@ else:
                 plan_X = X.copy()
                 plan_U = U.copy()
                 plan_cost = baseline
-            cost_history: list[float] = [cost0] if np.isfinite(cost0) else []
             mu = self.mu_init
             rejection_streak = 0
             max_rejection_streak = 3
@@ -1205,24 +1293,40 @@ else:
                             "rejection": reject_reason,
                         })
                     else:
-                        cost_new = float(
-                            self._total_cost(env, objective, None, X_new, U_new)
+                        fixed_execution_reject = self._candidate_validation_reason(
+                            X_new, U_new
                         )
-                        reject_reason = trajectory_reject_reason(
-                            env, X_new, U_new, limits
-                        )
-                        if not reject_reason and not np.isfinite(cost_new):
-                            reject_reason = "non_finite_objective_cost"
-                        if not reject_reason:
-                            accepted = True
-                        candidate_records.append({
-                            "cost": (
-                                float(cost_new)
-                                if np.isfinite(cost_new) else None
-                            ),
-                            "accepted": bool(accepted),
-                            "rejection": "" if accepted else reject_reason,
-                        })
+                        if fixed_execution_reject:
+                            reject_reason = (
+                                "candidate_rejected: "
+                                f"{fixed_execution_reject}"
+                            )
+                            candidate_records.append({
+                                "cost": None,
+                                "accepted": False,
+                                "rejection": reject_reason,
+                            })
+                        else:
+                            cost_new = float(
+                                self._total_cost(
+                                    env, objective, None, X_new, U_new
+                                )
+                            )
+                            reject_reason = trajectory_reject_reason(
+                                env, X_new, U_new, limits
+                            )
+                            if not reject_reason and not np.isfinite(cost_new):
+                                reject_reason = "non_finite_objective_cost"
+                            if not reject_reason:
+                                accepted = True
+                            candidate_records.append({
+                                "cost": (
+                                    float(cost_new)
+                                    if np.isfinite(cost_new) else None
+                                ),
+                                "accepted": bool(accepted),
+                                "rejection": "" if accepted else reject_reason,
+                            })
                 else:
                     cost_old = (
                         baseline if baseline is not None else float("inf")
@@ -1333,6 +1437,20 @@ else:
                         termination = "regularization_failed"
                         break
 
+            final_execution_reject = ""
+            if plan_X is not None and plan_U is not None:
+                final_execution_reject = self._candidate_validation_reason(
+                    plan_X, plan_U
+                )
+                if final_execution_reject:
+                    plan_X = None
+                    plan_U = None
+                    plan_cost = float("inf")
+                    acceptance_reason = (
+                        "final_validation_failed: "
+                        f"{final_execution_reject}"
+                    )
+                    last_candidate_accepted = False
             if plan_X is None or plan_U is None:
                 usable = False
             else:
@@ -1343,6 +1461,13 @@ else:
                 )
             if not usable:
                 termination = "no_usable_candidate"
+                if final_execution_reject:
+                    acceptance_reason = (
+                        "final_validation_failed: "
+                        f"{final_execution_reject}"
+                    )
+                elif nominal_execution_reject and acceptance_reason is None:
+                    acceptance_reason = "rejected: " f"{nominal_execution_reject}"
                 converged = False
             self._finalize_solve_state(
                 diag, cost_history, termination, iterations_done,

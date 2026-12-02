@@ -29,6 +29,22 @@ from src.sim.episode import post_hit
 from src.sim.episode.assessment.recovery import run_recovery_hold
 from src.sim.episode.evaluation_protocol import EvaluationProtocol
 
+
+class _PassThroughPostHitSafety:
+    """测试替身：显式提供必需 safety 协议，不改写控制/不拒绝。"""
+
+    def __init__(self) -> None:
+        self.emergency_stop_count = 0
+        self.last_stop_reason: str | None = None
+
+
+    def filter(self, u: np.ndarray, arm_state: np.ndarray) -> tuple[np.ndarray, bool]:
+        return np.asarray(u, dtype=np.float64).copy(), True
+
+
+_PASS_THROUGH_SAFETY = _PassThroughPostHitSafety()
+
+
 # ---------------------------------------------------------------------------
 # 替身组件（与 tests/test_post_hit_deadline.py 同形状，本文件不跨测试模块导入）
 # ---------------------------------------------------------------------------
@@ -74,6 +90,23 @@ class _FakeHistoryHost:
         self.U_history: list[np.ndarray] = []
         self.ball_pos_history: list[np.ndarray] = []
         self.ball_vel_history: list[np.ndarray] = []
+
+
+class _PassThroughSafety:
+    """测试直通安全器：不改写命令、始终安全（生产使用真实 SafetyComponent）。"""
+
+    def __init__(self) -> None:
+        self.emergency_stop_count = 0
+        self.last_stop_reason: str | None = None
+
+    def filter(self, u_cmd, arm_state):
+        return u_cmd, True
+
+    def set_recovery_window(self, window: object) -> None:
+        self.last_recovery_window = window
+
+    def reset_recovery_tracking(self) -> None:
+        self.last_recovery_window = None
 
 
 class _FakeRecoveryExecution:
@@ -139,7 +172,9 @@ def _call_post_hit(
     }
     if cancellation is not None:
         kwargs["cancellation"] = cancellation
-    return post_hit._apply_post_hit_phase(**kwargs), sim_component
+    return post_hit._apply_post_hit_phase(
+        **kwargs, safety=_PASS_THROUGH_SAFETY
+    ), sim_component
 
 
 def _recovery_protocol(total_steps: int = 10) -> EvaluationProtocol:
@@ -247,6 +282,7 @@ def test_post_hit_entry_cancelled_token_skips_phase_via_run_post_hit() -> None:
             sim_component=sim_component,
             recorder=None,
             mpc=SimpleNamespace(ball_unreachable=False),
+            safety=_PassThroughSafety(),
         ),
         run_metrics=run_metrics,
         cancellation=token,

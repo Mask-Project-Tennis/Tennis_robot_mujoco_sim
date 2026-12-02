@@ -11,9 +11,10 @@ from __future__ import annotations
 import copy
 import logging
 import time
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, ClassVar, Literal, Mapping, TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 import numpy as np
 
@@ -21,6 +22,8 @@ from src.ilqt.async_replanner import AsyncReplanner, PlanRequest
 from src.ilqt.mpc_helpers import _is_bound_env, validate_workspace_against_model
 from src.ilqt.planning_env import PlanningEnv
 from src.ilqt.replan_core import do_replan
+from src.ilqt.robot_limits import RobotLimits
+from src.ilqt.solver import build_solver
 from src.ilqt.strategies.direction import DirectionPolicy, ReflectDirection
 from src.ilqt.strategies.follow_through import (
     FollowContext,
@@ -37,16 +40,15 @@ from src.ilqt.strategies.replan_mode import (
     ReplanMode,
     SyncReplanMode,
 )
-from src.ilqt.robot_limits import RobotLimits
-from src.ilqt.solver import build_solver
-from src.ilqt.tube_types import ReplanState, TubeConfig
 from src.ilqt.strategy_config import StrategyConfig
+from src.ilqt.tube_types import ReplanState, TubeConfig
+from src.ilqt.warm_start import WarmStartSource
 
 if TYPE_CHECKING:
     # 仅类型标注：绑定环境（R1D 规划副本）作为 MPCController 的 env
-    from src.sim.bound_robot_env import BoundRobotEnv
     from src.ilqt.objectives.types import ObjectiveSpec
     from src.ilqt.robot_env_protocol import RobotEnv
+    from src.sim.bound_robot_env import BoundRobotEnv
 
 logger = logging.getLogger(__name__)
 
@@ -294,6 +296,13 @@ class MPCController:
         objective_factory: Any | None = None,
         objective_inputs: Any | None = None,
         objective_evidence: Any | None = None,
+        execution_candidate_validator: (
+            Callable[[np.ndarray, np.ndarray], str] | None
+        ) = None,
+        execution_candidate_initializer: (
+            Callable[[np.ndarray, np.ndarray], np.ndarray | None] | None
+        ) = None,
+        execution_safety_factory: Callable[[], object] | None = None,
     ) -> None:
         """初始化 solver/limits/replanner/state 构建。
 
@@ -342,6 +351,12 @@ class MPCController:
         self._objective_inputs = objective_inputs
         # T8 执行证据：目标使用/计划接受/执行事实（调用方注入；可为 None）。
         self._objective_evidence = objective_evidence
+        # I1：执行安全事实回调（由 assemble_episode 在 safety/checker 构造后
+        # 注入；对完整候选 (X,U) 逐 step 验证真实执行硬条件）。None 表示
+        # 不做执行层准入（不是回退到规划侧保守检查），能力边界由调用方声明。
+        self._execution_candidate_validator = execution_candidate_validator
+        self._execution_candidate_initializer = execution_candidate_initializer
+        self._execution_safety_factory = execution_safety_factory
         self._plan_id_counter: int = 0
         self._active_plan_id: int | None = None
         self._active_plan_control_source: str = "unknown"
@@ -446,11 +461,15 @@ class MPCController:
                 planning_env_factory=planning_env_factory,
                 objective_factory=self._objective_factory,
                 objective_inputs=self._objective_inputs,
+                execution_safety_factory=self._execution_safety_factory,
             )
         self._replan_state: ReplanState | None = None
 
         # ── 规划状态变量（V11 行 1047-1067）──
         self._step_count: int = 0
+        # 本回合是否已成功 start：同步模式没有后台线程，仍须拒绝未 stop
+        # 的重复 start（MC-04(a)），避免覆盖正在运行的回合状态。
+        self._episode_started: bool = False
         self._U_buffer: np.ndarray = np.zeros((0, self._NU))
         self._buffer_idx: int = 0
         self._k_hit: int = 0
@@ -461,6 +480,9 @@ class MPCController:
         self._v_hit_desired: np.ndarray = np.zeros(3)
         self._d_follow: np.ndarray = np.zeros(3)
         self._U_prev: np.ndarray = np.zeros((0, self._NU))
+        # B1/T2：热启动唯一权威来源（只在真实安装控制序列时更新）。
+        self._warm_start_source: WarmStartSource | None = None
+        self._warm_start_installed_step: int | None = None
         self._x_current: np.ndarray = np.zeros(env.NX)
 
         # ── 随挥状态（V11 行 1054-1061）──
@@ -580,6 +602,8 @@ class MPCController:
         self._v_hit_desired = np.zeros(3)
         self._d_follow = np.zeros(3)
         self._U_prev = np.zeros((0, self._NU))
+        self._warm_start_source = None
+        self._warm_start_installed_step = None
         self._x_current = np.zeros(self._env.NX)
         # 随挥状态（V11 行 1054-1061）
         self._ball_was_hit = False
@@ -627,6 +651,8 @@ class MPCController:
             request, env_plan,
             self._replan_state, self._config,
             self._frozen_robot_limits, self._solver,
+            candidate_validator=self._execution_candidate_validator,
+            candidate_initializer=self._execution_candidate_initializer,
             **injection,
         )
 
@@ -644,6 +670,13 @@ class MPCController:
         "_last_plan_solver_step_policy": "line_search",
         "_last_plan_objective_id": "",
         "_last_plan_formula_version": "",
+        # B1/T2：既有测试替身不注入热启动字段，缺省视为“无来源”。
+        "_warm_start_source": None,
+        "_warm_start_installed_step": None,
+        # I1：测试替身未注入执行安全回调；缺省视为无（生产组装会显式注入）。
+        "_execution_candidate_validator": None,
+        "_execution_safety_factory": None,
+        "_execution_candidate_initializer": None,
     }
 
     def __getattr__(self, name: str) -> Any:
@@ -682,10 +715,26 @@ class MPCController:
         """
         # MC-04(a)：重复 start 必须被拒绝（沿用 AsyncReplanner 既有合同），
         # 且拒绝发生在任何回合级状态被改写之前——不得破坏正在运行的回合。
-        if self._replanner is not None and self._replanner.is_running:
+        if self._episode_started or (
+            self._replanner is not None and self._replanner.is_running
+        ):
             raise RuntimeError("上一代规划线程尚未退出，拒绝启动新代")
         # MC-04(b)：新 start 被接受后才重置上一回合的回合级状态。
+        if self._config.async_mode and (
+            self._execution_candidate_validator is not None
+            or self._execution_candidate_initializer is not None
+        ) and self._execution_safety_factory is None:
+            raise RuntimeError(
+                "异步路径已注入执行安全候选回调，但缺少 worker 专属 "
+                "execution_safety_factory；禁止让 worker 绕过执行准入"
+            )
+        replanner = getattr(self, "_replanner", None)
+        if replanner is not None:
+            replanner.set_execution_safety_factory(
+                self._execution_safety_factory
+            )
         self._reset_episode_state()
+        self._episode_started = True
 
         self._x_current = arm_state.copy()
 
@@ -710,8 +759,11 @@ class MPCController:
 
             # 3. 确保 env_plan 就绪（V11 行 1315-1318）
             if self._planning_env_factory is None:
-                # T0 RM65 顺序：先启动后台线程，再延迟构造 env_plan
-                self._replanner.start()
+                # T0 RM65 同步/异步共用延迟构造规划环境；同步模式没有
+                # worker 请求，只构造 env_plan，不启动空转线程（后台线程
+                # 只在真实异步模式下由同一入口启动）。
+                if bool(getattr(self._config, "async_mode", False)):
+                    self._replanner.start()
                 self._replanner._ensure_env_plan()
             else:
                 # R1D 工厂路径：主线程先创建独立 env_plan，首次同步规划
@@ -744,6 +796,8 @@ class MPCController:
             first_request, env_plan,
             self._replan_state, self._config,
             self._frozen_robot_limits, self._solver,
+            candidate_validator=self._execution_candidate_validator,
+            candidate_initializer=self._execution_candidate_initializer,
             **injection,
         )
         t_replan_ms = (time.perf_counter() - t_replan_start) * 1000
@@ -796,11 +850,11 @@ class MPCController:
         # 8. refine_hit_point 初始过滤 → HitPointRefiner（V11 行 1590 调用点）
         # B-007：refine 只产出建议（_refine_suggestion + REFINE_SUGGEST 日志），
         # 控制事实（_p_hit/_k_hit/_replan_state/buffer）只来自本次求解结果。
-        self._env.set_ball_state(ball_pos.copy(), ball_vel.copy())
-        refine_result = self._refiner.refine(
+        refine_result = self._refine_preserving_live_env(
+            ball_pos=ball_pos, ball_vel=ball_vel,
             p_hit=self._p_hit, k_hit=self._k_hit,
             remaining=self._config.total_horizon,
-            env=self._env, arm_state=self._x_current,
+            arm_state=self._x_current,
             robot_limits=getattr(
                 self,
                 "_frozen_robot_limits",
@@ -823,6 +877,8 @@ class MPCController:
             result, 0, plan_id=plan_id,
             accepted_prefix_len=len(self._U_buffer), source_offset=0,
         )
+        # B1/T2：首计划也是真实安装来源，覆盖上一回合遗留后登记。
+        self._install_warm_start_source(result, 0, source_kind="first_plan")
         self._step_count = 0
         self._mpc_horizon = self._config.total_horizon
 
@@ -835,6 +891,10 @@ class MPCController:
             and self._config.async_mode
         ):
             self._replanner.start()
+            # R1-S03：worker.start() 开启新一代（generation+1）；首计划来源
+            # 登记发生在 start 之前，必须把来源代际刷新到当前 worker 代，
+            # 否则同一回合内的 remaining() 会因代际不符返回空窗口。
+            self._refresh_warm_start_generation(0)
 
         # 10. 异步模式首次提交 → ReplanMode.submit（V11 行 1394-1409）
         if self._config.async_mode:
@@ -1019,6 +1079,7 @@ class MPCController:
         并在首次收尾时 duck-type 调用 ``recorder.record_diagnostic`` 一次。
         未构造重规划器时 ``_replanner`` 为 None，仅做诊断冻结。
         """
+        self._episode_started = False
         if self._replanner is not None:
             stop_fn = getattr(self._replanner, "stop", None)
             if callable(stop_fn):
@@ -1359,6 +1420,294 @@ class MPCController:
         }
         evidence.accept_plan(record)
 
+    # ── 热启动来源（B1/T2）：唯一权威 = 真正安装的控制序列 ──
+
+    def _installed_control_sequence(self, result: Any) -> np.ndarray:
+        """读取本次真实安装的完整控制序列。
+
+        solver_ok=True 时安装源是 ``U_mpc_full``（求解器/后处理的完整序列）；
+        solver_ok=False（degraded/JT fallback）时真实安装的是 ``U_buffer``。
+
+        Args:
+            result: PlanResult（或兼容对象）。
+
+        Returns:
+            形状 ``(n, NU)`` 的 float64 序列；缺失时返回空序列。
+        """
+        solver_ok = bool(getattr(result, "solver_ok", True))
+        candidate = (
+            getattr(result, "U_mpc_full", None)
+            if solver_ok
+            else getattr(result, "U_buffer", None)
+        )
+        if candidate is None:
+            candidate = getattr(result, "U_buffer", None)
+        if candidate is None:
+            return np.zeros((0, self._warm_start_nu()), dtype=np.float64)
+        controls = np.asarray(candidate, dtype=np.float64)
+        if controls.ndim != 2:
+            raise ValueError(
+                "安装控制序列必须是二维数组，实际 shape="
+                f"{controls.shape}"
+            )
+        if controls.size > 0 and controls.shape[1] != self._warm_start_nu():
+            raise ValueError(
+                "安装控制序列列数应为 NU="
+                f"{self._warm_start_nu()}，实际 {controls.shape[1]}"
+            )
+        return controls
+
+    def _warm_start_nu(self) -> int:
+        """控制维数（兼容 ``object.__new__`` 测试替身未注入 ``_NU`` 的情形）。
+
+        Returns:
+            控制维数；优先 ``_NU``，其次缓冲/来源列数，再次环境 NU，最后 6。
+        """
+        nu = getattr(self, "_NU", None)
+        if nu is not None:
+            return int(nu)
+        for attr in ("_U_buffer", "_U_prev"):
+            value = getattr(self, attr, None)
+            if (
+                isinstance(value, np.ndarray)
+                and value.ndim == 2 and value.shape[1] > 0
+            ):
+                return int(value.shape[1])
+        env = getattr(self, "_env", None)
+        env_nu = getattr(env, "NU", None) if env is not None else None
+        if env_nu is not None:
+            return int(env_nu)
+        return 6
+
+    def _install_warm_start_source(
+        self, result: Any, step: int, *, source_kind: str,
+        generation: int | None = None,
+    ) -> None:
+        """登记一条真实安装的规划序列为新的热启动来源。
+
+        只在控制器真正安装（首计划/同步接受/异步接受/JT 安装）后调用；
+        被拒绝、过期、重置的候选不得调用本方法。
+
+        Args:
+            result: PlanResult。
+            step: 接受/安装该序列的绝对回合步。
+            source_kind: ``first_plan`` / ``sync_accepted`` / ``async_accepted``；
+                当实际安装源是 JT（``control_origin=="jt"`` 或 solver_ok=False）
+                时内部改写为 ``jt``。
+            generation: 该结果所属代际；None 时按当前 replanner 代际。
+        """
+        controls = self._installed_control_sequence(result)
+        if len(controls) == 0:
+            self._warm_start_source = None
+            self._warm_start_installed_step = None
+            self._project_warm_start_compat(step)
+            return
+        request_step = int(getattr(result, "request_step", step))
+        if request_step < 0 or request_step > int(step):
+            request_step = int(step)
+        generation_value = (
+            self._replanner_generation() if generation is None else int(generation)
+        )
+        solver_ok = bool(getattr(result, "solver_ok", True))
+        kind = (
+            "jt"
+            if (getattr(result, "control_origin", "") == "jt" or not solver_ok)
+            else str(source_kind)
+        )
+        self._warm_start_source = WarmStartSource(
+            controls=controls,
+            request_step=request_step,
+            generation=generation_value,
+            source_kind=kind,
+        )
+        self._warm_start_installed_step = int(step)
+        self._project_warm_start_compat(step)
+
+    def _warm_start_remaining(self, step: int) -> np.ndarray:
+        """当前绝对步仍可执行的未来控制窗口；无来源时为空序列。
+
+        Args:
+            step: 当前绝对回合步。
+
+        Returns:
+            形状 ``(k, NU)`` 的拷贝；无来源/代际不符/耗尽时为 ``(0, NU)``。
+        """
+        source = self._warm_start_source
+        if source is None:
+            return np.zeros((0, self._warm_start_nu()), dtype=np.float64)
+        return source.remaining(
+            step=int(step), generation=self._replanner_generation(),
+        )
+
+    def _project_warm_start_compat(self, step: int) -> None:
+        """把 ``_U_prev``/``ReplanState.U_prev`` 写成兼容投影。
+
+        新请求不再读取这两个字段；它们保留给旧测试/投影消费方，内容为当前
+        绝对步的未来窗口。
+
+        Args:
+            step: 当前绝对回合步。
+        """
+        projection = self._warm_start_remaining(int(step))
+        self._U_prev = projection
+        if self._replan_state is not None:
+            self._replan_state.U_prev = projection.copy()
+
+    def _ensure_runtime_configurable(self, name: str) -> None:
+        """R2-S03：运行中的 replanner 禁止运行期替换安全上下文回调。
+
+        所有相关 setter 在修改字段前调用；``stop`` 超时但线程仍存活的边界
+        同样视为运行中，拒绝变更而不是先改字段再报错。
+
+        Args:
+            name: 被修改的配置名（用于错误信息）。
+
+        Raises:
+            RuntimeError: 后台规划线程仍在运行，或 stop 超时未退出。
+        """
+        replanner = getattr(self, "_replanner", None)
+        if replanner is None:
+            return
+        if bool(getattr(replanner, "is_running", False)) or bool(
+            getattr(replanner, "stop_timed_out", False)
+        ):
+            raise RuntimeError(
+                f"异步规划运行中（或 stop 超时仍存活），禁止变更 {name}"
+            )
+
+    def set_execution_safety_factory(
+        self, factory: Callable[[], object] | None
+    ) -> None:
+        """注入后台 worker 专属执行安全上下文工厂（R1-S02）。
+
+        每次 ``AsyncReplanner.start()`` 调用工厂一次，构建独立克隆环境与
+        独立禁止对检查器数据；worker 的 ``do_replan`` 使用该上下文提供的
+        validator/initializer，不共享主线程规划状态。
+
+        Args:
+            factory: 返回安全上下文对象的无参 callable，或 ``None``。
+
+        Raises:
+            TypeError: 传入既不是 None 也不是 callable。
+        """
+        if factory is not None and not callable(factory):
+            raise TypeError("execution_safety_factory 必须是 callable 或 None")
+        self._ensure_runtime_configurable("execution_safety_factory")
+        self._execution_safety_factory = factory
+        replanner = getattr(self, "_replanner", None)
+        if replanner is not None:
+            replanner.set_execution_safety_factory(factory)
+
+    def _refresh_warm_start_generation(self, step: int) -> None:
+        """把已安装热启动来源的代际刷新为当前 replanner 代（R1-S03）。
+
+        R1D 工厂路径在首次同步规划后才启动 worker，``start()`` 会递增
+        generation；首计划来源登记在启动前，需在启动后刷新代际，否则
+        同一回合后续请求会因代际不符拿到空窗口。
+
+        Args:
+            step: 当前绝对回合步（用于刷新兼容投影）。
+        """
+        source = self._warm_start_source
+        if source is None:
+            return
+        generation = int(self._replanner_generation())
+        if int(source.generation) == generation:
+            return
+        self._warm_start_source = WarmStartSource(
+            controls=source.controls,
+            request_step=int(source.request_step),
+            generation=generation,
+            source_kind=str(source.source_kind),
+        )
+        self._project_warm_start_compat(int(step))
+
+    def set_execution_candidate_validator(
+        self, validator: Callable[[np.ndarray, np.ndarray], str] | None
+    ) -> None:
+        """注入/清除执行安全候选回调（I1 窄通道）。
+
+        组装阶段在 ``safety``/``contact_checker`` 等真实执行安全事实就绪后
+        调用；回调对完整候选 ``(X, U)`` 逐步验证并返回空串/拒绝原因。传入
+        ``None`` 表示清除（不做执行层准入，不是回退到规划侧保守检查；
+        能力边界由调用方声明）。
+
+        Args:
+            validator: 可为空串通过的回调，或 ``None``。
+
+        Raises:
+            TypeError: 传入既不是 None 也不是 callable。
+        """
+        if validator is not None and not callable(validator):
+            raise TypeError("execution_candidate_validator 必须是 callable 或 None")
+        self._ensure_runtime_configurable("execution_candidate_validator")
+        self._execution_candidate_validator = validator
+
+    def set_execution_candidate_initializer(
+        self,
+        initializer: (
+            Callable[[np.ndarray, np.ndarray], np.ndarray | None] | None
+        ),
+    ) -> None:
+        """注入/清除执行层可行初值修复回调（C 窄通道）。
+
+        组装阶段与 :meth:`set_execution_candidate_validator` 一起注入；仅当
+        名义轨迹被候选准入拒绝时由求解器调用，用原控制律（制动/位置保持）
+        生成可执行初始猜测。``None`` 表示不修复，保持原拒绝路径。
+
+        Args:
+            initializer: ``(x0, U_init) -> U_repaired|None``，或 ``None``。
+
+        Raises:
+            TypeError: 传入既不是 None 也不是 callable。
+        """
+        if initializer is not None and not callable(initializer):
+            raise TypeError(
+                "execution_candidate_initializer 必须是 callable 或 None"
+            )
+        self._ensure_runtime_configurable("execution_candidate_initializer")
+        self._execution_candidate_initializer = initializer
+
+    def _refine_preserving_live_env(
+        self,
+        *,
+        ball_pos: np.ndarray | None = None,
+        ball_vel: np.ndarray | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        """在独立克隆环境上执行击球点 refiner，绝不触碰 live 执行环境。
+
+        R4-02：R3 的 ``vars()`` 快照对闭包/``__slots__``/只读 property 的恢复
+        不成立，且恢复失败会被吞掉后仍用被污染的 live 环境继续执行。这里
+        改为“只读遥测”的窄计算：使用
+        :func:`~src.ilqt.components.predictive_safety.clone_prediction_environment`
+        深拷贝模型与独立 ``MjData``，refiner 的 IK/轨迹预测全部发生在克隆上；
+        返回的建议只含 p_hit/k_hit，不放大任何 live 物理或观测副作用。
+        refiner 对象自身的 hysteresis 状态（``_hit_lock_active`` 等）属于
+        策略状态，按原语义保留，不要求可 deepcopy 或替换身份。
+
+        Returns:
+            refiner 的 :class:`RefineResult` 建议（仅数据）。
+        """
+        from src.ilqt.components.predictive_safety import (
+            clone_prediction_environment,
+        )
+
+        env = self._env
+        # 非物理测试替身（无 MjModel/MjData）没有可污染的 live 物理状态；
+        # 保持原 env 直传以兼容既有单元测试。真实执行环境必须走独立克隆。
+        if getattr(env, "model", None) is None or getattr(env, "data", None) is None:
+            return self._refiner.refine(env=env, **kwargs)
+        refinement_env = clone_prediction_environment(env)
+        # R5-03：仅规划观测写入隔离副本（execution env 的 live 球物理态与
+        # 角速度不得被观测估计覆盖）；refiner 读取的球位/球速来自该副本。
+        if ball_pos is not None and ball_vel is not None:
+            refinement_env.set_ball_state(
+                np.array(ball_pos, dtype=np.float64, copy=True),
+                np.array(ball_vel, dtype=np.float64, copy=True),
+            )
+        return self._refiner.refine(env=refinement_env, **kwargs)
+
     def _build_replan_request(
         self, ball_pos: np.ndarray, ball_vel: np.ndarray,
         arm_state: np.ndarray, step: int,
@@ -1382,7 +1731,9 @@ class MPCController:
             ball_vel=ball_vel.copy(),
             step=step,
             k_hit_current=self._k_hit,
-            U_prev=self._U_prev.copy() if len(self._U_prev) > 0 else np.zeros((0, self._NU)),
+            # B1/T2：请求只从已安装来源按当前绝对步取未来窗口；
+            # _U_prev 仅保留为兼容投影，不参与下一请求。
+            U_prev=self._warm_start_remaining(step),
             p_hit_current=self._p_hit.copy(),
             v_hit_desired=self._v_hit_desired.copy(),
             n_des_current=self._n_des.copy(),
@@ -1535,11 +1886,11 @@ class MPCController:
         self._apply_plan_fields(result)
 
         # refine_hit_point 后过滤 → 只存建议（REFINE_SUGGEST），不覆写控制事实/buffer
-        self._env.set_ball_state(ball_pos.copy(), ball_vel.copy())
         remaining = max(self._config.total_horizon - step, 5)
-        refine_result = self._refiner.refine(
+        refine_result = self._refine_preserving_live_env(
+            ball_pos=ball_pos, ball_vel=ball_vel,
             p_hit=self._p_hit, k_hit=self._k_hit, remaining=remaining,
-            env=self._env, arm_state=self._x_current,
+            arm_state=self._x_current,
             robot_limits=getattr(
                 self,
                 "_frozen_robot_limits",
@@ -1561,6 +1912,8 @@ class MPCController:
             result, step, plan_id=plan_id,
             accepted_prefix_len=len(self._U_buffer), source_offset=0,
         )
+        # B1/T2：同步接受是真实安装点，刷新热启动来源。
+        self._install_warm_start_source(result, step, source_kind="sync_accepted")
 
         logger.debug(
             "MPCController.step %d: replan k_hit=%d refine=%s buffer=%d",
@@ -1704,6 +2057,11 @@ class MPCController:
         self._accept_plan(
             result, step, plan_id=plan_id,
             accepted_prefix_len=int(applied_len), source_offset=int(elapsed),
+        )
+        # B1/T2：异步接受是真实安装点，来源代际取本次已通过门禁的结果代际。
+        self._install_warm_start_source(
+            result, step, source_kind="async_accepted",
+            generation=int(result_generation),
         )
         logger.info(
             "ASYNC_APPLY step=%d k_hit=%d elapsed=%d prefix=%d short=%s",

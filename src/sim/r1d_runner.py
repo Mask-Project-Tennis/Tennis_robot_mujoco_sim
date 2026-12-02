@@ -193,6 +193,9 @@ def run_r1d_episode(
         ball_geom_id=scene.ball_geom_id,
         racket_geom_ids=scene.racket_geom_ids,
     )
+    _bind_safety = getattr(safety, "bind_execution_physics", None)
+    if callable(_bind_safety):
+        _bind_safety(sim_component)
     perception = SimPerception(execution)
 
     # 初始 history（对齐 V12 约定：X_history[0]=x0，ball_pos[0]=发球初态）

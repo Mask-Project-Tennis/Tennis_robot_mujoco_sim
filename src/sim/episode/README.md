@@ -10,7 +10,8 @@ L703-1480）。B2 把它拆成下列阶段模块；旧路径只保留 facade：
 | `preparation.py` | 运行时覆盖解析、`build_v12_robot`、限位应用、机器人/场景事实、发球（RNG 唯一创建/消费）、击打点 + IK 余量过滤、候选窗口/Tube、球速扰动、环境重置与球初态 | `prepare_episode(config, *, 9 个覆盖参数, robot_builder=...)` → `EpisodePreparation` |
 | `assembly.py` | MPCConfig/MPCController、感知/安全/执行组件、`EpisodeRunner`、轨迹记录 hook 组装；RM65/R1D 分支差异 | `assemble_episode(prep, *, mpc_controller_cls, sim_component_cls, dump_trajectory, post_exec_hooks)` → `EpisodeAssembly` |
 | `hooks.py` | `TrajectoryRecorder` 构造、`on_executed_hooks`（记录类）与 `post_exec_hooks`（诊断类）分槽、球初态 history 播种 | `build_execution_hooks(prep, *, dump_trajectory, post_exec_hooks)` → `(recorder_or_none, on_executed_hooks, post_exec_hooks)` **3 元组**（仅 `dump_trajectory` 非 None 时构造 recorder）；`_seed_ball_history(...)` |
-| `post_hit.py` | 击打后 20 步保持（stop_reason 门控 + 逐帧 append） | `run_post_hit(prep=, assembly=, run_metrics=)`、`_apply_post_hit_phase`、`_run_post_hit_hold` |
+| `post_hit.py` | 击打后 20 步保持（stop_reason 门控 + 逐帧 append；每步先经 `assembly.safety.filter`） | `run_post_hit(prep=, assembly=, run_metrics=)`、`post_hit_hold_control(...)`、`_apply_post_hit_phase`、`_run_post_hit_hold` |
+| `execution_safety.py` | 规划候选的执行安全事实（I1/B3）：克隆执行环境只读视图，对完整 `(X, U)` 逐步检查关节/控制盒、制动速度、TCP、X 墙与保护对；由 `assemble_episode` 注入 `MPCController.set_execution_candidate_validator`；同名模块的 `repair_initial_sequence` 用原制动律修复被执行准入拒绝的初值（C） | `ExecutionSafetyFacts(env, robot_limits, ...)`、`validate_trajectory(X, U)`、`repair_initial_sequence(arm_state, U_init)` |
 | `results.py` | 指标汇总、R1D 产物元数据、`V12EpisodeResult` 构造、dump_trajectory；透传 `evaluation` / `physics_snapshot` / `evaluation_evidence`；失败生命周期终态与 attempt 记录 | `build_result(...)`、`build_unreachable_result(prep, ...)`、`build_early_stop_result(prep, *, cause, ...)`（只接受 `timed_out`/`cancelled`，由 prepare 返回边界的协作早退调用）、`finalize_execution_status(...)`、`build_attempt_record(...)`、`write_attempt_record(...)` |
 | `execution.py` | 编排：prepare → assemble → run → post_hit（legacy）/评价分支（恢复→**采集一次证据→同一对象评分**） → result | `run_v12_episode_impl(...)` |
 | `evaluation_protocol.py` | 唯一评价协议定义：字段校验、规范 JSON/hash helper（旧路径同对象转发） | `EvaluationProtocol`、`canonical_json`、`sha256_text` |
@@ -22,6 +23,20 @@ L703-1480）。B2 把它拆成下列阶段模块；旧路径只保留 facade：
 | `physics.py` | T7 物理失配覆盖：先拒绝共享执行/规划模型；只改执行模型 damping/armature/球拍质量/restitution，刷新派生常量并保存双环境快照（含派生字段）；B5/S13 另提供有效物理身份 `effective_physics_identity`（`r1d_effective_physics_v1`，按构建后实际数组/override scale 派生） | `PhysicsOverride`、`apply_physics_override`、`capture_physics_snapshot`、`effective_physics_identity` |
 | `types.py` | 共享结果类型（B1/P1 迁入，唯一类定义） | `V12EpisodeResult` |
 | `objective_wiring.py` | B2/T6 目标输入接线 helper：目标 spec/settings 解析、`base_dir`、声明输入原始字节→`ArtifactInputSnapshot` 转换（中性数据，不带源路径） | `prepare_episode_objective(...)`、`resolve_objective_base_dir(config)`、`objective_inputs_to_artifact_snapshots(inputs)`、`input_snapshots_by_role(snapshots)` |
+
+## 执行安全事实注入（B2-continuation / I1–I3）
+
+- `assemble_episode` 在构造 `assembly.safety` 与 `ForbiddenContactChecker` 之后，
+  构造 `ExecutionSafetyFacts` 并调用 `mpc.set_execution_candidate_validator(...)`：
+  规划求解器接受的候选轨迹必须与执行层同一 `RobotLimits`、控制模式、X 墙事实与
+  保护对逐步一致；没有注入的旧/测试调用者（`candidate_validator=None`）不做执行
+  层准入，能力边界必须在报告中声明，不能当作生产验收。
+- `PredictiveSafetyFilter` 的有限恢复（`RecoveryWindow`）使用执行环境完整物理
+  克隆逐步推进（含球/接触/时间），预测前后 live 环境、观察器与 warm start 不被
+  污染；候选全失败后，裁剪后的原制动命令也必须经同样的完整余段验证才可执行
+  （I2），验证失败继续 fail-closed，不返回未经验证的制动命令。
+- `run_post_hit` 在生产路径缺 `assembly.safety` 时直接 `ValueError`，不再默认放行
+  未滤波尾段控制。
 
 ## B2/T6 目标输入接线（episode 层）
 
@@ -69,7 +84,8 @@ L703-1480）。B2 把它拆成下列阶段模块；旧路径只保留 facade：
   `ValueError`（评价路径全程禁用终段速度豁免；B5/S12 D-002）。主段
   `runner.run(max_steps=<该预算>)`；安全拒绝后不再推进物理步；只有正常
   `mpc_done`/`max_steps` 才进入 `run_recovery_hold`，恢复段每步过同一
-  `PredictiveSafetyFilter`，不使用旧 `post_hit` 20 步未滤波保持。
+  `PredictiveSafetyFilter`；旧 `post_hit` 20 步保持自 T4 起同样逐步经
+  `assembly.safety` 过滤，不再存在未滤波执行路径。
 - 评价模式在 `prepare_episode` 之后、不可达早退之前拒绝生效的
   `first_plan_flight=True`（抛 `ValueError`）；首次飞行会改变物理步与评分口径，
   评价路径不支持。
@@ -186,7 +202,8 @@ L703-1480）。B2 把它拆成下列阶段模块；旧路径只保留 facade：
   `executed_physical_steps`），相位顺序 `first_plan_flight → execution →
   post_hit → recovery`（`begin_phase` 幂等且禁止回退）。
 - **覆盖范围**：`ProfileSimEnv.step`（普通 `execute`/`advance_ball`）、
-  `post_hit._run_post_hit_hold` 的直接 `step_full`、`run_recovery_hold` 内
+  `post_hit._run_post_hit_hold` 的直接 `step_full`（每步先经
+  `assembly.safety.filter`，预测拒绝即停且不补步）、`run_recovery_hold` 内
   `execute` 都经过同一步钩子；每物理步每 pair 每阶段最多一条事件，违例步按
   物理步去重计数。
 - **停止传播**（只读可选属性 `executor.execution_stop_reason`）：`EpisodeRunner`

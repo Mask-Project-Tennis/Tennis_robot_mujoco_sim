@@ -445,3 +445,17 @@ def test_first_plan_failure_skips_flight_advance_and_execution() -> None:
     assert metrics["stop_reason"] == "planner_error"
     assert metrics["planning_failed"] is True
     assert metrics["planner_error"] == "first_plan_failed"
+
+
+def test_advance_ball_advances_real_physical_step_index() -> None:
+    """R1-P05：首飞 advance_ball 推进真实物理步，计划 step 保持 0。"""
+    env = _FlightEnv(_Q0, _QDOT0)
+    component = _component(env)
+
+    completed = component.advance_ball(0.02)
+
+    assert completed == 4
+    assert component.prediction_facts().step == 4
+    assert component.prediction_facts().step == 4
+    # 主循环计划步仍从 0 开始（首飞不消耗主段计划索引）
+    assert component._step_count == 0

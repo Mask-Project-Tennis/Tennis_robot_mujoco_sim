@@ -11,6 +11,11 @@ from __future__ import annotations
 
 import numpy as np
 
+# R2-S01：执行与预测共用同一反弹函数对象；旧入口保持同对象别名。
+from src.ilqt.components.execution_physics import (
+    compute_rebound_velocity,
+    REBOUND_RESTITUTION,
+)
 from src.sim.rm65_env import RM65Env
 
 
@@ -87,42 +92,10 @@ def should_enable_collision(
 # ============================================================================
 
 
-def compute_rebound_velocity(
-    v_ball_pre: np.ndarray,
-    v_ee: np.ndarray,
-    n_racket: np.ndarray,
-    e: float = 0.8,
-) -> np.ndarray:
-    """计算弹性反弹速度。
-
-    使用刚体碰撞恢复系数模型：
-        v_ball_new = v_ball_pre - (1 + e) * v_rel_n * n_hat
-
-    其中 v_rel_n 为球-拍相对速度沿球拍法线的分量。
-
-    注意：此处的恢复系数 e 描述的是**球拍-球弹性碰撞**（球拍弦床弹性），
-    与 ``src.robot.constants.BOUNCE_RESTITUTION`` 描述的**地面弹跳**恢复系数
-    是完全不同的物理量，不应统一。真实网球拍的恢复系数约 0.8-0.85，
-    硬地场地面弹跳约 0.75。
-
-    Args:
-        v_ball_pre: 碰撞前球速度，形状 (3,)。
-        v_ee: 碰撞瞬间末端执行器（球拍）速度，形状 (3,)。
-        n_racket: 球拍法向量（无需归一化），形状 (3,)。
-        e: 球拍-球碰撞恢复系数（默认 0.8，与地面弹跳系数不同）。
-
-    Returns:
-        反弹后球速度，形状 (3,)。
-    """
-    n_hat = n_racket / (np.linalg.norm(n_racket) + 1e-8)
-    v_rel_n = float(np.dot(v_ball_pre - v_ee, n_hat))
-    return v_ball_pre - (1 + e) * v_rel_n * n_hat
-
-
 def apply_elastic_rebound(
     env: RM65Env,
     ball_vel_pre: np.ndarray,
-    e: float = 0.8,
+    e: float = REBOUND_RESTITUTION,
 ) -> np.ndarray | None:
     """检测球-拍接触并计算弹性反弹速度。
 

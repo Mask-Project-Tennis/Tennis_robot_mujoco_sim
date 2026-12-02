@@ -200,7 +200,7 @@ def _build_rm65_v12_robot(config: ResolvedV12Config) -> V12RobotBundle:
 
     def _planning_env_factory() -> RobotEnv:
         """构造独立 RM65 规划环境（复刻 T0 AsyncReplanner 创建逻辑）。"""
-        plan_env = RM65Env(model_path, dt=dt)
+        plan_env = RM65Env(model_path, dt=dt, planning_contact_mode=True)
         plan_env.init_q_left = np.array(
             execution.init_q_left, dtype=np.float64, copy=True
         )

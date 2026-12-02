@@ -44,6 +44,7 @@ import stat
 import sys
 import tempfile
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 import mujoco
@@ -268,16 +269,22 @@ def _clear_mujoco_asset_cache() -> None:
 atexit.register(_cleanup_temp)
 
 
-def load_mujoco_model(model_path: Path, *, xml_text: str | None = None) -> mujoco.MjModel:
+def load_mujoco_model(
+    model_path: Path,
+    *,
+    xml_text: str | None = None,
+    xml_transform: Callable[[str], str] | None = None,
+) -> mujoco.MjModel:
     """安全加载 MuJoCo 模型，自动处理 Windows 非 ASCII 路径问题。
 
     当在 Windows 上且路径包含非 ASCII 字符时，将 src/robot/ 和 assets/
     复制到临时 ASCII 目录后加载模型。其他情况直接使用原始路径。
 
     Args:
-        model_path: MuJoCo XML 模板文件路径。``xml_text`` 非 None 时该
-            文件本身不被读取内容，但其所在目录作为 include/mesh 等相对
-            资源的解析基准（非 ASCII 分支下即临时副本中的对应目录）。
+        model_path: MuJoCo XML 模板文件路径。``xml_text``/``xml_transform``
+            非 None 时其内容由参数化路径提供，但文件所在目录仍作为
+            include/mesh 等相对资源的解析基准（非 ASCII 分支下即临时副本
+            中的对应目录）。
         xml_text: 参数化 XML 文本，仅用于本次实例化，不写回磁盘模板。
             非 None 时在与模板同目录的唯一临时 XML 文件中编译，编译
             完成或失败均清理该临时文件；若该目录不可写（只读安装、
@@ -285,9 +292,19 @@ def load_mujoco_model(model_path: Path, *, xml_text: str | None = None) -> mujoc
             编译，因此本 API 不要求源码目录可写。不做 MjModel 实例
             缓存，每次调用返回独立模型。必须以关键字参数传递（兼容
             既有位置传参）。
+        xml_transform: 可选的 XML 文本变换回调。仅当 ``xml_text`` 为
+            None 时生效：读取模板文件（或非 ASCII 临时副本中的对应
+            文件）文本并传给回调，返回值作为本次编译的 XML 文本。这
+            让规划专用派生模型复用同一套路径解析、资产缓存清理与只读
+            目录降级逻辑；出现异常时原样向上抛出，不静默回退原始模型。
+            不得与 ``xml_text`` 同时提供。
 
     Returns:
         加载完成的 MjModel 对象（每次调用均为新实例）。
+
+    Raises:
+        ValueError: ``xml_text`` 与 ``xml_transform`` 同时提供。
+        Exception: ``xml_transform`` 自身抛出的异常原样向上传递。
 
     注意:
         真正加载前会清空 MuJoCo 资产缓存（见 :func:`_clear_mujoco_asset_cache`），
@@ -295,6 +312,8 @@ def load_mujoco_model(model_path: Path, *, xml_text: str | None = None) -> mujoc
         R1D 约多 49–85 ms）；这是让加载结果与缓存历史解耦、避免「路径 +
         mtime 整秒」命中旧资产的必要代价。
     """
+    if xml_text is not None and xml_transform is not None:
+        raise ValueError("xml_text 与 xml_transform 不能同时提供")
     path = Path(model_path).resolve()
 
     # 非 Windows 或纯 ASCII 路径：直接加载
@@ -323,10 +342,16 @@ def load_mujoco_model(model_path: Path, *, xml_text: str | None = None) -> mujoc
 
         logger.info("从临时路径加载模型: %s (原路径: %s)", base_xml, model_path)
 
-    if xml_text is None:
-        # 清空 MuJoCo 资产缓存 → 加载；FatalError 链式转 RuntimeError（MC-41）
-        return _load_model_from_xml_path(base_xml)
-    return _compile_xml_text_in_place(base_xml, xml_text)
+    if xml_text is not None:
+        return _compile_xml_text_in_place(base_xml, xml_text)
+    if xml_transform is not None:
+        # 派生模型复用同一路径解析与编译入口：模板文本来自 base_xml
+        # （非 ASCII 分支下即临时副本），相对资源仍以 base_xml 所在目录
+        # 为基准；变换失败原样抛出，不退回未变换的原始模型。
+        template_text = base_xml.read_text(encoding="utf-8-sig")
+        return _compile_xml_text_in_place(base_xml, xml_transform(template_text))
+    # 清空 MuJoCo 资产缓存 → 加载；FatalError 链式转 RuntimeError（MC-41）
+    return _load_model_from_xml_path(base_xml)
 
 
 def _load_model_from_xml_path(xml_path: Path) -> mujoco.MjModel:

@@ -7,18 +7,197 @@
 - 执行器 ctrl[0:6] 仅控制右臂
 """
 
-import numpy as np
-import mujoco
+import re
+from collections.abc import Callable
 from pathlib import Path
-from typing import Callable
 
-from src.utils.mujoco_loader import load_mujoco_model
+import mujoco
+import numpy as np
+
 from src.perception.ball_estimator import BallEstimator
 from src.robot.constants import BOUNCE_RESTITUTION as _BR
+from src.utils.mujoco_loader import load_mujoco_model
+
+_PAIR_TAG_RE = re.compile(r"<pair\b[^>]*?/>", re.DOTALL)
+
+
+def _planning_geom_ownership(
+    spec: mujoco.MjSpec, model_path: Path
+) -> tuple[set[str], dict[str, str]]:
+    """返回规划模型的球侧 geom 名集合与 geom→所属 body 名映射。
+
+    Args:
+        spec: 原始模板解析出的 MjSpec（只读）。
+        model_path: 原始 XML 路径，仅用于错误信息。
+
+    Returns:
+        ``(ball_geom_names, geom_body_names)``。
+
+    Raises:
+        ValueError: 缺少 ``ball`` body/geom。
+    """
+    geom_body_names: dict[str, str] = {}
+    for geom in spec.geoms:
+        parent = getattr(geom, "parent", None)
+        geom_body_names[str(geom.name)] = str(getattr(parent, "name", ""))
+    if "ball" not in geom_body_names and "ball" not in {
+        str(body.name) for body in spec.bodies
+    }:
+        raise ValueError(f"规划模型缺少 ball body/geom：{model_path}")
+    ball_geom_names = {
+        name for name, body_name in geom_body_names.items() if body_name == "ball"
+    }
+    ball_geom_names.add("ball")
+    return ball_geom_names, geom_body_names
+
+
+def _planning_xml_transform(xml_text: str, model_path: Path) -> str:
+    """按真实归属删除球—臂显式 pair，保留球—world 显式 pair。
+
+    只删除 ``<contact><pair .../></contact>`` 中的目标标签，其余 XML 文本
+    逐字保留——若用 ``MjSpec.to_xml()`` 重新序列化，网格/惯量等浮点字段
+    会在二次编译时出现 1 ulp 级表示漂移，破坏规划/执行模型关键字段的
+    逐位同源。pair 归属来自 MjSpec 解析出的真实 body（``ball`` 与
+    ``world``），不按名字前缀猜测。
+
+    Args:
+        xml_text: 原始模板 XML 文本。
+        model_path: 原始 XML 路径，仅用于错误信息。
+
+    Returns:
+        删除球—臂 pair 后的 XML 文本。
+
+    Raises:
+        ValueError: 显式 pair 缺少 geom 名、引用未知 geom，或归属无法
+            判定；不静默保留可能绕过碰撞掩码的 pair。
+
+    Note:
+        当前 RM65 固定模板不含 ``<include>``，本函数按该模板边界实现，
+        不承诺支持带 ``<include>`` 的变体模板：``MjSpec.from_string``
+        没有基目录参数，包含文件会相对进程 CWD 解析，所有权也可能不完整。
+        变体模板应先自行展开 ``<include>`` 再走统一 loader。自闭合
+        ``<pair .../>`` 之外的显式 pair 形式同样不在当前合同内；若编译后
+        仍残留球—非 world pair，加载阶段会 fail-closed 拒绝。
+    """
+    spec = mujoco.MjSpec.from_string(xml_text)
+    ball_geom_names, geom_body_names = _planning_geom_ownership(spec, model_path)
+
+    def _replace(match: re.Match[str]) -> str:
+        tag = match.group(0)
+        geom_names = re.findall(r"geom[12]\s*=\s*[\"']([^\"']+)[\"']", tag)
+        if len(geom_names) != 2:
+            raise ValueError(
+                "规划模型暂不支持不含 geom1/geom2 的显式 pair："
+                f"model={model_path}, tag={tag!r}"
+            )
+        missing = [name for name in geom_names if name not in geom_body_names]
+        if missing:
+            raise ValueError(
+                "规划模型显式 pair 引用了未知 geom："
+                f"model={model_path}, geom={missing!r}"
+            )
+        ball_side = any(name in ball_geom_names for name in geom_names)
+        world_side = any(geom_body_names[name] == "world" for name in geom_names)
+        if ball_side and not world_side:
+            return ""
+        return tag
+
+    transformed = _PAIR_TAG_RE.sub(_replace, xml_text)
+    return transformed
+
+
+
+def _load_planning_model(
+    model_path: Path,
+    *,
+    xml_text: str | None = None,
+) -> mujoco.MjModel:
+    """加载仅用于规划的 RM-65 模型（无球—臂接触，保留球—世界接触）。
+
+    规划滚动的物理合同是“机械臂运动不与被预测球发生接触”；历史实现只
+    调用 ``set_arm_collision(False)`` 清空 geom 的 contype/conaffinity，
+    但 MuJoCo 的显式 pair 绕过该筛选，球拍面—球 pair 仍会产生接触并污染
+    规划轨迹。这里在统一安全 loader 内派生规划模型：先按模型真实归属
+    删除球—臂显式 pair（保留球—world pair），编译后把非球/非 world
+    侧 geom 的通用碰撞掩码清零。
+
+    规划模型与执行模型共用同一 XML 模板与相对资源基准，但通过
+    :func:`src.utils.mujoco_loader.load_mujoco_model` 的 ``xml_transform``
+    钩子编译，因此继承资产缓存清理、Windows 非 ASCII 临时副本与只读
+    目录降级；变换只删除目标 pair 标签、其余文本逐字保留，避免二次
+    序列化的浮点表示漂移。派生失败原样抛出，不回退到未裁剪的执行模板。
+
+    该模型只由 ``planning_env_factory``/``planning_contact_mode=True``
+    构造，执行环境模型不经过本函数。当前固定模板不含 ``<include>``；
+    include / 变体 XML 的展开与所有权不在本函数合同内（见
+    :func:`_planning_xml_transform` 的边界说明），需要时由调用方先展开。
+
+    Args:
+        model_path: RM-65 MuJoCo XML 路径。
+        xml_text: 可选的参数化 XML 文本；提供时直接在该文本上裁剪
+            （用于小模型反例与测试），否则读取 ``model_path`` 模板。
+
+    Returns:
+        无球—臂接触的规划模型（其余关节/执行器/几何与执行模型同源）。
+    """
+    if xml_text is not None:
+        transformed = _planning_xml_transform(xml_text, model_path)
+        model = load_mujoco_model(model_path, xml_text=transformed)
+    else:
+        model = load_mujoco_model(
+            model_path,
+            xml_transform=lambda text: _planning_xml_transform(text, model_path),
+        )
+    ball_geom = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "ball")
+    if ball_geom < 0:
+        raise ValueError(f"规划模型缺少 ball geom：{model_path}")
+    ball_body = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "ball")
+    if ball_body < 0:
+        raise ValueError(f"规划模型缺少 ball body：{model_path}")
+    # 防御式复核：变换后仍存在“球—非 world”显式 pair 时拒绝加载，避免
+    # 解析/序列化差异让污染 pair 静默漏过。
+    for pair_id in range(model.npair):
+        pair_geoms = (int(model.pair_geom1[pair_id]), int(model.pair_geom2[pair_id]))
+        pair_ball = any(
+            int(model.geom_bodyid[gid]) == ball_body for gid in pair_geoms
+        )
+        pair_world = any(int(model.geom_bodyid[gid]) == 0 for gid in pair_geoms)
+        if pair_ball and not pair_world:
+            raise ValueError(
+                "规划模型仍含球—非 world 显式 pair："
+                f"model={model_path}, pair={pair_id}"
+            )
+    geom_body_ids = np.asarray(model.geom_bodyid)
+    # 只清臂/机器人侧 geom 的通用碰撞掩码：保留 world（地面/球网）与球
+    # 自身；数组化处理同时覆盖自由关节与执行器乱序模型。
+    arm_side = (geom_body_ids != 0) & (geom_body_ids != ball_body)
+    model.geom_contype[arm_side] = 0
+    model.geom_conaffinity[arm_side] = 0
+    return model
 
 
 class RM65Env:
     """RM-65 双臂机器人 MuJoCo 仿真环境封装类。"""
+
+    @classmethod
+    def build_planning_env(cls, model_path: Path | str, *, dt: float) -> "RM65Env":
+        """构造独立规划环境（无球—臂接触，保留球—世界接触）。
+
+        统一能力入口：``AsyncReplanner``/``MPCController`` 的 legacy 延迟
+        构造路径据此派生规划专用模型，而不是用执行模型构造规划环境。该
+        工厂固定返回 :class:`RM65Env` 基类实例——``RM65SimulationEnv`` 等
+        执行适配子类的构造签名只接受 ``model_path/dt``，不能安全透传
+        ``planning_contact_mode``；规划环境也不需要执行适配器的 trial-step
+        状态保护（其 live 状态只属于规划线程）。
+
+        Args:
+            model_path: RM-65 MuJoCo XML 模型路径。
+            dt: 仿真步长（秒）。
+
+        Returns:
+            加载了规划专用模型的独立 :class:`RM65Env` 实例。
+        """
+        return RM65Env(Path(model_path), dt=dt, planning_contact_mode=True)
 
     NQ: int = 6
     NX: int = 12
@@ -36,6 +215,7 @@ class RM65Env:
         estimator: BallEstimator | None = None,
         estimator_config: dict | None = None,
         preprocessor: Callable[[np.ndarray, np.ndarray], tuple[np.ndarray, np.ndarray]] | None = None,
+        planning_contact_mode: bool = False,
     ) -> None:
         """初始化 RM-65 MuJoCo 环境。
 
@@ -46,8 +226,20 @@ class RM65Env:
             estimator_config: BallEstimator 参数字典，estimator 非 None 时忽略。
             preprocessor: 观测预处理回调 (pos, vel) -> (pos, vel)，
                           在 KF 之前调用，用于噪声注入等外部处理。
+            planning_contact_mode: 为 True 时加载规划专用模型：删除球—臂
+                显式 pair、臂侧 geom 碰撞掩码清零（球—世界接触保留）。
+                仅供 ``planning_env_factory`` 使用；执行环境保持既有全局
+                碰撞语义。
         """
-        self.model = load_mujoco_model(model_path)
+        self.model = (
+            _load_planning_model(model_path)
+            if planning_contact_mode
+            else load_mujoco_model(model_path)
+        )
+        self.planning_contact_mode = bool(planning_contact_mode)
+        # 记录模型路径：legacy AsyncReplanner 无显式 model_path 时从执行
+        # 环境推导规划环境构造参数；MuJoCo 3.9 的 MjModel 无 filedir 属性。
+        self.model_path = Path(model_path)
         if dt is not None:
             self.model.opt.timestep = dt
         self.data = mujoco.MjData(self.model)
@@ -393,6 +585,22 @@ class RM65Env:
             pos, vel = self._estimator.update(pos, vel)
             self._cached_ball_state = (pos, vel)
         return pos, vel
+
+    def get_ball_truth_state(self) -> tuple[np.ndarray, np.ndarray]:
+        """读取物理球真值 (pos, vel)，绕过 BallEstimator 与缓存。
+
+        R1-S04：隔离预测必须从物理真值出发，不能把执行层 KF 估计当作
+        预测起点；本方法只读 ``data``，不推进滤波器、不写缓存。
+
+        Returns:
+            ``(pos, vel)`` 各 ``(3,)`` 副本（世界系）。
+        """
+        bq = self.BALL_QPOS_START
+        bv = self.BALL_QVEL_START
+        return (
+            self.data.qpos[bq: bq + 3].copy(),
+            self.data.qvel[bv: bv + 3].copy(),
+        )
 
     def get_ball_pos(self) -> np.ndarray:
         """获取球的当前世界坐标位置（如有缓存则优先返回缓存滤波值）。

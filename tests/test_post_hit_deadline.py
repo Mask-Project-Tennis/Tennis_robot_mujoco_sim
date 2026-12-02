@@ -41,6 +41,33 @@ from src.sim.episode.evaluation_protocol import EvaluationProtocol
 from src.sim.v12_config import ResolvedV12Config
 
 
+class _PassThroughPostHitSafety:
+    """测试替身：显式提供必需 safety 协议，不改写控制/不拒绝。"""
+
+    def __init__(self) -> None:
+        self.emergency_stop_count = 0
+        self.last_stop_reason: str | None = None
+
+
+    def filter(self, u: np.ndarray, arm_state: np.ndarray) -> tuple[np.ndarray, bool]:
+        return np.asarray(u, dtype=np.float64).copy(), True
+
+
+_PASS_THROUGH_SAFETY = _PassThroughPostHitSafety()
+
+
+
+class _PassThroughSafety:
+    """测试直通安全器：不改写命令、始终安全（生产使用真实 SafetyComponent）。"""
+
+    def __init__(self) -> None:
+        self.emergency_stop_count = 0
+        self.last_stop_reason: str | None = None
+
+    def filter(self, u_cmd, arm_state):
+        return u_cmd, True
+
+
 class _FakePostHitExecution:
     """post_hit 替身执行环境：只记录 step_full 次数并返回零位形。"""
 
@@ -133,6 +160,7 @@ def test_run_post_hit_hold_deadline_before_first_step() -> None:
         deadline_monotonic=1.0,
         clock=lambda: 2.0,
         timed_out_flag=flag,
+        safety=_PASS_THROUGH_SAFETY,
     )
 
     assert steps == 0
@@ -144,9 +172,9 @@ def test_run_post_hit_hold_deadline_allows_steps_until_expiry() -> None:
     """deadline 到期前已完成步保留，到期后不再补步。"""
     execution = _FakePostHitExecution()
     flag: list[bool] = []
-    # R2-04 起每个物理步有“循环头 + execute 返回后”两次边界检查：
-    # 前两步的四次检查均未到期（执行 2 步），第三次循环头检查到期。
-    clock = _sequence_clock([0.5, 0.5, 0.5, 0.5, 2.0])
+    # R2-04/R1-P03：每个物理步有“循环头 + filter 后执行前 + execute 返回后”
+    # 三次边界检查；前三步的 9 次检查均未到期（执行 3 步），下一步循环头到期。
+    clock = _sequence_clock([0.5] * 9 + [2.0])
 
     steps = post_hit._run_post_hit_hold(
         execution=execution,
@@ -159,10 +187,11 @@ def test_run_post_hit_hold_deadline_allows_steps_until_expiry() -> None:
         deadline_monotonic=1.0,
         clock=clock,
         timed_out_flag=flag,
+        safety=_PASS_THROUGH_SAFETY,
     )
 
-    assert steps == 2
-    assert execution.step_calls == 2
+    assert steps == 3
+    assert execution.step_calls == 3
     assert flag == [True]
 
 
@@ -191,6 +220,7 @@ def test_post_hit_deadline_expiring_on_last_execute_is_latched() -> None:
         ball_unreachable=False,
         deadline_monotonic=1.0,
         clock=lambda: clock["value"],
+        safety=_PASS_THROUGH_SAFETY,
     )
 
     # 该物理步已完整返回并记录，真实完成步数全部保留，不补步。
@@ -217,6 +247,7 @@ def test_apply_post_hit_phase_normal_path_writes_no_terminal_facts() -> None:
         follow_through_steps=5,
         recorder=None,
         ball_unreachable=False,
+        safety=_PASS_THROUGH_SAFETY,
     )
 
     assert (steps, skipped) == (post_hit._POST_HIT_STEPS, None)
@@ -242,6 +273,7 @@ def test_apply_post_hit_phase_deadline_marks_timed_out() -> None:
         ball_unreachable=False,
         deadline_monotonic=1.0,
         clock=lambda: 2.0,
+        safety=_PASS_THROUGH_SAFETY,
     )
 
     assert (steps, skipped) == (0, None)
@@ -265,6 +297,7 @@ def test_run_post_hit_forwards_deadline_to_hold() -> None:
         sim_component=_FakeHistoryHost(),
         recorder=None,
         mpc=SimpleNamespace(ball_unreachable=False),
+        safety=_PassThroughSafety(),
     )
     run_metrics: dict[str, Any] = {"stop_reason": "mpc_done", "unsafe": False}
 
@@ -310,6 +343,7 @@ def test_apply_post_hit_phase_rejects_untrusted_termination(
         follow_through_steps=5,
         recorder=None,
         ball_unreachable=False,
+        safety=_PASS_THROUGH_SAFETY,
     )
 
     assert steps == 0

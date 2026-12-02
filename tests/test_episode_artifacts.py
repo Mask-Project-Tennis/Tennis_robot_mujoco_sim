@@ -518,6 +518,34 @@ def _parse_and_resolve(argv: list[str]):
     return v12.resolve_v12_config(args, explicit)
 
 
+def test_incomplete_observation_metadata_persisted(tmp_path: Path) -> None:
+    """R4-01：观测不完整回合的 JSON 必须显式携带 incomplete 标记。"""
+    config = _parse_and_resolve(_RM65_SHORT_ARGV)
+    result = _fabricated_result(config)
+    metrics = dict(result.metrics or {})
+    metrics.update(
+        {
+            "status": "error",
+            "execution_outcome": "failed",
+            "execution_stop_reason": "observation_error",
+            "failure_reason": "safety_evidence_incomplete",
+            "incomplete_reasons": ["observation_error"],
+            "incomplete_frames": [3],
+        }
+    )
+    result = V12EpisodeResult(**{**result.__dict__, "metrics": metrics})
+    payload = artifacts.write_episode_artifacts(result, tmp_path / "ep")
+    assert payload["status"] == "error"
+    assert payload["execution_outcome"] == "failed"
+    assert payload["execution_stop_reason"] == "observation_error"
+    assert payload["incomplete_reasons"] == ["observation_error"]
+    assert payload["incomplete_frames"] == [3]
+    written = json.loads((tmp_path / "ep" / "v12_episode.json").read_text())
+    assert written["incomplete_reasons"] == ["observation_error"]
+    assert written["incomplete_frames"] == [3]
+    assert written["failure_reason"] == "safety_evidence_incomplete"
+
+
 def _fabricated_result(
     config: object,
     *,

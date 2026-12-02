@@ -2246,16 +2246,34 @@ def test_keyboard_interrupt_marks_interrupted_and_resume_recovers(
     monkeypatch.setenv("R1D_FAKE_SLEEP", "5.0")
     # 不能再用固定 1.0s 计时器：阶段门禁/物化耗时是机器负载相关的，慢机上
     # 中断可能早于 _run_locked 进入 writer 上下文，导致没有任何 attempt 启动、
-    # 也就不存在 results.csv；该竞争会让本测试伪失败。改为等第一个 attempt
-    # 目录真正出现后再中断，语义不变（中断在途 attempt），结果确定。
+    # 也就不存在 results.csv；该竞争会让本测试伪失败。也不能只等第一个
+    # attempt 目录出现：目录在子进程真正启动、输入验证落盘之前就已创建，
+    # 且 _thread.interrupt_main() 是异步投递的（主线程阻塞在 wait 上时要等
+    # 它返回才生效）。孤立运行时子进程写 input_validation.json（约 110ms）
+    # 快于中断投递（约 210-260ms），全量负载下子进程启动变慢就会越过投递
+    # 窗口，取消落在“目录已建、输入验证未落盘”的间隙；interrupted 判定的
+    # validation_status 按合同只能是 unknown，于是本测试伪失败。
+    # 因此把中断边界定在“attempt 已具备可核验的输入验证事实”：等
+    # input_validation.json 落盘且 validated is True 后再中断。语义不变
+    # （中断在途 attempt；此时 R1D_FAKE_SLEEP=5.0 仍未结束），结果确定。
     stop_polling = threading.Event()
 
     def _interrupt_after_first_attempt_starts() -> None:
         deadline = time.monotonic() + 30.0
         while time.monotonic() < deadline:
-            if next((root / "raw").glob("*/attempt-*"), None) is not None:
-                _thread.interrupt_main()
-                return
+            attempt_dir = next((root / "raw").glob("*/attempt-*"), None)
+            if attempt_dir is not None:
+                try:
+                    validation = json.loads(
+                        (attempt_dir / "input_validation.json").read_text(
+                            encoding="utf-8"
+                        )
+                    )
+                except (OSError, ValueError):
+                    validation = {}
+                if validation.get("validated") is True:
+                    _thread.interrupt_main()
+                    return
             if stop_polling.wait(0.01):
                 return
         _thread.interrupt_main()  # 兜底：超时仍中断，让断言暴露真实问题

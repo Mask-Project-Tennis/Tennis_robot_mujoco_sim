@@ -216,16 +216,27 @@ class _FacadeModule(ModuleType):
     看到的是同一份状态；其余属性行为与普通模块一致。
     """
 
-    def __getattr__(self, name: str):
+    def __getattr__(self, name: str) -> object:
         if name in _FORWARDED_GLOBALS:
             return getattr(_data, name)
         raise AttributeError(f"module {self.__name__!r} has no attribute {name!r}")
 
-    def __setattr__(self, name: str, value) -> None:
+    def __setattr__(self, name: str, value: object) -> None:
         if name in _FORWARDED_GLOBALS:
             setattr(_data, name, value)
         else:
             super().__setattr__(name, value)
+
+    def __delattr__(self, name: str) -> None:
+        """删除转发全局时作用于 data 模块，保持 facade 无影子状态。
+
+        与 ``__setattr__`` 对称：删除留在 facade ``__dict__`` 上会与
+        ``__getattr__`` 的旧值发现不一致，pytest MonkeyPatch 删除/恢复路径依赖此处。
+        """
+        if name in _FORWARDED_GLOBALS:
+            delattr(_data, name)
+        else:
+            super().__delattr__(name)
 
 
 sys.modules[__name__].__class__ = _FacadeModule

@@ -13,6 +13,7 @@
 
 import logging
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -235,6 +236,11 @@ class ILQTSolver:
         horizon_override: int | None = None,
         objective: PlanningObjective | None = None,
         horizon: int | None = None,
+        *,
+        candidate_validator: Callable[[np.ndarray, np.ndarray], str] | None = None,
+        candidate_initializer: (
+            Callable[[np.ndarray, np.ndarray], np.ndarray | None] | None
+        ) = None,
     ) -> None:
         """初始化求解器。
 
@@ -248,10 +254,31 @@ class ILQTSolver:
             horizon_override: 覆盖 config 中的 horizon 值（用于 MPC 短地平线）。
             objective: 统一规划目标；非空时求解走增广/新状态语义路径。
             horizon: 统一目标路径的控制步数 N；objective 非空时必填。
+            candidate_validator: 可选执行层候选准入回调，签名
+                ``(X, U) -> str``；返回空串表示通过，否则为拒绝原因。
+                名义轨迹、每个前向候选与最终返回计划都经同一回调验证；
+            candidate_initializer: 可选初值修复回调，签名
+                ``(x0, U_init) -> U_repaired | None``。仅当名义轨迹被
+                ``candidate_validator`` 拒绝时调用，用于把原控制律
+                （JT/制动等）构造的初值修复为可执行序列；不得改变目标、
+                预算或安全阈值。修复失败/形状不符时保持原拒绝路径。
+                被拒候选不进入成本基线/计划。回调异常按真实错误传播。
 
         Raises:
             ValueError: objective 非空但 horizon 缺失或非法。
+            TypeError: candidate_validator 非可调用对象。
         """
+        if candidate_validator is not None and not callable(candidate_validator):
+            raise TypeError(
+                "candidate_validator 必须可调用（(X, U) -> str），实际 "
+                f"{type(candidate_validator).__name__}"
+            )
+        self.candidate_validator = candidate_validator
+        if candidate_initializer is not None and not callable(
+            candidate_initializer
+        ):
+            raise TypeError("candidate_initializer 必须可调用")
+        self.candidate_initializer = candidate_initializer
         self.max_iter = int(config["max_iter"])
         self.tol = float(config["tol"])
         self.horizon = horizon_override if horizon_override is not None else int(config["horizon"])
@@ -639,6 +666,33 @@ class ILQTSolver:
         """
         return trajectory_reject_reason(env, X, U, limits)
 
+    def _candidate_validation_reason(
+        self, X: np.ndarray, U: np.ndarray
+    ) -> str:
+        """调用执行层候选准入回调并规范化返回值。
+
+        未绑定回调时返回空串（保持旧行为）。回调必须返回 ``str``；返回
+        非字符串视为合同违反并抛 ``TypeError``，不得把异常静默当成通过。
+
+        Args:
+            X: 候选状态轨迹，形状 (N+1, NX)。
+            U: 候选控制序列，形状 (N, NU)。
+
+        Returns:
+            空串表示通过；否则为拒绝原因。
+        """
+        validator = self.candidate_validator
+        if validator is None:
+            return ""
+        reason = validator(X, U)
+        if not isinstance(reason, str):
+            raise TypeError(
+                "candidate_validator 必须返回 str，实际 "
+                f"{type(reason).__name__}"
+            )
+        return reason
+
+
     def _audit_curvature(
         self, problem: Any, contract: str
     ) -> tuple[list[tuple], tuple[np.ndarray, np.ndarray], int, float]:
@@ -902,6 +956,12 @@ class ILQTSolver:
             if not valid:
                 last_reason = reason
                 continue
+            execution_reason = self._candidate_validation_reason(X_new, U_new)
+            if execution_reason:
+                # 执行层准入拒绝的候选不得进入真实成本计算，也不得成为
+                # 有效基线；记录原因供诊断与后续 alpha 继续尝试。
+                last_reason = f"candidate_rejected: {execution_reason}"
+                continue
             try:
                 cost = float(objective.evaluate(X_new, U_new))
             except ValueError as exc:  # 目标合同拒绝该轨迹：按无效候选处理
@@ -977,12 +1037,47 @@ class ILQTSolver:
             U = np.clip(U, lo, hi)
         X = self._rollout(env, x0, U)
         nominal_reason = self._trajectory_reject_reason(env, X, U, limits)
+        # 执行层候选准入（例如执行用严格制动检查）同样作用于名义轨迹：
+        # 名义轨迹不可执行时不得建立可行成本基线，也不能宣称 nominal_feasible。
+        nominal_execution_reason = self._candidate_validation_reason(X, U)
+        if nominal_execution_reason and self.candidate_initializer is not None:
+            # 现有初值（JT/热启动）被执行层准入拒绝时，允许用原控制律
+            # （制动/位置保持）生成可行初始猜测；不改变目标、预算或阈值。
+            repaired = self.candidate_initializer(x0, U)
+            if repaired is not None:
+                repaired_arr = np.array(repaired, dtype=np.float64, copy=True)
+                if repaired_arr.shape == (N, env.NU):
+                    U = (
+                        np.clip(repaired_arr, lo, hi)
+                        if bounds is not None
+                        else repaired_arr
+                    )
+                    X = self._rollout(env, x0, U)
+                    nominal_reason = self._trajectory_reject_reason(
+                        env, X, U, limits
+                    )
+                    nominal_execution_reason = self._candidate_validation_reason(
+                        X, U
+                    )
+        if nominal_execution_reason:
+            nominal_reason = (
+                f"{nominal_reason}; {nominal_execution_reason}"
+                if nominal_reason
+                else nominal_execution_reason
+            )
         nominal_feasible = nominal_reason == ""
-        try:
-            cost0 = float(objective.evaluate(X, U))
-        except ValueError:
+        # R1-S05：被拒绝的名义轨迹不进入优化历史，也不对“仅可行域”目标
+        # 强制计值（evaluate 可能因边界/不可行语义抛错，从而伪造失败）。
+        # 拒绝原因单独进入诊断；cost_history 只记录接受过的基线与候选。
+        if nominal_feasible:
+            try:
+                cost0 = float(objective.evaluate(X, U))
+            except ValueError:
+                cost0 = float("inf")
+            cost_history: list[float] = [cost0]
+        else:
             cost0 = float("inf")
-        cost_history: list[float] = [cost0]
+            cost_history = []
         baseline: float | None = cost0 if (nominal_feasible and np.isfinite(cost0)) else None
         plan_X: np.ndarray | None = X.copy() if baseline is not None else None
         plan_U: np.ndarray | None = U.copy() if baseline is not None else None
@@ -1177,11 +1272,35 @@ class ILQTSolver:
                     termination = "regularization_failed"
                     break
 
+        # 最终返回计划必须再经同一执行层准入：即使历史候选曾被接受，
+        # 也以最终计划的实际 X/U 复核一次（拒绝时不得返回 usable=True）。
+        final_execution_reason: str | None = None
+        if plan_X is not None and plan_U is not None:
+            final_execution_reason = self._candidate_validation_reason(
+                plan_X, plan_U
+            )
+            if final_execution_reason:
+                plan_X = None
+                plan_U = None
+                plan_cost = None
+                last_candidate_accepted = False
+                descent_check = "none"
+                acceptance_reason = (
+                    f"final_validation_failed: {final_execution_reason}"
+                )
+
         usable = plan_X is not None and plan_cost is not None and np.isfinite(plan_cost)
         if not usable:
             # 从未建立可用计划的公开主终止必须忠实表达该事实；内部搜索/
             # 正则化失败原因不覆盖可用性分类（Task 2 状态表），但记入
             # acceptance_reason 供诊断追溯。
+            rejection_reason = (
+                final_execution_reason
+                or nominal_execution_reason
+                or None
+            )
+            if rejection_reason and acceptance_reason is None:
+                acceptance_reason = f"rejected: {rejection_reason}"
             acceptance_reason = acceptance_reason or termination
             termination = "no_usable_candidate"
         X_ret = plan_X if plan_X is not None else X
@@ -1409,6 +1528,10 @@ def build_solver(
     config: dict[str, Any] | None = None,
     objective: PlanningObjective | None = None,
     horizon: int | None = None,
+    candidate_validator: Callable[[np.ndarray, np.ndarray], str] | None = None,
+    candidate_initializer: (
+        Callable[[np.ndarray, np.ndarray], np.ndarray | None] | None
+    ) = None,
 ) -> Any:
     """构建 ILQTSolver（带后端选择与统一目标能力判定）。
 
@@ -1447,6 +1570,10 @@ def build_solver(
             RunningCost 语义。
         horizon: 控制步数 N；objective 非空时必填，用于
             ``objective.requirements(horizon)``。
+        candidate_validator: 可选执行层候选准入回调 ``(X, U) -> str``；
+            空串通过。Python/C++ 两条目标求解入口都必须对名义轨迹、
+            每个前向候选与最终返回计划调用同一回调；固定步长模式也
+            不绕过。回调不得改变规划环境状态（调用方负责隔离/恢复）。
 
     Returns:
         ILQTSolver 实例（C++ 或 Python 实现，二者接口一致）。
@@ -1513,6 +1640,8 @@ def build_solver(
             horizon_override=(horizon if objective is None else None),
             objective=objective,
             horizon=horizon,
+            candidate_validator=candidate_validator,
+            candidate_initializer=candidate_initializer,
         )
 
     def _cpp_solver() -> Any:
@@ -1521,6 +1650,8 @@ def build_solver(
             horizon_override=(horizon if objective is None else None),
             objective=objective,
             horizon=horizon,
+            candidate_validator=candidate_validator,
+            candidate_initializer=candidate_initializer,
         )
 
     CppILQTSolver: Any = None

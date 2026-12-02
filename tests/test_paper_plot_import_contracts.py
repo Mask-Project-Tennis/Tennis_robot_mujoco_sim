@@ -318,6 +318,196 @@ def test_facade_out_global_forwarding(tmp_path: Path, monkeypatch: pytest.Monkey
 
 
 # ---------------------------------------------------------------------------
+# 4b. MonkeyPatch 旧值发现/恢复合同（T7b）
+# ---------------------------------------------------------------------------
+# 曾出现的缺陷：facade 只在 ``__getattr__``/``__setattr__`` 上转发三个可变全局，
+# 模块自身 ``__dict__`` 没有这些名字。于是 pytest ``MonkeyPatch`` 的旧值发现
+# （``hasattr``/``getattr`` 经 ``__getattr__`` 为真）与删除恢复（走模块
+# ``__dict__`` 的 ``delattr``）不一致，``delattr``/undo 恢复路径会抛
+# ``AttributeError: '_FacadeModule' object has no attribute ...``。
+# 下列用例用真正的 ``pytest.MonkeyPatch``（fixture/context）锁定正确合同：
+# 设置、删除与撤销都作用于唯一权威 data 模块，facade 不留影子状态。
+
+#: facade 动态转发的三个可变全局（与 ``paper_figs._FORWARDED_GLOBALS`` 一致）。
+_FORWARDED_GLOBAL_NAMES = ("PROJECT", "DATA", "OUT")
+
+
+def _data_module():
+    """返回 facade 转发的唯一权威数据模块 :mod:`scripts.plot.paper.data`。"""
+    return importlib.import_module("scripts.plot.paper.data")
+
+
+def _patched_global_value(tmp_path: Path, name: str, prefix: str = "patched") -> Path:
+    """构造某可变全局的补丁值（Path 便于用 ``is`` 核对 undo 恢复的是原对象）。"""
+    return tmp_path / f"{prefix}-{name.lower()}"
+
+
+@pytest.mark.parametrize("name", _FORWARDED_GLOBAL_NAMES)
+def test_facade_monkeypatch_setattr_writes_authority_without_shadow(
+    name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``monkeypatch.setattr`` 只写权威 data 模块；facade 不落影子，undo 恢复原对象。"""
+    facade = _facade()
+    data_module = _data_module()
+    original = getattr(data_module, name)
+    value = _patched_global_value(tmp_path, name)
+    assert name not in vars(facade), "初始 facade 不应自带影子副本"
+
+    monkeypatch.setattr(facade, name, value)
+
+    assert getattr(facade, name) == value
+    assert getattr(data_module, name) == value
+    assert name not in vars(facade), "patch 期间 facade 不应出现影子副本"
+    monkeypatch.undo()
+    assert getattr(data_module, name) is original
+    assert getattr(facade, name) is original
+    assert name not in vars(facade)
+
+
+@pytest.mark.parametrize("name", _FORWARDED_GLOBAL_NAMES)
+def test_facade_monkeypatch_delattr_forwards_to_authority(
+    name: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``monkeypatch.delattr`` 删除权威属性并由 undo 恢复，不得在 facade 上抛错。"""
+    facade = _facade()
+    data_module = _data_module()
+    original = getattr(data_module, name)
+
+    monkeypatch.delattr(facade, name)
+
+    assert name not in vars(data_module), "删除必须作用于权威 data 模块"
+    assert name not in vars(facade), "facade 不得留下影子状态"
+    with pytest.raises(AttributeError):
+        getattr(facade, name)
+
+    monkeypatch.undo()
+
+    assert getattr(data_module, name) is original
+    assert getattr(facade, name) is original
+    assert name not in vars(facade)
+
+
+@pytest.mark.parametrize("name", _FORWARDED_GLOBAL_NAMES)
+def test_facade_monkeypatch_undo_delattr_branch_targets_authority(
+    name: str, tmp_path: Path
+) -> None:
+    """旧值发现为缺失（``raising=False``）时，undo 的 delattr 分支也须转发权威模块。"""
+    facade = _facade()
+    data_module = _data_module()
+    original = getattr(data_module, name)
+    value = _patched_global_value(tmp_path, name, prefix="absent")
+    try:
+        # 模拟「权威模块暂时没有该全局」：facade 经 __getattr__ 把旧值发现为缺失。
+        delattr(data_module, name)
+        assert not hasattr(facade, name)
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(facade, name, value, raising=False)
+            assert getattr(data_module, name) == value
+            assert name not in vars(facade)
+        # 退出 context：undo 走 delattr 分支，应删除权威属性而不是在 facade 抛错。
+        assert name not in vars(data_module)
+        assert not hasattr(facade, name)
+        assert name not in vars(facade)
+    finally:
+        setattr(data_module, name, original)
+    assert getattr(facade, name) is original
+
+
+def test_facade_monkeypatch_nested_context_restores_each_level(tmp_path: Path) -> None:
+    """嵌套 ``MonkeyPatch.context`` 逐层恢复三个字段，且始终不产生 facade 影子。"""
+    facade = _facade()
+    data_module = _data_module()
+    originals = {name: getattr(data_module, name) for name in _FORWARDED_GLOBAL_NAMES}
+    outer = {
+        name: _patched_global_value(tmp_path, name, prefix="outer")
+        for name in _FORWARDED_GLOBAL_NAMES
+    }
+    inner = {
+        name: _patched_global_value(tmp_path, name, prefix="inner")
+        for name in _FORWARDED_GLOBAL_NAMES
+    }
+
+    with pytest.MonkeyPatch.context() as outer_patch:
+        for name, value in outer.items():
+            outer_patch.setattr(facade, name, value)
+        assert {name: getattr(data_module, name) for name in originals} == outer
+        with pytest.MonkeyPatch.context() as inner_patch:
+            for name, value in inner.items():
+                inner_patch.setattr(facade, name, value)
+            assert {name: getattr(data_module, name) for name in originals} == inner
+            assert not set(_FORWARDED_GLOBAL_NAMES) & set(vars(facade))
+        assert {name: getattr(data_module, name) for name in originals} == outer
+        assert not set(_FORWARDED_GLOBAL_NAMES) & set(vars(facade))
+    assert all(getattr(data_module, name) is originals[name] for name in originals)
+    assert all(getattr(facade, name) is originals[name] for name in originals)
+    assert not set(_FORWARDED_GLOBAL_NAMES) & set(vars(facade))
+
+
+def test_facade_monkeypatch_teardown_after_failing_test_restores(tmp_path: Path) -> None:
+    """测试函数抛错后，pytest teardown 仍须把三字段恢复到权威 data 模块原值。
+
+    用真实 pytest 子进程跑一个「设置三个全局后故意失败」的临时用例，再跑一个
+    独立用例核对：失败的用例被 teardown 恢复、后续用例看到的是原对象。
+    """
+    patched_paths = {
+        name: str(tmp_path / f"teardown-{name.lower()}")
+        for name in _FORWARDED_GLOBAL_NAMES
+    }
+    temp_test = tmp_path / "test_facade_teardown_restore.py"
+    temp_test.write_text(
+        "\n".join(
+            [
+                "import importlib",
+                "from pathlib import Path",
+                "",
+                "facade = importlib.import_module('scripts.plot.paper_figs')",
+                "data = importlib.import_module('scripts.plot.paper.data')",
+                f"_NAMES = {list(_FORWARDED_GLOBAL_NAMES)!r}",
+                "_ORIGINALS = {name: getattr(data, name) for name in _NAMES}",
+                "",
+                "",
+                "def test_sets_globals_then_fails(monkeypatch):",
+                f"    patched = {{name: Path(path) for name, path in {patched_paths!r}.items()}}",
+                "    for name, value in patched.items():",
+                "        monkeypatch.setattr(facade, name, value)",
+                "    for name, value in patched.items():",
+                "        assert getattr(data, name) == value, name",
+                "        assert name not in vars(facade), name",
+                "    raise RuntimeError('故意失败：验证 teardown 恢复')",
+                "",
+                "",
+                "def test_sees_originals_after_teardown():",
+                "    for name, original in _ORIGINALS.items():",
+                "        assert getattr(data, name) is original, name",
+                "        assert getattr(facade, name) is original, name",
+                "        assert name not in vars(facade), name",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join(
+        part for part in (str(PROJECT), env.get("PYTHONPATH", "")) if part
+    )
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["PYTHONUTF8"] = "1"
+    env["MPLBACKEND"] = "Agg"
+    completed = subprocess.run(
+        [sys.executable, "-m", "pytest", str(temp_test), "-q", "-p", "no:cacheprovider"],
+        cwd=str(PROJECT),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=180,
+        check=False,
+    )
+    output = f"{completed.stdout}\n{completed.stderr}"
+    assert "1 failed, 1 passed" in output, output
+    assert "RuntimeError" in output, output
+
+
+# ---------------------------------------------------------------------------
 # 5. Table I/II 空值与 TeX 语义
 # ---------------------------------------------------------------------------
 

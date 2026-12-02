@@ -89,7 +89,7 @@ class ForbiddenContactChecker:
     def __init__(
         self,
         model: mujoco.MjModel,
-        qpos_indices: Array,
+        qpos_indices: NDArray[Any],
         pairs: tuple[tuple[int, int], ...],
     ) -> None:
         """初始化检查器（校验通过后才分配独立数据）。
@@ -124,6 +124,18 @@ class ForbiddenContactChecker:
         self._n = int(idx.size)
         # 独立数据：预测碰撞检查绝不触碰 live data / env scratch
         self._data = mujoco.MjData(model)
+
+    def clone(self) -> ForbiddenContactChecker:
+        """克隆检查器：独立模型副本 + 独立 ``MjData``，供后台 worker 独占。
+
+        Returns:
+            新检查器；其 ``_data``/``_model`` 与当前实例不共享可变状态。
+        """
+        import copy
+
+        return ForbiddenContactChecker(
+            copy.deepcopy(self._model), self._qpos_indices, self._pairs
+        )
 
     @classmethod
     def from_env(

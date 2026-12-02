@@ -26,6 +26,7 @@
 | `robot_limits.py` | 关节位置/速度/加速度/力矩约束与安全滤波（`RobotLimits`、`strict_braking_check`） |
 | `replan_core.py` | 单次重规划 `do_replan`：击打点/权重调度/迭代策略/求解/结果封装 |
 | `mpc_controller.py` | `MPCController` 可组合规划模块（策略注入）+ `MPCConfig` / `MPCStepResult` |
+| `warm_start.py` | B1/T2 热启动来源 `WarmStartSource`：完整已安装控制序列 + 绝对 `request_step`/代际，`remaining(step, generation)` 只按绝对步取未来窗口（控制器唯一权威，杜绝旧 `U_prev` 尾部的相对时间漂移） |
 | `episode_runner.py` | `EpisodeRunner` 通用回合管线（4 组件 + 5 hook 插入点） |
 | `run_control.py` | 协作式执行控制原语：绝对 monotonic deadline、取消令牌协议/实现与检查函数（runner、首飞推进、post_hit、recovery 共用；取消优先于超时；不持有执行状态） |
 | `step_context.py` / `strategy_config.py` | hook 间上下文容器 / 策略注入容器（None → 默认实现） |
@@ -223,7 +224,15 @@ B4 把这条边界固化为下列可观测契约（由 `tests/test_async_plan_ge
   `MPCController.refine_suggestion` 属性与 `REFINE_SUGGEST` 日志；**不得**覆写
   `_p_hit/_k_hit/_v_ball_hit/_n_des` 等控制事实或控制缓冲。下一次
   `_build_replan_request` 的 `p_hit_current` / `k_hit_current` 仍取本次已求解结果；
-  自动采纳 refine 建议不在本批范围。
+  自动采纳 refine 建议不在本批范围。R4-02 起 refiner 在
+  `clone_prediction_environment(env)` 的独立模型/MjData 副本上执行 IK 与
+  轨迹预测，live 执行环境、模型动态数组、雅可比缓存与观测状态均只读；
+  返回建议只含 `p_hit/k_hit`，不保留任何预测侧物理副作用。
+- **力矩制动的重力前馈**：`execution_physics.gravity_feedforward` 用独立
+  MjData 的 `mj_forward → qfrc_bias` 取臂关节静态重力，作为 `-20*qdot`
+  制动的叠加项；尾段 `100*(q_hold-q)-10*qdot` 同样叠加 g(q)。位置模式由
+  执行器伺服自身抗重力，不重复补偿。该单一实现同时服务执行层安全滤波、
+  候选准入初值修复与回放预测，不修改原增益/预算/阈值。
 - **击球时刻 guard 参考 request**：`replan_core` 的击球时刻候选保护（B-008）仅在
   `not request.is_first_plan` 时生效，参考值取 `request.k_hit_current`（>0 时），否则
   取本次 `k_hit_new`，钳到 `max(1, k_hit_ref - config.replan_interval)`；
@@ -334,6 +343,19 @@ off 模式 KF 与无 KF 逐位一致，low 噪声下 KF 相对恢复为 -4.6~-5.
   有效轨迹：不可行初值不用于拒绝有效候选；无有效基线时首个有效候选建立基线并记
   `acceptance_reason="feasibility_initialization"`，此后要求严格下降。`limits=None` 只代表
   命令盒与求解器内部检查，不等于完整安全验收。
+- **候选执行安全准入（B2-continuation / I1）**：`do_replan` 从 B2 起接受
+  keyword-only `candidate_validator=(X,U)->str`，`build_solver` 把它透传给
+  `ILQTSolver`/`CppILQTSolver`；求解器对名义轨迹、每个 alpha 候选与最终返回都调用
+  同一回调，拒绝的候选不评估成本、不建立下降基线。生产 `assemble_episode` 注入
+  `src.sim.episode.execution_safety.ExecutionSafetyFacts.validate_trajectory`，使规划
+  接受的前缀在真实执行约束（含 X 墙/保护对/TCP）下复核；未注入
+  `candidate_validator=None` 表示调用方不要求执行层准入（不做任何执行约束复核），
+  不是“回退到保守检查”；直接 API 调用方必须自行声明该能力边界。回调不得修改 live 执行器或规划环境状态。
+- **可行初值修复（B3 / C）**：`do_replan`/`build_solver` 另接受 keyword-only
+  `candidate_initializer=(x0,U)->U|None`；当名义初值被执行安全准入拒绝时，
+  求解器调用它生成可行初始猜测（生产为 `ExecutionSafetyFacts.repair_initial_sequence`：
+  对失败步用原制动律重验），再重新 rollout/计值，仍受原优化预算与完整硬约束约束。
+  该入口只修初值，不改变目标、权重、阈值或预算，也不把执行滤波后的 U 冒充候选。
 - 边界差分：`linearize_dynamics` 在环境暴露 `control_range` 时按可行 stencil 选步长——内点
   用中心差分；距边界不足 `eps` 时用二阶内向单侧差分并限制 h，使两个采样点都在盒内；
   `lo==hi` 的固定控制分量 `B=0` 且不采样。位置 PD 执行器内部饱和切换点不承诺唯一导数，
@@ -374,8 +396,12 @@ off 模式 KF 与无 KF 逐位一致，low 噪声下 KF 相对恢复为 -4.6~-5.
   显式支持路径，条件是同时 `async_mode=True` 且注入独立的 `planning_env_factory`
   （`MPCController.__init__`（`src/ilqt/mpc_controller.py`）；绑定环境开异步却未注入工厂
   会显式 `ValueError`，不静默改同步；装配侧 `assemble_episode`
-  （`src/sim/episode/assembly.py`）注入 bundle 工厂），
-  `tests/test_r1d_async_replanner.py` 覆盖该路径；结果契约（代际标记、1..N 有效前缀、
+  （`src/sim/episode/assembly.py`）注入 bundle 工厂）。RM65 等声明
+  `build_planning_env` 能力的非绑定环境在无工厂时走同一能力入口派生规划专用模型
+  （`RM65Env.build_planning_env`，规划 contact-mode、球—臂 pair 删除），不再回退执行模型；
+  没有该能力的其它环境类保持既有构造签名。
+  `tests/test_r1d_async_replanner.py` 与
+  `tests/test_planning_contact_contract.py` 覆盖这些路径；结果契约（代际标记、1..N 有效前缀、
   终止可见性、refine 仅遥测）见「异步重规划结果契约（B4/S10）」。
 - 软 deadline 与失败生命周期在回合层（`EpisodeRunner.run(deadline_monotonic=...)`），
   不在规划线程内硬停求解器；见 [src/sim/episode/README.md §B4](../sim/episode/README.md#b4-失败生命周期与软-deadlines11c-002e-101)。
@@ -391,6 +417,7 @@ off 模式 KF 与无 KF 逐位一致，low 噪声下 KF 相对恢复为 -4.6~-5.
 - 求解器/MPC/重规划：`tests/test_mpc.py`、`tests/test_replan_core.py`、
   `tests/test_mpc_controller.py`、`tests/test_episode_runner.py`、
   `tests/test_solver_backend_selection.py`、`tests/test_task2_replan_config_elimination.py`。
+- 热启动来源/绝对时间窗口：`tests/test_warm_start.py`。
 - 异步规划生命周期：`tests/test_async_plan_generation.py`（代际/迟到丢弃/1..N 前缀/终止可见/
   refine 仅遥测/击球时刻 guard 参考 request）。
 - 代价与 Tube：`tests/test_composite_cost.py`、`tests/test_cost_terms.py`、

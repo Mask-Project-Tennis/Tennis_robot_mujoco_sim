@@ -37,6 +37,22 @@ from src.sim.v12_episode import (
     run_v12_episode,
 )
 
+
+class _PassThroughPostHitSafety:
+    """测试替身：显式提供必需 safety 协议，不改写控制/不拒绝。"""
+
+    def __init__(self) -> None:
+        self.emergency_stop_count = 0
+        self.last_stop_reason: str | None = None
+
+
+    def filter(self, u: np.ndarray, arm_state: np.ndarray) -> tuple[np.ndarray, bool]:
+        return np.asarray(u, dtype=np.float64).copy(), True
+
+
+_PASS_THROUGH_SAFETY = _PassThroughPostHitSafety()
+
+
 # ---------------------------------------------------------------------------
 # EpisodeRunner：stop_reason / unsafe
 # ---------------------------------------------------------------------------
@@ -293,6 +309,7 @@ def test_non_normal_stop_reason_skips_post_hit_entirely(stop_reason: str) -> Non
         follow_through_steps=60,
         recorder=recorder,
         ball_unreachable=False,
+        safety=_PASS_THROUGH_SAFETY,
     )
 
     assert steps == 0
@@ -322,6 +339,7 @@ def test_ball_unreachable_skips_post_hit_even_when_done(stop_reason: str) -> Non
         follow_through_steps=60,
         recorder=recorder,
         ball_unreachable=True,
+        safety=_PASS_THROUGH_SAFETY,
     )
 
     assert steps == 0
@@ -353,6 +371,7 @@ def test_unknown_stop_reason_is_treated_as_skipped() -> None:
         follow_through_steps=0,
         recorder=None,
         ball_unreachable=False,
+        safety=_PASS_THROUGH_SAFETY,
     )
     assert steps == 0
     assert skipped == "unknown"
@@ -376,6 +395,7 @@ def test_normal_stop_reason_runs_twenty_steps(stop_reason: str) -> None:
         follow_through_steps=60,
         recorder=recorder,
         ball_unreachable=False,
+        safety=_PASS_THROUGH_SAFETY,
     )
 
     assert steps == _POST_HIT_STEPS == 20
@@ -405,6 +425,7 @@ def test_post_hit_hold_keeps_legacy_torque_pd_outputs() -> None:
         total_horizon=0,
         follow_through_steps=0,
         recorder=None,
+        safety=_PASS_THROUGH_SAFETY,
     )
 
     # q_hold 取当前 q，位置项恒为零；qdot=0.5 → 每步 u_hold = -10*0.5 = -5
@@ -425,6 +446,7 @@ def test_post_hit_hold_position_mode_holds_joint_angles() -> None:
         total_horizon=0,
         follow_through_steps=0,
         recorder=None,
+        safety=_PASS_THROUGH_SAFETY,
     )
 
     np.testing.assert_allclose(execution.step_calls[0], np.zeros(7))

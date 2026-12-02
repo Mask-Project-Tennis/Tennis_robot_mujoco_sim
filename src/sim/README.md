@@ -77,6 +77,26 @@ from src.sim.robot_adapters import build_v12_robot
 - `robot_adapters`：`types ← rm65/r1d ← factory ← __init__`；`types` 只依赖标准库/numpy/`src.robot` 类型，不依赖 `episode` / `artifacts`；`factory` 按 `robot_id` 统一装配 RM65/R1D。
 - 依赖方向：`types ← 实现模块 ← facade`；facade 只做重导出/委托，不承载实现。
 
+### 规划接触模型（RM-65）
+
+- `robot_adapters.rm65` 的 `planning_env_factory` 调用
+  `RM65Env(..., planning_contact_mode=True)`，在规划专用模型上按真实 geom
+  归属只删除“球—臂”显式 `<pair>`，保留“球—world”显式 pair，并把臂侧
+  geom 的 `contype/conaffinity` 清零；球—world 接触保留用于球轨迹预测。
+  实现复用 `load_mujoco_model(xml_transform=...)` 的资产缓存/非 ASCII/
+  只读降级路径，变换只删 pair 标签、其余 XML 文本逐字保留。
+- 原因：MuJoCo 的显式 pair 绕过 `contype/conaffinity` 筛选，历史
+  `set_arm_collision(False)` 无法阻止 `r_racket_face–ball` 接触，规划
+  rollout 会随候选位置/球态漂移。执行环境 `RM65Env` 不经过该路径，全局
+  碰撞、球反弹、执行安全与 `PredictiveSafetyFilter` 语义保持不变。
+- 规划与执行模型除 pair/臂遮罩外逐位一致（关节/执行器/几何/积分器同源）；
+  两后端共享同一规划环境。回归见 `tests/test_planning_contact_contract.py`。
+- 当前 RM65 固定模板不含 `<include>`，该窄合同不承诺支持 include 变体：
+  `MjSpec.from_string` 无基目录参数，包含文件会相对进程 CWD 解析且所有权
+  可能不完整。变体模板须先展开 `<include>`；不得把本实现描述为完整
+  XML/model 变换框架。旧直连执行 env 的五个脚本按本报告与本文档的 T0 历史
+  范围声明，不由本规划合同覆盖（`scripts/README.md` 仅记录其基线/评估用途）。
+
 ## 允许依赖
 
 - `configuration` 是叶子：只依赖标准库、numpy、`src.robot` 的 profile/参数类型；不导入 `episode` / `artifacts`。

@@ -31,7 +31,7 @@ import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
@@ -169,16 +169,17 @@ class AsyncReplanner:
 
     def __init__(
         self,
-        env: "RobotEnv",
-        replan_fn: "Callable[..., PlanResult]",
-        config: "MPCConfig",
-        robot_limits: "RobotLimits",
-        solver: "ILQTSolver",
+        env: RobotEnv,
+        replan_fn: Callable[..., PlanResult],
+        config: MPCConfig,
+        robot_limits: RobotLimits,
+        solver: ILQTSolver,
         state: object | None = None,
-        model_path: "Path | None" = None,
-        planning_env_factory: "Callable[[], RobotEnv] | None" = None,
+        model_path: Path | None = None,
+        planning_env_factory: Callable[[], RobotEnv] | None = None,
         objective_factory: object | None = None,
         objective_inputs: object | None = None,
+        execution_safety_factory: Callable[[], object] | None = None,
     ) -> None:
         """初始化异步重规划器（RM65 延迟构造 / R1D 工厂注入两条路径）。
 
@@ -211,15 +212,19 @@ class AsyncReplanner:
         # 后台线程调用 do_replan(request, env_plan, state, config, robot_limits, solver)
         # 回合冻结：配置/规划限位在重规划器创建时深拷贝，外部回合中途修改
         # 不改变已提交请求的规划语义；目标工厂/Inputs 同样只读快照。
-        self._config: "MPCConfig" = copy.deepcopy(config)
-        self._robot_limits: "RobotLimits" = copy.deepcopy(robot_limits)
-        self._solver: "ILQTSolver" = solver
+        self._config: MPCConfig = copy.deepcopy(config)
+        self._robot_limits: RobotLimits = copy.deepcopy(robot_limits)
+        self._solver: ILQTSolver = solver
         self._state = state
         self._env = env
         self._planning_env_factory = planning_env_factory
         # 目标工厂/冻结输入（T6）：创建时快照，submit/换回合不重读。
         self._objective_factory = objective_factory
         self._objective_inputs = objective_inputs
+        # R1-S02：worker 专属执行安全上下文工厂。在 start() 中构建一次，
+        # 之后仅由后台线程使用（独立 kin env/checker data，不共享主线程）。
+        self._execution_safety_factory = execution_safety_factory
+        self._worker_execution_safety: Any | None = None
 
         # 创建独立 MjData 的规划环境（RM65：共享 MjModel 只读/独立 MjData；
         # R1D：工厂交付完全独立实例，后台线程独占）
@@ -232,7 +237,7 @@ class AsyncReplanner:
             self._model_path = model_path or self._find_model_path(env)
         self._dt = env.dt
         self._NU: int = int(env.NU)
-        self.env_plan: "RobotEnv | None" = None  # 延迟初始化
+        self.env_plan: RobotEnv | None = None  # 延迟初始化
         self._env_plan_lock = threading.Lock()
 
         # 线程同步
@@ -276,22 +281,59 @@ class AsyncReplanner:
         self.replan_k_hit_history: list[int] = []
 
     @staticmethod
-    def _find_model_path(env: RM65Env) -> Path:
-        """从 env 实例推导 model 文件路径。"""
-        # MuJoCo 3.x: model.filedir 给出 XML 目录
-        filedir = env.model.filedir
-        # 查找目录下的 XML 文件
+    def _find_model_path(env: RM65Env) -> Path | None:
+        """从 env 实例推导 model 文件路径。
+
+        RM65Env/执行适配子类在构造时保存 ``model_path``，这是首选来源。
+        MuJoCo 3.9 的 ``MjModel`` 没有 ``filedir`` 属性，不能依赖旧实现
+        的 ``env.model.filedir``；拿不到路径时返回 ``None``，由
+        ``_ensure_env_plan`` 给出明确 ValueError，而不是构造期 AttributeError。
+        """
+        direct = getattr(env, "model_path", None)
+        if direct is not None:
+            return Path(direct)
+        filedir = getattr(env.model, "filedir", None)
+        if not filedir:
+            return None
         import glob
         xml_files = glob.glob(str(Path(filedir) / "*.xml"))
         if xml_files:
             return Path(xml_files[0])
-        # 回退：使用已知路径
-        return Path("src/robot/rm65_model.xml")
+        return None
 
     @property
     def generation(self) -> int:
         """当前规划代际（每次成功 start() 启动新线程时递增）。"""
         return self._epoch
+
+    def set_execution_safety_factory(
+        self, factory: Callable[[], object] | None
+    ) -> None:
+        """注入/清除 worker 专属执行安全上下文工厂（R1-S02）。
+
+        必须在 :meth:`start` 之前设置；``start()`` 会调用工厂一次并把
+        返回对象绑定给后台线程使用。``None`` 表示该调用方不要求执行层
+        候选准入（能力边界须在报告声明），不伪造“已注入”。
+
+        Args:
+            factory: 返回具备 ``validate_trajectory``/``repair_initial_sequence``
+                的对象；或 ``None``。
+
+        Raises:
+            TypeError: 传入既不是 ``None`` 也不是 callable。
+        """
+        if factory is not None and not callable(factory):
+            raise TypeError("execution_safety_factory 必须是 callable 或 None")
+        # R2-S03：运行中（含 stop 超时后线程仍存活）禁止替换/清除，必须在
+        # 修改任何字段前 fail-closed；否则 worker 会在请求之间丢回调。
+        if self.is_running or self.stop_timed_out:
+            raise RuntimeError(
+                "AsyncReplanner 运行中（或 stop 超时后仍存活），"
+                "禁止变更 execution_safety_factory"
+            )
+        self._execution_safety_factory = factory
+        if factory is None:
+            self._worker_execution_safety = None
 
     @property
     def is_running(self) -> bool:
@@ -323,6 +365,21 @@ class AsyncReplanner:
             self._thread = None
             self._stop_timed_out = False
         self._stop_event.clear()
+        # R1-S02：worker 独占安全上下文（独立克隆环境/检查器数据）。
+        if self._execution_safety_factory is not None:
+            worker_safety = self._execution_safety_factory()
+            if not callable(
+                getattr(worker_safety, "validate_trajectory", None)
+            ) or not callable(
+                getattr(worker_safety, "repair_initial_sequence", None)
+            ):
+                raise ValueError(
+                    "execution_safety_factory 返回对象必须提供 "
+                    "validate_trajectory/repair_initial_sequence"
+                )
+            self._worker_execution_safety = worker_safety
+        else:
+            self._worker_execution_safety = None
         # 清理上一回合残留的请求/结果标志，保证重复回合互不污染；
         # epoch 递增使旧代际的迟到结果在发布前被丢弃。
         with self._lock:
@@ -500,14 +557,18 @@ class AsyncReplanner:
                 "stop_timed_out": bool(self._stop_timed_out),
             }
 
-    def _ensure_env_plan(self) -> "RobotEnv":
+    def _ensure_env_plan(self) -> RobotEnv:
         """确保独立规划环境就绪（线程安全，主线程/后台线程均可调用）。
 
         两条路径：
         - ``planning_env_factory`` 提供时：调用工厂构建独立规划环境
           （R1D：全新 MjModel/MjData + 已配置执行器模式），不触碰执行环境；
-        - 否则保持 T0 RM65 行为：``type(env)(model_path, dt=...)`` 延迟构造，
-          复制 ``init_q_left`` 并 ``clone_actuator_config``。
+        - 否则走 legacy 延迟构造：若环境类提供 ``build_planning_env``
+          能力入口（RM65Env），调用它派生规划专用模型；没有该能力的
+          环境类保持既有 ``type(env)(model_path, dt=...)`` 构造，避免破坏
+          其它机器人/测试替身的签名。规划环境不得退回执行模型（球—臂显式
+          pair 会绕过 geom 掩码）。构造后复制 ``init_q_left`` 并
+          ``clone_actuator_config``。
 
         Returns:
             独立规划环境实例（与执行环境不共享 MjData）。
@@ -535,9 +596,20 @@ class AsyncReplanner:
                     int(env_plan.NU),
                 )
                 return env_plan
-            # T0 RM65 延迟构造路径（执行环境类型即规划环境类型）
+            # legacy 延迟构造路径：若环境类提供规划环境工厂，必须构造
+            # 规划专用模型；其它类保持既有执行模型构造签名。只按类能力
+            # 分发，不向下传 ``planning_contact_mode``（执行适配子类不接受）。
             env_class = type(self._env)
-            env_plan = env_class(self._model_path, dt=self._dt)
+            if self._model_path is None:
+                raise ValueError(
+                    "无 planning_env_factory 时 model_path 不能为 None："
+                    "无法为 legacy 环境构造独立规划环境"
+                )
+            builder = getattr(env_class, "build_planning_env", None)
+            if callable(builder):
+                env_plan = builder(self._model_path, dt=self._dt)
+            else:
+                env_plan = env_class(self._model_path, dt=self._dt)  # type: ignore[call-arg]
             if hasattr(self._env, "init_q_left"):
                 env_plan.init_q_left = self._env.init_q_left.copy()
             self._env.clone_actuator_config(env_plan)
@@ -584,10 +656,14 @@ class AsyncReplanner:
                     self._objective_factory is not None
                     or self._objective_inputs is not None
                 ):
-                    injection = {
-                        "objective_factory": self._objective_factory,
-                        "objective_inputs": self._objective_inputs,
-                    }
+                    injection["objective_factory"] = self._objective_factory
+                    injection["objective_inputs"] = self._objective_inputs
+                worker_safety = self._worker_execution_safety
+                if worker_safety is not None:
+                    # R1-S02：生产 worker 必须携带与组装注入等价的窄回调；
+                    # 未注入工厂的旧/测试调用保持空 injection（能力边界声明）。
+                    injection["candidate_validator"] = worker_safety.validate_trajectory
+                    injection["candidate_initializer"] = worker_safety.repair_initial_sequence
                 result = self._replan_fn(
                     request, env_plan, self._state,
                     self._config, self._robot_limits, self._solver,

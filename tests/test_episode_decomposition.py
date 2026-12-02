@@ -1156,7 +1156,14 @@ def test_evaluation_control_then_recovery_respects_total_budget(
         # B2/T6：MPCController 现在总会把冻结的目标注入（factory + 冻结
         # inputs）作为 keyword 透传给 do_replan；位置参数合同保持不变。
         assert len(args) == 6
-        assert set(kwargs) <= {"objective_factory", "objective_inputs"}
+        # B2-continuation/I1：MPCController 还会把执行安全候选准入回调整体
+        # 透传到 do_replan；位置参数合同保持不变。
+        assert set(kwargs) <= {
+            "objective_factory",
+            "objective_inputs",
+            "candidate_validator",
+            "candidate_initializer",
+        }
         result = _make_s4_plan_result()
         stub_results.append(result)
         return result

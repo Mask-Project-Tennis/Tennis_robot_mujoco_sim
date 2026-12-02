@@ -6,14 +6,20 @@
 断言现在会被归为 unclassified/fake 而**不可能** qualified。
 
 说明：本文件只做离线证据链回归，不代表任何实机验收；fake 传输层永远不是真机。
+
+版本探测断言不依赖运行主机：生产代码用 ``importlib.metadata.version`` 读取「已安装
+发行版」，本文件用 ``_pin_distribution_versions`` 把该边界分别钉成「未安装」与
+「unitree_sdk2py 1.0.1 已安装」，不需要安装、也不 import 真实 SDK。
 """
 
 from __future__ import annotations
 
+import importlib.metadata
 import json
 from pathlib import Path
 from typing import Any
 
+import pytest
 from test_r1d_acceptance import (  # 复用 S4 生产路径夹具（真实 run_r1d_acceptance）
     FakeClock,
     _EventTransport,
@@ -23,7 +29,7 @@ from test_r1d_acceptance import (  # 复用 S4 生产路径夹具（真实 run_r
 )
 from test_r1d_acceptance_tools import _load_script  # 复用既有脚本加载器
 
-from src.real.r1d.acceptance import run_r1d_acceptance
+from src.real.r1d.acceptance import R1D_ACCEPTANCE_SDK_IDENTITY, run_r1d_acceptance
 
 # 以独立模块名加载只读汇总脚本（不执行 main，仅用 build_report 做关系判定）。
 _SUMMARIZE = _load_script("summarize_attempts.py")
@@ -47,6 +53,49 @@ class _DeclaredFakeTransport(_EventTransport):
     """显式自报 ``evidence_kind="fake"`` 的事件源替身（测试专用）。"""
 
     evidence_kind = "fake"
+
+
+class _DeclaredRealTransport(_EventTransport):
+    """显式自报 ``evidence_kind="real_sdk"`` 的替身（测试专用）。
+
+    只用于验证「已安装版本证据缺失时，自报真实来源也不得被汇总为实机」这一门禁
+    语义；它不是 ``SdkR1DTransport``、不连接任何硬件、不产生真实 SDK 调用。
+    """
+
+    evidence_kind = "real_sdk"
+
+
+def _pin_distribution_versions(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    sdk_version: str | None,
+    cyclonedds_version: str | None,
+) -> None:
+    """把生产「已安装发行版版本」探测边界钉成可控状态（不安装/不 import 真实 SDK）。
+
+    生产 ``_installed_distribution_version`` 只调用 ``importlib.metadata.version``
+    读取发行版元数据、不 import 目标包，因此 patch 同一函数即可忠实复现两种宿主
+    状态：``None`` 表示未安装（抛 ``PackageNotFoundError``），字符串表示已安装该
+    版本。未指定映射的发行版原样委托真实实现，避免影响 pytest 等其他探测。
+
+    这里只验证生产落盘链路如何记录版本，不代表任何实机验收。
+    """
+
+    original_version = importlib.metadata.version
+    pinned: dict[str, str | None] = {
+        "unitree_sdk2py": sdk_version,
+        "cyclonedds": cyclonedds_version,
+    }
+
+    def _version(distribution_name: str) -> str:
+        if distribution_name in pinned:
+            value = pinned[distribution_name]
+            if value is None:
+                raise importlib.metadata.PackageNotFoundError(distribution_name)
+            return value
+        return original_version(distribution_name)
+
+    monkeypatch.setattr(importlib.metadata, "version", _version)
 
 
 def _run_read_only_attempt(
@@ -74,8 +123,14 @@ def _read_summary(root: Path, attempt_name: str) -> dict[str, Any]:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def test_fake_transport_attempt_is_never_summarized_as_real(tmp_path: Path) -> None:
+def test_fake_transport_attempt_is_never_summarized_as_real(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """审查复现路径：fake 事件源 + 生产 run → 汇总必须 unclassified 且不合格。"""
+    # 钉住「未安装 SDK」宿主状态，断言不随本机安装情况漂移（不安装真实 SDK）。
+    _pin_distribution_versions(
+        monkeypatch, sdk_version=None, cyclonedds_version=None
+    )
     summary = _run_read_only_attempt(
         tmp_path,
         transport=_EventTransport,
@@ -87,7 +142,9 @@ def test_fake_transport_attempt_is_never_summarized_as_real(tmp_path: Path) -> N
     for key in _PROVENANCE_KEYS:
         assert key in provenance, f"provenance 缺少 {key}"
     assert provenance["evidence_kind"] == "fake"
-    assert provenance["installed_sdk_version"] is None  # 本机未安装真实 SDK
+    # 未安装状态必须记 None，不得伪造已安装版本。
+    assert provenance["installed_sdk_version"] is None
+    assert provenance["cyclonedds_version"] is None
 
     on_disk = _read_summary(tmp_path / "attempts", "20261126T000000Z-read_only-left")
     assert on_disk["provenance"]["evidence_kind"] == "fake"
@@ -124,9 +181,13 @@ def test_declared_fake_transport_attempt_is_marked_fake(tmp_path: Path) -> None:
 
 
 def test_attempt_provenance_records_environment_and_dirty_state(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """M5：provenance 必须记录可核验的代码/环境证据，而不是恒常量。"""
+    # 未安装 SDK 的宿主状态由测试显式钉住，而不是依赖本机环境。
+    _pin_distribution_versions(
+        monkeypatch, sdk_version=None, cyclonedds_version=None
+    )
     summary = _run_read_only_attempt(
         tmp_path,
         transport=_EventTransport,
@@ -138,11 +199,90 @@ def test_attempt_provenance_records_environment_and_dirty_state(
     assert provenance["platform_name"]
     assert isinstance(provenance["code_dirty"], bool)
     assert provenance["code_dirty_error"] is None
-    # 期望 SDK 身份与已安装版本分开记录：本机未安装 SDK 时不得伪造安装版本。
+    # 期望 SDK 身份与已安装版本分开记录：未安装时不得伪造安装版本。
     assert provenance["sdk_identity_expected"]
     assert provenance["sdk_version"] == provenance["sdk_identity_expected"]
     assert provenance["installed_sdk_version"] is None
+    assert provenance["cyclonedds_version"] is None
     assert provenance["evidence_kind"] == "fake"
+
+
+def test_attempt_provenance_records_installed_sdk_version_when_present(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """已安装 SDK 时 provenance 如实记录 1.0.1 与来源字段，fake 证据仍不算实机。"""
+    # 模拟宿主已安装 unitree_sdk2py 1.0.1（只改版本探测边界，不安装真实 SDK）。
+    _pin_distribution_versions(
+        monkeypatch, sdk_version="1.0.1", cyclonedds_version="0.10.2"
+    )
+    summary = _run_read_only_attempt(
+        tmp_path,
+        transport=_EventTransport,
+        attempt_name="20261126T000004Z-read_only-left",
+    )
+    assert summary["verdict"] == "pass", summary["reasons"]
+    provenance = summary["provenance"]
+
+    # 已安装版本与「期望 SDK 身份」分开记录：安装版本不得改写期望身份。
+    assert provenance["installed_sdk_version"] == "1.0.1"
+    assert provenance["cyclonedds_version"] == "0.10.2"
+    assert provenance["sdk_identity_expected"] == R1D_ACCEPTANCE_SDK_IDENTITY
+    assert provenance["sdk_version"] == R1D_ACCEPTANCE_SDK_IDENTITY
+    # 宿主装没装 SDK 不改变来源类别：fake 事件源仍是 fake。
+    assert provenance["evidence_kind"] == "fake"
+
+    on_disk = _read_summary(tmp_path / "attempts", "20261126T000004Z-read_only-left")
+    assert on_disk["provenance"]["installed_sdk_version"] == "1.0.1"
+    assert on_disk["provenance"]["cyclonedds_version"] == "0.10.2"
+    assert on_disk["provenance"]["evidence_kind"] == "fake"
+
+    report = _SUMMARIZE.build_report([tmp_path / "attempts"], expected_attempts=1)
+
+    assert report["qualified"] is False
+    assert report["exit_code"] != 0
+    assert report["summary"]["real_attempts"] == 0
+    assert report["summary"]["fake_attempts"] == 1
+
+
+def test_real_sdk_claim_without_installed_version_is_not_counted_real(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """未安装 SDK 时即使自报 real_sdk，汇总也不得计入实机并给出跳过原因。"""
+    # 未安装状态由测试钉住：版本探测抛 PackageNotFoundError → provenance 记 None。
+    _pin_distribution_versions(
+        monkeypatch, sdk_version=None, cyclonedds_version=None
+    )
+    summary = _run_read_only_attempt(
+        tmp_path,
+        transport=_DeclaredRealTransport,
+        attempt_name="20261126T000005Z-read_only-left",
+    )
+    provenance = summary["provenance"]
+
+    # 生产路径如实记录「声明来源」，但缺少版本证据时必须落为 None。
+    assert provenance["evidence_kind"] == "real_sdk"
+    assert provenance["installed_sdk_version"] is None
+
+    on_disk = _read_summary(tmp_path / "attempts", "20261126T000005Z-read_only-left")
+    assert on_disk["provenance"]["installed_sdk_version"] is None
+    assert on_disk["provenance"]["evidence_kind"] == "real_sdk"
+
+    report = _SUMMARIZE.build_report([tmp_path / "attempts"], expected_attempts=1)
+
+    assert report["qualified"] is False
+    assert report["exit_code"] != 0
+    # 缺失已安装版本 → unclassified（不得当 real），并带可读跳过原因。
+    assert report["summary"]["real_attempts"] == 0
+    assert report["summary"]["unclassified_attempts"] == 1
+    reasons = [
+        record["classification_reason"] for record in report["attempts"]
+    ]
+    assert any(
+        reason is not None
+        and "installed_sdk_version" in reason
+        and "缺少已安装 SDK 版本证据" in reason
+        for reason in reasons
+    ), reasons
 
 
 # ---------------------------------------------------------------------------

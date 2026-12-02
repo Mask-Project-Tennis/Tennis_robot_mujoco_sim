@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
@@ -30,6 +31,7 @@ from src.ilqt.objectives.factory import (
     objective_settings_from_config,
 )
 from src.ilqt.objectives.tennis import ABLATION_MODES
+from src.ilqt.robot_limits import RobotLimits, strict_braking_check
 from src.ilqt.solver import build_solver
 from src.ilqt.tube_builder import (
     build_hitting_tube,
@@ -41,7 +43,6 @@ from src.tennis.hitting import find_hitting_point_physics
 if TYPE_CHECKING:
     from src.ilqt.mpc_controller import MPCConfig
     from src.ilqt.robot_env_protocol import RobotEnv
-    from src.ilqt.robot_limits import RobotLimits
     from src.ilqt.solver import ILQTSolver
 
 logger = logging.getLogger(__name__)
@@ -151,6 +152,10 @@ def _do_replan_impl(
     *,
     objective_factory: Any | None = None,
     objective_inputs: Any | None = None,
+    candidate_validator: Callable[[np.ndarray, np.ndarray], str] | None = None,
+    candidate_initializer: (
+        Callable[[np.ndarray, np.ndarray], np.ndarray | None] | None
+    ) = None,
     trace: dict[str, Any] | None = None,
 ) -> PlanResult:
     """执行完整的重规划流程（同步调用；异步由 AsyncReplanner 后台执行）。
@@ -168,6 +173,12 @@ def _do_replan_impl(
             携带 task 代价覆盖时透传 build_production_cost）。
         robot_limits: 关节约束 + 安全滤波器实例。
         solver: ILQTSolver 实例（C++ 或 Python 实现）。
+        candidate_validator: 可选执行候选准入回调（X, U）-> 拒绝原因；
+            空串表示通过。生产组装由 :class:`ExecutionSafetyFacts` 注入；
+            直接调用本函数而不注入时不做执行层验证（调用方需明确自己的
+            安全边界，禁止在无执行事实时把未验证候选当生产安全结果）。
+        candidate_initializer: 可选名义初值修复回调（arm_state, U_init）
+            -> 修复后的控制序列或 None；生产组装注入已验证制动修复。
 
     Returns:
         PlanResult: 规划结果（新控制序列、击打点等）。
@@ -656,6 +667,8 @@ def _do_replan_impl(
         config=config.solver_config,
         objective=objective,
         horizon=horizon_plan,
+        candidate_validator=candidate_validator,
+        candidate_initializer=candidate_initializer,
     )
     if solver is not None:
         logger.debug(
@@ -829,6 +842,10 @@ def do_replan(
     *,
     objective_factory: Any | None = None,
     objective_inputs: Any | None = None,
+    candidate_validator: Callable[[np.ndarray, np.ndarray], str] | None = None,
+    candidate_initializer: (
+        Callable[[np.ndarray, np.ndarray], np.ndarray | None] | None
+    ) = None,
 ) -> PlanResult:
     """执行完整重规划流程（公开入口；异常时附带已构建的目标报告）。
 
@@ -853,6 +870,8 @@ def do_replan(
             request, env_plan, state, config, robot_limits, solver,
             objective_factory=objective_factory,
             objective_inputs=objective_inputs,
+            candidate_validator=candidate_validator,
+            candidate_initializer=candidate_initializer,
             trace=trace,
         )
     except BaseException as exc:
@@ -979,6 +998,82 @@ def _rollout_controls(
     if has_collision:
         env.set_arm_collision(True)  # type: ignore[attr-defined]
     return X
+
+
+#: 候选执行准入使用的 k_hit_remaining：固定为 99，避免命中终段豁免把
+#: 执行层严格制动检查降级为只查 q/u。该值与执行安全器本案例实际使用
+#: 的 k_hit_remaining 一致（见 diagnosis/rm65-position 证据）。
+_EXECUTION_CANDIDATE_K_HIT_REMAINING = 99
+
+
+def _make_execution_candidate_validator(
+    env: object,
+    limits: RobotLimits,
+) -> Callable[[np.ndarray, np.ndarray], str]:
+    """构造仅用于测试/独立诊断的规划侧候选准入回调。
+
+    R1-S06：生产路径**不再使用**该 helper。``do_replan`` 的
+    ``candidate_validator=None`` 表示调用方没有注入执行安全事实，求解器
+    不执行任何执行层准入（不是“回退到保守检查”）；生产组装必须由
+    ``assembly`` 注入 ``ExecutionSafetyFacts.validate_trajectory``。
+    本函数保留给测试验证旧规划侧事实，不得被描述为生产回退。
+
+    回调对候选轨迹逐步复用 ``strict_braking_check`` 的规划侧事实
+    （q/u 硬限、qdot 制动感知），固定 ``k_hit_remaining=99``（不按请求
+    递减制造执行不存在的终段豁免）；TCP 依赖执行环境与真实球/时序，
+    传 ``env=None`` 不重复裁决。保存/恢复规划环境臂/球状态。
+
+    Args:
+        env: 规划环境（独立 MjData），须提供 get/set_arm_state 与 dt。
+        limits: 本回合执行用 RobotLimits。
+
+    Returns:
+        ``(X, U) -> str`` 回调；空串表示通过，否则为带步索引的拒绝原因。
+    """
+    dt = float(env.dt)  # type: ignore[attr-defined]
+    actuator_mode = int(getattr(env, "actuator_mode", 0))
+    nx = int(env.NX)  # type: ignore[attr-defined]
+    get_ball_state = getattr(env, "get_ball_state", None)
+    set_ball_state = getattr(env, "set_ball_state", None)
+
+    def _validate(X: np.ndarray, U: np.ndarray) -> str:
+        X_arr = np.asarray(X, dtype=np.float64)
+        U_arr = np.asarray(U, dtype=np.float64)
+        n_steps = int(U_arr.shape[0])
+        if X_arr.shape != (n_steps + 1, nx):
+            return (
+                "candidate shape mismatch: "
+                f"X={X_arr.shape}, U={U_arr.shape}, NX={nx}"
+            )
+        saved_arm = np.asarray(env.get_arm_state(), dtype=np.float64).copy()  # type: ignore[attr-defined]
+        saved_ball = None
+        if get_ball_state is not None:
+            ball_pos, ball_vel = get_ball_state()
+            saved_ball = (
+                np.asarray(ball_pos, dtype=np.float64).copy(),
+                np.asarray(ball_vel, dtype=np.float64).copy(),
+            )
+        try:
+            for k in range(n_steps):
+                ok, reason = strict_braking_check(
+                    X_arr[k],
+                    X_arr[k + 1],
+                    U_arr[k],
+                    limits,
+                    dt,
+                    k_hit_remaining=_EXECUTION_CANDIDATE_K_HIT_REMAINING,
+                    env=None,
+                    actuator_mode=actuator_mode,
+                )
+                if not ok:
+                    return f"step {k}: {reason}"
+            return ""
+        finally:
+            env.set_arm_state(saved_arm)  # type: ignore[attr-defined]
+            if saved_ball is not None and set_ball_state is not None:
+                set_ball_state(saved_ball[0], saved_ball[1])
+
+    return _validate
 
 
 def _array_sha256(array: object) -> str:

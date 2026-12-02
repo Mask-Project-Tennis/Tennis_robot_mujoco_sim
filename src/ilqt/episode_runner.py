@@ -915,6 +915,14 @@ class EpisodeRunner:
                 )
                 if execution_stop_reason is not None:
                     step_count += 1
+                    # R6-C：执行侧安全/观测停止成立时，同一步的协作终止事实
+                    # 仍是独立事实；先锁存再退出，由结果层按原优先级归因。
+                    if not self._stop_latched:
+                        stop_request = self._stop_requested(
+                            deadline_monotonic, cancellation
+                        )
+                        if stop_request is not None:
+                            self._latch_stop(stop_request)
                     break
 
                 # 检查点 9：execute 返回后（post_exec hook 之前）。该步已真实
@@ -938,6 +946,12 @@ class EpisodeRunner:
                 )
                 if execution_stop_reason is not None:
                     step_count += 1
+                    if not self._stop_latched:
+                        stop_request = self._stop_requested(
+                            deadline_monotonic, cancellation
+                        )
+                        if stop_request is not None:
+                            self._latch_stop(stop_request)
                     break
 
                 # 检查点 10：post_exec hook 后。该步完整执行，计数保留后退出。
@@ -1029,6 +1043,13 @@ class EpisodeRunner:
             if execution_stop_reason is not None:
                 metrics["execution_stop_reason"] = execution_stop_reason
                 metrics["safety_stop_count"] = 1
+                # R6-C：主循环观测器停止没有异常对象，必须把原始原因字符串
+                # 独立暴露给结果/产物；安全停止原因本身不再兼任详情字段。
+                if execution_stop_reason == "observation_error":
+                    metrics.setdefault(
+                        "observation_error",
+                        "contact observer reported observation_error",
+                    )
             # S11/C-002：仅软 deadline 超时分支追加 timed_out 键；超时不是安全
             # 事件，不写 execution_stop_reason/safety_stop_count。
             if self._timed_out:

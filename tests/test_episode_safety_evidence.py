@@ -60,14 +60,32 @@ from src.sim.episode.results import (
 )
 from src.sim.episode.types import V12EpisodeResult
 
+
+class _PassThroughPostHitSafety:
+    """测试替身：显式提供必需 safety 协议，不改写控制/不拒绝。"""
+
+    def __init__(self) -> None:
+        self.emergency_stop_count = 0
+        self.last_stop_reason: str | None = None
+
+
+    def filter(self, u: np.ndarray, arm_state: np.ndarray) -> tuple[np.ndarray, bool]:
+        return np.asarray(u, dtype=np.float64).copy(), True
+
+
+_PASS_THROUGH_SAFETY = _PassThroughPostHitSafety()
+
+
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _H2_TEST = _REPO_ROOT / "tests" / "test_episode_assessment_equivalence.py"
 _H2_MODULE_NAME = "_episode_assessment_h2_harness_b3"
 
 # 历史冻结实现 checkout（H2 层基线，e8416ef）；优先级：环境变量显式指定。
+# 缺省路径遵循仓库文档约定 <ROOT>/.worktrees/r1d-sim-integrity-history
+# （与 tests/test_episode_assessment_equivalence.py、baseline_contract.py 一致）。
 _LEGACY_BASE_ENV_VAR = "EPISODE_ASSESSMENT_LEGACY_BASE"
 _DEFAULT_LEGACY_BASE = (
-    _REPO_ROOT.parent / "r1d-sim-integrity-history"
+    _REPO_ROOT / ".worktrees" / "r1d-sim-integrity-history"
 )
 _FROZEN_LEGACY_HEAD = "e8416ef05e24a6757bbf778615ed07c17c79134f"
 
@@ -634,6 +652,7 @@ def test_post_hit_hold_truncates_on_observed_stop() -> None:
         total_horizon=10,
         follow_through_steps=2,
         recorder=None,
+        safety=_PASS_THROUGH_SAFETY,
     )
 
     assert steps == 3
@@ -660,6 +679,7 @@ def test_post_hit_hold_without_observer_keeps_legacy_step_count() -> None:
         total_horizon=10,
         follow_through_steps=2,
         recorder=None,
+        safety=_PASS_THROUGH_SAFETY,
     )
     assert steps == _POST_HIT_STEPS
     assert len(sim_component.X_history) == _POST_HIT_STEPS
@@ -681,6 +701,7 @@ def test_apply_post_hit_phase_gating_unchanged() -> None:
         follow_through_steps=0,
         recorder=None,
         ball_unreachable=False,
+        safety=_PASS_THROUGH_SAFETY,
     ) == (0, "unsafe")
     assert execution.step_calls == 0
 
@@ -694,6 +715,7 @@ def test_apply_post_hit_phase_gating_unchanged() -> None:
         follow_through_steps=0,
         recorder=None,
         ball_unreachable=True,
+        safety=_PASS_THROUGH_SAFETY,
     ) == (0, "ball_unreachable")
     assert execution.step_calls == 0
 
@@ -707,6 +729,7 @@ def test_apply_post_hit_phase_gating_unchanged() -> None:
         follow_through_steps=0,
         recorder=None,
         ball_unreachable=False,
+        safety=_PASS_THROUGH_SAFETY,
     ) == (2, None)
 
 

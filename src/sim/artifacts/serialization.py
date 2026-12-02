@@ -432,6 +432,9 @@ def build_episode_payload(
         "evaluation_skipped_reason",
         "timed_out",
         "cancelled",
+        "incomplete_reasons",
+        "incomplete_frames",
+        "observation_error",
     ):
         if extra_key in metrics:
             payload[extra_key] = _jsonable(metrics[extra_key])

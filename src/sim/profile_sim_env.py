@@ -258,6 +258,10 @@ class ProfileSimEnv(BoundRobotEnv):
             self.data.qpos[self._ball_qpos_start : self._ball_qpos_start + 3]
         )
 
+    def get_ball_truth_state(self) -> tuple[np.ndarray, np.ndarray]:
+        """读取物理球真值 (pos, vel)；本环境无估计器，等价于物理量。"""
+        return self.get_ball_pos(), self.get_ball_vel()
+
     def get_ball_vel(self) -> np.ndarray:
         """读取物理球线速度 (3,)（世界系）。"""
         return np.array(

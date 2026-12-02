@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import csv
+import importlib
 import json
 import sys
 from pathlib import Path
@@ -128,6 +129,54 @@ def test_data_paths_all_under_data_root(tmp_path, monkeypatch):
                 "exp26_tcp_grid/results.csv",
                 "exp18_fig_assets/timing.json"):
         assert paper_figs._data_path(rel) == (tmp_path / "root" / rel)
+
+
+# ---------------------------------------------------------------------------
+# 1b. 旧 import 方式的 MonkeyPatch 恢复合同（T7b）
+# ---------------------------------------------------------------------------
+# ``import paper_figs``（scripts/plot 在 sys.path）与 ``scripts.plot.paper_figs``
+# 是同一个模块对象，但历史测试正是走顶层 import 设置 DATA/PROJECT。facade 只重写
+# ``__getattr__``/``__setattr__`` 时，pytest MonkeyPatch 的删除/撤销恢复路径会绕过
+# ``__getattr__`` 直接 ``delattr`` facade 的 ``__dict__`` 而报 AttributeError。
+
+_FORWARDED_GLOBALS = ("PROJECT", "DATA", "OUT")
+
+
+def _facade_data_module():
+    """返回 facade 唯一权威的数据模块（scripts.plot.paper.data）。"""
+    return importlib.import_module("scripts.plot.paper.data")
+
+
+@pytest.mark.parametrize("name", _FORWARDED_GLOBALS)
+def test_legacy_facade_monkeypatch_writes_authority_and_undo_restores(
+    name, tmp_path, monkeypatch
+):
+    """旧 import 方式设置只写权威模块，undo 恢复原对象且 facade 无影子。"""
+    data_module = _facade_data_module()
+    original = getattr(data_module, name)
+    value = tmp_path / f"legacy-{name.lower()}"
+    monkeypatch.setattr(paper_figs, name, value)
+    assert getattr(paper_figs, name) == value
+    assert getattr(data_module, name) == value
+    assert name not in vars(paper_figs)
+    monkeypatch.undo()
+    assert getattr(data_module, name) is original
+    assert getattr(paper_figs, name) is original
+    assert name not in vars(paper_figs)
+
+
+def test_legacy_facade_monkeypatch_delattr_forwards_and_undo_restores(monkeypatch):
+    """旧 import 方式 delattr 也必须作用权威模块并由 undo 恢复（历史缺陷）。"""
+    data_module = _facade_data_module()
+    original = data_module.DATA
+    monkeypatch.delattr(paper_figs, "DATA")
+    assert "DATA" not in vars(data_module)
+    assert "DATA" not in vars(paper_figs)
+    with pytest.raises(AttributeError):
+        _ = paper_figs.DATA
+    monkeypatch.undo()
+    assert data_module.DATA is original
+    assert paper_figs.DATA is original
 
 
 def test_resolve_stats_explicit_wins(tmp_path):

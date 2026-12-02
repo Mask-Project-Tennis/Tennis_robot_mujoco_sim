@@ -19,11 +19,22 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+from src.ilqt.components.execution_physics import (
+    ACTIVE_HIT_FACE_SPEED_THRESHOLD as _EXEC_ACTIVE_SPEED_THRESHOLD,
+)
+from src.ilqt.components.execution_physics import (
+    REBOUND_RESTITUTION,
+    ExecutionPhysicsFacts,
+    collision_gate_enabled,
+    compute_rebound_velocity,
+    contact_face_speed,
+    is_ball_racket_contact,
+    refresh_kinematic_queries,
+)
 from src.ilqt.mpc_controller import MPCController
 from src.ilqt.robot_limits import RobotLimits
 from src.ilqt.run_control import cancellation_requested, deadline_reached
 from src.ilqt.tube_types import HittingTube, TubeConfig
-from src.sim.replay import compute_rebound_velocity
 
 if TYPE_CHECKING:
     from src.ilqt.components.protocols import SimExecutionEnv
@@ -31,7 +42,7 @@ if TYPE_CHECKING:
 
 # 主动命中判定的拍面速度阈值 [m/s]（接触时拍速 > 该值为主动击球，
 # ≤ 为被动接触；V11 约定，R1D 复用同一阈值）
-ACTIVE_HIT_FACE_SPEED_THRESHOLD = 0.3
+ACTIVE_HIT_FACE_SPEED_THRESHOLD = _EXEC_ACTIVE_SPEED_THRESHOLD
 
 # 球-拍接近门控的 V12 缺省几何（RM65 旧路径逐字保持；R1D 由
 # bundle.racket / 场景参数注入覆盖，见 Task 5 brief §4.5）
@@ -541,6 +552,11 @@ class SimComponent:
         self.physical_hit_step: int = -1
 
         self._step_count: int = 0
+        # R1-P05：真实执行物理步索引（含首次规划飞球 advance_ball、主段
+        # execute；尾段由 post_hit 的物理视图推进）。与主循环计划
+        # ``_step_count`` 分开：前者是安全窗口/预测事实的唯一步号来源，
+        # 后者保留原主段 budget/index 语义。
+        self._physical_step: int = 0
         # assemble_episode 会把初始状态放到 X_history[0]；评价时需扣除
         # 这一帧，避免把 500 个物理步统计成 501 帧。
         self.history_includes_initial_state: bool = False
@@ -550,6 +566,22 @@ class SimComponent:
     def get_arm_state(self) -> np.ndarray:
         """返回当前臂状态 [q(n), qdot(n)]，形状 (2n,)（n=env.NQ）。"""
         return self._env.get_arm_state()
+
+    def prediction_facts(self) -> ExecutionPhysicsFacts:
+        """导出预测侧可复用的执行层只读物理事实（R1-S04）。"""
+        ball_geom_id: int | None = None
+        racket_geom_ids: tuple[int, ...] | None = None
+        if self._contact_geom_ids is not None:
+            ball_geom_id = int(self._contact_geom_ids[0])
+            racket_geom_ids = tuple(int(v) for v in self._contact_geom_ids[1])
+        return ExecutionPhysicsFacts(
+            k_hit=int(getattr(self._mpc, "_k_hit", 0)),
+            step=int(self._physical_step),
+            ball_was_hit=bool(self.ball_was_hit),
+            always_collision=bool(self._always_collision),
+            ball_geom_id=ball_geom_id,
+            racket_geom_ids=racket_geom_ids,
+        )
 
     @property
     def execution_stop_reason(self) -> str | None:
@@ -583,8 +615,9 @@ class SimComponent:
             ``None``；观测器原因由 ``execution_stop_reason`` 属性合并）。
         """
         env = self._env
-        # 墙判定读的是最新几何位置，必须先把运动学刷新到本步末状态。
-        env.update_kinematics()
+        # 墙判定读的是最新几何位置；显式刷新 kinematics→comPos 查询量，
+        # 不依赖 mj_forward、不改积分器状态。
+        refresh_kinematic_queries(env)
         if (
             self._x_wall_enabled
             and self._hard_x_body_ids
@@ -626,7 +659,7 @@ class SimComponent:
                 begin_phase("execution")
 
         # ---- PRE-step 诊断（V11 1428-1471）----
-        env.update_kinematics()
+        refresh_kinematic_queries(env)
         ball_pos = env.get_ball_pos()
         p_ee_cur = env.get_ee_pos()
         n_rack_cur = env.get_ee_normal()
@@ -668,13 +701,12 @@ class SimComponent:
         # ---- 碰撞窗口管理（V11 1914-1923）----
         # --always-collision（chat14 验证）：击球前常开，绕过 k_hit/距离窗口
         # 判定，用于核对"窗口外本会发生的接触被屏蔽"是否改变裁决
-        enable_collision = False
-        if not self.ball_was_hit and (
-            self._always_collision
-            or (k_hit <= 30 and dist_cur < 0.35)
-            or k_hit <= 10
-        ):
-            enable_collision = True
+        enable_collision = collision_gate_enabled(
+            ball_was_hit=self.ball_was_hit,
+            always_collision=self._always_collision,
+            k_hit=k_hit,
+            distance=dist_cur,
+        )
         env.set_arm_collision(enable_collision)
 
         # 记录碰撞前的球速度（用于弹性反弹计算，get_ball_vel 已返回 copy）
@@ -726,7 +758,7 @@ class SimComponent:
         # 顺序一次追加（C-004：与 advance_ball 同口径同顺序）。
 
         # ---- pos_error 记录（V11 2071-2073）----
-        env.update_kinematics()
+        refresh_kinematic_queries(env)
         pos_err = float(np.linalg.norm(env.get_ee_pos() - p_hit))
         self.pos_error_history.append(pos_err)
 
@@ -744,13 +776,13 @@ class SimComponent:
         if ball_racket_hit and not self.ball_was_hit:
             self.ball_was_hit = True
             self.hit_step = step
-            env.update_kinematics()
+            refresh_kinematic_queries(env)
             self.p_ee_at_hit = env.get_ee_pos().copy()
             self.ball_pos_at_hit = ball_pos_new.copy()
             # 反弹物理委托到 replay.py 共享函数（消除重复公式）
             n_racket = env.get_ee_normal()
             v_ee = env.get_ee_vel()
-            v_ball_rebound = compute_rebound_velocity(ball_vel_before_step, v_ee, n_racket, e=0.8)
+            v_ball_rebound = compute_rebound_velocity(ball_vel_before_step, v_ee, n_racket, e=REBOUND_RESTITUTION)
             env.set_ball_vel(v_ball_rebound)
             # 本逻辑步的最终球速度取反弹后的速度（与 set_ball_vel 写入的
             # env 状态一致，保证 ball_vel_history 记录的是该帧真实速度）
@@ -766,6 +798,7 @@ class SimComponent:
         )
 
         self._step_count += 1
+        self._physical_step += 1
 
     def _record_step_histories(
         self,
@@ -806,14 +839,33 @@ class SimComponent:
         )
 
     def _current_contact_speed(self) -> float:
-        """取当前物理步的拍面速度标量 [m/s]。
+        """取当前物理步的拍面速度标量 [m/s]（委托单一执行物理实现）。
 
-        R1D（注入接触 ID）用 ``get_racket_face_speed()``（拍面中心线速度）；
-        RM65 旧路径用末端线速度模（与 legacy 判定逐字一致）。
+        R1D（注入接触 ID）用 ``get_racket_face_speed()``；RM65 旧路径用
+        末端线速度模（与 legacy 判定逐字一致）。
         """
-        if self._contact_geom_ids is not None:
-            return float(self._env.get_racket_face_speed())
-        return float(np.linalg.norm(self._env.get_ee_vel()))
+        return contact_face_speed(self._env, self.prediction_facts())
+
+    def _is_ball_racket_contact(self, contact: Any) -> bool:
+        """判断一个 MuJoCo 接触是否为球—拍物理接触（委托单一实现）。
+
+        R2-S01：判据集中在 ``execution_physics.is_ball_racket_contact``；
+        R1D 要求 ``contact.dist <= 0``，旧 RM65 名称判据不加 dist 过滤，
+        与执行层语义逐位一致。
+
+        Args:
+            contact: MuJoCo ``data.contact[i]``。
+
+        Returns:
+            True 表示该接触为球—拍命中接触。
+        """
+        facts = self.prediction_facts()
+        return is_ball_racket_contact(
+            contact,
+            ball_geom_id=facts.ball_geom_id,
+            racket_geom_ids=facts.racket_geom_ids,
+            model=self._env.model,  # type: ignore[union-attr]
+        )
 
     def _is_ball_racket_pair(self, contact: Any) -> bool:
         """判断接触是否为球—拍对（**不做** dist 过滤，供事件采集用）。
@@ -947,39 +999,6 @@ class SimComponent:
             "contact_events": [event.to_dict() for event in self.contact_events],
         }
 
-    def _is_ball_racket_contact(self, contact: Any) -> bool:
-        """判断一个 MuJoCo 接触是否为球—拍物理接触。
-
-        - R1D（构造时注入接触 ID）：按解析出的 ball/racket geom ID
-          匹配，并要求 ``contact.dist <= 0``（真实物理接触）。dist 过滤
-          是防御纵深/语义自洽约束：MuJoCo 3.9 斜圆柱显式 pair 在
-          pair_margin=-1 关闭态下可产生 dist>0 的幽灵接触点（本仓实测，
-          见 tests/test_r1d_sim_pipeline.py 的合成幽灵接触单测），而
-          "物理接触"语义要求 dist<=0 —— 防止未来调用方在窗口外/
-          常开等绕过窗口管理的路径上复用本判定时把幽灵点误判命中。
-          当前 execute() 调用图中窗口关闭即不扫描，该过滤不改变既有
-          行为；球碰连杆/地面/机身天然不匹配球—拍 ID 对。
-        - 缺省（旧 RM65 路径）：geom 名子串判定（"ball"/"racket"），
-          行为与 V11 逐字一致（不追加 dist 过滤，RM65 回归红线）。
-
-        Args:
-            contact: MuJoCo 接触结构（data.contact[i]）。
-
-        Returns:
-            True 表示该接触为球—拍命中接触。
-        """
-        if self._contact_geom_ids is not None:
-            ball_id, racket_ids = self._contact_geom_ids
-            g1, g2 = int(contact.geom1), int(contact.geom2)
-            is_ball_racket_pair = (
-                (g1 == ball_id and g2 in racket_ids)
-                or (g2 == ball_id and g1 in racket_ids)
-            )
-            return is_ball_racket_pair and float(contact.dist) <= 0.0
-        g1 = self._env.model.geom(contact.geom1).name  # type: ignore[union-attr]
-        g2 = self._env.model.geom(contact.geom2).name  # type: ignore[union-attr]
-        return ("ball" in g1 or "ball" in g2) and ("racket" in g1 or "racket" in g2)
-
     def advance_ball(
         self,
         elapsed_s: float,
@@ -1065,6 +1084,7 @@ class SimComponent:
             self._record_step_histories(
                 x_current, u_hold, ball_pos_adv, env.get_ball_vel(),
             )
+            self._physical_step += 1
             completed_steps += 1
             # B3/S4：已完成步记录保留；观测器一旦锁存停止原因立即截断后续步进
             if observer is not None and getattr(observer, "stop_reason", None) is not None:

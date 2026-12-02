@@ -430,6 +430,18 @@ def run_recovery_hold(
             _latch_terminal_fact(run_metrics, cancelled=(fact == "cancelled"))
             return _terminal_outcome(start, end, steps, fact=fact)
 
+        # T5/I3：恢复保持段同样向真实安全滤波提供本步有限恢复窗口；
+        # 主段预算已结束（remaining_main=0），剩余恢复步作为尾段预算。
+        # 窗口构造由 assembly 提供（本模块不反向依赖具体安全实现）。
+        set_window = getattr(assembly, "set_recovery_window", None)
+        if callable(set_window):
+            set_window(
+                physical_step=int(_step),
+                remaining_main_steps=0,
+                remaining_post_hit_steps=max(
+                    0, int(protocol.total_steps) - int(_step)
+                ),
+            )
         safe_u, is_safe = safety.filter(control, arm_state)
         if not is_safe:
             reason = getattr(safety, "last_stop_reason", None) or "safety_filter_stop"

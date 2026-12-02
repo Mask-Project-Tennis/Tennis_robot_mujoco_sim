@@ -499,6 +499,7 @@ def _recovery_safety_stop_reason(run_metrics: Mapping[str, Any]) -> str | None:
     if reason in {
         "observed_forbidden_contact",
         "observation_error",
+        "observation_error_reason",
         "safety_filter_stop",
     }:
         return reason
@@ -1616,6 +1617,24 @@ def build_result(
         execution_stop_reason=execution_status["execution_stop_reason"],
     )
 
+    # R4-01：观测异常回合保留已执行帧，但缺失的球速不能伪装成真实采样。
+    # 在结果构造阶段把 NaN 替换为显式零占位，并记录 incomplete_reasons /
+    # incomplete_frames 供 JSON 产物核验；未观测值不得被读取方当作实测值。
+    incomplete_reasons: list[str] = []
+    incomplete_frames: list[int] = []
+    observation_error_fact = str(run_metrics.get("observation_error") or "") or (
+        "observation_error"
+        if str(execution_status.get("execution_stop_reason") or "") == "observation_error"
+        else ""
+    )
+    if observation_error_fact:
+        finite_mask = np.asarray(np.isfinite(ball_vel_arr).all(axis=1), dtype=bool)
+        bad_frames = np.flatnonzero(~finite_mask)
+        if bad_frames.size:
+            incomplete_reasons = ["observation_error"]
+            incomplete_frames = [int(i) for i in bad_frames]
+            ball_vel_arr = np.where(finite_mask[:, None], ball_vel_arr, 0.0)
+
     metrics: dict[str, Any] = {
         "total_steps": int(run_metrics.get("total_steps", 0)),
         "safe_steps": int(run_metrics.get("safe_steps", 0)),
@@ -1624,6 +1643,11 @@ def build_result(
         "unsafe": bool(run_metrics.get("unsafe", False)),
         "first_plan_ms": float(run_metrics.get("first_plan_ms", 0.0)),
         "wall_time_s": float(t_total),
+        "observation_error": (
+            str(run_metrics.get("observation_error"))
+            if run_metrics.get("observation_error") is not None
+            else None
+        ),
         "mpc_time_s": float(t_mpc),
         "phase_timings": {
             "total_s": float(t_total),
@@ -1712,6 +1736,10 @@ def build_result(
     # 接触事件与新旧命中口径放入 result.metrics，供产物 writer 使用。
     # 只新增键，不改管线顺序/数值/筛选；旧 metric 键逐字不变。
     metrics.update(sim_component.contact_summary())
+    if incomplete_reasons:
+        # 显式不完整标记：写入者据此落盘失败/不完整回合，而不是伪装完成采样。
+        metrics["incomplete_reasons"] = incomplete_reasons
+        metrics["incomplete_frames"] = incomplete_frames
 
     # S11/C-002：超时/取消/规划失败只在事实存在时提升到顶层 metrics，让
     # _inject_execution_status 与最终产物看到同一份输入；正常路径键集不变。

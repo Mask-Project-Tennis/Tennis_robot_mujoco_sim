@@ -60,6 +60,24 @@ def fake_clock(monkeypatch: Any) -> _Clock:
     return clock
 
 
+class _PassThroughSafety:
+    """测试直通安全器：不改写命令、始终安全（生产使用真实 SafetyComponent）。"""
+
+    def __init__(self) -> None:
+        self.emergency_stop_count = 0
+        self.last_stop_reason: str | None = None
+
+    def filter(self, u_cmd, arm_state):
+        return u_cmd, True
+
+    def set_recovery_window(self, window: object) -> None:
+        self.last_recovery_window = window
+
+    def reset_recovery_tracking(self) -> None:
+        self.last_recovery_window = None
+
+
+
 class _CountingMPC(_RunnerMPC):
     """最小 MPC 替身 + start/stop 调用计数（MC-12 预取消零规划用）。"""
 
@@ -391,6 +409,7 @@ def _post_hit_fixtures(
         sim_component=component,
         recorder=None,
         mpc=SimpleNamespace(ball_unreachable=False),
+        safety=_PassThroughSafety(),
     )
     return prep, assembly
 

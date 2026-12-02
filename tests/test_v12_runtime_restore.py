@@ -34,28 +34,33 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 pytest.importorskip("mujoco")
 
-import rm65_mpc_v12 as v12  # noqa: E402
-from src.ilqt.robot_limits import RobotLimits  # noqa: E402
-from src.sim import (  # noqa: E402
+import rm65_mpc_v12 as v12
+
+from src.ilqt.robot_limits import RobotLimits
+from src.robot.constants import INIT_Q_REAL
+from src.sim import (
     episode_runtime,
+)
+from src.sim import (
     v12_episode as v12_episode_module,
+)
+from src.sim import (
     v12_robot_adapter as adapter,
 )
-from src.sim.episode_artifacts import (  # noqa: E402
+from src.sim.episode_artifacts import (
     build_replay_bundle,
     config_from_dict,
     config_to_dict,
     load_episode_artifacts,
     write_episode_artifacts,
 )
-from src.sim.episode_runtime import (  # noqa: E402
+from src.sim.episode_runtime import (
     apply_runtime_limits,
     apply_runtime_overrides,
     resolve_runtime_options,
     resolve_runtime_overrides,
 )
-from src.sim.v12_episode import run_v12_episode  # noqa: E402
-from src.robot.constants import INIT_Q_REAL  # noqa: E402
+from src.sim.v12_episode import run_v12_episode
 
 _RM65_SHORT_ARGV = [
     "--serve-box",
@@ -309,6 +314,7 @@ def test_explicit_false_zero_and_none_override_saved(
     record = captures.last
     assert len(captures.runs) == 2
     assert third.X.shape[0] > 1
+    assert third.metrics["total_steps"] > 0
     assert record["always_collision"] is False
     limits = record["mpc_limits"]
     assert float(limits.max_tcp_speed) == float("inf")

@@ -332,6 +332,10 @@ class _StubMPC(_RunnerMPC):
     effective_backend = "python-analytic"
     ball_unreachable = False
 
+    def set_execution_safety_factory(self, factory: object) -> None:
+        """R1-S02：装配可传入 worker 安全事实工厂；本替身只记录。"""
+        self.execution_safety_factory = factory
+
     def __init__(
         self,
         planning: Any,
@@ -344,6 +348,16 @@ class _StubMPC(_RunnerMPC):
         super().__init__()
         self.stop_calls = 0
         self.objective_injection = objective_injection
+        self.execution_candidate_validator: Any = None
+        self.execution_candidate_initializer: Any = None
+
+    def set_execution_candidate_validator(self, validator: Any) -> None:
+        """记录装配阶段注入的执行安全候选准入回调。"""
+        self.execution_candidate_validator = validator
+
+    def set_execution_candidate_initializer(self, initializer: Any) -> None:
+        """记录装配阶段注入的候选初值修复回调。"""
+        self.execution_candidate_initializer = initializer
 
     def stop(self) -> None:
         self.stop_calls += 1
@@ -845,10 +859,11 @@ def test_facade_forbidden_contact_same_boundary_cancel_safety_wins(
     assert metrics["safe_steps"] == 0
     assert len(result.U) == 1
     assert len(result.X) == metrics["total_steps"] + 1
-    # post_hit 入口先看到取消事实并回写，不执行未滤波保持步。
+    # post_hit 入口先锁存全部事实：安全停止（execution_stop）优先于协作取消，
+    # 因此 skupped_reason 为 execution_stop 而非 cancelled；取消事实仍记录。
     assert metrics["cancelled"] is True
     assert metrics["post_hit_steps"] == 0
-    assert metrics["post_hit_skipped_reason"] == "cancelled"
+    assert metrics["post_hit_skipped_reason"] == "execution_stop"
     assert metrics["execution_outcome"] == "failed"
     assert metrics["status"] == "error"
     assert metrics["failure_reason"] == "observed_forbidden_contact"

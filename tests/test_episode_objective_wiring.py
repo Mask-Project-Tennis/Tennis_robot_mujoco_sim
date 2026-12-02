@@ -141,7 +141,24 @@ class _RecordingMPC:
         self.kwargs = kwargs
         # ``_effective_backend`` 读取求解器实际后端标签。
         self.effective_backend = "python-analytic"
+        # I1：真实组装会注入执行安全候选准入回调；替身记录后即可断言透传。
+        self.execution_candidate_validator: Any = None
+        self.execution_candidate_initializer: Any = None
+        # R1-S02：真实组装会注入 worker 专属执行安全工厂；替身记录后断言透传。
+        self.execution_safety_factory: Any = None
         _RecordingMPC.instances.append(self)
+
+    def set_execution_candidate_validator(self, validator: Any) -> None:
+        """记录说明：组装阶段必须把执行安全回调注入真实控制器。"""
+        self.execution_candidate_validator = validator
+
+    def set_execution_candidate_initializer(self, initializer: Any) -> None:
+        """记录说明：组装阶段必须把候选初值修复回调注入真实控制器。"""
+        self.execution_candidate_initializer = initializer
+
+    def set_execution_safety_factory(self, factory: Any) -> None:
+        """记录说明：异步 worker 必须获得独立执行安全上下文工厂。"""
+        self.execution_safety_factory = factory
 
 
 def _joint_names_from_prep(prep: Any) -> tuple[str, ...]:

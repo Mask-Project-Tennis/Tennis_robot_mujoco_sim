@@ -39,6 +39,7 @@ from src.ilqt.tube_types import TubeConfig
 from src.sim.collision_checks import ForbiddenContactChecker
 from src.sim.configuration.types import ResolvedV12Config
 from src.sim.contact_observation import build_contact_observer
+from src.sim.episode.execution_safety import ExecutionSafetyFacts
 from src.sim.episode.hooks import _seed_ball_history, build_execution_hooks
 from src.sim.episode.preparation import (
     EpisodePreparation,
@@ -335,11 +336,80 @@ class EpisodeAssembly:
     # B5/S12：权威拍面 geom 名（D-006 单源），随评价证据透传到 v3 评分；
     # None 表示该装配没有 R1D 拍面几何事实（RM65 路径），v3 评分据此 fail-closed。
     contact_face_geom_name: str | None = None
+    # T5：主段有限恢复窗口的步预算状态（可变 dict；execution 在 runner.run
+    # 前写入本回合生效的 max_steps，hook 每步读取并生成 RecoveryWindow）。
+    # None 表示旧装配/测试替身未启用有限恢复声明。
+    recovery_window_state: dict[str, int] | None = None
+
+    def set_recovery_window(
+        self,
+        *,
+        physical_step: int,
+        remaining_main_steps: int,
+        remaining_post_hit_steps: int,
+    ) -> None:
+        """把本步有限恢复预算交给安全滤波（仅真实安全器实现该能力）。"""
+        setter = getattr(self.safety, "set_recovery_window", None)
+        if not callable(setter):
+            return
+        from src.ilqt.components.predictive_safety import RecoveryWindow
+
+        setter(
+            RecoveryWindow(
+                physical_step=int(physical_step),
+                remaining_main_steps=int(remaining_main_steps),
+                remaining_post_hit_steps=int(remaining_post_hit_steps),
+            )
+        )
 
 
 # ---------------------------------------------------------------------------
 # 阶段入口
 # ---------------------------------------------------------------------------
+
+
+def _recovery_control_bounds(execution: Any) -> np.ndarray:
+    """读取执行环境控制盒（与 ``PredictiveSafetyFilter._control_range`` 同源）。"""
+    control_range = getattr(execution, "control_range", None)
+    if control_range is not None:
+        return np.asarray(control_range, dtype=np.float64).copy()
+    nu = int(getattr(execution, "NU", execution.model.actuator_ctrlrange.shape[0]))
+    return np.asarray(execution.model.actuator_ctrlrange[:nu], dtype=np.float64).copy()
+
+
+def _build_recovery_tail_control(
+    prep: Any, execution: Any
+) -> Any:
+    """构造 T5 尾段控制函数（复用 T4 唯一 ``post_hit_hold_control``）。"""
+    # 延迟导入：assembly 是 sim 装配层，可单向依赖 ilqt/sim 模块；此处避免
+    # 模块导入期形成 post_hit -> assembly 的循环。
+    from src.ilqt.components.execution_physics import ActuatorGravityPolicy
+    from src.sim.episode.post_hit import post_hit_hold_control
+
+    is_position_mode = bool(prep.is_position_mode)
+    gravity_policy = None if is_position_mode else ActuatorGravityPolicy()
+    nq = int(execution.NQ)
+    bounds = _recovery_control_bounds(execution)
+
+    def _tail_control(arm_state: Any, *, env: Any = None) -> Any:
+        # R6-B：重力策略必须按调用方给定的物理环境计算。生产尾段调用
+        # 使用 live execution；预测/有限恢复调用必须传入隔离工作区环境，
+        # 不能把 live 环境隐式捕获进预测路径。重力只依赖模型常量与
+        # arm_state，两环境模型逐字段一致时结果相同（有合同测试）。
+        policy_env = execution if env is None else env
+        gravity = (
+            None if gravity_policy is None
+            else gravity_policy(policy_env, np.asarray(arm_state, dtype=np.float64))
+        )
+        return post_hit_hold_control(
+            arm_state,
+            is_position_mode=is_position_mode,
+            nq=nq,
+            control_bounds=bounds,
+            gravity=gravity,
+        )
+
+    return _tail_control
 
 
 def assemble_episode(
@@ -428,10 +498,24 @@ def assemble_episode(
     x_wall_kwargs: dict[str, Any] = {}
     # 禁止接触观察器只在 R1D 分支构建；RM65 保持 None（legacy 兼容）。
     contact_observer: Any = None
+    contact_checker: Any = None
+    # R5-02：仅 V12 装配把 actuator 映射的重力前馈显式绑定到安全链路；
+    # 历史/直接 API 调用保持 6eb 无重力语义。
+    from src.ilqt.components.execution_physics import ActuatorGravityPolicy
+
+    # R6-B：策略对象不绑定 live 环境/单 scratch；每次调用使用传入环境的
+    # 完整 data 快照在按模型隔离的 scratch 上计算，fork 后各自独占 scratch。
+    gravity_policy = None if prep.is_position_mode else ActuatorGravityPolicy()
     if robot_id == "rm65":
-        # 旧 RM65 路径：默认滤波参数构造（与 T0 逐位一致）
+        # 旧 RM65 路径：默认滤波参数构造（与 T0 逐位一致）；T5 起启用
+        # 有限恢复能力，因此窗口缺失时必须 fail-closed（require=True）。
         safety = PredictiveSafetyFilter(
-            execution, limits, is_position_mode=prep.is_position_mode,
+            execution,
+            limits,
+            is_position_mode=prep.is_position_mode,
+            recovery_tail_control=_build_recovery_tail_control(prep, execution),
+            require_recovery_window=True,
+            gravity_control=gravity_policy,
         )
         hard_x_body_ids = _resolve_body_ids(
             execution.model, tuple(bundle.x_wall.body_names),
@@ -449,6 +533,7 @@ def assemble_episode(
             execution.model, tuple(bundle.protected_contacts),
         )
         checker = ForbiddenContactChecker.from_env(execution, pairs)
+        contact_checker = checker
         safety = PredictiveSafetyFilter(
             execution,
             limits,
@@ -458,6 +543,9 @@ def assemble_episode(
             contact_checker=checker,
             x_wall_body_names=tuple(bundle.x_wall.body_names),
             x_wall_limit=float(bundle.x_wall.limit),
+            recovery_tail_control=_build_recovery_tail_control(prep, execution),
+            require_recovery_window=True,
+            gravity_control=gravity_policy,
         )
         # S2/S4：观察器挂到执行环境上，由真实物理步驱动；初始位形在这里
         # 立即检查，initial 违例时 runner 不会执行第一步。
@@ -465,6 +553,78 @@ def assemble_episode(
         execution.set_contact_observer(contact_observer)
         contact_observer.check_initial(
             np.array(execution.data.qpos, copy=True),
+        )
+
+    # I1：把组装时真实执行安全事实（同一 RobotLimits/控制模式/墙体/保护对）
+    # 冻结为只读上下文，并以窄回调注入规划；规划准入与执行层看到同一组
+    # 硬条件（TCP 1.8、k_hit=99、X 墙、禁止对），不再用规划默认值冒充。
+    execution_safety = ExecutionSafetyFacts(
+        execution,
+        limits,
+        is_position_mode=prep.is_position_mode,
+        enable_x_wall=bool(bundle.x_wall.enabled),
+        x_wall_body_names=tuple(bundle.x_wall.body_names),
+        x_wall_limit=float(bundle.x_wall.limit),
+        contact_checker=contact_checker,
+        gravity_control=gravity_policy,
+    )
+    mpc.set_execution_candidate_validator(
+        execution_safety.validate_trajectory
+    )
+    # C：仅当原初值被执行准入拒绝时，用原制动律生成可执行初始猜测
+    # （不改变目标、预算、控制盒或安全阈值）。
+    mpc.set_execution_candidate_initializer(
+        execution_safety.repair_initial_sequence
+    )
+    # R1-S02：异步 worker 必须拿到自己的安全上下文克隆（独立 kin env 与
+    # 独立禁止对检查器数据），不能复用主线程规划事实或 live 检查器数据。
+    mpc.set_execution_safety_factory(execution_safety.fork)
+
+    # T5：主段每步由 runner 的 pre_plan hook 提供有限恢复窗口（含当前待执行
+    # 步与尾段 20 步）；窗口只描述本步执行事实，不承诺原计划后续安全。
+    from src.ilqt.components.predictive_safety import RecoveryWindow
+    from src.sim.episode.post_hit import _POST_HIT_STEPS
+
+    recovery_window_state: dict[str, int] = {"max_steps": int(prep.total_steps)}
+
+    def _update_recovery_window(ctx: object) -> None:
+        # 兼容只实现两步 filter 协议的最小安全替身：真实
+        # PredictiveSafetyFilter 提供 set_recovery_window；无该能力时不注入
+        # 窗口（相应测试替身不承担有限恢复验证职责）。
+        set_window = getattr(safety, "set_recovery_window", None)
+        if not callable(set_window):
+            return
+        step = int(getattr(ctx, "step_count", 0))
+        if step == 0 and not recovery_window_state.get("epoch_reset"):
+            # R1-P05：新回合首个执行步边界重置窗口消费/epoch 跟踪。
+            reset_tracking = getattr(safety, "reset_recovery_tracking", None)
+            if callable(reset_tracking):
+                reset_tracking()
+            recovery_window_state["epoch_reset"] = 1
+        max_steps = int(recovery_window_state["max_steps"])
+        remaining_main = max(0, max_steps - step)
+        # R1-P05：窗口的 physical_step 必须来自真实执行边界（含首飞
+        # advance_ball），不能沿用主循环计划步；主预算/剩余步仍按原
+        # ``ctx.step_count`` 语义计算（首飞不消耗主段 budget）。
+        physical_step = step
+        facts_fn = getattr(sim_component, "prediction_facts", None)
+        if callable(facts_fn):
+            try:
+                facts = facts_fn()
+                candidate = int(getattr(facts, "step", -1))
+            except Exception:  # noqa: BLE001 - 事实读取失败走计划步回退
+                candidate = -1
+            if candidate >= 0:
+                physical_step = candidate
+        if remaining_main + _POST_HIT_STEPS <= 0:
+            set_window(None)
+            return
+        set_window(
+            RecoveryWindow(
+                physical_step=physical_step,
+                remaining_main_steps=remaining_main,
+                remaining_post_hit_steps=_POST_HIT_STEPS,
+            )
         )
 
     ball_radius = float(scene_cfg.get("ball_radius", DEFAULT_BALL_RADIUS))
@@ -508,6 +668,12 @@ def assemble_episode(
         # C-003/C-008：RM65 执行层 X 墙锁存参数（R1D 空 dict → 缺省无墙）。
         **x_wall_kwargs,
     )
+
+    # R1-S04：安全预测绑定执行层物理视图，使主段多步预测复用真实碰撞窗口
+    # （ball_was_hit/always_collision/k_hit/dist 判定），不再看模型残留态。
+    bind_physics = getattr(safety, "bind_execution_physics", None)
+    if callable(bind_physics):
+        bind_physics(sim_component)
     sim_component.X_history = [prep.x0.copy()]
     sim_component.history_includes_initial_state = True
     # R07：球位置/速度 history 首帧必须与环境实际初态（p0_real/v0_real）
@@ -528,6 +694,7 @@ def assemble_episode(
         perception=perception,
         safety=safety,
         executor=sim_component,
+        pre_plan_hooks=[_update_recovery_window],
         on_executed_hooks=list(on_executed_hooks),
         post_exec_hooks=list(post_exec_hook_list),
         # B3/T8：执行调用证据（started/completed/raised）由 runner 唯一执行
@@ -554,4 +721,5 @@ def assemble_episode(
         obs_gate=obs_gate,
         contact_observer=contact_observer,
         contact_face_geom_name=contact_face_geom_name,
+        recovery_window_state=recovery_window_state,
     )

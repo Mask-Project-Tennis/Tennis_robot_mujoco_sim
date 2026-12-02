@@ -17,8 +17,8 @@ RobotInterface 负责，球感知由 BallPerceiver 负责。
 import logging
 from pathlib import Path
 
-import numpy as np
 import mujoco
+import numpy as np
 from numpy.typing import NDArray
 
 from src.ilqt.ball_predictor import BallPredictor
@@ -50,6 +50,24 @@ class PlanningEnv:
 
     # 左臂关节数（rm65_model.xml 含双臂，C++ 线性化需维持左臂位姿）
     LEFT_ARM_NQ: int = 6
+
+    @classmethod
+    def build_planning_env(
+        cls, model_path: Path | str | None = None, *, dt: float = 0.005
+    ) -> "PlanningEnv":
+        """构造规划环境（真机单臂模型，无球物理）。
+
+        ``AsyncReplanner`` legacy 延迟构造路径按此能力入口创建独立规划
+        环境；真机规划环境本身就是纯计算模型，不需要额外模型裁剪。
+
+        Args:
+            model_path: MuJoCo 模型路径；None 时使用默认模型。
+            dt: 仿真步长（秒）。
+
+        Returns:
+            新的规划环境实例。
+        """
+        return cls(model_path, dt=dt)
 
     def __init__(
         self,

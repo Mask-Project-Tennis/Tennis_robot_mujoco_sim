@@ -529,6 +529,12 @@ T5 legacy 判定（`ArtifactReadSession.load_view`）只看三个信号：
 `ArtifactIntegrityError` 都是 `ValueError` 子类（兼容既有 `except
 ValueError` 调用方）；`NonFiniteArtifactContentError` 同样是 `ValueError`
 子类。文件系统 IO 失败仍是 `OSError`，不会被协议异常吞并。
+**观测不完整回合（R4-01）**：`post-hit` 保持段 `step_full` 已执行随后
+观测失败时，结果层保留已执行帧，并把缺失的 `ball_vel` 以显式零占位写入、
+同时在 JSON 顶层记录 `incomplete_reasons=["observation_error"]` 与
+`incomplete_frames=[...]`（存在才写，正常回合不新增键）；NPZ 仍只允许有限
+值。读取方必须把这两个键视为“该帧球速未观测”，不得作为实测数据使用。
+
 
 **协作 reader/writer 的跨进程互斥由 `O_CREAT|O_EXCL` 锁文件保证**（同一
 主机、同一文件系统；包括经本包进入的并发 reader/writer 与“写入后立即
