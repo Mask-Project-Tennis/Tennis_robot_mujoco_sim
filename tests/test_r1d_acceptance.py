@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import json
 import shutil
 import threading
@@ -3807,11 +3808,16 @@ def _append_send_row(attempt_dir: Path) -> None:
         row.update(
             {
                 "step": "0",
-                "accepted_at": "1000.500",
                 "code": "0",
                 "code_name": "ok",
             }
         )
+        # 兼容旧/新两代发送记录表头：旧格式只有 accepted_at，新格式要求真实调用时刻。
+        if "call_started_at" in fields:
+            row["call_started_at"] = "1000.500"
+            row["call_returned_at"] = "1000.501"
+        else:
+            row["accepted_at"] = "1000.500"
         for index in range(7):
             row[f"target_model_{index}"] = "0.0"
         rows.append(row)
@@ -4546,3 +4552,752 @@ def test_joint_tracking_case_requires_passing_evidence_r05() -> None:
     with_failure = evaluate_acceptance(records, view, joint_tracking=failed_evidence)
     assert with_failure.verdict == "fail"
     assert any("关节跟踪未通过" in reason for reason in with_failure.reasons)
+
+
+# ===========================================================================
+# S3：旧发送记录集中读取、显式格式判定与 evidence_notes（不改旧判据）
+# ===========================================================================
+
+def _to_legacy_send_csv(output_dir: Path) -> None:
+    """把 v2 发送 CSV 改写为完整旧表头（保留 accepted_at=原调用开始时刻）。"""
+
+    def _mutate(
+        fields: list[str], rows: list[dict[str, str]]
+    ) -> tuple[list[str], list[dict[str, str]]]:
+        new_rows: list[dict[str, str]] = []
+        for row in rows:
+            new_row = {field: "" for field in _LEGACY_SEND_FIELDS}
+            new_row.update(
+                {
+                    "step": row["step"],
+                    "accepted_at": row["call_started_at"],
+                    "code": row["code"],
+                    "code_name": row["code_name"],
+                }
+            )
+            for index in range(7):
+                new_row[f"target_model_{index}"] = row[f"target_model_{index}"]
+            new_rows.append(new_row)
+        return _LEGACY_SEND_FIELDS, new_rows
+
+    _rewrite_send_csv(output_dir, _mutate)
+
+
+def _attempt_file_hashes(output_dir: Path) -> dict[str, str]:
+    """attempt 目录内每个文件的 sha256（验证重评估不改写原件）。"""
+    return {
+        path.name: hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in sorted(output_dir.iterdir())
+        if path.is_file()
+    }
+
+
+def _legacy_attempt(tmp_path: Path, name: str) -> Path:
+    """跑一次 hold 并改写为“旧格式 attempt”（旧表头 + 摘要缺 records_format）。"""
+    output_dir = _new_hold_attempt(tmp_path, name)
+    _to_legacy_send_csv(output_dir)
+    _rewrite_summary_file(output_dir, lambda data: data.pop("records_format", None))
+    return output_dir
+
+
+_LEGACY_SEND_FIELDS: list[str] = [
+    "step",
+    "accepted_at",
+    "code",
+    "code_name",
+    *(f"target_model_{index}" for index in range(7)),
+]
+
+
+def _new_hold_attempt(tmp_path: Path, name: str) -> Path:
+    """跑一次 hold 验收，返回含 v2 产物的 attempt 目录。"""
+    summary, _context, _transport, output_dir = _run_motion_acceptance(
+        tmp_path, config_factory=_hold_config, attempt_name=name
+    )
+    assert summary["verdict"] == "pass", summary["reasons"]
+    assert summary["records_format"] == "r1d_records_v2"
+    return output_dir
+
+
+def _rewrite_summary_file(output_dir: Path, mutate: Any) -> None:
+    """改写 summary JSON（负例：格式/版本字段篡改）。"""
+    path = output_dir / "r1d_acceptance_summary.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    mutate(data)
+    path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+
+def _rewrite_send_csv(
+    output_dir: Path, mutate: Any
+) -> None:
+    """读入 send CSV → 原地改写字段与行（保留 writeheader 语义）。"""
+    path = output_dir / "diagnostic_send_log.csv"
+    with path.open(encoding="utf-8", newline="") as handle:
+        reader = csv.DictReader(handle)
+        fields = list(reader.fieldnames or [])
+        rows = list(reader)
+    new_fields, new_rows = mutate(fields, rows)
+    with path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=new_fields)
+        writer.writeheader()
+        writer.writerows(new_rows)
+
+
+def _assert_unverifiable(output_dir: Path, match: str) -> dict[str, Any]:
+    """重评估必须给出 unverifiable（不是 pass/fail，也不是静默通过）。"""
+    from src.real.r1d.diagnostics.reevaluation import evaluate_acceptance_artifacts
+
+    result = evaluate_acceptance_artifacts(output_dir)
+    assert result["unverifiable"] is True, result["differences"]
+    assert result["verdict"] == "unverifiable"
+    assert result["matches_summary"] is False
+    assert any(match in reason for reason in result["reasons"]), result["reasons"]
+    return result
+
+
+def test_legacy_send_times_are_normalized_with_evidence_notes(
+    tmp_path: Path,
+) -> None:
+    """旧格式：accepted_at 保留原值、归一化新时刻为 None，判据/对账不变。"""
+    from src.real.r1d.diagnostics.reevaluation import evaluate_acceptance_artifacts
+
+    output_dir = _new_hold_attempt(tmp_path, "s3-legacy-send")
+
+    def _to_legacy(
+        fields: list[str], rows: list[dict[str, str]]
+    ) -> tuple[list[str], list[dict[str, str]]]:
+        new_rows: list[dict[str, str]] = []
+        for row in rows:
+            new_row = {field: "" for field in _LEGACY_SEND_FIELDS}
+            new_row.update(
+                {
+                    "step": row["step"],
+                    "accepted_at": row["call_started_at"],
+                    "code": row["code"],
+                    "code_name": row["code_name"],
+                }
+            )
+            for index in range(7):
+                new_row[f"target_model_{index}"] = row[f"target_model_{index}"]
+            new_rows.append(new_row)
+        return _LEGACY_SEND_FIELDS, new_rows
+
+    _rewrite_send_csv(output_dir, _to_legacy)
+    _rewrite_summary_file(output_dir, lambda data: data.pop("records_format", None))
+
+    result = evaluate_acceptance_artifacts(output_dir)
+    assert result["unverifiable"] is False, result["differences"]
+    assert result["matches_summary"] is True, result["differences"]
+    assert result["verdict"] == "pass"
+    assert any(
+        "旧格式" in note and "accepted_at" in note
+        for note in result["evidence_notes"]
+    ), result["evidence_notes"]
+
+
+def test_unknown_records_format_is_unverifiable(tmp_path: Path) -> None:
+    """显式未知 records_format：不得退回旧格式猜测，必须不可验证。"""
+    output_dir = _new_hold_attempt(tmp_path, "s3-unknown-format")
+    _rewrite_summary_file(
+        output_dir, lambda data: data.__setitem__("records_format", "r1d_records_v3")
+    )
+    _assert_unverifiable(output_dir, "records_format")
+
+
+def test_explicit_null_records_format_is_unverifiable(tmp_path: Path) -> None:
+    """显式 null records_format：格式不可验证（不是旧格式缺失）。"""
+    output_dir = _new_hold_attempt(tmp_path, "s3-null-format")
+    _rewrite_summary_file(
+        output_dir, lambda data: data.__setitem__("records_format", None)
+    )
+    _assert_unverifiable(output_dir, "records_format")
+
+
+def test_mixed_send_columns_are_unverifiable(tmp_path: Path) -> None:
+    """声明 v2 但表头混合新旧列：不可验证，不按任一格式静默解析。"""
+    output_dir = _new_hold_attempt(tmp_path, "s3-mixed-columns")
+
+    def _mix(
+        fields: list[str], rows: list[dict[str, str]]
+    ) -> tuple[list[str], list[dict[str, str]]]:
+        new_fields = [
+            name if name != "call_started_at" else "accepted_at"
+            for name in fields
+        ]
+        new_rows: list[dict[str, str]] = []
+        for row in rows:
+            new_row = {}
+            for source, target in zip(fields, new_fields, strict=True):
+                new_row[target] = (
+                    row["call_started_at"]
+                    if source == "call_started_at"
+                    else row[source]
+                )
+            new_rows.append(new_row)
+        return new_fields, new_rows
+
+    _rewrite_send_csv(output_dir, _mix)
+    _assert_unverifiable(output_dir, "表头")
+
+
+def test_empty_send_csv_is_unverifiable(tmp_path: Path) -> None:
+    """空 send CSV：表头缺失即不可验证（现有读取不得只返回空行列表）。"""
+    output_dir = _new_hold_attempt(tmp_path, "s3-empty-send")
+    (output_dir / "diagnostic_send_log.csv").write_text("", encoding="utf-8")
+    _assert_unverifiable(output_dir, "表头缺失")
+
+
+def test_missing_summary_schema_is_unverifiable(tmp_path: Path) -> None:
+    """缺 schema：只接受 r1d_acceptance_v1，不得按未知版本重算判据。"""
+    output_dir = _new_hold_attempt(tmp_path, "s3-no-schema")
+    _rewrite_summary_file(output_dir, lambda data: data.pop("schema", None))
+    _assert_unverifiable(output_dir, "schema")
+
+
+def test_v2_nonfinite_call_time_is_unverifiable(tmp_path: Path) -> None:
+    """v2 发送记录调用时刻非有限：显式不可验证。"""
+    output_dir = _new_hold_attempt(tmp_path, "s3-nan-time")
+
+    def _nan_time(
+        fields: list[str], rows: list[dict[str, str]]
+    ) -> tuple[list[str], list[dict[str, str]]]:
+        assert rows, "hold 尝试应至少有一条发送记录"
+        rows[0]["call_returned_at"] = "nan"
+        return fields, rows
+
+    _rewrite_send_csv(output_dir, _nan_time)
+    _assert_unverifiable(output_dir, "非有限")
+
+# ===========================================================================
+# S3：发送记录格式拒绝矩阵与旧格式归一化证据
+# ===========================================================================
+
+
+def _legacy_missing_format(tmp_path: Path, name: str) -> Path:
+    """v2 表头 + 摘要缺 records_format：格式声明与表头不一致。"""
+    output_dir = _new_hold_attempt(tmp_path, name)
+    _rewrite_summary_file(output_dir, lambda data: data.pop("records_format", None))
+    return output_dir
+
+
+def test_legacy_send_accepted_at_invalid_values_are_unverifiable(
+    tmp_path: Path,
+) -> None:
+    """旧格式 accepted_at=NaN/Inf/空：逐行局部核验，不可验证。"""
+
+    def _mutate_accepted_at(value: str) -> Any:
+        def _mutate(
+            fields: list[str], rows: list[dict[str, str]]
+        ) -> tuple[list[str], list[dict[str, str]]]:
+            assert rows, "hold 尝试应至少有一条发送记录"
+            rows[0]["accepted_at"] = value
+            return fields, rows
+
+        return _mutate
+
+    for tag, value, match in (
+        ("nan", "nan", "非有限"),
+        ("inf", "inf", "非有限"),
+        ("empty", "", "缺少 accepted_at"),
+    ):
+        output_dir = _legacy_attempt(tmp_path, f"s3-legacy-bad-{tag}")
+        _rewrite_send_csv(output_dir, _mutate_accepted_at(value))
+        _assert_unverifiable(output_dir, match)
+
+
+def test_declared_v2_with_legacy_header_is_unverifiable(tmp_path: Path) -> None:
+    """摘要声明 v2 但发送 CSV 为旧表头：精确表头不匹配，不可验证。"""
+    output_dir = _new_hold_attempt(tmp_path, "s3-v2-declared-legacy-header")
+    _to_legacy_send_csv(output_dir)
+    _assert_unverifiable(output_dir, "表头不匹配")
+
+
+def test_undeclared_format_with_v2_header_is_unverifiable(tmp_path: Path) -> None:
+    """摘要缺 records_format 但表头为新格式：不得按旧格式猜测，不可验证。"""
+    output_dir = _legacy_missing_format(tmp_path, "s3-undeclared-v2-header")
+    _assert_unverifiable(output_dir, "不是完整旧格式")
+
+
+def test_v2_missing_or_reordered_call_times_are_unverifiable(
+    tmp_path: Path,
+) -> None:
+    """v2 缺时刻/逆序：逐行核验真实调用窗口，不可验证。"""
+    output_dir = _new_hold_attempt(tmp_path, "s3-v2-missing-time")
+
+    def _missing_time(
+        fields: list[str], rows: list[dict[str, str]]
+    ) -> tuple[list[str], list[dict[str, str]]]:
+        assert rows, "hold 尝试应至少有一条发送记录"
+        rows[0]["call_returned_at"] = ""
+        return fields, rows
+
+    _rewrite_send_csv(output_dir, _missing_time)
+    _assert_unverifiable(output_dir, "缺少 call_started_at/call_returned_at")
+
+    reversed_dir = _new_hold_attempt(tmp_path, "s3-v2-reversed-time")
+
+    def _reversed_time(
+        fields: list[str], rows: list[dict[str, str]]
+    ) -> tuple[list[str], list[dict[str, str]]]:
+        assert rows, "hold 尝试应至少有一条发送记录"
+        rows[0]["call_started_at"] = "10.5"
+        rows[0]["call_returned_at"] = "10.4"
+        return fields, rows
+
+    _rewrite_send_csv(reversed_dir, _reversed_time)
+    _assert_unverifiable(reversed_dir, "早于")
+
+
+def test_v2_missing_column_is_unverifiable(tmp_path: Path) -> None:
+    """v2 缺列：表头不匹配（缺列不等于空值），不可验证。"""
+    output_dir = _new_hold_attempt(tmp_path, "s3-v2-missing-column")
+
+    def _drop_column(
+        fields: list[str], rows: list[dict[str, str]]
+    ) -> tuple[list[str], list[dict[str, str]]]:
+        new_fields = [name for name in fields if name != "call_returned_at"]
+        new_rows = [
+            {name: row[name] for name in new_fields} for row in rows
+        ]
+        return new_fields, new_rows
+
+    _rewrite_send_csv(output_dir, _drop_column)
+    _assert_unverifiable(output_dir, "表头不匹配")
+
+
+def test_unknown_acceptance_schema_is_unverifiable(tmp_path: Path) -> None:
+    """未知验收摘要 schema：只接受 r1d_acceptance_v1，不可验证。"""
+    output_dir = _new_hold_attempt(tmp_path, "s3-unknown-schema")
+    _rewrite_summary_file(
+        output_dir, lambda data: data.__setitem__("schema", "r1d_acceptance_v2")
+    )
+    _assert_unverifiable(output_dir, "schema")
+
+
+def test_header_only_or_wrong_header_send_csv_is_unverifiable(
+    tmp_path: Path,
+) -> None:
+    """只有表头且表头错误：不得当空记录静默解析，不可验证。"""
+    output_dir = _new_hold_attempt(tmp_path, "s3-header-only-wrong")
+    (output_dir / "diagnostic_send_log.csv").write_text(
+        "step,accepted_at,code\n", encoding="utf-8"
+    )
+    _assert_unverifiable(output_dir, "表头")
+
+    legacy_dir = _legacy_attempt(tmp_path, "s3-header-only-legacy-short")
+    (legacy_dir / "diagnostic_send_log.csv").write_text(
+        "step,accepted_at\n", encoding="utf-8"
+    )
+    _assert_unverifiable(legacy_dir, "不是完整旧格式")
+
+
+def test_legal_zero_send_rows_keep_verifiable_header() -> None:
+    """合法零发送行：表头精确匹配时返回空元组（不是错误）。"""
+    from src.real.r1d.diagnostics import reevaluation as _reevaluation
+
+    assert (
+        _reevaluation._artifact_send_rows(
+            _reevaluation._V2_SEND_HEADER,
+            [],
+            records_format=_reevaluation.R1D_RECORDS_FORMAT,
+        )
+        == ()
+    )
+    assert (
+        _reevaluation._artifact_send_rows(
+            _reevaluation._LEGACY_SEND_HEADER,
+            [],
+            records_format=_reevaluation._LEGACY_SEND_FORMAT,
+        )
+        == ()
+    )
+
+
+def test_legacy_normalization_hash_and_evidence_notes_isolation(
+    tmp_path: Path,
+) -> None:
+    """旧格式：归一化两时刻为 None、原件哈希不变、注记不污染判据。"""
+    from src.real.r1d.diagnostics import reevaluation as _reevaluation
+    from src.real.r1d.diagnostics.reevaluation import (
+        evaluate_acceptance_artifacts,
+    )
+
+    output_dir = _new_hold_attempt(tmp_path, "s3-legacy-normalize")
+    baseline_result = evaluate_acceptance_artifacts(output_dir)
+    _to_legacy_send_csv(output_dir)
+    _rewrite_summary_file(output_dir, lambda data: data.pop("records_format", None))
+    before_hashes = _attempt_file_hashes(output_dir)
+
+    # 直接对冻结的旧字节解析：两个真实调用时刻归一化为 None，accepted_at 原值
+    # 仍保留在原件文本中（不得被归一化动作回写）。
+    send_path = output_dir / "diagnostic_send_log.csv"
+    header, rows = _reevaluation._read_artifact_csv_with_header(send_path)
+    rebuilt = _reevaluation._artifact_send_rows(
+        header, rows, records_format=_reevaluation._LEGACY_SEND_FORMAT
+    )
+    assert rebuilt, "旧格式发送记录应至少一条"
+    assert all(row["call_started_at"] is None for row in rebuilt)
+    assert all(row["call_returned_at"] is None for row in rebuilt)
+    original_text = send_path.read_text(encoding="utf-8")
+    assert "accepted_at" in header
+
+    result = evaluate_acceptance_artifacts(output_dir)
+    assert result["unverifiable"] is False, result["differences"]
+    assert result["matches_summary"] is True, result["differences"]
+    assert result["verdict"] == baseline_result["verdict"]
+    assert result["reasons"] == baseline_result["reasons"]
+    assert result["checks"] == baseline_result["checks"]
+    assert result["differences"] == baseline_result["differences"]
+    # 注记只进 evidence_notes，不污染判据/原因/差异；旧独立判据结果不变。
+    assert len(result["evidence_notes"]) == 1
+    note = result["evidence_notes"][0]
+    assert "旧格式" in note and "accepted_at" in note
+    assert note not in result["reasons"]
+    assert all(note not in difference for difference in result["differences"])
+    assert note not in original_text
+    # 重评估只读：原件逐文件 sha256 不变。
+    assert _attempt_file_hashes(output_dir) == before_hashes
+
+
+# ===========================================================================
+# S3：验收用例发送点的调用采时（call_started_at / call_returned_at）
+# ===========================================================================
+
+
+@pytest.mark.parametrize(
+    ("code", "code_name"),
+    [(0, "SEND_ACCEPTED"), (3, "SEND_REJECT_LATCHED")],
+    ids=["accepted", "rejected"],
+)
+def test_acceptance_send_motion_records_call_window(
+    tmp_path: Path, code: int, code_name: str
+) -> None:
+    """fake send 内部推进时钟：记录 10.0→10.125，拒绝也保留发送行与原因。"""
+    from src.real.r1d.diagnostics.writing import write_acceptance_artifacts
+    from src.real.unitree_r1d_interface import SEND_ACCEPTED
+
+    clock = FakeClock(10.0)
+
+    class _SendOnlyArm:
+        """只实现 send_joint_command 的发送点替身（fake send 推进时钟）。"""
+
+        def __init__(self) -> None:
+            self.targets: list[np.ndarray] = []
+
+        def send_joint_command(self, target: Any) -> int:
+            self.targets.append(np.array(target, copy=True))
+            clock.advance(0.125)
+            return code
+
+    arm = _SendOnlyArm()
+    evidence = _acceptance_module._CaseEvidence(
+        samples=[], sends=[], publishes=[], status_events=[], reasons=[]
+    )
+    target = np.arange(7, dtype=np.float64) * 0.1
+    accepted = _acceptance_module._send_motion_target(
+        arm, target, step=0, clock=clock, evidence=evidence
+    )
+
+    assert accepted is (code == SEND_ACCEPTED)
+    assert len(evidence.sends) == 1
+    row = evidence.sends[0]
+    assert set(row) == {
+        "step",
+        "call_started_at",
+        "call_returned_at",
+        "target",
+        "code",
+    }
+    assert "accepted_at" not in row
+    assert row["step"] == 0
+    assert row["call_started_at"] == pytest.approx(10.0)
+    assert row["call_returned_at"] == pytest.approx(10.125)
+    assert row["code"] == code
+    assert row["target"].tolist() == target.tolist()
+    assert arm.targets[0].tolist() == target.tolist()
+    if code == SEND_ACCEPTED:
+        assert evidence.reasons == []
+    else:
+        assert any(
+            "发送被拒绝" in reason and code_name in reason
+            for reason in evidence.reasons
+        ), evidence.reasons
+
+    # 写盘路径同样保存真实调用窗口（验收 writer 复用 raw writer 的列）。
+    diagnostic = snapshot_records(
+        samples=(),
+        sends=tuple(evidence.sends),
+        publishes=(),
+        status_events=(),
+        stop_info=_stop_info(),
+        reasons=tuple(evidence.reasons),
+        notes=(),
+        aborted=False,
+        aborted_reason=None,
+        completed_normally=True,
+        shared_clock=False,
+        full_state_available=False,
+        frame_aligned=False,
+    )
+    records = snapshot_acceptance_records(
+        attempt=_attempt(),
+        diagnostic=diagnostic,
+        sdk_events=[],
+        sdk_payloads=[],
+        observer_error_count=0,
+        sdk_evidence_available=True,
+    )
+    output_dir = tmp_path / "accept-write"
+    write_acceptance_artifacts(
+        output_dir,
+        records,
+        send_code_names={0: "SEND_ACCEPTED", 3: "SEND_REJECT_LATCHED"},
+    )
+    lines = (
+        output_dir / "diagnostic_send_log.csv"
+    ).read_text(encoding="utf-8").splitlines()
+    assert lines[1].startswith(f"0,10.0,10.125,{code},{code_name},")
+
+
+_FROZEN_LEGACY_SEND_CSV = (
+    Path(__file__).resolve().parent
+    / "fixtures"
+    / "r1d_legacy_records_v1"
+    / "diagnostic_send_log.csv"
+)
+_FROZEN_LEGACY_SEND_SHA256 = (
+    "b347276588f0a501fcd247188a15384e740ebbc82f8e6cc2d0dbd685da1b10af"
+)
+
+
+def test_frozen_base_writer_legacy_send_log_is_parsed() -> None:
+    """基点旧 writer 真实字节（非新 writer 改写）可被旧格式解析并归一。
+
+    fixture 来源/生成方式/sha256 见
+    ``tests/fixtures/r1d_legacy_records_v1/README.md``；本测试只消费冻结字节，
+    不用当前 writer 重新生成，避免“用新产物反造旧 oracle”。
+    """
+    from src.real.r1d.diagnostics import reevaluation
+
+    raw = _FROZEN_LEGACY_SEND_CSV.read_bytes()
+    assert len(raw) == 261
+    assert hashlib.sha256(raw).hexdigest() == _FROZEN_LEGACY_SEND_SHA256
+    # 基点 csv.writer 使用 CRLF；3 行（表头+2 数据行）全部以 CRLF 结尾。
+    assert raw.count(b"\r\n") == 3
+    assert raw.count(b"\n") == 3
+    assert b"\r\r" not in raw
+    assert b"accepted_at" in raw
+
+    header, rows = reevaluation._read_artifact_csv_with_header(
+        _FROZEN_LEGACY_SEND_CSV
+    )
+    assert header == list(reevaluation._LEGACY_SEND_HEADER)
+    assert [row["accepted_at"] for row in rows] == ["10.0005", "10.0025"]
+    assert [row["code_name"] for row in rows] == [
+        "SEND_ACCEPTED",
+        "SEND_REJECT_LATCHED",
+    ]
+    # 未声明 records_format 时，真实旧表头被判为 legacy 而不是 v2/未知。
+    assert (
+        reevaluation._artifact_send_format({"schema": "r1d_acceptance_v1"})
+        == reevaluation._LEGACY_SEND_FORMAT
+    )
+    sends = reevaluation._artifact_send_rows(
+        header, rows, records_format=reevaluation._LEGACY_SEND_FORMAT
+    )
+    assert [row["step"] for row in sends] == [0, 1]
+    assert [row["code"] for row in sends] == [0, 3]
+    # 旧 accepted_at 只保留在原件中；归一化后的两个新时间必须为 None。
+    assert all(row["call_started_at"] is None for row in sends)
+    assert all(row["call_returned_at"] is None for row in sends)
+    assert np.allclose(
+        sends[0]["target"], np.array([0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7])
+    )
+    assert np.allclose(
+        sends[1]["target"], np.array([-0.1, -0.2, -0.3, -0.4, -0.5, -0.6, -0.7])
+    )
+
+
+# ===========================================================================
+# R2-S1：单次同帧读取的确定性双帧交错（测试专用）
+# ===========================================================================
+
+
+def _interleaved_feedback_frame(
+    clock: FakeClock, *, model_q: np.ndarray, dq: np.ndarray, sequence: int
+) -> R1DStateFrame:
+    """由模型序 7 维 q/dq 构造 35 槽反馈帧（测试专用有限值）。"""
+    slots = np.asarray(_LEFT_SLOTS)
+    q = np.zeros(35, dtype=np.float64)
+    dq_full = np.zeros(35, dtype=np.float64)
+    q[slots] = _model_to_slot(np.asarray(model_q, dtype=np.float64))
+    # 速度映射只含符号（extract_velocities = sign * dq_sdk），反向构造 SDK 槽位值。
+    signs = np.asarray(_TEST_SIGNS, dtype=np.float64)
+    dq_full[slots] = np.asarray(dq, dtype=np.float64) / signs
+    return R1DStateFrame(
+        q=q,
+        dq=dq_full,
+        sequence=sequence,
+        source_time=clock(),
+        received_at=clock(),
+        mode_machine=_MODE_MACHINE,
+        session_id=1,
+    )
+
+
+def _install_interleaved_frame(
+    monkeypatch: pytest.MonkeyPatch,
+    arm: Any,
+    clock: FakeClock,
+    *,
+    model_q: np.ndarray,
+    dq: np.ndarray,
+    sequence: int,
+) -> list[R1DStateFrame]:
+    """包裹缓存 latest：读取返回后、调用方拼装/落样前插入另一帧 B。"""
+    original_latest = arm._buffer.latest
+    read_frames: list[R1DStateFrame] = []
+
+    def _latest_then_insert(*args: Any, **kwargs: Any) -> R1DStateFrame:
+        frame = original_latest(*args, **kwargs)
+        read_frames.append(frame)
+        clock.advance(0.001)
+        arm._buffer.push(
+            _interleaved_feedback_frame(
+                clock, model_q=model_q, dq=dq, sequence=sequence
+            )
+        )
+        return frame
+
+    monkeypatch.setattr(arm._buffer, "latest", _latest_then_insert)
+    return read_frames
+
+
+def _assert_frame_sample(
+    row: dict[str, Any],
+    frame: R1DStateFrame,
+    *,
+    model_q: np.ndarray,
+    dq: np.ndarray,
+) -> None:
+    """断言样本的 raw 元数据与模型序 q/dq 完整来自给定帧（非 B）。"""
+    assert row["error"] is None
+    assert row["model_error"] is None
+    assert np.array_equal(np.asarray(row["full_q"]), np.asarray(frame.q))
+    assert np.array_equal(np.asarray(row["full_dq"]), np.asarray(frame.dq))
+    assert float(row["received_at"]) == float(frame.received_at)
+    assert row["sequence"] == frame.sequence
+    assert np.allclose(np.asarray(row["q"]), np.asarray(model_q), atol=1e-12)
+    assert np.allclose(np.asarray(row["dq"]), np.asarray(dq), atol=1e-12)
+
+
+def test_motion_sampling_uses_frame_read_before_interleaved_frame(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """运动采样：读取后插入 B，样本仍完整来自 A，成功路径只读一次。"""
+    clock = FakeClock()
+    context = _make_context(tmp_path, motion=True, clock=clock)
+    arm = context.arm
+    assert arm.connect() is True
+    try:
+        model_q = np.asarray(_ANCHOR_MODEL, dtype=np.float64)
+        dq = np.full(7, 0.01, dtype=np.float64)
+        frame_a = _interleaved_feedback_frame(
+            clock, model_q=model_q, dq=dq, sequence=7
+        )
+        context.transport.deliver(frame_a)
+        read_frames = _install_interleaved_frame(
+            monkeypatch,
+            arm,
+            clock,
+            model_q=model_q + 0.2,
+            dq=np.full(7, 9.0, dtype=np.float64),
+            sequence=8,
+        )
+        evidence = _acceptance_module._CaseEvidence(
+            samples=[], sends=[], publishes=[], status_events=[], reasons=[]
+        )
+        state = _acceptance_module._sample_motion_state(
+            arm, float(clock()), evidence
+        )
+        # 成功路径只读一次缓存；模型序与 raw 元数据均来自 A。
+        assert len(read_frames) == 1
+        assert state is not None
+        assert len(evidence.samples) == 1
+        _assert_frame_sample(
+            evidence.samples[0], frame_a, model_q=model_q, dq=dq
+        )
+        assert np.allclose(
+            np.asarray(state),
+            np.concatenate([model_q, dq]),
+            atol=1e-12,
+        )
+        # B 在读取后确已进入缓存：后续读取看到 B，但本次样本未被拼接。
+        cached = arm.get_state_frame()
+        assert np.allclose(
+            np.asarray(cached.q[np.asarray(_LEFT_SLOTS)]),
+            _model_to_slot(model_q + 0.2),
+            atol=1e-12,
+        )
+    finally:
+        arm.disconnect()
+
+
+def test_stop_sampling_uses_frame_read_before_interleaved_frame(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """停止采样：读取后插入 B，样本与降速判定仍来自 A，只读一次。"""
+    clock = FakeClock()
+    context = _make_context(tmp_path, motion=True, clock=clock)
+    arm = context.arm
+    assert arm.connect() is True
+    try:
+        model_q = np.asarray(_ANCHOR_MODEL, dtype=np.float64)
+        dq = np.full(7, 0.01, dtype=np.float64)  # 低于停止确认阈值
+        frame_a = _interleaved_feedback_frame(
+            clock, model_q=model_q, dq=dq, sequence=7
+        )
+        context.transport.deliver(frame_a)
+        read_frames = _install_interleaved_frame(
+            monkeypatch,
+            arm,
+            clock,
+            model_q=model_q + 0.2,
+            dq=np.full(7, 9.0, dtype=np.float64),  # B 高于阈值，不得参与判定
+            sequence=8,
+        )
+        config = _stop_config(context)
+        evidence = _acceptance_module._CaseEvidence(
+            samples=[], sends=[], publishes=[], status_events=[], reasons=[]
+        )
+
+        def _wait_until(target: float) -> None:
+            clock.advance(max(0.0, float(target) - float(clock())))
+
+        _acceptance_module._request_stop_with_evidence(
+            arm, config, clock, _wait_until, evidence
+        )
+        assert len(read_frames) == 1
+        assert len(evidence.samples) == 1
+        _assert_frame_sample(
+            evidence.samples[0], frame_a, model_q=model_q, dq=dq
+        )
+        assert evidence.reasons == []
+        stop = evidence.stop
+        assert stop is not None
+        assert stop["requested"] is True
+        # 降速确认按 A 的 dq 判定，时刻为请求时刻 + 一个探测周期（B 不参与）。
+        probe_interval = min(
+            float(config.control_period_s), float(config.sample_period_s)
+        )
+        assert stop["feedback_below_threshold_at_s"] == pytest.approx(
+            float(stop["requested_at_s"]) + probe_interval
+        )
+        cached = arm.get_state_frame()
+        assert np.allclose(
+            np.asarray(cached.q[np.asarray(_LEFT_SLOTS)]),
+            _model_to_slot(model_q + 0.2),
+            atol=1e-12,
+        )
+    finally:
+        arm.disconnect()

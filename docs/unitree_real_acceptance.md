@@ -171,9 +171,9 @@
   目录已存在 → 退出码 `2`（拒绝静默覆盖）。`01` 的 case 位为 `sdk_offline`。
 - 每次尝试写 `r1d_acceptance_summary.json`（schema `r1d_acceptance_v1`）与原始产物：
   `diagnostic_publish_records.csv`、`diagnostic_samples.csv`、`diagnostic_send_log.csv`
-  （列 `step,accepted_at,code,code_name,target_model_0..6`）、`diagnostic_raw.npz`、
+  （列 `step,call_started_at,call_returned_at,code,code_name,target_model_0..6`）、`diagnostic_raw.npz`、
   `sdk_call_events.csv`、`sdk_publish_payloads.npz`；`01` 写 `r1d_sdk_probe.json`。
-- summary 根键：`schema/generated_at_utc/verdict/reasons/attempt/config/provenance/
+- summary 根键：`schema/records_format/generated_at_utc/verdict/reasons/attempt/config/provenance/
   evidence/checks/publish_metrics/tracking_metrics/stop/artifacts`；`checks` 键
   `case/side/thresholds/sdk_evidence/sample_coverage/position_reached/stop_confirmation`，
   仅 `single_joint`/`multi_joint` 在 `checks` 末尾追加 `joint_tracking`（append-only，

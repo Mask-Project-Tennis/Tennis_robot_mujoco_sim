@@ -142,7 +142,9 @@ python scripts/tools/test_unitree_robot/summarize_attempts.py \
   退出码 2）。`01` 的 case 位为 `sdk_offline`。
 - 每次写 `r1d_acceptance_summary.json`（schema `r1d_acceptance_v1`）+ 原始产物
   `diagnostic_publish_records.csv`、`diagnostic_samples.csv`、`diagnostic_send_log.csv`
-  （列 `step,accepted_at,code,code_name,target_model_0..6`）、`diagnostic_raw.npz`、
+  （自 S3 起为 `r1d_records_v2`：列 `step,call_started_at,call_returned_at,code,code_name,
+  target_model_0..6`，记录真实调用开始/返回时刻；旧 attempt 仍可被
+  `evaluate_acceptance_artifacts` 集中兼容读取，不改写）、`diagnostic_raw.npz`、
   `sdk_call_events.csv`、`sdk_publish_payloads.npz`；`01` 写 `r1d_sdk_probe.json`。
 - `checks` 键 `case/side/thresholds/sdk_evidence/sample_coverage/position_reached/
   stop_confirmation`；仅 06/07 在末尾追加 `checks["joint_tracking"]`（逐关节相位/覆盖/

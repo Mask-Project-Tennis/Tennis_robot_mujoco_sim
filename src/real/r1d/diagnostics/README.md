@@ -38,6 +38,11 @@ r1d_diagnostics ──> 本子包（组合调用 + 同对象兼容重导出）
   `sdk_call_events.csv`/`sdk_publish_payloads.npz` 与 summary 的 config 回显重建判定
   输入，重算 `verdict/reasons/checks` 并返回 `matches_summary/differences/
   unverifiable`，不重跑驱动、不写 attempt。
+- 旧发送记录集中读取（S3）：summary `schema` 只接受 `r1d_acceptance_v1`；
+  `records_format` 缺失=旧 `accepted_at` 格式（逐值 `isfinite` 核验、归一化
+  `call_started_at/call_returned_at=None`），`r1d_records_v2`=新表头；显式 `null`/
+  未知值/混合列/缺列/空 CSV 表头 → `unverifiable`；结果以 `evidence_notes` 报告
+  “旧时刻未核实”等事实，不改变既有 verdict/checks/matches_summary，也不重写旧产物。
 - 与在线判定共用 `evaluation.py` 的纯函数（逐相/逐关节/停止/采样判定单一实现），
   避免“在线一套、重评估一套”再次漂移。因此 `evaluation.py` 保持**导入集合精确受限**
   （`__future__/collections.abc/math/numpy/typing/records`，见
@@ -63,7 +68,8 @@ r1d_diagnostics ──> 本子包（组合调用 + 同对象兼容重导出）
 ### `records.py` — 证据模型与冻结快照
 
 - 行类型（`TypedDict`）：`SampleRecord`（12 键，含完整 35 槽帧与错误降级列）、
-  `SendRecord`、`PublishRecord`、`StatusEvent`、`StopInfo`；`None` 表示该类证据不可得，
+  `SendRecord`（`step/call_started_at/call_returned_at/target/code`；`None` 仅服务旧
+  产物归一化）、`PublishRecord`、`StatusEvent`、`StopInfo`；`None` 表示该类证据不可得，
   不编造数值。
 - `DiagnosticRecords`（frozen dataclass）：字段绑定冻结、行容器为 `tuple`；
   `snapshot_records(...)` 对每行做**新的行 `dict`**，其中 `ndarray` 值复制并置只读
@@ -106,14 +112,21 @@ r1d_diagnostics ──> 本子包（组合调用 + 同对象兼容重导出）
 ### `writing.py` — 摘要装配与文件写出
 
 - `build_summary(records, config, evaluation, provenance, *, send_accepted_code)`：
-  纯组装 JSON 摘要（根键 `schema/generated_at_utc/verdict/reasons/mode/config/
-  provenance/session/counts/publish_metrics/tracking_metrics/stop/npz_notes`），
+  纯组装 JSON 摘要（根键 `schema/records_format/generated_at_utc/verdict/reasons/mode/
+  config/
+  provenance/session/counts/publish_metrics/tracking_metrics/stop/npz_notes`；
+  `records_format` 恒为 `r1d_records_v2`），
   `send_accepted_code` 显式注入。返回普通可变 `dict`（调用方可在写盘前追加字段/
   降级 verdict）；三组指标只是浅拷贝，嵌套结构仍与 evaluation 共享，按只读使用。
 - `write_raw_artifacts(output_dir, records, *, send_code_names)`：写 3 个 CSV
   （publish / samples / send；列序、`None` 空串、浮点 `repr`、`success` 0/1 与旧一致）
-  与 NPZ（20 键固定顺序；矩阵 `(N,7)`/`(N,35)`，空 `(0,7)`/`(0,35)`，缺值 `NaN`，
+  与 NPZ（22 键固定顺序：首键 `records_format` 标量、发送时刻键
+  `send_call_started_at`/`send_call_returned_at`，其余同旧；矩阵 `(N,7)`/`(N,35)`，
+  空 `(0,7)`/`(0,35)`，缺值 `NaN`，
   `sequence=None→-1`，`kind` 编码 `active=0`/`stop=1`/未知 `-1`）。
+- 写盘门禁（S3）：`write_raw_artifacts`/`write_acceptance_artifacts` 在**任何目录
+  创建/文件打开前**统一校验发送调用时刻（`None`/非有限/`returned < started` →
+  `ValueError`，零 IO；零发送行合法）。
 - `write_summary(output_dir, summary)`：`ensure_ascii=False, indent=2,
   allow_nan=False` + 尾换行写出 `diagnostic_summary.json`。
 - 目录/文件异常**逐阶段向上抛出**，本层不吞错、不改 verdict。

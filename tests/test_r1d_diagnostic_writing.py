@@ -19,6 +19,7 @@ import copy
 import csv
 import inspect
 import json
+import math
 from pathlib import Path
 from typing import Any
 
@@ -46,37 +47,39 @@ _SDK_VERSION = 'unitree_sdk2py@814556d15970dd2ecf1c9984e845ca02ab07e206'
 
 _BASELINE_EVIDENCE: dict[str, dict[str, Any]] = {
     'read_only_pass': {'config': 'read_only', 'samples': [{'t': 10.0, 'q': [0.11, 0.22, 0.33, 0.44, 0.55, 0.66, 0.77], 'dq': [1.0, 1.1, 1.2, 1.3, 1.4, 1.5, 1.6], 'full_q': [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0, 17.0, 18.0, 19.0, 20.0, 21.0, 22.0, 23.0, 24.0, 25.0, 26.0, 27.0, 28.0, 29.0, 30.0, 31.0, 32.0, 33.0, 34.0], 'full_dq': [-2.0, -1.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0, 17.0, 18.0, 19.0, 20.0, 21.0, 22.0, 23.0, 24.0, 25.0, 26.0, 27.0, 28.0, 29.0, 30.0, 31.0, 32.0], 'received_at': 9.5, 'source_time': 9.4, 'sequence': 7, 'mode_machine': 7, 'error': None, 'model_error': None, 'full_error': None}, {'t': 10.02, 'q': [-0.11, -0.22, -0.33, -0.44, -0.55, -0.66, -0.77], 'dq': [0.5, 0.4, 0.3, 0.2, 0.1, 0.0, -0.1], 'full_q': None, 'full_dq': None, 'received_at': None, 'source_time': None, 'sequence': None, 'mode_machine': None, 'error': None, 'model_error': None, 'full_error': None}], 'sends': [], 'publishes': [], 'status_events': [{'t': 10.0, 'phase': 'READ_ONLY', 'fault_reason': None, 'stop_confirmed': False, 'last_publish_at': None}, {'t': 10.02, 'phase': 'READ_ONLY', 'fault_reason': None, 'stop_confirmed': False, 'last_publish_at': None}], 'stop_info': {'requested': False, 'requested_at_s': None, 'software_detected_at_s': None, 'feedback_below_threshold_at_s': None, 'stop_confirmed': None, 'final_phase': None, 'source': None}, 'reasons': [], 'notes': ['测试备注：共享时钟不可得，发布/采样时刻可能跨时基'], 'aborted': False, 'aborted_reason': None, 'completed_normally': True, 'shared_clock': False, 'full_state_available': True, 'frame_aligned': True},
-    'tracking_fail': {'config': 'tracking', 'samples': [{'t': 10.5, 'q': [0.0501, -0.0203, 0.0302, -0.0004, 0.0121, -0.0082, 0.0183], 'dq': [1.0, 1.1, 1.2, 1.3, 1.4, 1.5, 1.6], 'full_q': None, 'full_dq': None, 'received_at': 10.5, 'source_time': None, 'sequence': 2, 'mode_machine': 7, 'error': None, 'model_error': None, 'full_error': None}, {'t': 10.52, 'q': [0.0503, -0.0201, 0.0298, 0.0002, 0.0091, -0.0102, 0.0211], 'dq': [0.5, 0.4, 0.3, 0.2, 0.1, 0.0, -0.1], 'full_q': None, 'full_dq': None, 'received_at': 10.52, 'source_time': None, 'sequence': 3, 'mode_machine': 7, 'error': None, 'model_error': None, 'full_error': None}, {'t': 10.54, 'q': None, 'dq': None, 'full_q': None, 'full_dq': None, 'received_at': None, 'source_time': None, 'sequence': None, 'mode_machine': None, 'error': '模型序与完整帧均不可得：RuntimeError: boom；ValueError: cache down', 'model_error': 'RuntimeError: boom', 'full_error': 'ValueError: cache down'}], 'sends': [{'step': 0, 'accepted_at': 10.0005, 'target': [0.05, -0.02, 0.03, 0.0, 0.01, -0.01, 0.02], 'code': 0}, {'step': 1, 'accepted_at': 10.0025, 'target': [0.0502, -0.02, 0.03, 0.0, 0.01, -0.01, 0.02], 'code': 0}], 'publishes': [{'seq': 0, 'session_id': 1, 'kind': 'active', 'published_at': 10.0, 'q_sdk': [0.05, -0.02, 0.03, 0.0, 0.01, -0.01, 0.02], 'mode_machine': 7, 'success': True, 'error': None}, {'seq': 1, 'session_id': 1, 'kind': 'active', 'published_at': 10.002, 'q_sdk': [0.05, -0.02, 0.03, 0.0, 0.01, -0.01, 0.02], 'mode_machine': 7, 'success': True, 'error': None}, {'seq': 2, 'session_id': 1, 'kind': 'stop', 'published_at': 10.5, 'q_sdk': [0.05, -0.02, 0.03, 0.0, 0.01, -0.01, 0.02], 'mode_machine': 7, 'success': True, 'error': 'fake stop publish'}], 'status_events': [{'t': 10.5, 'phase': 'ACTIVE', 'fault_reason': None, 'stop_confirmed': False, 'last_publish_at': 10.002}, {'t': 10.6, 'phase': 'STOPPING', 'fault_reason': None, 'stop_confirmed': False, 'last_publish_at': 10.002}, {'t': 10.62, 'phase': 'READ_ONLY', 'fault_reason': None, 'stop_confirmed': True, 'last_publish_at': 10.002}], 'stop_info': {'requested': True, 'requested_at_s': 10.6, 'software_detected_at_s': 10.61, 'feedback_below_threshold_at_s': 10.62, 'stop_confirmed': True, 'final_phase': 'READ_ONLY', 'source': 'diagnostic'}, 'reasons': [], 'notes': [], 'aborted': False, 'aborted_reason': None, 'completed_normally': True, 'shared_clock': True, 'full_state_available': False, 'frame_aligned': False},
+    'tracking_fail': {'config': 'tracking', 'samples': [{'t': 10.5, 'q': [0.0501, -0.0203, 0.0302, -0.0004, 0.0121, -0.0082, 0.0183], 'dq': [1.0, 1.1, 1.2, 1.3, 1.4, 1.5, 1.6], 'full_q': None, 'full_dq': None, 'received_at': 10.5, 'source_time': None, 'sequence': 2, 'mode_machine': 7, 'error': None, 'model_error': None, 'full_error': None}, {'t': 10.52, 'q': [0.0503, -0.0201, 0.0298, 0.0002, 0.0091, -0.0102, 0.0211], 'dq': [0.5, 0.4, 0.3, 0.2, 0.1, 0.0, -0.1], 'full_q': None, 'full_dq': None, 'received_at': 10.52, 'source_time': None, 'sequence': 3, 'mode_machine': 7, 'error': None, 'model_error': None, 'full_error': None}, {'t': 10.54, 'q': None, 'dq': None, 'full_q': None, 'full_dq': None, 'received_at': None, 'source_time': None, 'sequence': None, 'mode_machine': None, 'error': '模型序与完整帧均不可得：RuntimeError: boom；ValueError: cache down', 'model_error': 'RuntimeError: boom', 'full_error': 'ValueError: cache down'}], 'sends': [{'step': 0, 'call_started_at': 10.0005, 'call_returned_at': 10.0007, 'target': [0.05, -0.02, 0.03, 0.0, 0.01, -0.01, 0.02], 'code': 0}, {'step': 1, 'call_started_at': 10.0025, 'call_returned_at': 10.0027, 'target': [0.0502, -0.02, 0.03, 0.0, 0.01, -0.01, 0.02], 'code': 0}], 'publishes': [{'seq': 0, 'session_id': 1, 'kind': 'active', 'published_at': 10.0, 'q_sdk': [0.05, -0.02, 0.03, 0.0, 0.01, -0.01, 0.02], 'mode_machine': 7, 'success': True, 'error': None}, {'seq': 1, 'session_id': 1, 'kind': 'active', 'published_at': 10.002, 'q_sdk': [0.05, -0.02, 0.03, 0.0, 0.01, -0.01, 0.02], 'mode_machine': 7, 'success': True, 'error': None}, {'seq': 2, 'session_id': 1, 'kind': 'stop', 'published_at': 10.5, 'q_sdk': [0.05, -0.02, 0.03, 0.0, 0.01, -0.01, 0.02], 'mode_machine': 7, 'success': True, 'error': 'fake stop publish'}], 'status_events': [{'t': 10.5, 'phase': 'ACTIVE', 'fault_reason': None, 'stop_confirmed': False, 'last_publish_at': 10.002}, {'t': 10.6, 'phase': 'STOPPING', 'fault_reason': None, 'stop_confirmed': False, 'last_publish_at': 10.002}, {'t': 10.62, 'phase': 'READ_ONLY', 'fault_reason': None, 'stop_confirmed': True, 'last_publish_at': 10.002}], 'stop_info': {'requested': True, 'requested_at_s': 10.6, 'software_detected_at_s': 10.61, 'feedback_below_threshold_at_s': 10.62, 'stop_confirmed': True, 'final_phase': 'READ_ONLY', 'source': 'diagnostic'}, 'reasons': [], 'notes': [], 'aborted': False, 'aborted_reason': None, 'completed_normally': True, 'shared_clock': True, 'full_state_available': False, 'frame_aligned': False},
     'no_records': {'config': 'read_only', 'samples': [], 'sends': [], 'publishes': [], 'status_events': [], 'stop_info': {'requested': False, 'requested_at_s': None, 'software_detected_at_s': None, 'feedback_below_threshold_at_s': None, 'stop_confirmed': None, 'final_phase': None, 'source': None}, 'reasons': [], 'notes': [], 'aborted': False, 'aborted_reason': None, 'completed_normally': True, 'shared_clock': True, 'full_state_available': False, 'frame_aligned': False},
 }
 
 _EXPECTED_SUMMARY_JSON: dict[str, str] = {
-    'read_only_pass': '{\n  "schema": "r1d_diagnostic_v1",\n  "generated_at_utc": "2026-11-22T00:00:00+00:00",\n  "verdict": "pass",\n  "reasons": [],\n  "mode": "read_only",\n  "config": {\n    "mode": "read_only",\n    "duration_s": 0.1,\n    "sample_period_s": 0.02,\n    "send_period_s": null,\n    "selected_joint": null,\n    "amplitude_rad": null,\n    "frequency_hz": null,\n    "stop_confirm_dq_threshold": null,\n    "publish_deadline_s": null,\n    "tracking_error_limit_rad": null,\n    "stop_latency_limit_s": null,\n    "joint_signs": null,\n    "joint_offsets_rad": null\n  },\n  "provenance": {\n    "sdk_version": "unitree_sdk2py@814556d15970dd2ecf1c9984e845ca02ab07e206",\n    "code_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",\n    "code_sha_error": null,\n    "hardware_config": {\n      "path": "tests://hw_left.yaml",\n      "sha256": "0000000000000000000000000000000000000000000000000000000000000000"\n    },\n    "side": "left",\n    "units": {\n      "position": "rad",\n      "velocity": "rad/s",\n      "time": "s（驱动注入单调时钟；sample/send 调用点与 publish 调用返回点同基）",\n      "tracking_error": "rad（模型序）"\n    },\n    "shared_clock": false,\n    "full_state_available": true,\n    "frame_aligned": true,\n    "notes": [\n      "测试备注：共享时钟不可得，发布/采样时刻可能跨时基"\n    ]\n  },\n  "session": {\n    "status_events": [\n      {\n        "t": 10.0,\n        "phase": "READ_ONLY",\n        "fault_reason": null,\n        "stop_confirmed": false,\n        "last_publish_at": null\n      },\n      {\n        "t": 10.02,\n        "phase": "READ_ONLY",\n        "fault_reason": null,\n        "stop_confirmed": false,\n        "last_publish_at": null\n      }\n    ],\n    "final_phase": "READ_ONLY"\n  },\n  "counts": {\n    "samples": 2,\n    "samples_ok": 2,\n    "send_calls": 0,\n    "send_accepted": 0,\n    "publish_records_total": 0,\n    "publish_active_success": 0,\n    "publish_stop": 0\n  },\n  "publish_metrics": {\n    "n_intervals": 0,\n    "p50_s": null,\n    "p95_s": null,\n    "p99_s": null,\n    "max_s": null,\n    "deadline_s": null,\n    "deadline_overruns": null,\n    "unavailable": true,\n    "unavailable_reason": "成功 active 发布记录不足 2 条，无法计算间隔指标"\n  },\n  "tracking_metrics": null,\n  "stop": {\n    "requested": false,\n    "requested_at_s": null,\n    "software_detected_at_s": null,\n    "feedback_below_threshold_at_s": null,\n    "stop_confirmed": null,\n    "final_phase": null,\n    "source": null,\n    "latency_software_s": null,\n    "latency_feedback_s": null,\n    "latency_software_scope": "软件侧/观察上界口径：停止请求→slow_stop 返回（含有限停止序列发布、发布后低速反馈确认等待与退权/调用开销；是软件观察上界，不是纯计划执行时长，亦非精确机械减速时间）",\n    "latency_feedback_scope": "反馈侧/实测口径：停止请求→首个晚于请求且|dq|≤阈值的新鲜反馈样本（含机械减速响应与采样量化，现场验收引用此值）",\n    "threshold_rad_s": null\n  },\n  "npz_notes": {\n    "pub_kind_code": "0=active, 1=stop, -1=未知",\n    "sample_sequence": "-1=None（协议无序号支持，不编造）",\n    "sample_source_time": "NaN=None（无源时间支持）",\n    "sample_full_q/full_dq": "NaN=该采样无完整帧（缓存不可用）",\n    "pub_q_sdk_model_order": "NaN=该记录 q_sdk 提取失败；列为 SDK 侧数值按模型序排列"\n  },\n  "artifacts": {\n    "publish_csv": "diagnostic_publish_records.csv",\n    "samples_csv": "diagnostic_samples.csv",\n    "send_csv": "diagnostic_send_log.csv",\n    "npz": "diagnostic_raw.npz"\n  }\n}\n',
-    'tracking_fail': '{\n  "schema": "r1d_diagnostic_v1",\n  "generated_at_utc": "2026-11-22T00:00:00+00:00",\n  "verdict": "fail",\n  "reasons": [\n    "实际发布的 SDK 侧目标（按模型序排列）未覆盖波形：actual=0.000000 rad < 0.5×expected=0.003281 rad（expected=0.006562 rad）——目标未随波形运动，不足以判定跟踪验收通过"\n  ],\n  "mode": "tracking",\n  "config": {\n    "mode": "tracking",\n    "duration_s": 0.12,\n    "sample_period_s": null,\n    "send_period_s": 0.002,\n    "selected_joint": 0,\n    "amplitude_rad": 0.05,\n    "frequency_hz": 1.0,\n    "stop_confirm_dq_threshold": 0.05,\n    "publish_deadline_s": 0.002,\n    "tracking_error_limit_rad": 1.0,\n    "stop_latency_limit_s": 10.0,\n    "joint_signs": [\n      1,\n      -1,\n      1,\n      -1,\n      1,\n      -1,\n      1\n    ],\n    "joint_offsets_rad": [\n      0.0,\n      0.05,\n      -0.1,\n      0.2,\n      -0.3,\n      0.4,\n      0.0\n    ]\n  },\n  "provenance": {\n    "sdk_version": "unitree_sdk2py@814556d15970dd2ecf1c9984e845ca02ab07e206",\n    "code_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",\n    "code_sha_error": null,\n    "hardware_config": {\n      "path": "tests://hw_left.yaml",\n      "sha256": "0000000000000000000000000000000000000000000000000000000000000000"\n    },\n    "side": "left",\n    "units": {\n      "position": "rad",\n      "velocity": "rad/s",\n      "time": "s（驱动注入单调时钟；sample/send 调用点与 publish 调用返回点同基）",\n      "tracking_error": "rad（模型序）"\n    },\n    "shared_clock": true,\n    "full_state_available": false,\n    "frame_aligned": false,\n    "notes": []\n  },\n  "session": {\n    "status_events": [\n      {\n        "t": 10.5,\n        "phase": "ACTIVE",\n        "fault_reason": null,\n        "stop_confirmed": false,\n        "last_publish_at": 10.002\n      },\n      {\n        "t": 10.6,\n        "phase": "STOPPING",\n        "fault_reason": null,\n        "stop_confirmed": false,\n        "last_publish_at": 10.002\n      },\n      {\n        "t": 10.62,\n        "phase": "READ_ONLY",\n        "fault_reason": null,\n        "stop_confirmed": true,\n        "last_publish_at": 10.002\n      }\n    ],\n    "final_phase": "READ_ONLY"\n  },\n  "counts": {\n    "samples": 3,\n    "samples_ok": 2,\n    "send_calls": 2,\n    "send_accepted": 2,\n    "publish_records_total": 3,\n    "publish_active_success": 2,\n    "publish_stop": 1\n  },\n  "publish_metrics": {\n    "n_intervals": 1,\n    "p50_s": 0.002000000000000668,\n    "p95_s": 0.002000000000000668,\n    "p99_s": 0.002000000000000668,\n    "max_s": 0.002000000000000668,\n    "deadline_s": 0.002,\n    "deadline_overruns": 0,\n    "unavailable": false,\n    "unavailable_reason": null\n  },\n  "tracking_metrics": {\n    "per_joint": [\n      {\n        "rms_rad": 0.00022360679774997453,\n        "max_rad": 0.0002999999999999947\n      },\n      {\n        "rms_rad": 0.09020005543235549,\n        "max_rad": 0.0903\n      },\n      {\n        "rms_rad": 0.1000001999998,\n        "max_rad": 0.10020000000000001\n      },\n      {\n        "rms_rad": 0.20010022488742987,\n        "max_rad": 0.20040000000000002\n      },\n      {\n        "rms_rad": 0.29940375749145165,\n        "max_rad": 0.3009\n      },\n      {\n        "rms_rad": 0.4192011927463948,\n        "max_rad": 0.4202\n      },\n      {\n        "rms_rad": 0.0014317821063276356,\n        "max_rad": 0.0017000000000000001\n      }\n    ],\n    "n_matched": 2,\n    "unavailable": false,\n    "unavailable_reason": null,\n    "no_match_samples": 0,\n    "alignment_rule": "每条成功发布的 active 记录（published_at、q_sdk=SDK 侧数值按模型序排列）与帧接收时刻（received_at，与模型序状态同帧原子取得）严格晚于 published_at 的最早未消费状态样本配对；目标换算到模型序 q_target=(q_sdk−offset)·sign（换算参数来自现场校准节）；误差 = q_fb_model − q_target（模型序 rad）。同一物理反馈帧（身份 = received_at + sequence）只作一条命令的反馈证据——重复采样到的同一缓存帧不为后续命令重复作证；received_at ≤ 发布时刻的发布前缓存与无可靠帧时间的样本均不参与配对。无匹配样本记录计入 no_match_samples，不参与误差统计；无配对样本时各关节误差 unavailable（不记 0）。"\n  },\n  "stop": {\n    "requested": true,\n    "requested_at_s": 10.6,\n    "software_detected_at_s": 10.61,\n    "feedback_below_threshold_at_s": 10.62,\n    "stop_confirmed": true,\n    "final_phase": "READ_ONLY",\n    "source": "diagnostic",\n    "latency_software_s": 0.009999999999999787,\n    "latency_feedback_s": 0.019999999999999574,\n    "latency_software_scope": "软件侧/观察上界口径：停止请求→slow_stop 返回（含有限停止序列发布、发布后低速反馈确认等待与退权/调用开销；是软件观察上界，不是纯计划执行时长，亦非精确机械减速时间）",\n    "latency_feedback_scope": "反馈侧/实测口径：停止请求→首个晚于请求且|dq|≤阈值的新鲜反馈样本（含机械减速响应与采样量化，现场验收引用此值）",\n    "threshold_rad_s": 0.05\n  },\n  "npz_notes": {\n    "pub_kind_code": "0=active, 1=stop, -1=未知",\n    "sample_sequence": "-1=None（协议无序号支持，不编造）",\n    "sample_source_time": "NaN=None（无源时间支持）",\n    "sample_full_q/full_dq": "NaN=该采样无完整帧（缓存不可用）",\n    "pub_q_sdk_model_order": "NaN=该记录 q_sdk 提取失败；列为 SDK 侧数值按模型序排列"\n  },\n  "artifacts": {\n    "publish_csv": "diagnostic_publish_records.csv",\n    "samples_csv": "diagnostic_samples.csv",\n    "send_csv": "diagnostic_send_log.csv",\n    "npz": "diagnostic_raw.npz"\n  }\n}\n',
+    'read_only_pass': '{\n  "schema": "r1d_diagnostic_v1",\n  "records_format": "r1d_records_v2",\n  "generated_at_utc": "2026-11-22T00:00:00+00:00",\n  "verdict": "pass",\n  "reasons": [],\n  "mode": "read_only",\n  "config": {\n    "mode": "read_only",\n    "duration_s": 0.1,\n    "sample_period_s": 0.02,\n    "send_period_s": null,\n    "selected_joint": null,\n    "amplitude_rad": null,\n    "frequency_hz": null,\n    "stop_confirm_dq_threshold": null,\n    "publish_deadline_s": null,\n    "tracking_error_limit_rad": null,\n    "stop_latency_limit_s": null,\n    "joint_signs": null,\n    "joint_offsets_rad": null\n  },\n  "provenance": {\n    "sdk_version": "unitree_sdk2py@814556d15970dd2ecf1c9984e845ca02ab07e206",\n    "code_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",\n    "code_sha_error": null,\n    "hardware_config": {\n      "path": "tests://hw_left.yaml",\n      "sha256": "0000000000000000000000000000000000000000000000000000000000000000"\n    },\n    "side": "left",\n    "units": {\n      "position": "rad",\n      "velocity": "rad/s",\n      "time": "s（驱动注入单调时钟；sample/send 调用点与 publish 调用返回点同基）",\n      "tracking_error": "rad（模型序）"\n    },\n    "shared_clock": false,\n    "full_state_available": true,\n    "frame_aligned": true,\n    "notes": [\n      "测试备注：共享时钟不可得，发布/采样时刻可能跨时基"\n    ]\n  },\n  "session": {\n    "status_events": [\n      {\n        "t": 10.0,\n        "phase": "READ_ONLY",\n        "fault_reason": null,\n        "stop_confirmed": false,\n        "last_publish_at": null\n      },\n      {\n        "t": 10.02,\n        "phase": "READ_ONLY",\n        "fault_reason": null,\n        "stop_confirmed": false,\n        "last_publish_at": null\n      }\n    ],\n    "final_phase": "READ_ONLY"\n  },\n  "counts": {\n    "samples": 2,\n    "samples_ok": 2,\n    "send_calls": 0,\n    "send_accepted": 0,\n    "publish_records_total": 0,\n    "publish_active_success": 0,\n    "publish_stop": 0\n  },\n  "publish_metrics": {\n    "n_intervals": 0,\n    "p50_s": null,\n    "p95_s": null,\n    "p99_s": null,\n    "max_s": null,\n    "deadline_s": null,\n    "deadline_overruns": null,\n    "unavailable": true,\n    "unavailable_reason": "成功 active 发布记录不足 2 条，无法计算间隔指标"\n  },\n  "tracking_metrics": null,\n  "stop": {\n    "requested": false,\n    "requested_at_s": null,\n    "software_detected_at_s": null,\n    "feedback_below_threshold_at_s": null,\n    "stop_confirmed": null,\n    "final_phase": null,\n    "source": null,\n    "latency_software_s": null,\n    "latency_feedback_s": null,\n    "latency_software_scope": "软件侧/观察上界口径：停止请求→slow_stop 返回（含有限停止序列发布、发布后低速反馈确认等待与退权/调用开销；是软件观察上界，不是纯计划执行时长，亦非精确机械减速时间）",\n    "latency_feedback_scope": "反馈侧/实测口径：停止请求→首个晚于请求且|dq|≤阈值的新鲜反馈样本（含机械减速响应与采样量化，现场验收引用此值）",\n    "threshold_rad_s": null\n  },\n  "npz_notes": {\n    "pub_kind_code": "0=active, 1=stop, -1=未知",\n    "sample_sequence": "-1=None（协议无序号支持，不编造）",\n    "sample_source_time": "NaN=None（无源时间支持）",\n    "sample_full_q/full_dq": "NaN=该采样无完整帧（缓存不可用）",\n    "pub_q_sdk_model_order": "NaN=该记录 q_sdk 提取失败；列为 SDK 侧数值按模型序排列"\n  },\n  "artifacts": {\n    "publish_csv": "diagnostic_publish_records.csv",\n    "samples_csv": "diagnostic_samples.csv",\n    "send_csv": "diagnostic_send_log.csv",\n    "npz": "diagnostic_raw.npz"\n  }\n}\n',
+    'tracking_fail': '{\n  "schema": "r1d_diagnostic_v1",\n  "records_format": "r1d_records_v2",\n  "generated_at_utc": "2026-11-22T00:00:00+00:00",\n  "verdict": "fail",\n  "reasons": [\n    "实际发布的 SDK 侧目标（按模型序排列）未覆盖波形：actual=0.000000 rad < 0.5×expected=0.003281 rad（expected=0.006562 rad）——目标未随波形运动，不足以判定跟踪验收通过"\n  ],\n  "mode": "tracking",\n  "config": {\n    "mode": "tracking",\n    "duration_s": 0.12,\n    "sample_period_s": null,\n    "send_period_s": 0.002,\n    "selected_joint": 0,\n    "amplitude_rad": 0.05,\n    "frequency_hz": 1.0,\n    "stop_confirm_dq_threshold": 0.05,\n    "publish_deadline_s": 0.002,\n    "tracking_error_limit_rad": 1.0,\n    "stop_latency_limit_s": 10.0,\n    "joint_signs": [\n      1,\n      -1,\n      1,\n      -1,\n      1,\n      -1,\n      1\n    ],\n    "joint_offsets_rad": [\n      0.0,\n      0.05,\n      -0.1,\n      0.2,\n      -0.3,\n      0.4,\n      0.0\n    ]\n  },\n  "provenance": {\n    "sdk_version": "unitree_sdk2py@814556d15970dd2ecf1c9984e845ca02ab07e206",\n    "code_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",\n    "code_sha_error": null,\n    "hardware_config": {\n      "path": "tests://hw_left.yaml",\n      "sha256": "0000000000000000000000000000000000000000000000000000000000000000"\n    },\n    "side": "left",\n    "units": {\n      "position": "rad",\n      "velocity": "rad/s",\n      "time": "s（驱动注入单调时钟；sample/send 调用点与 publish 调用返回点同基）",\n      "tracking_error": "rad（模型序）"\n    },\n    "shared_clock": true,\n    "full_state_available": false,\n    "frame_aligned": false,\n    "notes": []\n  },\n  "session": {\n    "status_events": [\n      {\n        "t": 10.5,\n        "phase": "ACTIVE",\n        "fault_reason": null,\n        "stop_confirmed": false,\n        "last_publish_at": 10.002\n      },\n      {\n        "t": 10.6,\n        "phase": "STOPPING",\n        "fault_reason": null,\n        "stop_confirmed": false,\n        "last_publish_at": 10.002\n      },\n      {\n        "t": 10.62,\n        "phase": "READ_ONLY",\n        "fault_reason": null,\n        "stop_confirmed": true,\n        "last_publish_at": 10.002\n      }\n    ],\n    "final_phase": "READ_ONLY"\n  },\n  "counts": {\n    "samples": 3,\n    "samples_ok": 2,\n    "send_calls": 2,\n    "send_accepted": 2,\n    "publish_records_total": 3,\n    "publish_active_success": 2,\n    "publish_stop": 1\n  },\n  "publish_metrics": {\n    "n_intervals": 1,\n    "p50_s": 0.002000000000000668,\n    "p95_s": 0.002000000000000668,\n    "p99_s": 0.002000000000000668,\n    "max_s": 0.002000000000000668,\n    "deadline_s": 0.002,\n    "deadline_overruns": 0,\n    "unavailable": false,\n    "unavailable_reason": null\n  },\n  "tracking_metrics": {\n    "per_joint": [\n      {\n        "rms_rad": 0.00022360679774997453,\n        "max_rad": 0.0002999999999999947\n      },\n      {\n        "rms_rad": 0.09020005543235549,\n        "max_rad": 0.0903\n      },\n      {\n        "rms_rad": 0.1000001999998,\n        "max_rad": 0.10020000000000001\n      },\n      {\n        "rms_rad": 0.20010022488742987,\n        "max_rad": 0.20040000000000002\n      },\n      {\n        "rms_rad": 0.29940375749145165,\n        "max_rad": 0.3009\n      },\n      {\n        "rms_rad": 0.4192011927463948,\n        "max_rad": 0.4202\n      },\n      {\n        "rms_rad": 0.0014317821063276356,\n        "max_rad": 0.0017000000000000001\n      }\n    ],\n    "n_matched": 2,\n    "unavailable": false,\n    "unavailable_reason": null,\n    "no_match_samples": 0,\n    "alignment_rule": "每条成功发布的 active 记录（published_at、q_sdk=SDK 侧数值按模型序排列）与帧接收时刻（received_at，与模型序状态同帧原子取得）严格晚于 published_at 的最早未消费状态样本配对；目标换算到模型序 q_target=(q_sdk−offset)·sign（换算参数来自现场校准节）；误差 = q_fb_model − q_target（模型序 rad）。同一物理反馈帧（身份 = received_at + sequence）只作一条命令的反馈证据——重复采样到的同一缓存帧不为后续命令重复作证；received_at ≤ 发布时刻的发布前缓存与无可靠帧时间的样本均不参与配对。无匹配样本记录计入 no_match_samples，不参与误差统计；无配对样本时各关节误差 unavailable（不记 0）。"\n  },\n  "stop": {\n    "requested": true,\n    "requested_at_s": 10.6,\n    "software_detected_at_s": 10.61,\n    "feedback_below_threshold_at_s": 10.62,\n    "stop_confirmed": true,\n    "final_phase": "READ_ONLY",\n    "source": "diagnostic",\n    "latency_software_s": 0.009999999999999787,\n    "latency_feedback_s": 0.019999999999999574,\n    "latency_software_scope": "软件侧/观察上界口径：停止请求→slow_stop 返回（含有限停止序列发布、发布后低速反馈确认等待与退权/调用开销；是软件观察上界，不是纯计划执行时长，亦非精确机械减速时间）",\n    "latency_feedback_scope": "反馈侧/实测口径：停止请求→首个晚于请求且|dq|≤阈值的新鲜反馈样本（含机械减速响应与采样量化，现场验收引用此值）",\n    "threshold_rad_s": 0.05\n  },\n  "npz_notes": {\n    "pub_kind_code": "0=active, 1=stop, -1=未知",\n    "sample_sequence": "-1=None（协议无序号支持，不编造）",\n    "sample_source_time": "NaN=None（无源时间支持）",\n    "sample_full_q/full_dq": "NaN=该采样无完整帧（缓存不可用）",\n    "pub_q_sdk_model_order": "NaN=该记录 q_sdk 提取失败；列为 SDK 侧数值按模型序排列"\n  },\n  "artifacts": {\n    "publish_csv": "diagnostic_publish_records.csv",\n    "samples_csv": "diagnostic_samples.csv",\n    "send_csv": "diagnostic_send_log.csv",\n    "npz": "diagnostic_raw.npz"\n  }\n}\n',
 }
 
 _EXPECTED_CSV: dict[str, dict[str, str]] = {
     'read_only_pass': {
         'diagnostic_publish_records.csv': 'seq,session_id,kind,published_at,mode_machine,success,error,q_sdk_0,q_sdk_1,q_sdk_2,q_sdk_3,q_sdk_4,q_sdk_5,q_sdk_6\n',
         'diagnostic_samples.csv': 'index,t,error,model_error,full_error,received_at,source_time,sequence,mode_machine,q_model_0,q_model_1,q_model_2,q_model_3,q_model_4,q_model_5,q_model_6,dq_model_0,dq_model_1,dq_model_2,dq_model_3,dq_model_4,dq_model_5,dq_model_6,full_q_0,full_q_1,full_q_2,full_q_3,full_q_4,full_q_5,full_q_6,full_q_7,full_q_8,full_q_9,full_q_10,full_q_11,full_q_12,full_q_13,full_q_14,full_q_15,full_q_16,full_q_17,full_q_18,full_q_19,full_q_20,full_q_21,full_q_22,full_q_23,full_q_24,full_q_25,full_q_26,full_q_27,full_q_28,full_q_29,full_q_30,full_q_31,full_q_32,full_q_33,full_q_34,full_dq_0,full_dq_1,full_dq_2,full_dq_3,full_dq_4,full_dq_5,full_dq_6,full_dq_7,full_dq_8,full_dq_9,full_dq_10,full_dq_11,full_dq_12,full_dq_13,full_dq_14,full_dq_15,full_dq_16,full_dq_17,full_dq_18,full_dq_19,full_dq_20,full_dq_21,full_dq_22,full_dq_23,full_dq_24,full_dq_25,full_dq_26,full_dq_27,full_dq_28,full_dq_29,full_dq_30,full_dq_31,full_dq_32,full_dq_33,full_dq_34\n0,10.0,,,,9.5,9.4,7,7,0.11,0.22,0.33,0.44,0.55,0.66,0.77,1.0,1.1,1.2,1.3,1.4,1.5,1.6,0.0,1.0,2.0,3.0,4.0,5.0,6.0,7.0,8.0,9.0,10.0,11.0,12.0,13.0,14.0,15.0,16.0,17.0,18.0,19.0,20.0,21.0,22.0,23.0,24.0,25.0,26.0,27.0,28.0,29.0,30.0,31.0,32.0,33.0,34.0,-2.0,-1.0,0.0,1.0,2.0,3.0,4.0,5.0,6.0,7.0,8.0,9.0,10.0,11.0,12.0,13.0,14.0,15.0,16.0,17.0,18.0,19.0,20.0,21.0,22.0,23.0,24.0,25.0,26.0,27.0,28.0,29.0,30.0,31.0,32.0\n1,10.02,,,,,,,,-0.11,-0.22,-0.33,-0.44,-0.55,-0.66,-0.77,0.5,0.4,0.3,0.2,0.1,0.0,-0.1,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,\n',
-        'diagnostic_send_log.csv': 'step,accepted_at,code,code_name,target_model_0,target_model_1,target_model_2,target_model_3,target_model_4,target_model_5,target_model_6\n',
+        'diagnostic_send_log.csv': 'step,call_started_at,call_returned_at,code,code_name,target_model_0,target_model_1,target_model_2,target_model_3,target_model_4,target_model_5,target_model_6\n',
     },
     'tracking_fail': {
         'diagnostic_publish_records.csv': 'seq,session_id,kind,published_at,mode_machine,success,error,q_sdk_0,q_sdk_1,q_sdk_2,q_sdk_3,q_sdk_4,q_sdk_5,q_sdk_6\n0,1,active,10.0,7,1,,0.05,-0.02,0.03,0.0,0.01,-0.01,0.02\n1,1,active,10.002,7,1,,0.05,-0.02,0.03,0.0,0.01,-0.01,0.02\n2,1,stop,10.5,7,1,fake stop publish,0.05,-0.02,0.03,0.0,0.01,-0.01,0.02\n',
         'diagnostic_samples.csv': 'index,t,error,model_error,full_error,received_at,source_time,sequence,mode_machine,q_model_0,q_model_1,q_model_2,q_model_3,q_model_4,q_model_5,q_model_6,dq_model_0,dq_model_1,dq_model_2,dq_model_3,dq_model_4,dq_model_5,dq_model_6,full_q_0,full_q_1,full_q_2,full_q_3,full_q_4,full_q_5,full_q_6,full_q_7,full_q_8,full_q_9,full_q_10,full_q_11,full_q_12,full_q_13,full_q_14,full_q_15,full_q_16,full_q_17,full_q_18,full_q_19,full_q_20,full_q_21,full_q_22,full_q_23,full_q_24,full_q_25,full_q_26,full_q_27,full_q_28,full_q_29,full_q_30,full_q_31,full_q_32,full_q_33,full_q_34,full_dq_0,full_dq_1,full_dq_2,full_dq_3,full_dq_4,full_dq_5,full_dq_6,full_dq_7,full_dq_8,full_dq_9,full_dq_10,full_dq_11,full_dq_12,full_dq_13,full_dq_14,full_dq_15,full_dq_16,full_dq_17,full_dq_18,full_dq_19,full_dq_20,full_dq_21,full_dq_22,full_dq_23,full_dq_24,full_dq_25,full_dq_26,full_dq_27,full_dq_28,full_dq_29,full_dq_30,full_dq_31,full_dq_32,full_dq_33,full_dq_34\n0,10.5,,,,10.5,,2,7,0.0501,-0.0203,0.0302,-0.0004,0.0121,-0.0082,0.0183,1.0,1.1,1.2,1.3,1.4,1.5,1.6,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,\n1,10.52,,,,10.52,,3,7,0.0503,-0.0201,0.0298,0.0002,0.0091,-0.0102,0.0211,0.5,0.4,0.3,0.2,0.1,0.0,-0.1,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,\n2,10.54,模型序与完整帧均不可得：RuntimeError: boom；ValueError: cache down,RuntimeError: boom,ValueError: cache down,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,\n',
-        'diagnostic_send_log.csv': 'step,accepted_at,code,code_name,target_model_0,target_model_1,target_model_2,target_model_3,target_model_4,target_model_5,target_model_6\n0,10.0005,0,SEND_ACCEPTED,0.05,-0.02,0.03,0.0,0.01,-0.01,0.02\n1,10.0025,0,SEND_ACCEPTED,0.0502,-0.02,0.03,0.0,0.01,-0.01,0.02\n',
+        'diagnostic_send_log.csv': 'step,call_started_at,call_returned_at,code,code_name,target_model_0,target_model_1,target_model_2,target_model_3,target_model_4,target_model_5,target_model_6\n0,10.0005,10.0007,0,SEND_ACCEPTED,0.05,-0.02,0.03,0.0,0.01,-0.01,0.02\n1,10.0025,10.0027,0,SEND_ACCEPTED,0.0502,-0.02,0.03,0.0,0.01,-0.01,0.02\n',
     },
     'no_records': {
         'diagnostic_publish_records.csv': 'seq,session_id,kind,published_at,mode_machine,success,error,q_sdk_0,q_sdk_1,q_sdk_2,q_sdk_3,q_sdk_4,q_sdk_5,q_sdk_6\n',
         'diagnostic_samples.csv': 'index,t,error,model_error,full_error,received_at,source_time,sequence,mode_machine,q_model_0,q_model_1,q_model_2,q_model_3,q_model_4,q_model_5,q_model_6,dq_model_0,dq_model_1,dq_model_2,dq_model_3,dq_model_4,dq_model_5,dq_model_6,full_q_0,full_q_1,full_q_2,full_q_3,full_q_4,full_q_5,full_q_6,full_q_7,full_q_8,full_q_9,full_q_10,full_q_11,full_q_12,full_q_13,full_q_14,full_q_15,full_q_16,full_q_17,full_q_18,full_q_19,full_q_20,full_q_21,full_q_22,full_q_23,full_q_24,full_q_25,full_q_26,full_q_27,full_q_28,full_q_29,full_q_30,full_q_31,full_q_32,full_q_33,full_q_34,full_dq_0,full_dq_1,full_dq_2,full_dq_3,full_dq_4,full_dq_5,full_dq_6,full_dq_7,full_dq_8,full_dq_9,full_dq_10,full_dq_11,full_dq_12,full_dq_13,full_dq_14,full_dq_15,full_dq_16,full_dq_17,full_dq_18,full_dq_19,full_dq_20,full_dq_21,full_dq_22,full_dq_23,full_dq_24,full_dq_25,full_dq_26,full_dq_27,full_dq_28,full_dq_29,full_dq_30,full_dq_31,full_dq_32,full_dq_33,full_dq_34\n',
-        'diagnostic_send_log.csv': 'step,accepted_at,code,code_name,target_model_0,target_model_1,target_model_2,target_model_3,target_model_4,target_model_5,target_model_6\n',
+        'diagnostic_send_log.csv': 'step,call_started_at,call_returned_at,code,code_name,target_model_0,target_model_1,target_model_2,target_model_3,target_model_4,target_model_5,target_model_6\n',
     },
 }
 
 _EXPECTED_NPZ: dict[str, dict[str, np.ndarray]] = {
     'read_only_pass': {
+        'records_format': np.array('r1d_records_v2'),
         'send_step': np.array([], dtype=np.int64),
-        'send_accepted_at': np.array([], dtype=np.float64),
+        'send_call_started_at': np.array([], dtype=np.float64),
+        'send_call_returned_at': np.array([], dtype=np.float64),
         'send_code': np.array([], dtype=np.int64),
         'send_target_model': np.array([], dtype=np.float64).reshape(0, 7),
         'sample_index': np.array([0, 1], dtype=np.int64),
@@ -109,8 +112,10 @@ _EXPECTED_NPZ: dict[str, dict[str, np.ndarray]] = {
         'pub_q_sdk_model_order': np.array([], dtype=np.float64).reshape(0, 7),
     },
     'tracking_fail': {
+        'records_format': np.array('r1d_records_v2'),
         'send_step': np.array([0, 1], dtype=np.int64),
-        'send_accepted_at': np.array([10.0005, 10.0025], dtype=np.float64),
+        'send_call_started_at': np.array([10.0005, 10.0025], dtype=np.float64),
+        'send_call_returned_at': np.array([10.0007, 10.0027], dtype=np.float64),
         'send_code': np.array([0, 0], dtype=np.int64),
         'send_target_model': np.array([
         [0.05, -0.02, 0.03, 0.0, 0.01, -0.01, 0.02],
@@ -154,8 +159,10 @@ _EXPECTED_NPZ: dict[str, dict[str, np.ndarray]] = {
     ], dtype=np.float64),
     },
     'no_records': {
+        'records_format': np.array('r1d_records_v2'),
         'send_step': np.array([], dtype=np.int64),
-        'send_accepted_at': np.array([], dtype=np.float64),
+        'send_call_started_at': np.array([], dtype=np.float64),
+        'send_call_returned_at': np.array([], dtype=np.float64),
         'send_code': np.array([], dtype=np.int64),
         'send_target_model': np.array([], dtype=np.float64).reshape(0, 7),
         'sample_index': np.array([], dtype=np.int64),
@@ -402,8 +409,8 @@ def test_raw_artifacts_values_and_empty_shapes(tmp_path: Path) -> None:
             assert (out / filename).read_text(encoding="utf-8") == expected_text, filename
 
         expected_npz = _EXPECTED_NPZ[case]
-        assert len(expected_npz) == 20
-        assert list(expected_npz)[:2] == ["send_step", "send_accepted_at"]
+        assert len(expected_npz) == 22
+        assert list(expected_npz)[:2] == ["records_format", "send_step"]
         assert list(expected_npz)[-1] == "pub_q_sdk_model_order"
         with np.load(out / _ARTIFACTS["npz"]) as npz:
             assert npz.files == list(expected_npz)
@@ -446,7 +453,8 @@ def test_raw_artifacts_values_and_empty_shapes(tmp_path: Path) -> None:
         sends=[
             {
                 "step": 9,
-                "accepted_at": 2.5,
+                "call_started_at": 2.5,
+                "call_returned_at": 2.7,
                 "target": np.array([0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7], dtype=np.float64),
                 "code": 99,
             }
@@ -511,8 +519,8 @@ def test_raw_artifacts_values_and_empty_shapes(tmp_path: Path) -> None:
     assert publish_rows[1][5] == "0"
     assert publish_rows[1][7:] == [""] * 7
     send_rows = _read_csv_rows(unknown_out / _ARTIFACTS["send_csv"])
-    assert send_rows[1][3] == "UNKNOWN"
-    assert send_rows[1][:3] == ["9", "2.5", "99"]
+    assert send_rows[1][4] == "UNKNOWN"
+    assert send_rows[1][:4] == ["9", "2.5", "2.7", "99"]
 
 
 def test_writer_does_not_mutate_inputs(tmp_path: Path) -> None:
@@ -960,3 +968,166 @@ def test_format_constants_match_protocol_sources() -> None:
 
     assert writing._ARM_JOINT_COUNT == R1D_ARM_JOINT_COUNT == 7
     assert writing._FULL_STATE_COUNT == R1D_SLOT_COUNT == 35
+
+
+# ===========================================================================
+# S3：r1d_records_v2 真实调用时刻的写盘门禁与格式标识
+# ===========================================================================
+
+
+def _records_with_send_override(**overrides: Any) -> DiagnosticRecords:
+    """复制 tracking_fail 记录并覆写首条发送行的调用时刻（写盘负例）。"""
+    from dataclasses import replace
+
+    records = _records_for("tracking_fail")
+    sends = [dict(row) for row in records.sends]
+    sends[0].update(overrides)
+    return replace(records, sends=tuple(sends))
+
+
+def _acceptance_records_for(records: DiagnosticRecords) -> Any:
+    """把项目侧证据快照包装为验收证据快照（写盘门禁负例用）。"""
+    from src.real.r1d.diagnostics.records import (
+        AcceptanceAttemptIdentity,
+        snapshot_acceptance_records,
+    )
+
+    return snapshot_acceptance_records(
+        attempt=AcceptanceAttemptIdentity(
+            attempt_id="writer-gate",
+            case="read_only",
+            side="left",
+            created_at_utc="2026-11-26T00:00:00+00:00",
+        ),
+        diagnostic=records,
+        sdk_events=[],
+        sdk_payloads=[],
+        observer_error_count=0,
+        sdk_evidence_available=True,
+    )
+
+
+_WRITER_NAMES = ("raw_artifacts", "acceptance_artifacts")
+
+
+def _write_with_invalid_times(
+    writer_name: str, output_dir: Path, records: DiagnosticRecords
+) -> None:
+    """按 writer 走同一非法时刻输入（两个入口都必须先拒绝、零 IO）。"""
+    if writer_name == "raw_artifacts":
+        write_raw_artifacts(output_dir, records, send_code_names=_SEND_CODE_NAMES)
+        return
+    writing.write_acceptance_artifacts(
+        output_dir,
+        _acceptance_records_for(records),
+        send_code_names=_SEND_CODE_NAMES,
+    )
+
+
+@pytest.mark.parametrize("writer_name", _WRITER_NAMES)
+@pytest.mark.parametrize(
+    ("overrides", "match"),
+    [
+        ({"call_started_at": None}, "缺少 call_started_at"),
+        ({"call_started_at": math.nan}, "非有限"),
+        ({"call_returned_at": math.inf}, "非有限"),
+        ({"call_returned_at": 10.0004}, "早于"),
+    ],
+)
+def test_write_rejects_invalid_send_call_times_before_any_io(
+    tmp_path: Path, writer_name: str, overrides: dict[str, Any], match: str
+) -> None:
+    """发送时刻未知/非有限/逆序：两条写盘入口均在目录创建前拒绝（零 IO）。"""
+    records = _records_with_send_override(**overrides)
+    output_dir = tmp_path / "rejected"
+    with pytest.raises(ValueError, match=match):
+        _write_with_invalid_times(writer_name, output_dir, records)
+    assert not output_dir.exists()
+
+
+@pytest.mark.parametrize("writer_name", _WRITER_NAMES)
+def test_write_rejects_invalid_times_without_touching_existing_dir(
+    tmp_path: Path, writer_name: str
+) -> None:
+    """已有输出目录：校验先于任何打开/创建，既有文件逐字节不变。"""
+    records = _records_with_send_override(call_returned_at=math.nan)
+    output_dir = tmp_path / "existing"
+    output_dir.mkdir()
+    marker = output_dir / "keep.txt"
+    marker.write_text("keep", encoding="utf-8")
+    before = {path.name: path.read_bytes() for path in output_dir.iterdir()}
+    with pytest.raises(ValueError, match="非有限"):
+        _write_with_invalid_times(writer_name, output_dir, records)
+    after = {path.name: path.read_bytes() for path in output_dir.iterdir()}
+    assert after == before
+
+
+@pytest.mark.parametrize("writer_name", _WRITER_NAMES)
+def test_write_rejects_invalid_times_without_mutating_input_records(
+    tmp_path: Path, writer_name: str
+) -> None:
+    """拒绝路径不得改写输入记录行/数组（写盘只消费快照副本）。"""
+    records = _records_with_send_override(call_returned_at=math.inf)
+    before = [
+        (
+            row["step"],
+            row["call_started_at"],
+            row["call_returned_at"],
+            row["code"],
+            np.array(row["target"], copy=True),
+        )
+        for row in records.sends
+    ]
+    with pytest.raises(ValueError, match="非有限"):
+        _write_with_invalid_times(writer_name, tmp_path / "rejected", records)
+    after = [
+        (
+            row["step"],
+            row["call_started_at"],
+            row["call_returned_at"],
+            row["code"],
+            np.array(row["target"], copy=True),
+        )
+        for row in records.sends
+    ]
+    assert [row[:4] for row in after] == [row[:4] for row in before]
+    assert all(
+        np.array_equal(left[4], right[4])
+        for left, right in zip(after, before, strict=True)
+    )
+
+
+def test_r1d_records_v2_marks_send_csv_npz_and_summary(tmp_path: Path) -> None:
+    """新写入产物显式携带 r1d_records_v2：CSV 表头、NPZ 标量与摘要根键。"""
+    from src.real.r1d.diagnostics.records import R1D_RECORDS_FORMAT
+
+    records = _records_for("tracking_fail")
+    result = write_raw_artifacts(
+        tmp_path / "raw", records, send_code_names=_SEND_CODE_NAMES
+    )
+
+    out = tmp_path / "raw"
+    assert result["send_csv"] == "diagnostic_send_log.csv"
+    header = (out / result["send_csv"]).read_text(
+        encoding="utf-8"
+    ).splitlines()[0]
+    assert header == (
+        "step,call_started_at,call_returned_at,code,code_name,"
+        "target_model_0,target_model_1,target_model_2,target_model_3,"
+        "target_model_4,target_model_5,target_model_6"
+    )
+    with np.load(out / result["npz"]) as npz:
+        assert npz["records_format"].item() == R1D_RECORDS_FORMAT
+        assert "send_accepted_at" not in npz
+        assert npz["send_call_started_at"].tolist() == [10.0005, 10.0025]
+        assert npz["send_call_returned_at"].tolist() == [10.0007, 10.0027]
+
+    summary = build_summary(
+        records,
+        _config_view_for("tracking_fail"),
+        _evaluation_for("tracking_fail"),
+        _PROVENANCE,
+        send_accepted_code=_SEND_ACCEPTED,
+    )
+    assert list(summary)[:2] == ["schema", "records_format"]
+    assert summary["records_format"] == R1D_RECORDS_FORMAT

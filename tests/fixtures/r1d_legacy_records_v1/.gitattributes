@@ -1,0 +1,2 @@
+# 冻结旧 writer 字节参照：禁止行尾归一化，保持 261 字节逐字节可比
+diagnostic_send_log.csv -text

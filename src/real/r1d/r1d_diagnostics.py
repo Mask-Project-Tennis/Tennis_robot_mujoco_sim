@@ -11,16 +11,19 @@ null 不补猜），本模块不硬编码任何实机数值。SDK 标识为 R4 �
 （manifest sdk.python_commit）；代码 SHA 经只读 ``git rev-parse HEAD``
 获取，失败记 null 并留原因，不编造。
 
-时刻语义（R9）：CSV/NPZ 的发布时刻一律取自
-``R1DPublishRecord.published_at``（transport.publish 调用返回点），上层
-``send_joint_command`` 的接受时刻在 send 日志中单独记录，两者绝不混用。
+时刻语义（S3 发送记录、R2 措辞校正）：CSV/NPZ 的发布时刻一律取自
+``R1DPublishRecord.published_at``（transport.publish 调用返回点）。发送记录
+记录真实调用窗口：``call_started_at`` 在调用前取时、``call_returned_at`` 在
+调用返回后取时；旧格式 ``accepted_at`` 的精确采时事件未核实，不解释为
+“驱动接受时刻”，两者绝不混用。
 
 时基约定：诊断与驱动共享同一注入单调时钟（调用方构造 arm 时注入同一
-实例，4.6 评审 M-3 共享时基的延伸）。本模块经同包内部约定访问
-``arm._clock`` / ``arm._buffer`` / ``arm._model_state_from_frame``（后者
-保证模型序状态与接收时刻出自同一状态帧，R5 评审 2026-11-18）；跨包
-调用方不应依赖这些私有入口——访问不到时降级为 time.monotonic /
-独立 get_arm_state 读取 / 无完整帧，并在 JSON provenance 显式记录
+实例，4.6 评审 M-3 共享时基的延伸）。采样只经驱动正式接口读取状态：
+``arm.get_arm_state_with_frame()`` 一次读缓存返回模型序 14 维与同帧原始
+35 槽（R5 评审 2026-11-18 的“模型序与接收时刻出自同一状态帧”由驱动
+保证）；模型换算失败时补读 ``arm.get_state_frame()`` 保留原始帧证据
+（raw-only，模型序 q/dq 记 None）。本模块不再访问状态缓存或映射等私有
+属性——接口能力缺失时降级并在 JSON provenance 显式记录
 （shared_clock=false / frame_aligned=false / full_state_available=false）。
 
 tracking 波形（首版，单关节，升余弦）::
@@ -112,6 +115,7 @@ from src.real.r1d.diagnostics.writing import (
     write_summary,  # noqa: F401 - 旧 facade 转发目标（A2 兼容边），勿删
 )
 from src.real.r1d.r1d_config import R1D_ARM_JOINT_COUNT
+from src.real.r1d.r1d_types import R1DStateFrame
 from src.real.r1d.unitree_r1d_interface import (
     R1DPublishRecord,
     SEND_ACCEPTED,
@@ -607,11 +611,8 @@ class _DiagnosticCollector:
         self._clock: Callable[[], float] = time.monotonic
         self._shared_clock = False
         self._full_state_available = False
-        self._full_state_probe = False
         # R5（评审 2026-11-18）：模型序状态与帧时间元数据是否同帧原子
         self._frame_aligned = False
-        # 同帧原子提取入口（_bind_arm 解析；同包内部契约见模块 docstring）
-        self._frame_extractor: Callable[[Any], np.ndarray] | None = None
         # 信息性备注（降级/来源缺失等；不影响 verdict，区别于失败原因）
         self._notes: list[str] = []
         self._git_sha_error: str | None = None
@@ -635,23 +636,18 @@ class _DiagnosticCollector:
                 "无法访问驱动注入时钟（arm._clock），降级 time.monotonic，"
                 "发布/采样时刻可能跨时基"
             )
-        buffer = getattr(arm, "_buffer", None)
-        self._full_state_probe = buffer is not None
-        if buffer is None:
+        # S2：采样/首帧探测只走驱动正式状态帧接口，不读取私有缓存或私有
+        # 映射函数；接口缺失时如实记信息性备注（不屏蔽后续显式失败）。
+        missing = [
+            name
+            for name in ("get_state_frame", "get_arm_state_with_frame")
+            if not callable(getattr(arm, name, None))
+        ]
+        if missing:
             self._notes.append(
-                "无法访问状态缓存（arm._buffer），完整非目标状态与"
-                "反馈接收/源时间列缺失（full_state_available=false）"
-            )
-        # R5（评审 2026-11-18）：同帧原子提取入口（模型序 q/dq 与
-        # received_at 出自同一状态帧）。入口不可达时模型序退化为独立
-        # get_arm_state 读取并显式降级（frame_aligned=false）——此时
-        # 样本不参与误差配对（无可靠帧时间，不伪装已对齐）。
-        self._frame_extractor = getattr(arm, "_model_state_from_frame", None)
-        if buffer is not None and not callable(self._frame_extractor):
-            self._notes.append(
-                "无法访问同帧提取入口（arm._model_state_from_frame），模型序"
-                "状态退化为独立 get_arm_state 读取（frame_aligned=false，"
-                "该类样本不参与误差配对）"
+                "驱动未提供正式状态帧接口（"
+                + "、".join(f"arm.{name}" for name in missing)
+                + "），完整帧/同帧模型序证据不可得"
             )
 
     def _now(self) -> float:
@@ -714,11 +710,12 @@ class _DiagnosticCollector:
         """采样一拍：缓存原始帧单次读取（35 槽 + 时间元数据 + 模型序同帧）。
 
         R5（评审 2026-11-18）：模型序 q/dq 与 received_at/sequence 出自
-        **同一状态帧**（经 arm._model_state_from_frame 同包契约）——旧实
-        现"get_arm_state + buffer.latest"两次独立读取会让 q 属于旧帧而
-        时间戳属于新帧，误差配对据此把发布前缓存伪装成发布后反馈。同帧
-        入口不可达（跨包调用方）时退化为独立 get_arm_state 读取，样本
-        received_at 保持 None（不参与配对，降级不伪装对齐）。
+        **同一状态帧**——现在由驱动正式接口 ``arm.get_arm_state_with_frame``
+        一次读缓存返回（旧实现"get_arm_state + buffer.latest"两次独立读取
+        会让 q 属于旧帧而时间戳属于新帧，误差配对据此把发布前缓存伪装成
+        发布后反馈）。模型换算失败时补读 ``arm.get_state_frame()`` 保留
+        raw-only 证据：q/dq 记 None、model_error 记录失败原因、full_* 与
+        时间戳仍来自同一原始帧；两路都不可得时记 error 样本。
 
         样本有效性分层（read_only 场景校准可能未核验）：完整帧或模型序
         任一可得即视为有效样本（error=None）；仅记录失败侧的信息性错误
@@ -745,48 +742,38 @@ class _DiagnosticCollector:
         }
         model_ok = False
         full_ok = False
-        if getattr(self, "_full_state_probe", False):
-            buffer = getattr(arm, "_buffer", None)
-            if buffer is not None:
-                try:
-                    frame = buffer.latest(
-                        now=self._now(), session_id=arm.get_status().session_id
-                    )
-                    entry["full_q"] = np.array(frame.q, dtype=np.float64, copy=True)
-                    entry["full_dq"] = np.array(frame.dq, dtype=np.float64, copy=True)
-                    entry["received_at"] = float(frame.received_at)
-                    entry["source_time"] = (
-                        float(frame.source_time)
-                        if frame.source_time is not None
-                        else None
-                    )
-                    entry["sequence"] = frame.sequence
-                    entry["mode_machine"] = int(frame.mode_machine)
-                    self._full_state_available = True
-                    full_ok = True
-                    # R5：同帧原子提取模型序（入口在 _bind_arm 解析）
-                    extractor = getattr(self, "_frame_extractor", None)
-                    if callable(extractor):
-                        try:
-                            state = np.asarray(extractor(frame), dtype=np.float64)
-                            entry["q"] = state[:R1D_ARM_JOINT_COUNT].copy()
-                            entry["dq"] = state[R1D_ARM_JOINT_COUNT:].copy()
-                            model_ok = True
-                            self._frame_aligned = True
-                        except Exception as error:  # noqa: BLE001 - 如实记录
-                            entry["model_error"] = f"{type(error).__name__}: {error}"
-                except Exception as error:  # noqa: BLE001 - 原始帧失败如实记录
-                    entry["full_error"] = f"{type(error).__name__}: {error}"
-        if not model_ok and entry["model_error"] is None:
-            # 同帧提取未发生或不可用：独立公开 API 读取（该样本无可靠
-            # 帧时间配对资格，received_at 为 None 时配对自然排除）
+        state: np.ndarray | None = None
+        frame: R1DStateFrame | None = None
+        # S2：先走正式同帧入口一次取回模型序 + 原始帧；模型换算失败
+        # （如校准 null）再补读 raw-only，保留原始帧证据且 q/dq 保持 None。
+        try:
+            state, frame = arm.get_arm_state_with_frame()
+        except Exception as error:  # noqa: BLE001 - 模型序不可用如实记录
+            entry["model_error"] = f"{type(error).__name__}: {error}"
             try:
-                state = np.asarray(arm.get_arm_state(), dtype=np.float64)
-                entry["q"] = state[:R1D_ARM_JOINT_COUNT].copy()
-                entry["dq"] = state[R1D_ARM_JOINT_COUNT:].copy()
-                model_ok = True
-            except Exception as error:  # noqa: BLE001 - 采样失败如实记录
-                entry["model_error"] = f"{type(error).__name__}: {error}"
+                frame = arm.get_state_frame()
+            except Exception as raw_error:  # noqa: BLE001 - 原始帧失败如实记录
+                entry["full_error"] = f"{type(raw_error).__name__}: {raw_error}"
+        if frame is not None:
+            entry["full_q"] = np.array(frame.q, dtype=np.float64, copy=True)
+            entry["full_dq"] = np.array(frame.dq, dtype=np.float64, copy=True)
+            entry["received_at"] = float(frame.received_at)
+            entry["source_time"] = (
+                float(frame.source_time)
+                if frame.source_time is not None
+                else None
+            )
+            entry["sequence"] = frame.sequence
+            entry["mode_machine"] = int(frame.mode_machine)
+            self._full_state_available = True
+            full_ok = True
+        if state is not None:
+            values = np.asarray(state, dtype=np.float64).reshape(-1)
+            entry["q"] = values[:R1D_ARM_JOINT_COUNT].copy()
+            entry["dq"] = values[R1D_ARM_JOINT_COUNT:].copy()
+            model_ok = True
+            # 模型序与原始帧来自同一次正式读取，帧时间可靠配对
+            self._frame_aligned = True
         if not model_ok and not full_ok:
             entry["error"] = (
                 f"模型序与完整帧均不可得：{entry['model_error']}；{entry['full_error']}"
@@ -826,13 +813,20 @@ class _DiagnosticCollector:
         self._consumed_records = len(records)
 
     def _send(self, arm: UnitreeR1DInterface, target: np.ndarray, step: int) -> bool:
-        """发送一拍目标并记录 send 日志（接受时刻与发布时刻分开）。"""
-        accepted_at = self._now()
+        """发送一拍目标并记录 send 日志（真实调用开始/返回时刻，与发布分开）。
+
+        S3：``call_started_at`` 在调用 ``send_joint_command`` 前取、
+        ``call_returned_at`` 在它返回后立刻取；不把“返回码/调用返回”解释为
+        驱动内部受理或硬件接受（受理与看门狗仍由驱动负责）。
+        """
+        call_started_at = self._now()
         code = int(arm.send_joint_command(target))
+        call_returned_at = self._now()
         self._sends.append(
             {
                 "step": int(step),
-                "accepted_at": float(accepted_at),
+                "call_started_at": float(call_started_at),
+                "call_returned_at": float(call_returned_at),
                 "target": np.array(target, dtype=np.float64, copy=True),
                 "code": code,
             }
@@ -854,33 +848,28 @@ class _DiagnosticCollector:
 
         connect 完成到首帧 lowstate 到达之间存在正常竞态，此期间的
         不可用不构成"状态流中断"；等待超时由调用方按数据不足处理。
-        可用判定与采样同分层：模型序（get_arm_state，需校准）或完整
-        帧（状态缓存）任一可得即通过——read_only 场景校准允许 null。
+        S2：可用判定与采样同分层——用不依赖标定的正式接口
+        ``get_state_frame()`` 探测（新鲜度由驱动时钟判定）；read_only
+        场景校准允许 null，模型序读取失败不影响首帧探测。
         """
-        buffer = getattr(arm, "_buffer", None)
         while self._pacing_now() < timeout_wall:
-            if self._probe_state_usable(arm, buffer):
+            if self._probe_state_usable(arm):
                 return True
             self._wait_until(
                 min(timeout_wall, self._pacing_now() + max(0.0005, poll_s))
             )
         return False
 
-    def _probe_state_usable(
-        self, arm: UnitreeR1DInterface, buffer: Any
-    ) -> bool:
-        """探测状态是否可用（模型序或完整帧任一可得）。"""
+    def _probe_state_usable(self, arm: UnitreeR1DInterface) -> bool:
+        """用正式 raw 帧接口探测状态是否可用（新鲜度由驱动时钟判定）。
+
+        S2：首帧等待只需要“缓存里有新鲜帧”——read_only 场景校准允许 null，
+        因此用不依赖标定的 ``get_state_frame()`` 探测，不再读私有状态缓存。
+        """
         try:
-            arm.get_arm_state()
+            arm.get_state_frame()
             return True
-        except Exception:  # noqa: BLE001 - 模型序不可用（可能校准 null）
-            pass
-        if buffer is None:
-            return False
-        try:
-            buffer.latest(now=self._now(), session_id=arm.get_status().session_id)
-            return True
-        except Exception:  # noqa: BLE001 - 完整帧亦不可用
+        except Exception:  # noqa: BLE001 - 原始帧不可用（未连接/缓存空/过期）
             return False
 
     def run_read_only(self, arm: UnitreeR1DInterface) -> None:

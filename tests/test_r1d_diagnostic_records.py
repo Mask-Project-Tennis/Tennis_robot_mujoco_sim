@@ -127,7 +127,8 @@ def _send_row() -> dict[str, Any]:
     """构造一条发送记录（含嵌套目标数组）。"""
     return {
         "step": 0,
-        "accepted_at": 10.0005,
+        "call_started_at": 10.0005,
+        "call_returned_at": 10.0007,
         "target": np.array([0.05, -0.02, 0.03, 0.0, 0.01, -0.01, 0.02]),
         "code": 0,
     }
@@ -417,7 +418,8 @@ def test_send_and_publish_record_array_contracts() -> None:
     send_hints = get_type_hints(SendRecord)
     assert send_hints["target"] == FloatArray
     assert send_hints["step"] is int
-    assert send_hints["accepted_at"] is float
+    assert _optional_payload(send_hints["call_started_at"]) is float
+    assert _optional_payload(send_hints["call_returned_at"]) is float
     assert send_hints["code"] is int
     publish_hints = get_type_hints(PublishRecord)
     assert _optional_payload(publish_hints["q_sdk"]) == FloatArray

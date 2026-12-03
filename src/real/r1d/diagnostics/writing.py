@@ -11,6 +11,13 @@ Git 或 ``subprocess``，也不访问网络——输出目录、UTC 时间戳与
 ``src/real/r1d_diagnostics.py`` 的 ``_config_echo`` / ``_write_artifacts`` /
 ``finalize``（基点 0076b9f）为唯一对照，迁移时逐字节保持兼容。
 
+S3 记录格式 ``r1d_records_v2`` 的显式差异（只影响新写入的产物，不改写旧
+产物）：发送记录用真实调用开始/返回时刻 ``call_started_at`` /
+``call_returned_at`` 取代 ``accepted_at``；send CSV 对应新增一列；NPZ 对应
+替换为两个数组并新增零维 Unicode 标量 ``records_format``；诊断与验收两类
+摘要根键在 ``schema`` 后增加 ``records_format``。写任何产物前统一校验发送
+记录时间（None/NaN/Inf/返回早于开始一律 ``ValueError``，零发送行合法）。
+
 数据所有权：``build_summary`` 返回**普通可变 dict**（集成层会在写盘前追加
 ``artifacts``/``artifact_write_error`` 或降级 verdict）；其中
 ``publish_metrics``/``tracking_metrics``/``stop`` 只是对 ``DiagnosticEvaluation``
@@ -29,6 +36,7 @@ from typing import Any
 import numpy as np
 
 from src.real.r1d.diagnostics.records import (
+    R1D_RECORDS_FORMAT,
     AcceptanceConfigView,
     AcceptanceEvaluation,
     AcceptanceProvenance,
@@ -119,7 +127,8 @@ def build_summary(
     """组装诊断摘要 dict（纯内存，不含 artifacts/artifact_write_error）。
 
     根键顺序、全部嵌套键/文案/units/npz_notes 与旧实现 ``finalize`` 的
-    summary 完全一致；``artifacts`` 与实际写盘由调用方在本函数之外追加。
+    summary 完全一致，另在 ``schema`` 之后追加 ``records_format``（S3 新
+    记录格式标识）；``artifacts`` 与实际写盘由调用方在本函数之外追加。
 
     Args:
         records: 只读诊断记录快照。
@@ -136,6 +145,7 @@ def build_summary(
     status_events = [dict(event) for event in records.status_events]
     return {
         "schema": f"r1d_diagnostic_v{provenance.schema_version}",
+        "records_format": R1D_RECORDS_FORMAT,
         "generated_at_utc": provenance.generated_at_utc,
         "verdict": evaluation.verdict,
         "reasons": list(evaluation.reasons),
@@ -230,6 +240,44 @@ def _stack_or_nan(entries: list[np.ndarray | None], width: int) -> np.ndarray:
     return rows
 
 
+def _validate_send_call_times(records: DiagnosticRecords) -> None:
+    """写入任何产物前统一校验发送记录的真实调用时间（S3 契约）。
+
+    这是 ``r1d_records_v2`` 的唯一校验入口：``write_raw_artifacts`` 与
+    ``write_acceptance_artifacts`` 都在创建目录/打开任何文件之前调用它，
+    保证非法时间不会留下半写产物。零发送行的记录合法（空 CSV 只有表头）。
+
+    Args:
+        records: 只读诊断记录快照。
+
+    Raises:
+        ValueError: 任一行 ``call_started_at``/``call_returned_at`` 为 None、
+            NaN、Inf，或 ``call_returned_at < call_started_at``。
+    """
+    for index, send_row in enumerate(records.sends):
+        started = send_row["call_started_at"]
+        returned = send_row["call_returned_at"]
+        if started is None or returned is None:
+            raise ValueError(
+                f"发送记录第 {index} 行缺少 call_started_at/call_returned_at："
+                "r1d_records_v2 禁止写入未知调用时刻"
+            )
+        for field_name, value in (
+            ("call_started_at", started),
+            ("call_returned_at", returned),
+        ):
+            if not np.isfinite(float(value)):
+                raise ValueError(
+                    f"发送记录第 {index} 行 {field_name}={value!r} 非有限数值，"
+                    "r1d_records_v2 拒绝写入"
+                )
+        if float(returned) < float(started):
+            raise ValueError(
+                f"发送记录第 {index} 行 call_returned_at={returned!r} 早于 "
+                f"call_started_at={started!r}，r1d_records_v2 拒绝写入"
+            )
+
+
 def write_raw_artifacts(
     output_dir: Path,
     records: DiagnosticRecords,
@@ -247,8 +295,11 @@ def write_raw_artifacts(
         ``{"publish_csv", "samples_csv", "send_csv", "npz"}`` → 文件名。
 
     Raises:
+        ValueError: 发送记录调用时间缺失/非有限/返回早于开始（任何 IO 之前）。
         OSError: 目录创建或任一文件打开/写入失败（异常向上抛，不吞错）。
     """
+    # 统一校验先于第一次 IO（mkdir 亦属 IO）：非法记录不产生半写产物。
+    _validate_send_call_times(records)
     output_dir.mkdir(parents=True, exist_ok=True)
 
     # 1) 发布记录 CSV（published_at = publish 调用返回点）
@@ -333,14 +384,25 @@ def write_raw_artifacts(
     ) as handle:
         writer = csv.writer(handle)
         writer.writerow(
-            ["step", "accepted_at", "code", "code_name"]
+            [
+                "step",
+                "call_started_at",
+                "call_returned_at",
+                "code",
+                "code_name",
+            ]
             + [f"target_model_{index}" for index in range(_ARM_JOINT_COUNT)]
         )
         for send_row in records.sends:
+            # 写盘前门禁已拒绝 None/非有限/逆序调用时刻，此处仅做类型收窄
+            started_at = send_row["call_started_at"]
+            returned_at = send_row["call_returned_at"]
+            assert started_at is not None and returned_at is not None
             writer.writerow(
                 [
                     send_row["step"],
-                    repr(send_row["accepted_at"]),
+                    repr(float(started_at)),
+                    repr(float(returned_at)),
                     send_row["code"],
                     send_code_names.get(send_row["code"], "UNKNOWN"),
                 ]
@@ -383,11 +445,17 @@ def write_raw_artifacts(
             pub_q_sdk[index] = publish_row["q_sdk"]
     np.savez(
         output_dir / _NPZ_NAME,
+        records_format=np.asarray(R1D_RECORDS_FORMAT),
         send_step=np.asarray(
             [send_row["step"] for send_row in records.sends], dtype=np.int64
         ),
-        send_accepted_at=np.asarray(
-            [send_row["accepted_at"] for send_row in records.sends], dtype=np.float64
+        send_call_started_at=np.asarray(
+            [send_row["call_started_at"] for send_row in records.sends],
+            dtype=np.float64,
+        ),
+        send_call_returned_at=np.asarray(
+            [send_row["call_returned_at"] for send_row in records.sends],
+            dtype=np.float64,
         ),
         send_code=np.asarray(
             [send_row["code"] for send_row in records.sends], dtype=np.int64
@@ -573,8 +641,8 @@ def build_acceptance_summary(
         artifacts: 产物文件名映射（写盘成功后由集成层传入；失败时为 None）。
 
     Returns:
-        验收摘要字典，含 schema/attempt/config/provenance/evidence/checks/
-        各指标与 artifacts。
+        验收摘要字典，含 schema/records_format/attempt/config/provenance/
+        evidence/checks/各指标与 artifacts。
     """
     events = records.sdk_events
     events_by_api: dict[str, int] = {}
@@ -594,6 +662,7 @@ def build_acceptance_summary(
     diagnostic = records.diagnostic
     return {
         "schema": _ACCEPTANCE_SUMMARY_SCHEMA,
+        "records_format": R1D_RECORDS_FORMAT,
         "generated_at_utc": provenance.generated_at_utc,
         "verdict": evaluation.verdict,
         "reasons": list(evaluation.reasons),
@@ -693,8 +762,11 @@ def write_acceptance_artifacts(
         "sdk_events_csv", "sdk_payloads_npz"}`` → 文件名。
 
     Raises:
+        ValueError: 发送记录调用时间非法（任何 IO 之前统一拒绝）。
         OSError: 目录创建或任一文件打开/写入失败（异常向上抛，不吞错）。
     """
+    # 与 write_raw_artifacts 共用同一校验入口，且先于本函数任何 IO。
+    _validate_send_call_times(records.diagnostic)
     artifacts = write_raw_artifacts(
         output_dir, records.diagnostic, send_code_names=send_code_names
     )

@@ -83,6 +83,9 @@ from src.real.r1d.diagnostics.writing import (
     _stack_or_nan as _stack_or_nan,  # noqa: PLC0414
 )
 from src.real.r1d.diagnostics.writing import (
+    _validate_send_call_times as _validate_send_call_times,  # noqa: PLC0414
+)
+from src.real.r1d.diagnostics.writing import (
     build_acceptance_summary as build_acceptance_summary,  # noqa: PLC0414
 )
 from src.real.r1d.diagnostics.writing import (

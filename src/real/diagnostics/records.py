@@ -8,6 +8,9 @@
 from __future__ import annotations
 
 from src.real.r1d.diagnostics.records import (
+    R1D_RECORDS_FORMAT as R1D_RECORDS_FORMAT,  # noqa: PLC0414
+)
+from src.real.r1d.diagnostics.records import (
     AcceptanceAttemptIdentity as AcceptanceAttemptIdentity,  # noqa: PLC0414
 )
 from src.real.r1d.diagnostics.records import (
