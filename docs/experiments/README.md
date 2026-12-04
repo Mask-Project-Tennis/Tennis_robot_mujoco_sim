@@ -82,6 +82,13 @@ docs/experiments/
 | 阶段 4 单臂驱动（软件层） | [2026-11-17](reports/2026-11-17-unitree-stage4.md) | ✅ 软件层；G3–G5 待实机 |
 | 阶段 4 三项 P1 修复 | [2026-11-18](reports/2026-11-18-stage4-p1-fixes.md) | ✅ 待合并；G3–G5 未启动 |
 
+### R1D timing 仿真设计模式
+
+- [r1d_timing_simulation.md](design/r1d_timing_simulation.md)：R1D 右臂显式 timing 实验
+  （延迟发球 / 虚拟可见 / JT↔停止对照）的语义、时间轴、安全 None 语义、`timing_report`
+  与复现入口；`timing=None` 旧路径与旧产物不变。工程验证结果按任务记录保存，
+  原始日志不入库，不把未运行结论写成已运行。
+
 ### 工程扩展（非论文实验）
 
 | 编号 | 名称 | 设计 | 报告 | 状态 |

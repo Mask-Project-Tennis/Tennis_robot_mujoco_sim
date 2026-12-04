@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import logging
 import time
-from collections.abc import Callable, Mapping, MutableMapping
+from collections.abc import Callable, Mapping, MutableMapping, Sequence
 from typing import Any
 
 import mujoco
@@ -36,8 +36,118 @@ from src.ilqt.run_control import (
     cancellation_requested,
     deadline_reached,
 )
+from src.ilqt.step_context import StepContext
 from src.sim.episode.assessment.records import RecoveryOutcome
 from src.sim.episode.assessment.scoring import _require_evaluation_protocol
+
+
+def _record_recovery_facts(
+    run_metrics: Mapping[str, Any],
+    *,
+    start: int,
+    end: int,
+    steps: int,
+    executed_steps: Sequence[int],
+    safe_steps: int,
+    failed: bool,
+    failure_reason: str | None,
+    safety_stop_reason: str | None,
+    terminal_fact: str | None,
+) -> None:
+    """把恢复段逐步事实写回共同 ``run_metrics``（R2-09）。
+
+    ``RecoveryOutcome`` 字段被既有契约冻结，不能新增字段；编排层又必须知道
+    “恢复段真实完整执行了几步、其中几步安全、具体哪些物理步”，以及零步
+    失败/取消/超时是否真的发生。本函数只写事实键（不参与评分门禁），
+    ``run_metrics`` 不可写时仅记录警告，绝不臆造事实。
+
+    Args:
+        run_metrics: 主控制段指标映射（正常为 runner 返回的可变 dict）。
+        start: 恢复段起始物理步。
+        end: 当前已完成的结束物理步。
+        steps: 确认完整返回的 execute 次数。
+        executed_steps: 已完整执行的真实物理步号列表。
+        safe_steps: 其中通过安全滤波且执行后未观测到安全停止的步数。
+        failed: 恢复段是否以失败结束。
+        failure_reason: 恢复段失败原因。
+        safety_stop_reason: 安全停止原因（若有）。
+        terminal_fact: 取消/超时终态事实（若有）。
+    """
+    if not isinstance(run_metrics, MutableMapping):
+        logger.warning("run_metrics 不可写，无法记录恢复段逐步事实")
+        return
+    executed = [int(item) for item in executed_steps]
+    run_metrics["recovery_start_step"] = int(start)
+    run_metrics["recovery_end_step"] = int(end)
+    run_metrics["recovery_steps"] = int(steps)
+    run_metrics["recovery_executed_physical_steps"] = executed
+    run_metrics["recovery_safe_steps"] = int(safe_steps)
+    run_metrics["recovery_violation_steps"] = int(steps) - int(safe_steps)
+    run_metrics["recovery_failed"] = bool(failed)
+    run_metrics["recovery_failure_reason"] = failure_reason
+    run_metrics["recovery_safety_stop_reason"] = safety_stop_reason
+    run_metrics["recovery_terminal_fact"] = terminal_fact
+    run_metrics["recovery_hold_steps"] = int(steps)
+
+
+def _build_recovery_context(
+    *,
+    assembly: Any,
+    step: int,
+    arm_state: np.ndarray,
+    u_cmd: np.ndarray,
+    run_metrics: Mapping[str, Any],
+) -> StepContext:
+    """构造恢复段单步共享上下文（与 WAIT/ACTIVE 受检执行边界同语义）。
+
+    既有 ``on_executed_hooks`` 合同使用 :class:`StepContext`（``arm_state``/
+    ``u_cmd``/球态可读），恢复段此前只提供 ``(step_count, metrics)``，hooks
+    读不到这些真实事实。本函数按 runner 同一语义补齐；球观测读取失败时不
+    改变恢复控制语义，球态留空。
+
+    Args:
+        assembly: 当前 ``EpisodeAssembly``（提供 perception）。
+        step: 真实物理步号。
+        arm_state: 该步执行前的机械臂状态（与 runner 同源）。
+        u_cmd: 该步实际下发的控制向量。
+        run_metrics: 恢复段运行指标（hook 可追加自定义指标）。
+
+    Returns:
+        :class:`StepContext`。
+    """
+    ball_pos: np.ndarray | None = None
+    ball_vel: np.ndarray | None = None
+    perception = getattr(assembly, "perception", None)
+    get_ball_state = getattr(perception, "get_ball_state", None)
+    if callable(get_ball_state):
+        try:
+            ball_obs = get_ball_state(step=int(step))
+        except Exception:  # pragma: no cover - 感知故障不改变恢复语义
+            logger.exception("恢复保持段读取球观测失败，hook 球态留空")
+            ball_obs = None
+        if ball_obs is not None:
+            ball_pos = np.asarray(ball_obs[0], dtype=float).copy()
+            ball_vel = np.asarray(ball_obs[1], dtype=float).copy()
+    # R2-09：hooks 的 ``metrics`` 必须与主段同对象（既有 on_executed_hooks
+    # 合同直接持有 ``run_metrics`` 引用），恢复段不得改为拷贝；仅在调用方
+    # 传入非 dict 的 MutableMapping 时退化为同内容副本，避免 hook 追加的
+    # 指标丢失。
+    context_metrics: dict[str, Any]
+    if isinstance(run_metrics, dict):
+        context_metrics = run_metrics
+    elif isinstance(run_metrics, MutableMapping):
+        context_metrics = dict(run_metrics)
+    else:
+        context_metrics = {}
+    return StepContext(
+        step_count=int(step),
+        arm_state=np.asarray(arm_state, dtype=float).copy(),
+        ball_pos=ball_pos,
+        ball_vel=ball_vel,
+        u_cmd=np.asarray(u_cmd, dtype=float).copy(),
+        is_safe=True,
+        metrics=context_metrics,
+    )
 from src.sim.episode.evaluation_protocol import EvaluationProtocol
 
 _LOGGER: logging.Logger = logging.getLogger("src.sim.episode.evaluation")
@@ -250,6 +360,10 @@ def run_recovery_hold(
     deadline_monotonic: float | None = None,
     clock: Callable[[], float] | None = None,
     cancellation: CancellationToken | None = None,
+    step_contract: str | None = None,
+    objective_evidence: Any | None = None,
+    on_executed_hooks: tuple[Callable[[Any], None], ...] | None = None,
+    post_exec_hooks: tuple[Callable[[Any], None], ...] | None = None,
 ) -> RecoveryOutcome:
     """在主控制正常结束后执行逐步安全过滤的恢复保持。
 
@@ -312,17 +426,64 @@ def run_recovery_hold(
     """
     # 恢复执行同样只接受唯一协议对象：伪协议不得进入控制/清理路径（R1-03）。
     _require_evaluation_protocol(protocol)
+    if step_contract is None:
+        step_contract = "legacy"
+    if on_executed_hooks is None:
+        on_executed_hooks = ()
+    if post_exec_hooks is None:
+        post_exec_hooks = ()
     effective_clock = time.monotonic if clock is None else clock
     start = int(run_metrics.get("total_steps", 0)) if start_step is None else int(start_step)
     stop_reason = str(run_metrics.get("stop_reason") or "")
+    # R2-09：恢复段完成事实与门禁结果分离；以下容器只记录真实完成步，
+    # 失败/取消/超时都不会抹掉此前已完整执行并确认安全的步数。
+    executed_steps: list[int] = []
+    safe_completed = 0
+
+    def _finish(
+        outcome: RecoveryOutcome, *, terminal_fact: str | None = None
+    ) -> RecoveryOutcome:
+        """统一写回恢复段逐步事实后返回结果（R2-09）。
+
+        旧契约要求“未真正开始恢复的门禁拒绝不得回填主段指标”
+        （``test_recovery_rejects_unreachable_before_budget_success`` 显式断言
+        ``run_metrics`` 不变），因此纯门禁零步结果不回写；一旦进入恢复段
+        （含滤波拒绝/控制异常/执行失败/超时/取消/正常完成）都保留真实完成
+        步数、安全步数与失败事实。
+        """
+        reason = outcome.failure_reason
+        gate_refusal = int(outcome.steps) == 0 and (
+            reason is None
+            or reason == "main_stop_unsafe"
+            or reason.startswith("main_stop_")
+            or reason == "ball_unreachable"
+            or reason == "recovery_disabled"
+        )
+        if gate_refusal:
+            return outcome
+        _record_recovery_facts(
+            run_metrics,
+            start=start,
+            end=int(outcome.end_step),
+            steps=int(outcome.steps),
+            executed_steps=executed_steps,
+            safe_steps=safe_completed,
+            failed=bool(outcome.failed),
+            failure_reason=outcome.failure_reason,
+            safety_stop_reason=outcome.safety_stop_reason,
+            terminal_fact=terminal_fact,
+        )
+        return outcome
     # 门禁 1：主段 unsafe 或非正常停止拒绝；unsafe=True 优先，即使 stop_reason 正常。
     if run_metrics.get("unsafe") is True:
-        return RecoveryOutcome(
-            start_step=start,
-            end_step=start,
-            steps=0,
-            failed=True,
-            failure_reason="main_stop_unsafe",
+        return _finish(
+            RecoveryOutcome(
+                start_step=start,
+                end_step=start,
+                steps=0,
+                failed=True,
+                failure_reason="main_stop_unsafe",
+            )
         )
     # R2-05：取消是既成事实，不依赖旧 stop_reason 是否被改写；入口直接零步失败。
     if bool(run_metrics.get("cancelled", False)) or cancellation_requested(
@@ -330,46 +491,60 @@ def run_recovery_hold(
     ):
         logger.warning("恢复保持段入口已取消：返回 0 步")
         _latch_terminal_fact(run_metrics, cancelled=True)
-        return _terminal_outcome(start, start, 0, fact="cancelled")
+        return _finish(
+            _terminal_outcome(start, start, 0, fact="cancelled"),
+            terminal_fact="cancelled",
+        )
     # R2-04：入口绝对 deadline 已到期同样零步失败并锁存超时事实。
     if deadline_reached(deadline_monotonic, clock=effective_clock):
         logger.warning("恢复保持段入口命中软 deadline：返回 0 步")
         _latch_terminal_fact(run_metrics, cancelled=False)
-        return _terminal_outcome(start, start, 0, fact="timed_out")
+        return _finish(
+            _terminal_outcome(start, start, 0, fact="timed_out"),
+            terminal_fact="timed_out",
+        )
     if stop_reason not in {"mpc_done", "max_steps"}:
-        return RecoveryOutcome(
-            start_step=start,
-            end_step=start,
-            steps=0,
-            failed=True,
-            failure_reason=f"main_stop_{stop_reason or 'unknown'}",
+        return _finish(
+            RecoveryOutcome(
+                start_step=start,
+                end_step=start,
+                steps=0,
+                failed=True,
+                failure_reason=f"main_stop_{stop_reason or 'unknown'}",
+            )
         )
     # 门禁 2：MPC 不可达拒绝先于“预算已满零步成功”；旧轻量替身无 mpc 按 False。
     assembly_mpc = getattr(assembly, "mpc", None)
     if bool(getattr(assembly_mpc, "ball_unreachable", False)):
-        return RecoveryOutcome(
-            start_step=start,
-            end_step=start,
-            steps=0,
-            failed=True,
-            failure_reason="ball_unreachable",
+        return _finish(
+            RecoveryOutcome(
+                start_step=start,
+                end_step=start,
+                steps=0,
+                failed=True,
+                failure_reason="ball_unreachable",
+            )
         )
     # 门禁 3：总预算已满，无需恢复。
     if start >= int(protocol.total_steps):
-        return RecoveryOutcome(
-            start_step=start,
-            end_step=start,
-            steps=0,
-            failed=False,
+        return _finish(
+            RecoveryOutcome(
+                start_step=start,
+                end_step=start,
+                steps=0,
+                failed=False,
+            )
         )
     # 门禁 4：恢复开关关闭且仍有剩余预算。
     if not bool(protocol.recovery_hold):
-        return RecoveryOutcome(
-            start_step=start,
-            end_step=start,
-            steps=0,
-            failed=True,
-            failure_reason="recovery_disabled",
+        return _finish(
+            RecoveryOutcome(
+                start_step=start,
+                end_step=start,
+                steps=0,
+                failed=True,
+                failure_reason="recovery_disabled",
+            )
         )
 
     execution = prep.execution
@@ -381,11 +556,21 @@ def run_recovery_hold(
     # B3/S2：恢复保持段同样由真实 ``step_full`` 物理步组成，进入循环前声明
     # ``recovery`` 相位（``begin_phase`` 幂等且只能向前；无观察器的 RM65/
     # 测试替身走宽容 no-op）。否则该段事件会被误记为上一相位，相位证据不全。
-    recovery_observer = getattr(execution, "contact_observer", None)
-    if recovery_observer is not None:
-        begin_recovery_phase = getattr(recovery_observer, "begin_phase", None)
-        if callable(begin_recovery_phase):
-            begin_recovery_phase("recovery")
+    # R2-07：优先走执行组件的相位推进入口（幂等且只向前：
+    # first_plan_flight → execution → recovery），不绕过组件直接改观察器；
+    # 旧测试替身/未接组件的环境回退到观察器 ``begin_phase``（无观察器
+    # 或方法缺失时为安全 no-op）。
+    begin_component_phase = getattr(sim_component, "begin_recovery_phase", None)
+    if callable(begin_component_phase):
+        begin_component_phase()
+    else:
+        recovery_observer = getattr(assembly, "contact_observer", None)
+        if recovery_observer is None:
+            recovery_observer = getattr(execution, "contact_observer", None)
+        if recovery_observer is not None:
+            begin_recovery_phase = getattr(recovery_observer, "begin_phase", None)
+            if callable(begin_recovery_phase):
+                begin_recovery_phase("recovery")
     steps = 0
     end = start
 
@@ -400,7 +585,10 @@ def run_recovery_hold(
                 "取消" if fact == "cancelled" else "软 deadline",
             )
             _latch_terminal_fact(run_metrics, cancelled=(fact == "cancelled"))
-            return _terminal_outcome(start, end, steps, fact=fact)
+            return _finish(
+                _terminal_outcome(start, end, steps, fact=fact),
+                terminal_fact=fact,
+            )
         arm_state = np.asarray(execution.get_arm_state(), dtype=np.float64)
         try:
             control = _hold_control(
@@ -412,12 +600,16 @@ def run_recovery_hold(
             )
         except Exception as exc:
             logger.exception("恢复保持控制生成失败")
-            return RecoveryOutcome(
-                start_step=start,
-                end_step=end,
-                steps=steps,
-                failed=True,
-                failure_reason=f"recovery_control_error:{type(exc).__name__}:{exc}",
+            return _finish(
+                RecoveryOutcome(
+                    start_step=start,
+                    end_step=end,
+                    steps=steps,
+                    failed=True,
+                    failure_reason=(
+                        f"recovery_control_error:{type(exc).__name__}:{exc}"
+                    ),
+                )
             )
         # R2-04/R2-05：控制生成是慢协作边界，返回后立即补查终态事实；
         # 命中时尚未 filter/execute，因此不新增普通步。
@@ -428,13 +620,36 @@ def run_recovery_hold(
                 "取消" if fact == "cancelled" else "软 deadline",
             )
             _latch_terminal_fact(run_metrics, cancelled=(fact == "cancelled"))
-            return _terminal_outcome(start, end, steps, fact=fact)
+            return _finish(
+                _terminal_outcome(start, end, steps, fact=fact),
+                terminal_fact=fact,
+            )
 
         # T5/I3：恢复保持段同样向真实安全滤波提供本步有限恢复窗口；
         # 主段预算已结束（remaining_main=0），剩余恢复步作为尾段预算。
         # 窗口构造由 assembly 提供（本模块不反向依赖具体安全实现）。
+        if step_contract not in ("legacy", "timed_braking"):
+            raise ValueError(
+                f"非法 step_contract={step_contract!r}"
+                "（只允许 legacy/timed_braking）"
+            )
         set_window = getattr(assembly, "set_recovery_window", None)
-        if callable(set_window):
+        if step_contract == "timed_braking":
+            # R1-06：正常恢复候选仍是固定 q_ref/runtime kp/kd（控制律不换），
+            # 但窗口改为 (n, T−n, 0)：其后每一步必须按既有制动律在有限预算
+            # 内验证；滤波前固定 recovery 相位事实，保证同源。
+            prepare_phase = getattr(sim_component, "prepare_execution_phase", None)
+            if callable(prepare_phase):
+                prepare_phase("recovery", physical_step=int(_step))
+            if callable(set_window):
+                set_window(
+                    physical_step=int(_step),
+                    remaining_main_steps=max(
+                        0, int(protocol.total_steps) - int(_step)
+                    ),
+                    remaining_post_hit_steps=0,
+                )
+        elif callable(set_window):
             set_window(
                 physical_step=int(_step),
                 remaining_main_steps=0,
@@ -458,13 +673,15 @@ def run_recovery_hold(
                 _latch_terminal_fact(
                     run_metrics, cancelled=(fact == "cancelled")
                 )
-            return RecoveryOutcome(
-                start_step=start,
-                end_step=end,
-                steps=steps,
-                failed=True,
-                failure_reason=reason,
-                safety_stop_reason=reason,
+            return _finish(
+                RecoveryOutcome(
+                    start_step=start,
+                    end_step=end,
+                    steps=steps,
+                    failed=True,
+                    failure_reason=reason,
+                    safety_stop_reason=reason,
+                )
             )
         # R2-04/R2-05：安全滤波也是慢协作边界，返回后立即补查终态事实；
         # 命中时不再 execute，该步不计入真实完成步数。
@@ -475,10 +692,53 @@ def run_recovery_hold(
                 "取消" if fact == "cancelled" else "软 deadline",
             )
             _latch_terminal_fact(run_metrics, cancelled=(fact == "cancelled"))
-            return _terminal_outcome(start, end, steps, fact=fact)
+            return _finish(
+                _terminal_outcome(start, end, steps, fact=fact),
+                terminal_fact=fact,
+            )
+        # R1-09：恢复段与 WAIT/ACTIVE/停止共用受检执行记录边界——每次
+        # execute 恰有一条 begin/complete 证据，on_executed/post_exec hook
+        # 按同一物理步边界触发（未知物理结果不伪造完成）。
+        evidence_call_id: int | None = None
+        if objective_evidence is not None:
+            begin_execute = getattr(objective_evidence, "begin_execute", None)
+            if callable(begin_execute):
+                try:
+                    call_id = begin_execute(
+                        {
+                            "physical_step": int(_step),
+                            "phase": "recovery_hold",
+                            "control_source": "recovery_hold",
+                            # R3-03：原 ledger 必须携带真实控制输入与臂状态，
+                            # 供事后核对“实际执行的是什么”，不允许只记步号。
+                            "u_cmd": np.asarray(safe_u, dtype=np.float64).copy(),
+                            "arm_state": np.asarray(
+                                arm_state, dtype=np.float64
+                            ).copy(),
+                        }
+                    )
+                    evidence_call_id = int(call_id)
+                except (TypeError, ValueError):
+                    logger.exception(
+                        "恢复保持段 begin_execute 失败，本次调用不记录完成"
+                    )
+                    evidence_call_id = None
         try:
             sim_component.execute(safe_u)
-        except Exception:
+        except Exception as exc:
+            if evidence_call_id is not None and objective_evidence is not None:
+                fail_execute = getattr(
+                    objective_evidence, "fail_execute", None
+                )
+                if callable(fail_execute):
+                    try:
+                        fail_execute(
+                            evidence_call_id,
+                            type(exc).__name__,
+                            str(exc),
+                        )
+                    except Exception:  # pragma: no cover - 记录失败不改变主异常
+                        logger.exception("恢复保持段 fail_execute 记录失败")
             # 恢复段 ``steps`` 只在 execute 完整返回后递增，因此它就是
             # “确认完整返回的 execute 次数”；异常 execute 可能已推进部分物理。
             logger.exception(
@@ -488,12 +748,90 @@ def run_recovery_hold(
                 steps,
             )
             raise
+        if evidence_call_id is not None and objective_evidence is not None:
+            complete_execute = getattr(
+                objective_evidence, "complete_execute", None
+            )
+            if callable(complete_execute):
+                try:
+                    complete_execute(evidence_call_id)
+                except Exception:  # pragma: no cover - 记录失败不改变执行语义
+                    logger.exception("恢复保持段 complete_execute 记录失败")
+            # R3-03：恢复段的真实控制输入必须进入原 ledger 的 consumed 通道
+            # （与主段 runner 同一语义），仅 begin/complete 不足以核对输入。
+            record_consumed = getattr(
+                objective_evidence, "record_consumed", None
+            )
+            if callable(record_consumed):
+                try:
+                    record_consumed(
+                        {
+                            "physical_step": int(_step),
+                            "phase": "recovery_hold",
+                            "control_source": "recovery_hold",
+                            "u_cmd": np.asarray(
+                                safe_u, dtype=np.float64
+                            ).copy(),
+                            "arm_state": np.asarray(
+                                arm_state, dtype=np.float64
+                            ).copy(),
+                            "call_status": "called",
+                        }
+                    )
+                except Exception:  # pragma: no cover - 记录失败不改变执行语义
+                    logger.exception("恢复保持段 record_consumed 记录失败")
+        # R2-09：完整返回的物理步事实先固定——即使随后 on_executed hook
+        # 抛错，本次已完成步（execute 次数/安全步/物理步号）也不丢失；违规
+        # 帧只计入真实执行步数，不计入安全步数。
+        execution_stop = getattr(sim_component, "execution_stop_reason", None)
         steps += 1
         end += 1
+        executed_steps.append(int(_step))
+        if execution_stop is None:
+            safe_completed += 1
+        _record_recovery_facts(
+            run_metrics,
+            start=start,
+            end=end,
+            steps=steps,
+            executed_steps=executed_steps,
+            safe_steps=safe_completed,
+            failed=False,
+            failure_reason=None,
+            safety_stop_reason=None,
+            terminal_fact=None,
+        )
+        # R2-04/R2-07：既有 hooks 合同是共享 StepContext（arm_state/u_cmd
+        # 可读），恢复段按 runner 同一语义构造，不再只给 (step_count, metrics)。
+        hook_ctx = _build_recovery_context(
+            assembly=assembly,
+            step=_step,
+            arm_state=arm_state,
+            u_cmd=safe_u,
+            run_metrics=run_metrics,
+        )
+        try:
+            for hook in on_executed_hooks:
+                hook(hook_ctx)
+        except Exception as exc:
+            # R2-09/R2-04：hook 失败按原合同向上抛出，但本次已完成步事实
+            # 与失败事实先落账，避免“异常路径丢证据”或误示正常完成。
+            _record_recovery_facts(
+                run_metrics,
+                start=start,
+                end=end,
+                steps=steps,
+                executed_steps=executed_steps,
+                safe_steps=safe_completed,
+                failed=True,
+                failure_reason=f"hook_error:{type(exc).__name__}:{exc}",
+                safety_stop_reason=None,
+                terminal_fact=None,
+            )
+            raise
         # S4：execute 内部真实物理步可能观测到禁止接触（或观察器故障）并
         # 锁存停止原因；该步已完整执行，因此先完成计数，再停止恢复段。
         # 旧 executor/测试替身没有该属性（getattr → None），路径不变。
-        execution_stop = getattr(sim_component, "execution_stop_reason", None)
         if execution_stop is not None:
             reason = str(execution_stop)
             # C2-01：该物理步已完整执行并计数（恰记录一次）；若同一边界同时
@@ -515,13 +853,15 @@ def run_recovery_hold(
                 steps,
                 reason,
             )
-            return RecoveryOutcome(
-                start_step=start,
-                end_step=end,
-                steps=steps,
-                failed=True,
-                failure_reason=reason,
-                safety_stop_reason=reason,
+            return _finish(
+                RecoveryOutcome(
+                    start_step=start,
+                    end_step=end,
+                    steps=steps,
+                    failed=True,
+                    failure_reason=reason,
+                    safety_stop_reason=reason,
+                )
             )
         # R2-04/R2-05：本次物理步已完整返回并计数，立即在返回边界补查终态
         # 事实——末步返回时恰好到期/取消也必须锁存，不能等下一轮循环头。
@@ -533,11 +873,36 @@ def run_recovery_hold(
                 "取消" if fact == "cancelled" else "软 deadline",
             )
             _latch_terminal_fact(run_metrics, cancelled=(fact == "cancelled"))
-            return _terminal_outcome(start, end, steps, fact=fact)
+            return _finish(
+                _terminal_outcome(start, end, steps, fact=fact),
+                terminal_fact=fact,
+            )
+        # 完整通过停止判定的一步才触发外部副作用 hook（旧 run 语义）。
+        try:
+            for hook in post_exec_hooks:
+                hook(hook_ctx)
+        except Exception as exc:
+            # R3-03：post hook 失败先落失败事实（不抹掉此前完成/安全步），
+            # 再按原合同向上抛出。
+            _record_recovery_facts(
+                run_metrics,
+                start=start,
+                end=end,
+                steps=steps,
+                executed_steps=executed_steps,
+                safe_steps=safe_completed,
+                failed=True,
+                failure_reason=f"post_hook_error:{type(exc).__name__}:{exc}",
+                safety_stop_reason=None,
+                terminal_fact=None,
+            )
+            raise
 
-    return RecoveryOutcome(
-        start_step=start,
-        end_step=end,
-        steps=steps,
-        failed=False,
+    return _finish(
+        RecoveryOutcome(
+            start_step=start,
+            end_step=end,
+            steps=steps,
+            failed=False,
+        )
     )

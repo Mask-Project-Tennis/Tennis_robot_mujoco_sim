@@ -1,0 +1,1916 @@
+"""R1D 显式 timing 实验的准备隔离与延迟首响应测试（S2）。
+
+本文件只覆盖 S2 的窄接口合同：
+- ``EpisodeWorld`` / ``EpisodeTargetPreparation`` 的字段所有权与"目标是
+  在隔离查询环境上计算、不改写 live World"；
+- ``prepare_initial_response`` 的整包延迟可见（D0 覆盖目标准备+首求解+
+  结果准备），以及"交付前不得安装任何计划状态"；
+- 执行端在 World 阶段以 ``mpc=None`` 构造时不得读取候选 MPC 事实，且
+  ``bind_controller`` 只允许首绑一次；
+- 旧 ``prepare_episode``（timing=None）仍只准备一次目标工厂/冻结输入。
+
+测试用真实 R1D 世界模型构建 World（模型只读加载），但首计划求解与目标准备
+在纯接口用例中用注入替身替代，避免依赖重量级求解；安装/裁剪语义用真实
+``MPCController`` + 注入结果验证。
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+from dataclasses import dataclass, field
+from types import SimpleNamespace
+from typing import Any, ClassVar
+
+import numpy as np
+import pytest
+
+from src.ilqt.async_replanner import PlanResult
+from src.ilqt.mpc_controller import MPCController
+from src.sim.episode import preparation as preparation_module
+from src.sim.episode.assembly import (
+    _construct_mpc,
+    prepare_initial_response,
+)
+from src.sim.episode.preparation import (
+    EpisodeTargetPreparation,
+    EpisodeWorld,
+    prepare_episode,
+    prepare_episode_target,
+    prepare_episode_world,
+)
+from src.sim.v12_config import resolve_v12_config
+
+_NU = 7
+
+
+def _make_config() -> Any:
+    """构建 R1D 右臂 seed=42 解析配置（与既有测试同一入口）。"""
+    return resolve_v12_config(
+        argparse.Namespace(
+            robot_config="configs/robots/r1d_right.yaml",
+            seed=42,
+            no_plot=True,
+        ),
+        frozenset({"--robot-config", "--seed", "--no-plot"}),
+    )
+
+
+def _make_world() -> EpisodeWorld:
+    """构建真实 R1D World 事实（不计算任何目标）。"""
+    return prepare_episode_world(_make_config())
+
+
+def _make_result(*, k_hit_new: int = 15, steps: int = 20) -> PlanResult:
+    """构建首计划结果替身（7 维控制，U_buffer 为可执行序列）。"""
+    u_buffer = np.arange(steps * _NU, dtype=np.float64).reshape(steps, _NU) * 0.01
+    return PlanResult(
+        nu=_NU,
+        U_buffer=u_buffer,
+        U_prev=np.zeros((5, _NU)),
+        U_mpc_full=np.ones((40, _NU)) * 0.5,
+        k_hit_new=k_hit_new,
+        p_hit_new=np.array([0.1, -0.2, 1.1]),
+        v_ball_hit_new=np.array([-1.0, 0.0, 0.0]),
+        n_des_new=np.array([0.0, 1.0, 0.0]),
+        request_step=0,
+    )
+
+
+@dataclass
+class _FakeTarget:
+    """满足 InitialResponse 最小读取面的目标替身。"""
+
+    hit_info: dict[str, Any] | None = field(
+        default_factory=lambda: {"k_hit": 15}
+    )
+    near_threshold: int = 50
+
+
+class _FakeController:
+    """记录调用顺序的最小控制器替身（只用于可见性/顺序测试）。"""
+
+    def __init__(self, result: PlanResult, events: list[str]) -> None:
+        self._result = result
+        self._events = events
+        self.begin_calls = 0
+        self.solve_calls = 0
+
+    def begin_deferred_start(
+        self,
+        ball_pos: np.ndarray,
+        ball_vel: np.ndarray,
+        arm_state: np.ndarray,
+    ) -> Any:
+        self._events.append("begin")
+        self.begin_calls += 1
+        return SimpleNamespace(step=0)
+
+    def solve_deferred_start(
+        self,
+        request: Any,
+        *,
+        frozen_state: Any | None = None,
+    ) -> PlanResult:
+        self._events.append("solve")
+        self.solve_calls += 1
+        return copy.deepcopy(self._result)
+
+
+# ----------------------------------------------------------------------
+# 规范 S2 失败测试
+# ----------------------------------------------------------------------
+
+
+def test_target_preparation_does_not_mutate_live_world() -> None:
+    """目标准备只在隔离查询环境计算，不改写 World 的 live 执行环境。"""
+    world = _make_world()
+    execution = world.execution
+    qpos_before = execution.data.qpos.copy()
+    qvel_before = execution.data.qvel.copy()
+    time_before = float(execution.data.time)
+
+    target = prepare_episode_target(world)
+
+    assert target.query_env_isolated is True
+    assert target.hit_info is not None  # seed=42 右臂可达
+    np.testing.assert_array_equal(execution.data.qpos, qpos_before)
+    np.testing.assert_array_equal(execution.data.qvel, qvel_before)
+    assert float(execution.data.time) == time_before
+    # World 自己的 RNG/发球事实不受目标计算影响（同一对象未被替换）。
+    assert world.rng is not None
+
+    # fail-closed：直接把 live execution 当查询环境必须拒绝。
+    with pytest.raises(ValueError):
+        prepare_episode_target(world, query_env=execution)
+
+
+def test_unreachable_target_does_not_cancel_finite_release() -> None:
+    """目标不可达时首响应仍按 D0 交付有来源终态包，不取消有限发球调度。"""
+    world = _make_world()
+
+    def unreachable(_world: EpisodeWorld) -> EpisodeTargetPreparation:
+        return EpisodeTargetPreparation()
+
+    response = prepare_initial_response(
+        world,
+        target_preparer=unreachable,
+        delay_s=0.25,
+        start_runtime_s=1.0,
+    )
+    assert response.outcome == "unreachable"
+    assert response.release_runtime_s == pytest.approx(1.25)
+    assert response.error == "target_unreachable"
+
+    response.advance_to(1.24)
+    assert response.has_result() is False
+    assert response.release() is None
+
+    response.advance_to(1.25)
+    package = response.release()
+    assert package is not None
+    assert package.outcome == "unreachable"
+    assert package.target is not None
+    assert package.mpc is None
+    assert package.request is None
+    assert package.result is None
+    # 只交付一次，迟到查询不得复活。
+    assert response.release() is None
+
+
+def test_first_delay_includes_target_preparation(monkeypatch: pytest.MonkeyPatch) -> None:
+    """D0 覆盖目标准备+候选构造+首求解+结果准备：构造时算完但到期才可见。"""
+    world = _make_world()
+    events: list[str] = []
+    result = _make_result()
+
+    def target_preparer(_world: EpisodeWorld) -> _FakeTarget:
+        events.append("target")
+        return _FakeTarget()
+
+    def controller_factory(_world: EpisodeWorld, _target: Any) -> _FakeController:
+        events.append("controller")
+        return _FakeController(result, events)
+
+    response = prepare_initial_response(
+        world,
+        target_preparer=target_preparer,
+        controller_factory=controller_factory,
+        delay_s=0.4,
+        start_runtime_s=0.1,
+    )
+
+    # 内部顺序固定：目标 → 候选 controller → 首请求 → 求解 → 结果准备。
+    assert events == ["target", "controller", "begin", "solve"]
+    assert response.outcome == "ok"
+    assert response.release_runtime_s == pytest.approx(0.5)
+    # 准备+求解已真实发生（wall 耗时非负），但虚拟时刻未到前不可见。
+    assert response.preparation_wall_s >= 0.0
+    response.advance_to(0.49)
+    assert response.has_result() is False
+    response.advance_to(0.5)
+    assert response.has_result() is True
+
+
+def test_deferred_first_result_does_not_install_early(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """首响应交付前不得安装计划状态；宿主在可见后显式接纳才安装。"""
+    world = _make_world()
+    target = prepare_episode_target(world)
+    canned = _make_result()
+    controllers: list[MPCController] = []
+
+    def fake_solve_first_plan(
+        self: MPCController,
+        request: Any,
+        *,
+        frozen_state: Any | None = None,
+    ) -> PlanResult:
+        return copy.deepcopy(canned)
+
+    monkeypatch.setattr(
+        MPCController, "_solve_first_plan", fake_solve_first_plan,
+    )
+
+    def controller_factory(_world: EpisodeWorld, _target: Any) -> MPCController:
+        mpc, _mpc_config = _construct_mpc(
+            _world, near_threshold=int(_target.near_threshold),
+        )
+        controllers.append(mpc)
+        return mpc
+
+    response = prepare_initial_response(
+        world,
+        target_preparer=lambda _world: target,
+        controller_factory=controller_factory,
+        delay_s=0.5,
+        start_runtime_s=0.2,
+        arm_state=world.x0,
+    )
+    assert response.outcome == "ok"
+    assert len(controllers) == 1
+    mpc = controllers[0]
+
+    # 初始化已发生（首请求已构造），但任何计划字段都未被安装。
+    assert mpc._episode_started is True
+    assert mpc._k_hit == 0
+    assert len(mpc._U_buffer) == 0
+    assert mpc._step_count == 0
+
+    response.advance_to(0.69)
+    assert response.release() is None
+    assert mpc._k_hit == 0
+    assert len(mpc._U_buffer) == 0
+
+    response.advance_to(0.7)
+    package = response.release()
+    assert package is not None
+    assert package.mpc is mpc
+    assert package.result is not None
+    # 交付本身仍不安装：宿主在门禁通过后才显式接纳。
+    assert mpc._k_hit == 0
+    assert len(mpc._U_buffer) == 0
+
+    outcome = mpc.accept_timed_result(package.result, physical_step=2)
+    assert outcome == "applied"
+    expected_prefix = package.result.U_buffer[2:]
+    np.testing.assert_array_equal(mpc._U_buffer, expected_prefix)
+    assert mpc._k_hit == max(1, package.result.k_hit_new - 2)
+    # R1-03：接纳只安装事实，不回拨/回填绝对物理步；步由宿主显式驱动。
+    assert mpc._step_count == 0
+    assert mpc._buffer_idx == 0
+    assert package.result.timing is not None
+    assert package.result.timing.origin_step == 0
+
+
+def test_legacy_start_uses_same_objective_inputs_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """旧 prepare_episode 仍只准备一次目标工厂/冻结输入，World 与组合共享同对象。"""
+    calls: list[tuple[Any, Any]] = []
+    real = preparation_module.prepare_episode_objective
+
+    def counting(**kwargs: Any) -> tuple[Any, Any]:
+        factory, inputs = real(**kwargs)
+        calls.append((factory, inputs))
+        return factory, inputs
+
+    monkeypatch.setattr(
+        preparation_module, "prepare_episode_objective", counting,
+    )
+    prep = prepare_episode(_make_config())
+    assert len(calls) == 1
+    factory, inputs = calls[0]
+    assert prep.objective_factory is factory
+    assert prep.objective_inputs is inputs
+    # 旧路径组合出的快照仍保留 World 的全部事实（同一批对象身份）。
+    assert prep.hit_info is not None
+
+
+def test_unbound_world_never_reads_candidate_mpc(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """World 阶段执行端以 mpc=None 构造：只读安全诊断，不触碰候选 MPC。"""
+    from src.ilqt.components.sim_component import SimComponent
+    from tests.test_active_dof_addressing import (
+        _NU as _FAKE_NU,
+    )
+    from tests.test_active_dof_addressing import (
+        _FakeR1DExecutionEnv,
+    )
+
+    env = _FakeR1DExecutionEnv()
+    sim = SimComponent(
+        env=env,
+        mpc=None,
+        robot_limits=SimpleNamespace(
+            qdot_max=np.full(_FAKE_NU, 10.0),
+        ),
+        init_q=np.zeros(env.NQ),
+        is_position_mode=False,
+        hard_x_body_ids=[],
+        initial_hitting_tube=None,
+        tube_cfg=SimpleNamespace(),  # prediction_facts 不读 tube 配置
+        dt=env.dt,
+    )
+    facts = sim.prediction_facts()
+    # S4：无候选 MPC（无已接受击球窗口）时 k_hit=None，不得以 0/99 伪装窗口。
+    assert facts.k_hit is None
+    with pytest.raises(RuntimeError):
+        sim.execute(np.zeros(_FAKE_NU))
+    # 首次绑定成功；重复绑定必须拒绝。
+    mpc = SimpleNamespace(_k_hit=12, _p_hit=np.zeros(3), _n_des=np.zeros(3))
+    sim.bind_controller(mpc, initial_hitting_tube=None)
+    assert sim.prediction_facts().k_hit == 12
+    with pytest.raises(RuntimeError):
+        sim.bind_controller(mpc, initial_hitting_tube=None)
+
+
+# ── S4：无计划物理步进、等待/停止相位与有限恢复 None 语义 ─────────────
+
+
+class _FakeFilterEnv:
+    """PredictiveSafetyFilter 无真实 MjModel 的有限恢复回放替身。"""
+
+    def __init__(self, nq: int = 3, nu: int = 3, dt: float = 0.01) -> None:
+        self.NQ = nq
+        self.NU = nu
+        self.NX = 2 * nq
+        self.NV = nu
+        self.dt = dt
+        self.control_range = np.tile(
+            np.array([-10.0, 10.0], dtype=np.float64), (nu, 1)
+        )
+        self.data = SimpleNamespace(ncon=0)
+
+    def step_from_state(self, arm_state: np.ndarray, u: np.ndarray) -> np.ndarray:
+        return np.asarray(arm_state, dtype=np.float64).copy()
+
+
+def _make_limits(nq: int = 3) -> Any:
+    from src.ilqt.robot_limits import RobotLimits
+
+    return RobotLimits(
+        q_lower=np.full(nq, -3.0),
+        q_upper=np.full(nq, 3.0),
+        qdot_max=np.full(nq, 1.0),
+        qddot_max=np.full(nq, 100.0),
+        u_min=np.full(nq, -50.0),
+        u_max=np.full(nq, 50.0),
+    )
+
+
+def test_timed_braking_continuation_uses_none_after_first_step(monkeypatch):
+    """timed 有限恢复：候选步用当前窗口事实，进入制动续段后 k_hit=None。"""
+    import src.ilqt.components.predictive_safety as safety_module
+    from src.ilqt.components.predictive_safety import (
+        PredictiveSafetyFilter,
+        RecoveryWindow,
+    )
+
+    calls: list[int | None] = []
+
+    def fake_strict_braking_check(
+        x_prev, x_next, u_try, limits, dt, k_hit_remaining=99, env=None,
+        actuator_mode=0,
+    ):
+        calls.append(k_hit_remaining)
+        return True, ""
+
+    monkeypatch.setattr(safety_module, "strict_braking_check", fake_strict_braking_check)
+    env = _FakeFilterEnv(nq=3)
+    safety = PredictiveSafetyFilter(
+        env,
+        _make_limits(3),
+        is_position_mode=True,
+        arm_nq=3,
+        enable_x_wall=False,
+        recovery_tail_control=lambda arm: np.zeros(3, dtype=np.float64),
+        x_wall_body_names=(),
+    )
+    safety.k_hit_remaining = 11
+    safety.set_timed_braking_continuation(True)
+    reason = safety._finite_recovery_reason(
+        np.zeros(3), np.zeros(6), RecoveryWindow(0, 3, 0)
+    )
+    assert reason is None
+    # R1-06：timed 相位全程禁止把真实窗口倒计时当作终段豁免预算；
+    # 候选步与制动续段一律以 None（无窗口）验证，仅做限位/接触检查。
+    assert calls == [None, None, None]
+
+
+def test_zero_tail_does_not_skip_finite_recovery(monkeypatch):
+    """remaining_post_hit_steps=0 时仍须执行有限恢复检查（不跳过）。"""
+    import src.ilqt.components.predictive_safety as safety_module
+    from src.ilqt.components.predictive_safety import (
+        PredictiveSafetyFilter,
+        RecoveryWindow,
+    )
+
+    calls: list[int | None] = []
+
+    def fake_strict_braking_check(
+        x_prev, x_next, u_try, limits, dt, k_hit_remaining=99, env=None,
+        actuator_mode=0,
+    ):
+        calls.append(k_hit_remaining)
+        return True, ""
+
+    monkeypatch.setattr(safety_module, "strict_braking_check", fake_strict_braking_check)
+    env = _FakeFilterEnv(nq=3)
+    safety = PredictiveSafetyFilter(
+        env,
+        _make_limits(3),
+        is_position_mode=True,
+        arm_nq=3,
+        enable_x_wall=False,
+        recovery_tail_control=lambda arm: np.zeros(3, dtype=np.float64),
+        x_wall_body_names=(),
+    )
+    safety.k_hit_remaining = 4
+    safety.set_timed_braking_continuation(True)
+    reason = safety._finite_recovery_reason(
+        np.zeros(3), np.zeros(6), RecoveryWindow(0, 1, 0)
+    )
+    assert reason is None
+    # R1-06：timed 候选步不把真实倒计时当豁免预算（None 仍做限位/接触/
+    # 续段有限预算检查）；window=(0,1,0) 时仅候选一步参与硬检查。
+    assert calls == [None]
+
+
+def test_unplanned_step_shares_physics_with_planned_execute():
+    """无计划步进与普通 execute 共用同一物理步/接触/记录原语（不读 MPC 目标）。"""
+    from src.ilqt.components.sim_component import SimComponent
+    from src.ilqt.tube_types import TubeConfig
+    from tests.test_active_dof_addressing import _FakeR1DExecutionEnv
+
+    def build(mpc: Any) -> Any:
+        return SimComponent(
+            env=_FakeR1DExecutionEnv(),
+            mpc=mpc,
+            robot_limits=SimpleNamespace(qdot_max=np.full(_NU, 10.0)),
+            init_q=np.zeros(_NU),
+            is_position_mode=True,
+            hard_x_body_ids=[],
+            initial_hitting_tube=None,
+            tube_cfg=TubeConfig(),
+            dt=_FakeR1DExecutionEnv().dt,
+        )
+
+    planned = build(
+        SimpleNamespace(
+            _k_hit=2,
+            _p_hit=np.array([0.25, 0.0, 1.0]),
+            _n_des=np.array([0.0, -1.0, 0.0]),
+        )
+    )
+    unplanned = build(None)
+    u_cmd = np.linspace(0.1, 0.7, _NU)
+
+    planned.execute(u_cmd)
+    unplanned.execute_unplanned(
+        u_cmd, control_source="startup_hold", physical_step=0
+    )
+
+    np.testing.assert_array_equal(planned.X_history[0], unplanned.X_history[0])
+    np.testing.assert_array_equal(planned.U_history[0], unplanned.U_history[0])
+    np.testing.assert_array_equal(
+        planned.ball_pos_history[0], unplanned.ball_pos_history[0]
+    )
+    np.testing.assert_array_equal(
+        planned.ball_vel_history[0], unplanned.ball_vel_history[0]
+    )
+    np.testing.assert_array_equal(
+        planned.tcp_speed_history[0], unplanned.tcp_speed_history[0]
+    )
+    np.testing.assert_array_equal(planned.tau_history[0], unplanned.tau_history[0])
+    assert len(planned.distances_history) == len(unplanned.distances_history) == 1
+    # 无计划相位不得从 MPC 读取目标/窗口事实。
+    assert unplanned.prediction_facts().k_hit is None
+    assert unplanned.prediction_facts().step == 1
+    # 物理步计数推进、逻辑控制步计数不推进（等待/停止相位由物理步驱动）。
+    assert unplanned._physical_step == 1
+    assert unplanned._step_count == 0
+
+
+def test_unplanned_requires_known_control_source():
+    """execute_unplanned 只接受规范列出的三种控制来源，且步号必须一致。"""
+    from src.ilqt.components.sim_component import SimComponent
+    from src.ilqt.tube_types import TubeConfig
+    from tests.test_active_dof_addressing import _FakeR1DExecutionEnv
+
+    env = _FakeR1DExecutionEnv()
+    comp = SimComponent(
+        env=env,
+        mpc=None,
+        robot_limits=SimpleNamespace(qdot_max=np.full(_NU, 10.0)),
+        init_q=np.zeros(_NU),
+        is_position_mode=True,
+        hard_x_body_ids=[],
+        initial_hitting_tube=None,
+        tube_cfg=TubeConfig(),
+        dt=env.dt,
+    )
+    with pytest.raises(ValueError):
+        comp.execute_unplanned(np.zeros(_NU), control_source="unknown", physical_step=0)
+    with pytest.raises(RuntimeError):
+        comp.execute_unplanned(
+            np.zeros(_NU), control_source="startup_hold", physical_step=3
+        )
+
+
+
+# ── S5：timed runner 驱动（虚拟延迟/有限发球/停止观察） ──
+
+
+class _TimedFakeExecutor:
+    """runner 级替身执行器：物理步只记录，不加载 MuJoCo。"""
+
+    def __init__(self, *, cancel_after: int | None = None) -> None:
+        self.calls: list[dict[str, object]] = []
+        self._physical_step = 0
+        self.cancel_after = cancel_after
+        self.cancellation = None
+        self.bound: tuple[object, object] | None = None
+        self.contact_summary: dict[str, object] = {
+            "events": [],
+            "physical_hit_type": None,
+        }
+
+    def get_arm_state(self) -> np.ndarray:
+        return np.concatenate([np.full(_NU, 0.5), np.zeros(_NU)])
+
+    def hold_target(self, arm_state: np.ndarray) -> np.ndarray:
+        return np.asarray(arm_state, dtype=float)[:_NU].copy()
+
+    def wait_hold_control(
+        self, arm_state: np.ndarray, *, q_hold: np.ndarray
+    ) -> np.ndarray:
+        return np.asarray(q_hold, dtype=float).copy()
+
+    def stop_braking_control(self, arm_state: np.ndarray) -> np.ndarray:
+        return np.full(_NU, -0.1)
+
+    def bind_controller(self, mpc: object, *, initial_hitting_tube: object = None) -> None:
+        self.bound = (mpc, initial_hitting_tube)
+
+    @property
+    def execution_stop_reason(self) -> str | None:
+        return None
+
+    def execute(self, u: np.ndarray) -> None:
+        self._record("planned")
+
+    def execute_unplanned(
+        self,
+        u: np.ndarray,
+        *,
+        control_source: str,
+        physical_step: int,
+    ) -> None:
+        assert int(physical_step) == self._physical_step
+        self._record(control_source)
+
+    def _record(self, source: str) -> None:
+        self.calls.append({"source": source, "physical_step": self._physical_step})
+        self._physical_step += 1
+        if (
+            self.cancel_after is not None
+            and self.cancellation is not None
+            and len(self.calls) >= self.cancel_after
+        ):
+            self.cancellation._cancelled = True
+
+    def get_metrics(self) -> dict[str, object]:
+        return {"contact_summary": dict(self.contact_summary)}
+
+
+class _TimedFakeSafety:
+    def __init__(self) -> None:
+        self.windows: list[object] = []
+        self.timed_enabled: bool | None = None
+
+    def set_recovery_window(self, window: object) -> None:
+        self.windows.append(window)
+
+    def set_timed_braking_continuation(self, enabled: bool) -> None:
+        self.timed_enabled = bool(enabled)
+
+    def bind_execution_physics(self, view: object) -> None:
+        self.view = view
+
+    def filter(
+        self, u_cmd: np.ndarray, arm_state: np.ndarray
+    ) -> tuple[np.ndarray, bool]:
+        return np.asarray(u_cmd, dtype=float).copy(), True
+
+
+class _TimedFakePerception:
+    def __init__(self) -> None:
+        self.resets = 0
+
+    def reset(self) -> None:
+        self.resets += 1
+
+    def get_ball_state(self, step: int = 0):
+        return np.array([0.0, 1.0, 0.0]), np.array([0.0, -3.0, 0.0])
+
+
+class _TimedFakeMpc:
+    def __init__(
+        self,
+        *,
+        stop_at: int | None = None,
+        stop_reason: str | None = None,
+        done_at: int | None = None,
+    ) -> None:
+        self._config = SimpleNamespace(total_horizon=40)
+        self._replan_mode = SimpleNamespace(
+            request_log=[],
+            advance_to=lambda runtime_s: None,
+            is_busy=lambda: False,
+        )
+        self.activations: list[dict[str, object]] = []
+        self.accepted_steps: list[int] = []
+        self.step_calls = 0
+        self.stopped = False
+        self.timed_stop_reason: str | None = None
+        self._stop_at = stop_at
+        self._stop_reason = stop_reason
+        self._done_at = done_at
+
+    def activate_timed_serving(
+        self,
+        release_runtime_s: float,
+        *,
+        physical_step: int = 0,
+        main_cutoff_step: int | None = None,
+        first_response_pending: bool = True,
+    ) -> None:
+        self.activations.append(
+            {
+                "release_runtime_s": float(release_runtime_s),
+                "physical_step": int(physical_step),
+                "main_cutoff_step": main_cutoff_step,
+                "first_response_pending": bool(first_response_pending),
+            }
+        )
+
+    def accept_timed_result(
+        self,
+        result: object,
+        *,
+        physical_step: int,
+        host_runtime_s: float | None = None,
+    ) -> str:
+        del result, host_runtime_s
+        self.accepted_steps.append(int(physical_step))
+        return "applied"
+
+    def step(self, ball_pos, ball_vel, arm_state, *, physical_step=None):
+        # R1-03：timed 宿主显式传入发球后绝对物理步；fake 记录以便断言。
+        self.physical_steps: list[int | None] = getattr(
+            self, "physical_steps", []
+        )
+        self.physical_steps.append(physical_step)
+        n = self.step_calls
+        self.step_calls += 1
+        phase = "near"
+        control_source = "accepted_plan"
+        if self._stop_at is not None and n >= self._stop_at:
+            phase = "policy_stop"
+            self.timed_stop_reason = self._stop_reason
+        elif self._done_at is not None and n >= self._done_at:
+            phase = "done"
+            control_source = "hold"
+        return SimpleNamespace(
+            phase=phase,
+            control_source=control_source,
+            plan_id=n + 1,
+            accepted_buffer_index=0,
+            u_cmd=np.full(_NU, 0.01),
+        )
+
+    def stop(self) -> None:
+        self.stopped = True
+
+    def diagnostic_snapshot(self) -> dict[str, object]:
+        return {"step_calls": self.step_calls}
+
+
+class _TimedResponse:
+    def __init__(
+        self,
+        *,
+        release_runtime_s: float | None,
+        outcome: str = "ok",
+        mpc: object | None = None,
+        preparation_wall_s: float = 0.01,
+    ) -> None:
+        self.release_runtime_s = release_runtime_s
+        self.preparation_wall_s = preparation_wall_s
+        self.released = False
+        self._package = SimpleNamespace(
+            outcome=outcome,
+            mpc=mpc,
+            request=SimpleNamespace(),
+            result=SimpleNamespace(),
+            target=SimpleNamespace(initial_hitting_tube=None),
+        )
+
+    @property
+    def has_result(self) -> bool:
+        return not self.released
+
+    def release(self) -> Any:
+        assert not self.released
+        self.released = True
+        return self._package
+
+
+class _TimedCancellation:
+    def __init__(self) -> None:
+        self._cancelled = False
+
+    def is_cancelled(self) -> bool:
+        return self._cancelled
+
+
+def _make_timed_runner(*, executor=None, safety=None, timing=None):
+    from src.ilqt.episode_runner import EpisodeRunner
+
+    executor = executor if executor is not None else _TimedFakeExecutor()
+    safety = safety if safety is not None else _TimedFakeSafety()
+    runner = EpisodeRunner(
+        mpc=None,
+        perception=_TimedFakePerception(),
+        safety=safety,
+        executor=executor,
+    )
+    return runner, executor, safety
+
+
+def test_finite_release_happens_while_first_plan_busy():
+    """有限等待到期发球；D0 未到时只做无计划 WAIT，D0 到期才绑定/接纳。"""
+    from src.ilqt.plan_timing import TimingExperimentSpec
+
+    timing = TimingExperimentSpec(
+        prepare_wait_s=None,
+        first_response_delay_s=0.2,
+        replan_delay_cycle_s=(0.0,),
+        exhaustion_policy="jt",
+    )
+    mpc = _TimedFakeMpc()
+    response = _TimedResponse(release_runtime_s=0.2, mpc=mpc)
+    runner, executor, _safety = _make_timed_runner()
+    metrics = runner.run_timed(
+        response=response,
+        timing=timing,
+        serve_runtime_s=0.05,
+        observation_steps=6,
+        main_cutoff_step=40,
+        dt=0.1,
+        plan_deadline_step=40,
+    )
+    assert metrics["served"] is True
+    assert metrics["serve_runtime_s"] == pytest.approx(0.05)
+    assert metrics["release_physical_step"] == 2
+    assert executor.calls[0]["source"] == "startup_hold"
+    assert executor.calls[1]["source"] == "startup_hold"
+    assert all(call["source"] == "planned" for call in executor.calls[2:])
+    assert metrics["total_steps"] == 6
+    assert metrics["observation_complete"] is True
+    # R2-11：fake 控制器从未返回 done，观察窗口结束只表示观察完整，
+    # 真实规划终态仍是“未结束”（mpc_done=False，stop_reason=max_steps）。
+    assert metrics["stop_reason"] == "max_steps"
+    assert metrics["mpc_done"] is False
+    # 延迟激活使用发球后的绝对物理步，而不是把时间轴重置为 0。
+    assert mpc.activations[-1]["physical_step"] == 2
+    assert mpc.accepted_steps == [2]
+
+
+@pytest.mark.parametrize(
+    ("delay_s", "serve_s"),
+    (
+        pytest.param(0.2, 0.5, id="D0_lt_W"),
+        pytest.param(0.5, 0.5, id="D0_eq_W"),
+        pytest.param(0.8, 0.5, id="D0_gt_W"),
+        pytest.param(0.2, None, id="W_none"),
+    ),
+)
+def test_virtual_events_are_identical_without_host_wait(
+    delay_s: float,
+    serve_s: float | None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """C2/R1-03：D0/W 的虚拟事件与完整控制序列不随准备墙钟改变。
+
+    覆盖 D0<W、D0=W、D0>W 与 W=None；同一用例内对比
+    ``preparation_wall_s`` 为 0/0.01/5 的三次运行：发球/可见/停止事实与
+    完整 ``timed_control_trace``（控制来源/计划/物理步/时间边界）逐项相等；
+    准备墙钟只作为证据，宿主不得为虚拟等待而 sleep。
+    """
+    from src.ilqt.plan_timing import TimingExperimentSpec
+
+    def _forbidden_sleep(_seconds: float) -> None:
+        raise AssertionError("timed 虚拟等待不得调用 time.sleep")
+
+    monkeypatch.setattr("time.sleep", _forbidden_sleep)
+    serve_at = delay_s if serve_s is None else serve_s
+    expected_release_step = (
+        0 if delay_s <= serve_at else round((delay_s - serve_at) / 0.1)
+    )
+    traces: list[list[dict[str, object]]] = []
+    for preparation_wall_s in (0.0, 0.01, 5.0):
+        timing = TimingExperimentSpec(serve_s, delay_s, (0.0,), "jt")
+        mpc = _TimedFakeMpc()
+        response = _TimedResponse(
+            release_runtime_s=delay_s,
+            mpc=mpc,
+            preparation_wall_s=preparation_wall_s,
+        )
+        runner, executor, _safety = _make_timed_runner()
+        metrics = runner.run_timed(
+            response=response,
+            timing=timing,
+            serve_runtime_s=serve_s,
+            observation_steps=4,
+            main_cutoff_step=40,
+            dt=0.1,
+        )
+        assert metrics["served"] is True
+        assert metrics["release_physical_step"] == expected_release_step
+        assert mpc.activations[0]["physical_step"] == expected_release_step
+        assert len(executor.calls) == 4
+        assert len(metrics["timed_control_trace"]) == 4
+        # R2-05：控制/轨迹时间边界统一为 serve + n·dt（首步 n=0）。
+        assert metrics["timed_control_trace"][0]["runtime_s"] == pytest.approx(
+            serve_at
+        )
+        assert metrics["stop_reason"] == "max_steps"
+        assert metrics["mpc_done"] is False
+        traces.append(metrics["timed_control_trace"])
+    # R1-03：完整控制序列（含来源/计划/物理步）跨准备墙钟逐项相等，
+    # 不仅是长度/首步 runtime。
+    assert traces[0] == traces[1] == traces[2]
+
+
+def test_preparation_overrun_real_deadline_prevents_release_without_wait(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """C2：准备结束已过真实截止时，不释放、不发球、不 sleep。"""
+    import time
+
+    from src.ilqt.plan_timing import TimingExperimentSpec
+
+    def _forbidden_sleep(_seconds: float) -> None:
+        raise AssertionError("真实截止早于释放边界时不得 sleep")
+
+    monkeypatch.setattr("time.sleep", _forbidden_sleep)
+    timing = TimingExperimentSpec(0.5, 0.2, (0.0,), "jt")
+    response = _TimedResponse(release_runtime_s=0.2, mpc=_TimedFakeMpc())
+    runner, executor, safety = _make_timed_runner()
+    metrics = runner.run_timed(
+        response=response,
+        timing=timing,
+        serve_runtime_s=0.5,
+        observation_steps=4,
+        main_cutoff_step=40,
+        dt=0.1,
+        deadline_monotonic=time.monotonic() - 1.0,
+    )
+    assert response.released is False
+    assert metrics["served"] is False
+    assert metrics["total_steps"] == 0
+    assert metrics["stop_reason"] == "timeout"
+    assert executor.calls == []
+    assert safety.windows == []
+
+
+def test_cancelled_after_preparation_prevents_release_and_serving(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """C2：准备结束后取消仍有效，不释放、不发球。"""
+    from src.ilqt.plan_timing import TimingExperimentSpec
+
+    def _forbidden_sleep(_seconds: float) -> None:
+        raise AssertionError("取消边界不得 sleep")
+
+    monkeypatch.setattr("time.sleep", _forbidden_sleep)
+    timing = TimingExperimentSpec(0.5, 0.2, (0.0,), "jt")
+    response = _TimedResponse(release_runtime_s=0.2, mpc=_TimedFakeMpc())
+    cancel_token = _TimedCancellation()
+    cancel_token._cancelled = True
+    runner, executor, _safety = _make_timed_runner()
+    metrics = runner.run_timed(
+        response=response,
+        timing=timing,
+        serve_runtime_s=0.5,
+        observation_steps=4,
+        main_cutoff_step=40,
+        dt=0.1,
+        cancellation=cancel_token,
+    )
+    assert response.released is False
+    assert metrics["served"] is False
+    assert metrics["total_steps"] == 0
+    assert metrics["cancelled"] is True
+    assert metrics["stop_reason"] == "cancelled"
+    assert executor.calls == []
+
+
+def test_full_observation_window_is_shared_by_policies():
+    """JT 与停止策略共用同一完整观察窗口 T。"""
+    from src.ilqt.plan_timing import TimingExperimentSpec
+
+    stop_timing = TimingExperimentSpec(None, 0.0, (0.0,), "stop")
+    jt_timing = TimingExperimentSpec(None, 0.0, (0.0,), "jt")
+
+    stop_runner, stop_executor, _ = _make_timed_runner()
+    stop_metrics = stop_runner.run_timed(
+        response=_TimedResponse(release_runtime_s=0.0, mpc=_TimedFakeMpc(stop_at=1, stop_reason="plan_exhausted")),
+        timing=stop_timing,
+        serve_runtime_s=0.0,
+        observation_steps=8,
+        main_cutoff_step=40,
+        dt=0.1,
+    )
+    jt_runner, jt_executor, _ = _make_timed_runner()
+    jt_metrics = jt_runner.run_timed(
+        response=_TimedResponse(release_runtime_s=0.0, mpc=_TimedFakeMpc()),
+        timing=jt_timing,
+        serve_runtime_s=0.0,
+        observation_steps=8,
+        main_cutoff_step=40,
+        dt=0.1,
+    )
+    assert stop_metrics["total_steps"] == 8
+    assert jt_metrics["total_steps"] == 8
+    assert stop_metrics["observation_complete"] is True
+    assert jt_metrics["observation_complete"] is True
+    assert stop_metrics["stop_reason"] == "plan_exhausted"
+    assert jt_metrics["stop_reason"] == "max_steps"
+    assert jt_metrics["mpc_done"] is False
+    assert stop_executor.calls[1]["source"] == "policy_stop"
+    assert jt_executor.calls[0]["source"] == "planned"
+
+
+def test_censored_no_contact_is_not_claimed_complete_miss():
+    """中途取消的回合 observation_complete=False，不被当成完整未命中。"""
+    from src.ilqt.plan_timing import TimingExperimentSpec
+
+    timing = TimingExperimentSpec(None, 0.0, (0.0,), "jt")
+    executor = _TimedFakeExecutor(cancel_after=2)
+    cancellation = _TimedCancellation()
+    executor.cancellation = cancellation
+    runner, _executor, _safety = _make_timed_runner(executor=executor)
+    metrics = runner.run_timed(
+        response=_TimedResponse(release_runtime_s=0.0, mpc=_TimedFakeMpc()),
+        timing=timing,
+        serve_runtime_s=0.0,
+        observation_steps=6,
+        main_cutoff_step=40,
+        dt=0.1,
+        cancellation=cancellation,
+    )
+    assert metrics["cancelled"] is True
+    assert metrics["stop_reason"] == "cancelled"
+    assert metrics["observation_complete"] is False
+    assert metrics["total_steps"] < 6
+    assert metrics["contact_summary"]["physical_hit_type"] is None
+
+
+def test_default_artifact_has_no_timing_fields():
+    """timing=None 的旧产物不新增 timing_report 键；显式写入时才出现。"""
+    from dataclasses import replace
+
+    from src.sim.artifacts.serialization import build_episode_payload
+    from src.sim.episode.preparation import _legacy_unreachable_preparation
+    from src.sim.episode.results import build_unreachable_result
+
+    config = _make_config()
+    world = prepare_episode_world(config)
+    prep = _legacy_unreachable_preparation(world)
+    result = build_unreachable_result(prep)
+    payload = build_episode_payload(result)
+    assert "timing_report" not in payload
+    timed = replace(result, timing_report={"schema": "r1d_timing_v1", "served": False})
+    timed_payload = build_episode_payload(timed)
+    assert timed_payload["timing_report"]["schema"] == "r1d_timing_v1"
+
+
+def test_unsupported_timing_combinations_fail_before_step():
+    """不支持的 timing 组合在模型推进前明确报错。"""
+    from dataclasses import replace
+    from pathlib import Path
+
+    from src.ilqt.plan_timing import TimingExperimentSpec
+    from src.sim.episode.evaluation_protocol import EvaluationProtocol
+    from src.sim.v12_episode import run_v12_episode
+
+    config = _make_config()
+    protocol = EvaluationProtocol()
+    timing = TimingExperimentSpec(None, 0.0, (0.0,), "jt")
+    with pytest.raises(ValueError, match="dump_trajectory"):
+        run_v12_episode(config, timing=timing, evaluation_protocol=protocol, dump_trajectory=Path("x.json"))
+    with pytest.raises(ValueError, match="physics_override"):
+        run_v12_episode(
+            config,
+            timing=timing,
+            evaluation_protocol=protocol,
+            physics_override=SimpleNamespace(),
+        )
+    async_config = replace(
+        config,
+        mpc_config={**config.mpc_config, "async_mode": True},
+    )
+    with pytest.raises(ValueError, match="async_mode"):
+        run_v12_episode(async_config, timing=timing, evaluation_protocol=protocol)
+    with pytest.raises(ValueError, match="first_plan_flight"):
+        run_v12_episode(
+            config,
+            timing=timing,
+            evaluation_protocol=protocol,
+            first_plan_flight=True,
+        )
+
+
+def test_unlimited_wait_ends_unserved_on_terminal_response():
+    """W=None 遇首响应 error：未发球结束，不做任何物理步。"""
+    from src.ilqt.plan_timing import TimingExperimentSpec
+
+    timing = TimingExperimentSpec(None, 0.1, (0.0,), "jt")
+    response = _TimedResponse(release_runtime_s=0.1, outcome="error", mpc=None)
+    runner, executor, safety = _make_timed_runner()
+    metrics = runner.run_timed(
+        response=response,
+        timing=timing,
+        serve_runtime_s=None,
+        observation_steps=5,
+        main_cutoff_step=40,
+        dt=0.1,
+    )
+    assert metrics["served"] is False
+    assert metrics["total_steps"] == 0
+    assert metrics["stop_reason"] == "planner_error"
+    assert executor.calls == []
+    assert safety.windows == []
+
+
+def test_planner_failure_cannot_be_hidden_by_later_contact():
+    """规划失败锁存后，后续物理接触不得覆盖失败原因。"""
+    from src.ilqt.plan_timing import TimingExperimentSpec
+
+    timing = TimingExperimentSpec(None, 0.0, (0.0,), "jt")
+    executor = _TimedFakeExecutor()
+    executor.contact_summary = {
+        "events": [{"hit_type": "active", "physical_contact": True}],
+        "physical_hit_type": "active",
+    }
+    runner, _executor, _safety = _make_timed_runner(executor=executor)
+    metrics = runner.run_timed(
+        response=_TimedResponse(release_runtime_s=0.0, mpc=_TimedFakeMpc(stop_at=1, stop_reason="planner_error")),
+        timing=timing,
+        serve_runtime_s=0.0,
+        observation_steps=5,
+        main_cutoff_step=40,
+        dt=0.1,
+    )
+    assert metrics["stop_reason"] == "planner_error"
+    assert metrics["observation_complete"] is True
+    assert metrics["contact_summary"]["physical_hit_type"] == "active"
+
+
+def test_initial_response_not_visible_before_release_runtime():
+    """真实 InitialResponse 的可见时钟由 runner 推进，未到 D0 不得交付。"""
+    from src.ilqt.plan_timing import TimingExperimentSpec
+    from src.sim.episode.assembly import InitialResponse
+
+    timing = TimingExperimentSpec(0.0, 0.1, (0.0,), "jt")
+    mpc = _TimedFakeMpc()
+    response = InitialResponse(
+        target=SimpleNamespace(initial_hitting_tube=None),
+        mpc=mpc,
+        request=SimpleNamespace(),
+        result=SimpleNamespace(outcome="ok"),
+        outcome="ok",
+        release_runtime_s=0.1,
+        preparation_wall_s=0.0,
+    )
+    runner, executor, _safety = _make_timed_runner()
+    metrics = runner.run_timed(
+        response=response,
+        timing=timing,
+        serve_runtime_s=0.0,
+        observation_steps=6,
+        main_cutoff_step=40,
+        dt=0.1,
+    )
+    assert metrics["served"] is True
+    # 发球后 r = 0 + n*0.1；n=1 时 r=0.1 达到 D0，绑定/接纳发生。
+    assert metrics["release_physical_step"] == 1
+    assert executor.calls[0]["source"] == "startup_hold"
+    assert all(call["source"] == "planned" for call in executor.calls[1:])
+    assert mpc.accepted_steps == [1]
+
+
+def test_timed_report_preserves_planning_stop_and_separates_execution_stop() -> None:
+    """S7/F-01：timing_report 的 stop 语义（规划终态与执行停止分栏）。
+
+    R1-01：恢复段安全停止（如零步 tcp_speed 拒绝）必须进入最终执行归一，
+    ``stop.reason`` / ``timed_stop.reason`` 优先反映归一后的执行停止原因，
+    恢复前主段规划终态（mpc_done）保留在 ``planning_terminal.reason``；
+    ``unsafe`` 不因恢复失败被改写，观察完整/恢复成功各自独立。
+    """
+    from src.ilqt.plan_timing import TimingExperimentSpec
+    from src.sim.episode.execution import (
+        _build_timing_report,
+        _timing_request_facts,
+    )
+
+    metrics: dict[str, object] = {
+        "total_steps": 2,
+        "safe_steps": 2,
+        "mpc_done": True,
+        "stop_reason": "mpc_done",
+        "unsafe": False,
+        "completed_execute_calls": 2,
+        "execution_stop_reason": "tcp_speed",
+        "recovery_failed": True,
+        "recovery_steps": 0,
+        "recovery_attempted": True,
+        "recovery_start_step": 2,
+        "recovery_end_step": 2,
+        "recovery_hold_steps": 0,
+        "recovery_terminal_fact": None,
+        "observation_complete": False,
+        "recovery_hold_completed": False,
+        "timing_request_log": [],
+        "timed_control_trace": [],
+        # R1-02：最终 metrics 是采样/接触三态的唯一权威；即使嵌套评价
+        # 携带冲突的采样/接触来源，报告也只能服从最终 metrics。
+        "sampling_complete": False,
+        "contact_outcome": "unknown",
+        # C3：报告只消费最终 metrics；发球/释放/评价/末状态随证据投影携带。
+        "served": True,
+        "serve_runtime_s": 0.0,
+        "release_outcome": "applied",
+        "release_runtime_s": 0.0,
+        "timing_events": {"schema": "r1d_timing_v1", "preparation_wall_s": 0.0},
+        "timing_request_facts": _timing_request_facts([], None),
+        "timing_evaluation": {
+            "contact_success": False,
+            "safety_evidence": {"sampling_complete": True},
+        },
+    }
+    # R1-02：输入快照必须在首次报告调用前取得，才能检查首次调用是否
+    # 修改了 metrics。
+    import copy
+
+    snapshot = copy.deepcopy(metrics)
+    report = _build_timing_report(
+        metrics=metrics,
+        timing=TimingExperimentSpec(
+            prepare_wait_s=0.0,
+            first_response_delay_s=0.02,
+            replan_delay_cycle_s=(0.0,),
+            exhaustion_policy="stop",
+        ),
+        world=SimpleNamespace(dt=0.005, total_horizon=270, follow_through_steps=60),
+        observation_steps=5,
+        main_cutoff_step=330,
+        wall_time_s=0.0,
+    )
+    # R1-01：stop/timed_stop.reason 优先反映最终归一执行停止原因；
+    # 恢复前主段规划终态保留在 planning_terminal。
+    assert report["stop"]["reason"] == "tcp_speed"
+    assert report["stop"]["execution_stop_reason"] == "tcp_speed"
+    assert report["stop"]["planning_stop_reason"] == "mpc_done"
+    assert report["planning_terminal"]["reason"] == "mpc_done"
+    assert report["timed_stop"]["reason"] == "tcp_speed"
+    assert report["stop"]["execution_stop_reason"] == "tcp_speed"
+    assert report["timed_stop"]["execution_stop_reason"] == "tcp_speed"
+    # R1-01：恢复边界/终了事实直接来自最终 metrics 投影。
+    assert report["recovery"]["start_step"] == 2
+    assert report["recovery"]["end_step"] == 2
+    assert report["recovery"]["hold_steps"] == 0
+    assert report["recovery"]["terminal_fact"] is None
+    # R1-02：嵌套评价的冲突采样/接触来源不得覆盖最终 metrics 投影。
+    assert report["sampling_complete"] is False
+    assert report["contact_outcome"] == "unknown"
+    # C3：报告是纯投影——重复调用结果一致，且不修改输入 metrics。
+    repeat = _build_timing_report(
+        metrics=metrics,
+        timing=TimingExperimentSpec(
+            prepare_wait_s=0.0,
+            first_response_delay_s=0.02,
+            replan_delay_cycle_s=(0.0,),
+            exhaustion_policy="stop",
+        ),
+        world=SimpleNamespace(dt=0.005, total_horizon=270, follow_through_steps=60),
+        observation_steps=5,
+        main_cutoff_step=330,
+        wall_time_s=0.0,
+    )
+    assert repeat == report
+    assert metrics == snapshot
+    assert report["stop"]["unsafe"] is False
+    assert report["recovery"]["failed"] is True
+    assert report["recovery"]["steps"] == 0
+
+
+# ===========================================================================
+# R2-01/S7：真实 timed 正常分支 → run_recovery_hold → build_result →
+# build_episode_payload → timing_report 的恢复失败矩阵（真实接线用例）
+#
+# 约束（review.md R2-01 第 1/2 条）：不得 mock ``finalize_execution_status`` /
+# ``_build_timing_report`` / ``build_episode_payload``，也不得直接构造最终
+# metrics。下面用例全部经公共入口 ``run_v12_episode_impl`` 的真实装配
+# （真实 ProfileSimEnv / SimComponent / PredictiveSafetyFilter）、真实
+# ``_run_timed_v12_episode`` 正常分支（served and mpc and target and
+# target.hit_info is not None）、真实 ``run_recovery_hold`` 与真实结果构造，
+# 只在“计划控制器”（控制决策来源）、“安全代理拒绝”与“执行器已定义失败”
+# 等窄依赖处注入可控事实。
+# ===========================================================================
+
+#: 主段计划步数（2 步后控制器报告 phase="done"，产生真实 mpc_done）。
+_R201_MAIN_STEPS = 2
+#: 用例 A/C：恢复窗口第 1 步（绝对物理步 2）触发安全拒绝。
+_R201_REJECT_FROM_STEP = 2
+#: 用例 B：真实执行器在第 5 次完整执行（主段 2 + 恢复 3）后锁存失败。
+_R201_LATCH_AFTER_STEPS = 5
+_R201_LATCH_REASON = "observed_forbidden_contact"
+
+#: 模块级复用缓存（仅缓存真实 SimComponent 子类，避免重复构造类）。
+_R201_CACHE: dict[str, Any] = {}
+
+def _r201_protocol(total_steps: int) -> Any:
+    """短回合评价协议：T=total_steps，主段截止 T-1（不要求接触后步）。"""
+    from src.sim.episode.evaluation_protocol import EvaluationProtocol
+
+    return EvaluationProtocol(
+        total_steps=int(total_steps),
+        min_post_contact_steps=0,
+        contact_deadline_step=max(0, int(total_steps) - 1),
+        settle_window_steps=1,
+        k_hit_remaining=99,
+    )
+
+
+def _r201_timing(
+    *,
+    first_response_delay_s: float | None = 0.0,
+    prepare_wait_s: float | None = 0.0,
+) -> Any:
+    """显式 timing：默认 W=0、D0=0（发球前释放首响应），重规划耗尽即停。
+
+    R1-04/S7：``prepare_wait_s=None`` 用于覆盖 W=None 的有限 D0 分支。
+    """
+    from src.ilqt.plan_timing import TimingExperimentSpec
+
+    return TimingExperimentSpec(
+        prepare_wait_s=prepare_wait_s,
+        first_response_delay_s=first_response_delay_s,
+        replan_delay_cycle_s=(0.0,),
+        exhaustion_policy="stop",
+    )
+
+
+class _R201FrozenClock:
+    """可显式推进的冻结单调时钟（超时边界不依赖真实 sleep）。"""
+
+    def __init__(self, value: float = 1000.0) -> None:
+        self.value = float(value)
+        self.calls = 0
+
+    def __call__(self) -> float:
+        self.calls += 1
+        return self.value
+
+    def advance(self, delta: float) -> None:
+        self.value = float(self.value) + float(delta)
+
+
+class _R201TimedPlanController:
+    """公共 timed 用例的窄计划控制器替身（只注入控制决策，不伪造结果归一）。
+
+    真实控制器由 :func:`_default_timed_controller_factory` 注入本类；
+    首响应准备链、timed 相位对接、控制步均走 ``MPCController`` 的公开窄协议，
+    但控制内容固定为“保持零力矩”（R1D 右臂默认为力矩模式）。
+    """
+
+    def __init__(self, planning: Any, mpc_config: Any, **kwargs: Any) -> None:
+        self.planning = planning
+        self._config = mpc_config
+        self.factory_kwargs = kwargs
+        self.timed_generation = 0
+        self.timed_has_accepted_plan = False
+        self.timed_stop_reason: str | None = None
+        self.ball_unreachable = False
+        self.step_calls: list[int] = []
+        self.accepted_steps: list[int] = []
+        self.activations: list[dict[str, Any]] = []
+        self.stop_calls = 0
+        # SimComponent ACTIVE 相位读取的执行窗口/目标事实（真实契约输入）。
+        self._k_hit = 99
+        self._p_hit = np.zeros(3, dtype=np.float64)
+        self._n_des = np.zeros(3, dtype=np.float64)
+        self.validator: Any = None
+        self.initializer: Any = None
+        self.safety_factory: Any = None
+        self.timing: Any = None
+
+    # ── 装配期注入（_default_timed_controller_factory）──────────────────
+    def set_execution_candidate_validator(self, validator: Any) -> None:
+        """接收执行准入校验器（真实装配注入，本替身不使用）。"""
+        self.validator = validator
+
+    def set_execution_candidate_initializer(self, initializer: Any) -> None:
+        """接收执行准入初始猜测修复器（真实装配注入，本替身不使用）。"""
+        self.initializer = initializer
+
+    def set_execution_safety_factory(self, factory: Any) -> None:
+        """接收安全上下文克隆工厂（真实装配注入，本替身不使用）。"""
+        self.safety_factory = factory
+
+    def configure_timed_mode(self, timing: Any) -> None:
+        """接收显式 timing 规格（真实装配注入）。"""
+        self.timing = timing
+
+    # ── 首响应准备链（prepare_initial_response 真实调用）───────────────
+    def begin_deferred_start(self, *args: Any) -> Any:
+        """构造首计划请求（返回带真实 step 事实的窄对象）。"""
+        self.deferred_start_args = args
+        return SimpleNamespace(step=0)
+
+    def solve_deferred_start(self, request: Any) -> Any:
+        """返回首计划结果对象（可写，供真实准备链写入 PlanTiming）。"""
+        return SimpleNamespace(request=request)
+
+    # ── EpisodeRunner timed 协议 ────────────────────────────────────────
+    def activate_timed_serving(
+        self,
+        serve_runtime_s: float,
+        *,
+        physical_step: int,
+        main_cutoff_step: int,
+        first_response_pending: bool,
+    ) -> None:
+        """记录发球激活事实（真实 runner 在发球边界调用）。"""
+        self.activations.append(
+            {
+                "serve_runtime_s": float(serve_runtime_s),
+                "physical_step": int(physical_step),
+                "main_cutoff_step": int(main_cutoff_step),
+                "first_response_pending": bool(first_response_pending),
+            }
+        )
+
+    def accept_timed_result(
+        self,
+        result: Any,
+        *,
+        physical_step: int,
+        host_runtime_s: float,
+    ) -> str:
+        """接纳首计划结果（返回 "applied" 走真实绑定/执行路径）。"""
+        self.timed_has_accepted_plan = True
+        self.accepted_steps.append(int(physical_step))
+        return "applied"
+
+    def step(
+        self,
+        ball_pos: Any,
+        ball_vel: Any,
+        arm_state: Any,
+        *,
+        physical_step: int,
+    ) -> Any:
+        """主段返回 ACTIVE 计划步；第 3 个物理步起报告 phase="done"。"""
+        n = int(physical_step)
+        self.step_calls.append(n)
+        if n >= _R201_MAIN_STEPS:
+            return SimpleNamespace(
+                phase="done",
+                control_source="done",
+                plan_id=None,
+                accepted_buffer_index=None,
+                u_cmd=np.zeros(_NU, dtype=np.float64),
+                info={"plan_outcome": ""},
+            )
+        return SimpleNamespace(
+            phase="active",
+            control_source="planned",
+            plan_id=0,
+            accepted_buffer_index=0,
+            u_cmd=np.zeros(_NU, dtype=np.float64),
+            info={},
+        )
+
+    def stop(self) -> None:
+        """回合结束回调（真实 runner 收尾调用）。"""
+        self.stop_calls += 1
+
+    def diagnostic_snapshot(self) -> dict[str, Any]:
+        """返回空诊断快照（真实 runner 收集请求日志用）。"""
+        return {}
+
+
+def _r201_install_rejecting_safety(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    reject_from_step: int,
+    on_reject: Any = None,
+) -> dict[str, Any]:
+    """主段用真实安全滤波、恢复窗口首步拒绝的窄安全代理。
+
+    本用例以确定性窄安全注入验证“恢复边界拒绝 → 结果归一/报告/载荷”接线；
+    不推断真实 ``PredictiveSafetyFilter`` 在当前物理配置下会自然产生 TCP 拒绝
+    （该物理不可能推断不成立：TCP 速度受轨迹与状态影响）。按验收合同允许的
+    “安全代理窄替身”注入：主段窗口委托真实 filter，恢复窗口
+    （physical_step>=reject_from_step）直接拒绝并给出 ``tcp_speed`` 原因；
+    结果归一/报告/载荷仍全部走真实实现。
+    """
+    from src.ilqt.components import predictive_safety as predictive_safety_module
+    from src.sim.episode import assembly as assembly_module
+
+    real_cls = predictive_safety_module.PredictiveSafetyFilter
+    captured: dict[str, Any] = {
+        "rejections": 0,
+        "main_calls": 0,
+        "reasons": [],
+    }
+
+    class _R201RejectingSafety:
+        """委托真实 filter 的安全代理（恢复边界拒绝）。"""
+
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            object.__setattr__(self, "_real", real_cls(*args, **kwargs))
+            object.__setattr__(self, "_window", None)
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(object.__getattribute__(self, "_real"), name)
+
+        def __setattr__(self, name: str, value: Any) -> None:
+            setattr(object.__getattribute__(self, "_real"), name, value)
+
+        def set_recovery_window(self, window: Any) -> None:
+            """同步记录窗口并转发给真实 filter（主段真实校验）。"""
+            object.__setattr__(self, "_window", window)
+            self._real.set_recovery_window(window)
+
+        def filter(self, u_cmd: Any, arm_state: Any) -> tuple[np.ndarray, bool]:
+            """恢复窗口拒绝，其余窗口委托真实 filter。"""
+            window = object.__getattribute__(self, "_window")
+            object.__setattr__(self, "_window", None)
+            step = int(getattr(window, "physical_step", -1))
+            if window is not None and step >= reject_from_step:
+                captured["rejections"] += 1
+                if on_reject is not None:
+                    on_reject()
+                self._real.last_stop_reason = "tcp_speed"
+                captured["reasons"].append("tcp_speed")
+                return (
+                    np.zeros_like(np.asarray(u_cmd, dtype=np.float64)),
+                    False,
+                )
+            captured["main_calls"] += 1
+            return self._real.filter(u_cmd, arm_state)
+
+    monkeypatch.setattr(
+        assembly_module,
+        "PredictiveSafetyFilter",
+        _R201RejectingSafety,
+    )
+    return captured
+
+
+def _r201_latching_component_cls() -> type:
+    """真实 SimComponent 子类：第 5 次完整执行后锁存已定义执行失败。
+
+    只覆盖“执行器在真实 execute 边界锁存已定义失败原因”这一窄执行事实，
+    物理推进、接触观测、步计数全部委托真实 ``SimComponent``。
+    """
+    cached = _R201_CACHE.get("latching_component_cls")
+    if cached is not None:
+        return cached
+    from src.ilqt.components.sim_component import SimComponent
+
+    class _R201LatchingSimComponent(SimComponent):
+        """在真实执行边界锁存 observed_forbidden_contact 的执行器子类。"""
+
+        def execute(self, u_cmd: Any) -> Any:
+            """委托真实执行，并在第 5 次完整执行后锁存失败原因。"""
+            result = super().execute(u_cmd)
+            if int(self.completed_execute_count) >= _R201_LATCH_AFTER_STEPS:
+                self._execution_stop_reason = _R201_LATCH_REASON
+            return result
+
+    _R201_CACHE["latching_component_cls"] = _R201LatchingSimComponent
+    return _R201LatchingSimComponent
+
+
+def _r201_run_public_episode(
+    *,
+    total_steps: int,
+    monkeypatch: pytest.MonkeyPatch | None = None,
+    reject_from_step: int | None = None,
+    on_reject: Any = None,
+    sim_component_cls: Any = None,
+    soft_deadline_s: float | None = None,
+    cancellation: Any = None,
+    mpc_controller_cls: Any = None,
+    prepare_wait_s: float | None = 0.0,
+) -> Any:
+    """经公共入口运行一次真实 timed 回合（真实 R1D 装配 + 真实恢复编排）。"""
+    from src.sim.episode.execution import run_v12_episode_impl
+
+    if reject_from_step is not None:
+        assert monkeypatch is not None
+        _r201_install_rejecting_safety(
+            monkeypatch,
+            reject_from_step=int(reject_from_step),
+            on_reject=on_reject,
+        )
+    kwargs: dict[str, Any] = {
+        "timing": _r201_timing(prepare_wait_s=prepare_wait_s),
+        "evaluation_protocol": _r201_protocol(int(total_steps)),
+        "mpc_controller_cls": mpc_controller_cls or _R201TimedPlanController,
+    }
+    if sim_component_cls is not None:
+        kwargs["sim_component_cls"] = sim_component_cls
+    if soft_deadline_s is not None:
+        kwargs["soft_deadline_s"] = float(soft_deadline_s)
+    if cancellation is not None:
+        kwargs["cancellation"] = cancellation
+    return run_v12_episode_impl(_make_config(), **kwargs)
+
+
+def _r201_assert_payload_matches_result(result: Any) -> dict[str, Any]:
+    """构造序列化载荷并断言与 result/timing_report 同源，返回 payload。"""
+    from src.sim.episode_artifacts import build_episode_payload
+
+    payload = build_episode_payload(result)
+    metrics = result.metrics
+    report = result.timing_report
+    assert isinstance(payload, dict)
+    assert payload["status"] == metrics["status"]
+    assert payload["execution_outcome"] == metrics["execution_outcome"]
+    assert payload["failure_reason"] == metrics["failure_reason"]
+    assert payload["episode"]["failure_reason"] == metrics["failure_reason"]
+    assert payload["episode"]["total_steps"] == metrics["total_steps"]
+    assert payload["episode"]["safe_steps"] == metrics["safe_steps"]
+    assert payload["episode"]["mpc_done"] is metrics["mpc_done"]
+    payload_report = payload["timing_report"]
+    assert payload_report["stop"]["reason"] == report["stop"]["reason"]
+    assert (
+        payload_report["stop"]["execution_stop_reason"]
+        == metrics["execution_stop_reason"]
+    )
+    assert (
+        payload_report["timed_stop"]["execution_stop_reason"]
+        == metrics["execution_stop_reason"]
+    )
+    assert (
+        payload_report["planning_terminal"]["reason"]
+        == report["planning_terminal"]["reason"]
+    )
+    # R1-02：接触三态与采样完整性由最终 metrics 唯一拥有，报告只投影。
+    assert "contact_outcome" in metrics
+    assert payload_report["contact_outcome"] == metrics["contact_outcome"]
+    assert payload_report["sampling_complete"] is metrics["sampling_complete"]
+    # R1-01/S7：恢复四字段必须来自真实最终 metrics 并贯穿 payload/report。
+    for key in (
+        "recovery_start_step",
+        "recovery_end_step",
+        "recovery_hold_steps",
+        "recovery_terminal_fact",
+    ):
+        assert key in metrics, f"最终 metrics 缺恢复事实键 {key}"
+        report_key = key.removeprefix("recovery_")
+        assert payload_report["recovery"][report_key] == metrics[key]
+    return payload
+
+
+# R2-01：公共入口恢复矩阵的公共期望（每键一行，场景只覆盖差异）。
+_R201_MATRIX_BASE: dict[str, Any] = {
+    "total": 2,
+    "safe": 2,
+    "rec_steps": 0,
+    "rec_safe": 0,
+    "rec_start": 2,
+    "rec_end": 2,
+    "rec_hold": 0,
+    "rec_fail": "tcp_speed",
+    "obs": None,
+    "cancelled": False,
+    "timed_out": False,
+}
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "reject_zero",
+        "last_step_T5",
+        "last_step_T6",
+        "reject_cancel",
+        "reject_timeout",
+    ],
+)
+def test_r2_01_public_timed_recovery_matrix(
+    scenario: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R2-01/R1-01：公共入口恢复矩阵（参数化，统一重复设置）。
+
+    保留五类证明责任：恢复首步 tcp_speed 拒绝（零恢复步）、2 + 3 末步
+    违规（T=5 观察完整 / T>5 截断）、拒绝 + 同边界取消、拒绝 + 同边界
+    超时。全部经真实 ``run_v12_episode_impl`` 正常分支、真实恢复循环、
+    真实结果/载荷/报告；只在窄控制决策、安全拒绝、执行器锁存处注入。
+    """
+    import time as time_module
+
+    from src.ilqt.run_control import CancelToken
+
+    clock: _R201FrozenClock | None = None
+    overrides: dict[str, Any] = {}
+    if scenario == "reject_zero":
+        kwargs: dict[str, Any] = {
+            "total_steps": 5,
+            "reject_from_step": _R201_REJECT_FROM_STEP,
+        }
+    elif scenario.startswith("last_step"):
+        total_steps = 5 if scenario.endswith("T5") else 6
+        kwargs = {
+            "total_steps": total_steps,
+            "sim_component_cls": _r201_latching_component_cls(),
+        }
+        overrides = {
+            "total": 5,
+            "safe": 4,
+            "rec_steps": 3,
+            "rec_safe": 2,
+            "rec_end": 5,
+            "rec_hold": 3,
+            "rec_fail": _R201_LATCH_REASON,
+            "obs": scenario.endswith("T5"),
+        }
+    elif scenario == "reject_cancel":
+        token = CancelToken()
+        kwargs = {
+            "total_steps": 5,
+            "reject_from_step": _R201_REJECT_FROM_STEP,
+            "on_reject": token.cancel,
+            "cancellation": token,
+        }
+        overrides = {
+            "cancelled": True,
+        }
+    else:
+        frozen_clock = _R201FrozenClock(1000.0)
+        clock = frozen_clock
+        monkeypatch.setattr(time_module, "monotonic", frozen_clock)
+        kwargs = {
+            "total_steps": 5,
+            "reject_from_step": _R201_REJECT_FROM_STEP,
+            "on_reject": lambda: frozen_clock.advance(1.0),
+            "soft_deadline_s": 0.5,
+        }
+        overrides = {
+            "timed_out": True,
+        }
+    expected = dict(_R201_MATRIX_BASE, **overrides)
+    result = _r201_run_public_episode(monkeypatch=monkeypatch, **kwargs)
+    metrics = result.metrics
+    report = result.timing_report
+    assert report is not None
+    reason = expected["rec_fail"]
+
+    # 执行终态归一：安全失败优先，unsafe 不冒充。
+    assert metrics["total_steps"] == expected["total"]
+    assert metrics["safe_steps"] == expected["safe"]
+    assert metrics["mpc_done"] is True
+    assert metrics["recovery_attempted"] is True
+    assert metrics["recovery_failed"] is True
+    assert metrics["recovery_hold_completed"] is False
+    assert metrics["execution_outcome"] == "failed"
+    assert metrics["status"] == "error"
+    assert metrics["execution_stop_reason"] == reason
+    assert metrics["failure_reason"] == reason
+    assert metrics["unsafe"] is False
+
+    # 报告：执行停止原因优先；恢复前主段规划终态独立保留。
+    assert report["stop"]["reason"] == reason
+    assert report["stop"]["execution_stop_reason"] == reason
+    assert report["stop"]["planning_stop_reason"] == "mpc_done"
+    assert report["stop"]["mpc_done"] is True
+    assert report["stop"]["unsafe"] is False
+    assert report["stop"]["recovery_attempted"] is True
+    assert report["timed_stop"]["reason"] == reason
+    assert report["timed_stop"]["execution_stop_reason"] == reason
+    assert report["planning_terminal"]["reason"] == "mpc_done"
+    assert report["planning_terminal"]["mpc_done"] is True
+    assert report["recovery"]["attempted"] is True
+    assert report["recovery"]["steps"] == expected["rec_steps"]
+    assert report["recovery"]["safe_steps"] == expected["rec_safe"]
+    assert report["recovery"]["failed"] is True
+    assert report["recovery"]["failure_reason"] == reason
+    assert report["execution"]["total_steps"] == expected["total"]
+    assert report["execution"]["safe_steps"] == expected["safe"]
+    assert report["execution"]["recovery_hold_steps"] == expected["rec_hold"]
+    # R1-01：恢复四字段来自真实最终 metrics 并贯穿报告/载荷。
+    assert metrics["recovery_start_step"] == expected["rec_start"]
+    assert metrics["recovery_end_step"] == expected["rec_end"]
+    assert metrics["recovery_hold_steps"] == expected["rec_hold"]
+    assert metrics["recovery_terminal_fact"] is None
+    assert report["recovery"]["start_step"] == expected["rec_start"]
+    assert report["recovery"]["end_step"] == expected["rec_end"]
+    assert report["recovery"]["hold_steps"] == expected["rec_hold"]
+    assert report["recovery"]["terminal_fact"] is None
+    if expected["obs"] is not None:
+        assert metrics["observation_complete"] is expected["obs"]
+        assert report["stop"]["observation_complete"] is expected["obs"]
+
+    # 独立协作事实与硬安全并存。
+    if expected["cancelled"]:
+        assert metrics["cancelled"] is True
+        assert report["stop"]["cancelled"] is True
+    else:
+        assert metrics.get("cancelled") is not True
+    if expected["timed_out"]:
+        assert metrics["timed_out"] is True
+        assert report["stop"]["timed_out"] is True
+        assert clock is not None
+        assert clock.value > 1000.5
+    else:
+        assert metrics.get("timed_out") is not True
+    assert isinstance(metrics["sampling_complete"], bool)
+    assert report["sampling_complete"] is metrics["sampling_complete"]
+    safety_evidence = getattr(result, "evaluation", None)
+    if isinstance(safety_evidence, dict):
+        final_safety = safety_evidence.get("safety_evidence")
+        if isinstance(final_safety, dict) and "sampling_complete" in final_safety:
+            assert metrics["sampling_complete"] == final_safety["sampling_complete"]
+
+    payload = _r201_assert_payload_matches_result(result)
+    assert payload["cancelled"] is expected["cancelled"]
+    assert payload["timed_out"] is expected["timed_out"]
+
+
+@pytest.mark.parametrize(
+    ("terminal_event", "prepare_wait_s"),
+    [
+        pytest.param("cancel", 0.5, id="cancel-W0.5"),
+        pytest.param("cancel", None, id="cancel-WNone"),
+        pytest.param("timeout", 0.5, id="timeout-W0.5"),
+        pytest.param("timeout", None, id="timeout-WNone"),
+    ],
+)
+def test_r1_04_terminal_event_during_first_response_release_does_not_serve(
+    terminal_event: str,
+    prepare_wait_s: float | None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R1-04/R2-02：release/accept 期间取消或超时 → 未发球，交付事实保留。
+
+    ``_timed_release`` 内部完成 accept/bind 后、serve/activate 前，协作
+    取消或软截止必须生效：served=False、0 步、无 activate/主段执行，但
+    released/visible/release_outcome/disposition 仍保留真实交付事实。
+    取消分支在 accept 返回前置位令牌；超时分支在 accept 返回前推进冻结
+    时钟越过 ``soft_deadline_s=0.5`` 截止，由 release 后置检查 latch。
+    覆盖有限 W（D0<W）与 W=None 两种释放分支。
+    """
+    import time as time_module
+
+    from src.ilqt.run_control import CancelToken
+    from src.sim.episode_artifacts import build_episode_payload
+
+    token = CancelToken()
+    clock: _R201FrozenClock | None = None
+    if terminal_event == "timeout":
+        frozen_clock = _R201FrozenClock(1000.0)
+        clock = frozen_clock
+        monkeypatch.setattr(time_module, "monotonic", frozen_clock)
+
+    class _TerminalOnAcceptController(_R201TimedPlanController):
+        """真实窄协议替身：在首响应 accept 返回前触发取消或截止。"""
+
+        instances: ClassVar[list[Any]] = []
+
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            type(self).instances.append(self)
+
+        def accept_timed_result(
+            self,
+            result: Any,
+            *,
+            physical_step: int,
+            host_runtime_s: float,
+        ) -> str:
+            outcome = super().accept_timed_result(
+                result,
+                physical_step=physical_step,
+                host_runtime_s=host_runtime_s,
+            )
+            if terminal_event == "cancel":
+                token.cancel()
+            else:
+                assert clock is not None
+                clock.advance(1.0)
+            return outcome
+
+    _TerminalOnAcceptController.instances = []
+    result = _r201_run_public_episode(
+        total_steps=5,
+        prepare_wait_s=prepare_wait_s,
+        mpc_controller_cls=_TerminalOnAcceptController,
+        cancellation=token,
+        soft_deadline_s=(0.5 if terminal_event == "timeout" else None),
+    )
+    metrics = result.metrics
+    report = result.timing_report
+    assert report is not None
+    assert len(_TerminalOnAcceptController.instances) == 1
+    controller = _TerminalOnAcceptController.instances[0]
+
+    # 已发生交付事实保留，但终态事件发生在发球前 → 未发球、零物理步。
+    delivery = metrics["timing_first_response_delivery"]
+    assert delivery["released"] is True
+    assert delivery["release_outcome"] == "applied"
+    assert delivery["release_physical_step"] == 0
+    assert delivery["served"] is False
+    assert delivery["disposition"] == "released_not_served"
+    assert metrics["served"] is False
+    assert metrics["total_steps"] == 0
+    assert metrics["safe_steps"] == 0
+
+    # 不得 activate timed 模式、不得进入主段执行。
+    assert controller.activations == []
+    assert controller.step_calls == []
+    assert controller.accepted_steps == [0]
+
+    # 终态按真实产品语义归一：取消 vs 截止，二者互斥。
+    if terminal_event == "cancel":
+        assert metrics["cancelled"] is True
+        assert metrics["timed_out"] is False
+        assert metrics["stop_reason"] == "cancelled"
+        assert metrics["execution_outcome"] == "cancelled"
+        assert metrics["execution_stop_reason"] == "cancelled"
+        assert metrics["failure_reason"] == "cancelled"
+    else:
+        assert metrics["timed_out"] is True
+        assert metrics["cancelled"] is False
+        assert metrics["stop_reason"] == "timeout"
+        assert metrics["execution_outcome"] == "timed_out"
+        assert metrics["execution_stop_reason"] == "wall_timeout"
+        assert metrics["failure_reason"] == "wall_timeout"
+        assert metrics["planning_stop_reason"] == "timeout"
+        assert clock is not None
+        assert clock.value > 1000.5
+
+    # 报告只做最终 metrics 事实的纯投影（reason 优先归一执行停止原因）。
+    assert report["served"] is False
+    assert report["stop"]["reason"] == metrics["execution_stop_reason"]
+    assert (
+        report["stop"]["execution_stop_reason"]
+        == metrics["execution_stop_reason"]
+    )
+    assert (
+        report["stop"]["planning_stop_reason"]
+        == metrics["planning_stop_reason"]
+    )
+    assert report["stop"]["cancelled"] is metrics["cancelled"]
+    assert report["stop"]["timed_out"] is metrics["timed_out"]
+    assert report["release"]["outcome"] == "applied"
+    assert report["release"]["physical_step"] == 0
+
+    # 序列化载荷与 metrics 同源。
+    payload = build_episode_payload(result)
+    assert payload["status"] == metrics["status"]
+    assert payload["execution_outcome"] == metrics["execution_outcome"]
+    assert payload["failure_reason"] == metrics["failure_reason"]
+    assert payload["timed_out"] is metrics["timed_out"]
+    assert payload["cancelled"] is metrics["cancelled"]

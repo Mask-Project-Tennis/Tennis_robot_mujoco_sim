@@ -189,7 +189,17 @@ _ADDITIVE_KEYWORD_ONLY_EVOLUTIONS: dict[str, tuple[str, ...]] = {
     # R1-08：恢复保持段增加可选绝对软 deadline 与可注入单调时钟（分别默认
     # None），在物理步/滤波前检查到期；R2-05 再追加协作取消令牌（默认 None）。
     # 均为 keyword-only 尾部参数，旧调用方零改动。
-    "run_recovery_hold": ("deadline_monotonic", "clock", "cancellation"),
+    # R1-fix：恢复保持段追加 timed 契约、共享证据记录器与执行 hooks
+    # （均 keyword-only、默认 None，旧调用方零改动）。
+    "run_recovery_hold": (
+        "deadline_monotonic",
+        "clock",
+        "cancellation",
+        "step_contract",
+        "objective_evidence",
+        "on_executed_hooks",
+        "post_exec_hooks",
+    ),
 }
 
 # 旧 facade 仍导出的私有 helper 中，父/新输入要求确有差异的清单（R2-04 显式记录）。
@@ -491,7 +501,7 @@ def test_execution_import_structure_is_ast_based() -> None:
 
 
 def test_recovery_module_dependency_direction() -> None:
-    """recovery 只依赖标准库/numpy/mujoco/run_control/records/scoring/protocol。"""
+    """recovery 只依赖标准库/numpy/mujoco/run_control/step_context/records/scoring/protocol。"""
     source = (_ROOT / "src/sim/episode/assessment/recovery.py").read_text(
         encoding="utf-8"
     )
@@ -524,6 +534,9 @@ def test_recovery_module_dependency_direction() -> None:
         # R2-04/R2-05：恢复保持段复用共享协作原语（deadline/取消判定），
         # 属于 ilqt 基础层，不反向依赖 sim/episode 编排模块。
         "src.ilqt.run_control",
+        # R2-04：恢复段 hooks 合同与 WAIT/ACTIVE 一致，使用共享 StepContext
+        # （纯 dataclass 基础层，无 episode 反向依赖）。
+        "src.ilqt.step_context",
         "src.sim.episode.assessment.records",
         "src.sim.episode.assessment.scoring",
         "src.sim.episode.evaluation_protocol",

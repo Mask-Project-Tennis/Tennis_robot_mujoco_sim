@@ -41,6 +41,7 @@ if TYPE_CHECKING:
 from src.ilqt import episode_runner as _episode_runner_module
 from src.ilqt.components.sim_component import SimComponent
 from src.ilqt.mpc_controller import MPCController
+from src.ilqt.plan_timing import TimingExperimentSpec
 from src.sim.episode import assembly as _assembly_module
 from src.sim.episode import hooks as _hooks_module
 from src.sim.episode import post_hit as _post_hit_module
@@ -125,6 +126,7 @@ def run_v12_episode(
     physics_override: PhysicsOverride | None = None,
     cancellation: CancellationToken | None = None,
     objective_evidence: Any | None = None,
+    timing: TimingExperimentSpec | None = None,
 ) -> V12EpisodeResult:
     """运行一次 V12 共享闭环回合。
 
@@ -167,6 +169,9 @@ def run_v12_episode(
             时实现层尝试创建本回合实例。类型为
             ``src.ilqt.objectives.reporting.ObjectiveEvidenceRecorder``（该模块
             由目标证据切片并行落地，本层不硬依赖，注解用 ``Any`` 保持兼容）。
+        timing: 显式 timing 实验规格（S5）。``None``（默认）完全保留旧行为；
+            非 None 时走右臂 R1D 显式时序模式（需同时提供原
+            ``evaluation_protocol``）。
 
     Returns:
         :class:`V12EpisodeResult`：轨迹、击球事实与指标。
@@ -198,4 +203,5 @@ def run_v12_episode(
         robot_builder=build_v12_robot,
         mpc_controller_cls=MPCController,
         sim_component_cls=SimComponent,
+        timing=timing,
     )

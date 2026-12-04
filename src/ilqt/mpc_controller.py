@@ -9,17 +9,20 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import logging
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 import numpy as np
 
-from src.ilqt.async_replanner import AsyncReplanner, PlanRequest
+from src.ilqt.async_replanner import AsyncReplanner, PlanRequest, PlanResult
 from src.ilqt.mpc_helpers import _is_bound_env, validate_workspace_against_model
+from src.ilqt.plan_timing import TimingExperimentSpec, validate_runtime_s
 from src.ilqt.planning_env import PlanningEnv
 from src.ilqt.replan_core import do_replan
 from src.ilqt.robot_limits import RobotLimits
@@ -37,6 +40,7 @@ from src.ilqt.strategies.hit_point_refiner import (
 from src.ilqt.strategies.phase_schedule import DefaultPhaseSchedule, PhaseSchedule
 from src.ilqt.strategies.replan_mode import (
     AsyncReplanMode,
+    DelayedReplanMode,
     ReplanMode,
     SyncReplanMode,
 )
@@ -51,6 +55,21 @@ if TYPE_CHECKING:
     from src.sim.bound_robot_env import BoundRobotEnv
 
 logger = logging.getLogger(__name__)
+
+
+def _sha256_controls(controls: Any) -> str:
+    """计算实际安装控制序列的 sha256（R2-05 请求账本来源哈希）。
+
+    Args:
+        controls: 形状 ``(n, nu)`` 的控制序列。
+
+    Returns:
+        64 位小写十六进制摘要；无控制行时返回空数组序列的哈希。
+    """
+    array = np.ascontiguousarray(
+        np.asarray(controls, dtype=np.float64)
+    )
+    return hashlib.sha256(array.tobytes()).hexdigest()
 
 # R1-E8：controller 侧拒收明细的硬上限（防无限增长；超出部分只保留计数）。
 _DIAG_MAX_REJECTION_RECORDS = 256
@@ -560,6 +579,27 @@ class MPCController:
             )
         )
 
+        # ── 显式 timing 实验模式（timing=None 时完全旧行为）──
+        # 记录每回合的虚拟时钟/发球/首响应/停止锁存状态；由
+        # configure_timed_mode / activate_timed_serving 显式启用。
+        self._timing_spec: TimingExperimentSpec | None = None
+        self._timed_served = False
+        self._timed_clock = 0.0
+        self._timed_release_runtime_s = 0.0
+        self._timed_deadline_step = 0
+        self._timed_main_cutoff_step = 0
+        self._timed_last_submit_step: int | None = None
+        self._timed_stop_reason: str | None = None
+        self._timed_awaiting_first = False
+        self._timed_first_response_pending = False
+        self._timed_has_accepted_plan = False
+        self._timed_jt_active = False
+        self._timed_generation = 0
+        # R1-05：本回合已安装过的请求号集合（同一结果只接纳一次）。
+        self._timed_applied_request_ids: set[int] = set()
+        self._timed_request_outcomes: dict[int, dict[str, Any]] = {}
+        self._deferred_ball_vel = np.zeros(3)
+
         # ── 重规划模式（A3 提取：同步/异步统一）──
         self._replan_mode: ReplanMode = self._make_replan_mode()
 
@@ -568,14 +608,24 @@ class MPCController:
     # ──────────────────────────────────────────────────────────────────
 
     def _make_replan_mode(self) -> ReplanMode:
-        """按 ``MPCConfig.async_mode`` 构建重规划模式对象。
+        """按 timing 配置/``MPCConfig.async_mode`` 构建重规划模式对象。
 
-        MC-04：重启回合时用新实例丢弃上一回合的 ``_result``/``_submitted``
-        标志（策略类不由本切片维护，故以重新构造代替跨对象改私有字段）。
+        MC-04：重启回合时用新实例丢弃上一回合的 ``_result``/``_submitted``/
+        ``_pending`` 标志（策略类不由本切片维护，故以重新构造代替跨对象改
+        私有字段）。
 
         Returns:
-            ``AsyncReplanMode``（异步）或 ``SyncReplanMode``（同步）。
+            ``DelayedReplanMode``（显式 timing）、``AsyncReplanMode``（异步）
+            或 ``SyncReplanMode``（同步）。
         """
+        if self._timing_spec is not None:
+            # R1-05：首响应由回合宿主持有并占用请求号 0；本模式的首个重提
+            # 从 1 起，保证同一回合请求号 0 起统一递增且不会与首包重复。
+            return DelayedReplanMode(
+                self._sync_replan_fn,
+                self._timing_spec.replan_delay_cycle_s,
+                next_request_id=1,
+            )
         if self._config.async_mode:
             return AsyncReplanMode(self._replanner)
         return SyncReplanMode(self._sync_replan_fn)
@@ -625,6 +675,23 @@ class MPCController:
         # 策略对象内部回合级状态（随挥起始/记录位置、refine hysteresis）
         self._follow_through.reset()
         self._refiner.reset()
+        # 回合级 timed 状态复位（保留 _timing_spec 配置本身）。
+        self._timed_served = False
+        self._timed_clock = 0.0
+        self._timed_release_runtime_s = 0.0
+        self._timed_deadline_step = 0
+        self._timed_main_cutoff_step = 0
+        self._timed_last_submit_step = None
+        self._timed_stop_reason = None
+        self._timed_awaiting_first = False
+        self._timed_first_response_pending = False
+        self._timed_has_accepted_plan = False
+        self._timed_jt_active = False
+        self._timed_generation = 0
+        # R1-05：本回合已安装过的请求号集合（同一结果只接纳一次）。
+        self._timed_applied_request_ids = set()
+        self._timed_request_outcomes = {}
+        self._deferred_ball_vel = np.zeros(3)
         # 重规划模式的请求/结果标志
         self._replan_mode = self._make_replan_mode()
         # R1-E8：回合级异步诊断记录（拒收/接受计数/收尾快照）随 reset 清空。
@@ -677,6 +744,23 @@ class MPCController:
         "_execution_candidate_validator": None,
         "_execution_safety_factory": None,
         "_execution_candidate_initializer": None,
+        # S3：显式 timing 实验模式的回合级字段缺省值（旧路径从不读写）。
+        "_timing_spec": None,
+        "_timed_served": False,
+        "_timed_clock": 0.0,
+        "_timed_release_runtime_s": 0.0,
+        "_timed_deadline_step": 0,
+        "_timed_main_cutoff_step": 0,
+        "_timed_last_submit_step": None,
+        "_timed_stop_reason": None,
+        "_timed_awaiting_first": False,
+        "_timed_first_response_pending": False,
+        "_timed_has_accepted_plan": False,
+        "_timed_jt_active": False,
+        "_timed_generation": 0,
+        "_timed_applied_request_ids": frozenset(),
+        "_timed_request_outcomes": MappingProxyType({}),
+        "_deferred_ball_vel": None,
     }
 
     def __getattr__(self, name: str) -> Any:
@@ -715,11 +799,41 @@ class MPCController:
         """
         # MC-04(a)：重复 start 必须被拒绝（沿用 AsyncReplanner 既有合同），
         # 且拒绝发生在任何回合级状态被改写之前——不得破坏正在运行的回合。
+        self._raise_if_start_blocked()
+        self._begin_episode_init(ball_pos, ball_vel, arm_state)
+        first_request = self._build_first_request(ball_pos, ball_vel, arm_state)
+        result = self._solve_first_plan(first_request)
+        outcome = self._install_first_plan(
+            result, ball_pos=ball_pos, ball_vel=ball_vel, accepted_step=0,
+        )
+        if outcome != "applied":
+            return
+
+        # 9.5 R1D 工厂路径：首次同步规划完成后启动后台规划线程
+        # （此后 step() 的重规划在独立 env_plan/data/solver 上进行）。
+        # 同步模式即便持有工厂也不启动后台线程（T0 同步行为不变）。
+        self._start_async_worker_if_needed()
+
+        # 10. 异步模式首次提交 → ReplanMode.submit（V11 行 1394-1409）
+        self._submit_async_first_request_if_needed(ball_pos, ball_vel, arm_state)
+
+        logger.info(
+            "MPCController.start 完成: k_hit=%d, p_hit=%s, buffer=%d",
+            self._k_hit, np.round(self._p_hit, 3), len(self._U_buffer),
+        )
+
+    def _raise_if_start_blocked(self) -> None:
+        """MC-04 启动守卫：重复 start / 异步缺执行安全工厂必须拒绝。
+
+        Raises:
+            RuntimeError: 上一代规划线程未退出，或异步路径缺少 worker 专属
+                ``execution_safety_factory``。拒绝发生在任何回合级状态改写
+                之前。
+        """
         if self._episode_started or (
             self._replanner is not None and self._replanner.is_running
         ):
             raise RuntimeError("上一代规划线程尚未退出，拒绝启动新代")
-        # MC-04(b)：新 start 被接受后才重置上一回合的回合级状态。
         if self._config.async_mode and (
             self._execution_candidate_validator is not None
             or self._execution_candidate_initializer is not None
@@ -728,6 +842,23 @@ class MPCController:
                 "异步路径已注入执行安全候选回调，但缺少 worker 专属 "
                 "execution_safety_factory；禁止让 worker 绕过执行准入"
             )
+
+    def _begin_episode_init(
+        self,
+        ball_pos: np.ndarray,
+        ball_vel: np.ndarray,
+        arm_state: np.ndarray,
+    ) -> None:
+        """回合级公共初始化：重置状态 → 方向 → ReplanState → env_plan 就绪。
+
+        旧 ``start`` 与显式 timing 的延迟首响应共用本 helper，保证初始化
+        事实只有一份；不在本 helper 内求解/安装任何计划结果。
+
+        Args:
+            ball_pos: 球当前位置 (3,)。
+            ball_vel: 球当前速度 (3,)。
+            arm_state: 臂状态 [q(NQ), qdot(NV)]。
+        """
         replanner = getattr(self, "_replanner", None)
         if replanner is not None:
             replanner.set_execution_safety_factory(
@@ -735,7 +866,6 @@ class MPCController:
             )
         self._reset_episode_state()
         self._episode_started = True
-
         self._x_current = arm_state.copy()
 
         # 1. 计算击球方向（V11 行 819-838）→ DirectionPolicy
@@ -756,22 +886,36 @@ class MPCController:
         # 绑定环境（R1D）：无 AsyncReplanner，同步以 env 为 env_plan
         if self._replanner is not None:
             self._replanner._state = self._replan_state
-
             # 3. 确保 env_plan 就绪（V11 行 1315-1318）
             if self._planning_env_factory is None:
                 # T0 RM65 同步/异步共用延迟构造规划环境；同步模式没有
-                # worker 请求，只构造 env_plan，不启动空转线程（后台线程
-                # 只在真实异步模式下由同一入口启动）。
+                # worker 请求，只构造 env_plan，不启动空转线程。
                 if bool(getattr(self._config, "async_mode", False)):
                     self._replanner.start()
                 self._replanner._ensure_env_plan()
             else:
                 # R1D 工厂路径：主线程先创建独立 env_plan，首次同步规划
-                # 完成后再启动后台线程（避免线程在首 plan 期间争用/空转）
+                # 完成后再启动后台线程（避免线程在首 plan 期间争用/空转）。
                 self._replanner._ensure_env_plan()
 
-        # 4. 首次同步 do_replan（V11 行 1349-1364）
-        first_request = PlanRequest(
+    def _build_first_request(
+        self,
+        ball_pos: np.ndarray,
+        ball_vel: np.ndarray,
+        arm_state: np.ndarray,
+    ) -> PlanRequest:
+        """构造首计划请求（step=0、is_first_plan=True）。
+
+        Args:
+            ball_pos: 球位置 (3,)。
+            ball_vel: 球速度 (3,)。
+            arm_state: 臂状态 [q(NQ), qdot(NV)]。
+
+        Returns:
+            首计划 :class:`PlanRequest`（字段与旧 start 逐字一致）。
+        """
+        assert self._replan_state is not None
+        return PlanRequest(
             x_current=arm_state.copy(),
             ball_pos=ball_pos.copy(),
             ball_vel=ball_vel.copy(),
@@ -784,17 +928,37 @@ class MPCController:
             d_hat=self._d_hat.copy(),
             is_first_plan=True,
         )
+
+    def _solve_first_plan(
+        self,
+        request: PlanRequest,
+        *,
+        frozen_state: ReplanState | None = None,
+    ) -> PlanResult:
+        """求解首计划（只求解与记录耗时，不安装、不写 buffer）。
+
+        Args:
+            request: 首计划请求。
+            frozen_state: 冻结的 ReplanState 副本；``None`` 时使用控制器自身
+                的实时 ``_replan_state``（旧同步 start 路径）。延迟首响应必须
+                传冻结副本，避免候选求解改写主机状态。
+
+        Returns:
+            do_replan 产出的 :class:`PlanResult`。
+        """
         env_plan = (
             self._replanner.env_plan
             if self._replanner is not None
             else self._env
         )
         assert env_plan is not None, "env_plan 未就绪"
+        state = self._replan_state if frozen_state is None else frozen_state
+        assert state is not None
         t_replan_start = time.perf_counter()
         injection = self._objective_injection()
         result = do_replan(
-            first_request, env_plan,
-            self._replan_state, self._config,
+            request, env_plan,
+            state, self._config,
             self._frozen_robot_limits, self._solver,
             candidate_validator=self._execution_candidate_validator,
             candidate_initializer=self._execution_candidate_initializer,
@@ -802,14 +966,35 @@ class MPCController:
         )
         t_replan_ms = (time.perf_counter() - t_replan_start) * 1000
         logger.info(
-            "REPLAN step=0 k_hit=%d iters=%d horizon=%d t=%.0fms",
-            result.k_hit_new, result.iters_plan, result.horizon_plan, t_replan_ms,
+            "REPLAN step=%d k_hit=%d iters=%d horizon=%d t=%.0fms",
+            request.step, result.k_hit_new, result.iters_plan,
+            result.horizon_plan, t_replan_ms,
         )
+        return result
 
+    def _install_first_plan(
+        self,
+        result: PlanResult,
+        *,
+        ball_pos: np.ndarray,
+        ball_vel: np.ndarray,
+        accepted_step: int,
+    ) -> str:
+        """安装首计划结果（含终止/不可达处理），旧 start 与延迟首响应共用。
+
+        Args:
+            result: 首计划求解结果。
+            ball_pos: 球位置（用于不可达日志）。
+            ball_vel: 球速度（refine 建议输入；旧 start 行为不变）。
+            accepted_step: 接纳时的绝对物理步（旧 start 为 0）。
+
+        Returns:
+            ``"applied"`` / ``"error"`` / ``"unreachable"``。
+        """
         # 6. 终止结果处理（同步路径同样消费 outcome：error/unreachable 可见终止）
         outcome = self._result_outcome(result)
         self._last_plan_outcome = outcome
-        plan_id = self._record_plan_attempt(result, 0)
+        plan_id = self._record_plan_attempt(result, accepted_step)
         if outcome == "error":
             # 规划异常：holding 终止，失败原因经只读属性暴露
             self._planning_failed = True
@@ -822,7 +1007,7 @@ class MPCController:
             logger.error(
                 "MPCController.start: 规划异常终止, error=%s", self._planning_error,
             )
-            return
+            return "error"
         if outcome == "unreachable" or result.ball_unreachable:
             self._last_plan_outcome = "unreachable"
             self._ball_unreachable = True
@@ -831,15 +1016,18 @@ class MPCController:
                 getattr(result, "failure_reason", None) or "ball_unreachable"
             )
             logger.warning("MPCController.start: 球不可达, ball_pos=%s", ball_pos)
-            return
+            return "unreachable"
 
         # 7. 更新规划状态（V11 行 1373-1392）
-        self._replan_state.is_first_plan = False
-        self._replan_state.k_hit_new = result.k_hit_new
-        self._replan_state.p_hit_new = result.p_hit_new.copy()
-        self._replan_state.v_ball_hit_new = result.v_ball_hit_new.copy()
-        self._replan_state.current_n_des = result.n_des_new.copy()
-        self._replan_state.U_prev = result.U_prev.copy()
+        state = self._replan_state
+        if state is None:  # 防御：helper 契约要求上一阶段已创建 ReplanState
+            raise RuntimeError("首计划安装前缺少 ReplanState")
+        state.is_first_plan = False
+        state.k_hit_new = result.k_hit_new
+        state.p_hit_new = result.p_hit_new.copy()
+        state.v_ball_hit_new = result.v_ball_hit_new.copy()
+        state.current_n_des = result.n_des_new.copy()
+        state.U_prev = result.U_prev.copy()
 
         self._k_hit = result.k_hit_new
         self._p_hit = result.p_hit_new.copy()
@@ -863,9 +1051,9 @@ class MPCController:
         )
         self._refine_suggestion = refine_result
         logger.info(
-            "REFINE_SUGGEST start step=0 solved=(p_hit=%s, k_hit=%d) "
+            "REFINE_SUGGEST start step=%d solved=(p_hit=%s, k_hit=%d) "
             "suggest=(p_hit=%s, k_hit=%d) refine=%s applied=False",
-            np.round(self._p_hit, 4), self._k_hit,
+            accepted_step, np.round(self._p_hit, 4), self._k_hit,
             np.round(refine_result.p_hit, 4), refine_result.k_hit,
             refine_result.log,
         )
@@ -874,17 +1062,19 @@ class MPCController:
         self._U_buffer = result.U_buffer.copy()
         self._buffer_idx = 0
         self._accept_plan(
-            result, 0, plan_id=plan_id,
+            result, accepted_step, plan_id=plan_id,
             accepted_prefix_len=len(self._U_buffer), source_offset=0,
         )
         # B1/T2：首计划也是真实安装来源，覆盖上一回合遗留后登记。
-        self._install_warm_start_source(result, 0, source_kind="first_plan")
-        self._step_count = 0
+        self._install_warm_start_source(
+            result, accepted_step, source_kind="first_plan",
+        )
+        self._step_count = accepted_step
         self._mpc_horizon = self._config.total_horizon
+        return "applied"
 
-        # 9.5 R1D 工厂路径：首次同步规划完成后启动后台规划线程
-        # （此后 step() 的重规划在独立 env_plan/data/solver 上进行）。
-        # 同步模式即便持有工厂也不启动后台线程（T0 同步行为不变）。
+    def _start_async_worker_if_needed(self) -> None:
+        """R1D 工厂路径 + 真实异步模式：首计划完成后启动后台线程并刷新代际。"""
         if (
             self._replanner is not None
             and self._planning_env_factory is not None
@@ -896,20 +1086,1162 @@ class MPCController:
             # 否则同一回合内的 remaining() 会因代际不符返回空窗口。
             self._refresh_warm_start_generation(0)
 
-        # 10. 异步模式首次提交 → ReplanMode.submit（V11 行 1394-1409）
+    def _submit_async_first_request_if_needed(
+        self,
+        ball_pos: np.ndarray,
+        ball_vel: np.ndarray,
+        arm_state: np.ndarray,
+    ) -> None:
+        """真实异步模式：首计划安装后提交第一次重规划请求。"""
         if self._config.async_mode:
-            async_request = self._build_replan_request(
-                ball_pos, ball_vel, arm_state, step=0,
+            self._replan_mode.submit(
+                self._build_replan_request(
+                    ball_pos, ball_vel, arm_state, step=0,
+                )
             )
-            self._replan_mode.submit(async_request)
 
+    def begin_deferred_start(
+        self,
+        ball_pos: np.ndarray,
+        ball_vel: np.ndarray,
+        arm_state: np.ndarray,
+    ) -> PlanRequest:
+        """显式 timing 延迟首响应的起点：只初始化并交付首请求。
+
+        与 ``start`` 共用初始化/请求构造事实，但**不求解、不安装**；候选
+        求解与可见性由 ``assembly.InitialResponse`` 在虚拟延迟后驱动。
+
+        Args:
+            ball_pos: 球当前位置 (3,)。
+            ball_vel: 球当前速度 (3,)。
+            arm_state: 臂状态 [q(NQ), qdot(NV)]。
+
+        Returns:
+            首计划 :class:`PlanRequest`；调用方应把 ``deepcopy(_replan_state)``
+            作为冻结状态交给候选求解。
+
+        Raises:
+            RuntimeError: 重复 start / 真实异步模式（timing 模式禁止）。
+        """
+        self._raise_if_start_blocked()
+        if bool(getattr(self._config, "async_mode", False)):
+            raise RuntimeError(
+                "显式 timing 延迟首响应不支持真实异步模式（async_mode=True）"
+            )
+        self._begin_episode_init(ball_pos, ball_vel, arm_state)
+        # 冻结首请求的球速，供后续 accept_timed_result 的 refine 建议使用。
+        self._deferred_ball_vel = ball_vel.copy()
+        return self._build_first_request(ball_pos, ball_vel, arm_state)
+
+    def solve_deferred_start(
+        self,
+        request: PlanRequest,
+        *,
+        frozen_state: ReplanState | None = None,
+    ) -> PlanResult:
+        """求解延迟首请求（只求解，不安装、不记账）。
+
+        Args:
+            request: ``begin_deferred_start`` 返回的首请求。
+            frozen_state: 冻结 ReplanState 副本；``None`` 时深拷贝控制器当前
+                ``_replan_state``，避免候选求解改写主机状态。
+
+        Returns:
+            :class:`PlanResult`（含调用方写入的 ``timing``）。
+        """
+        state = (
+            frozen_state
+            if frozen_state is not None
+            else copy.deepcopy(self._replan_state)
+        )
+        # R2-05：首计划真实求解 wall 时长（报告 request_id=0 事件用）。
+        solve_start = time.perf_counter()
+        result = self._solve_first_plan(request, frozen_state=state)
+        self._timed_first_plan_wall_s = max(
+            0.0, time.perf_counter() - solve_start,
+        )
+        # R2-05：request_id=0 的提交事实（真实 perf_counter 求解 wall 由
+        # accept 时的 timing 补齐；此处记录提交起点与 wall 来源标记）。
+        self._record_timed_request_outcome(
+            0,
+            "submitted",
+            extra={
+                "submit_runtime_s": 0.0,
+                "submit_step": 0,
+                "origin_step": 0,
+                "origin_runtime_s": 0.0,
+                "solver_wall_s": float(self._timed_first_plan_wall_s),
+                "wall_source": "perf_counter",
+            },
+        )
+        return result
+
+    def _record_timed_request_outcome(
+        self,
+        request_id: int | None,
+        decision: str,
+        reject_reason: str | None = None,
+        *,
+        physical_step: int | None = None,
+        extra: Mapping[str, Any] | None = None,
+    ) -> None:
+        """记录单个请求的接纳/拒收结局（R2-05：每请求完整账本事实）。
+
+        除决策/拒绝原因/代际外，当当前正在接纳某个延迟结果时（
+        ``_timed_accept_timing`` 已设置）自动补齐 submit/ready/visible/
+        apply 时间与 origin 规划起点，供 execution 生成 ``requests`` 账本；
+        ``extra`` 用于补充 plan_id、安装前缀哈希等安装事实。
+
+        Args:
+            request_id: 请求号；None/负数表示未知请求，不记录。
+            decision: ``applied`` / ``ignored`` / ``rejected`` / ``submitted``。
+            reject_reason: 拒收原因（仅 ignored/rejected 使用）。
+            physical_step: 决策发生边界（物理步），未知时 None。
+            extra: 附加事实（plan_id/install_offset/source_prefix_sha256 等）。
+        """
+        if request_id is None:
+            return
+        rid = int(request_id)
+        if rid < 0:
+            return
+        current = getattr(self, "_timed_request_outcomes", None)
+        merged: dict[int, dict[str, Any]] = (
+            dict(current) if isinstance(current, Mapping) else {}
+        )
+        entry: dict[str, Any] = {
+            "request_id": rid,
+            "decision": str(decision),
+            "reject_reason": (
+                None if reject_reason is None else str(reject_reason)
+            ),
+            "generation": int(getattr(self, "_timed_generation", 0)),
+            "physical_step": (
+                None if physical_step is None else int(physical_step)
+            ),
+        }
+        timing = getattr(self, "_timed_accept_timing", None)
+        if timing is not None:
+            origin_step = int(timing.origin_step)
+            submitted = float(timing.submitted_runtime_s)
+            ready = float(timing.ready_runtime_s)
+            # R3-04.2：ready 只是“最早可交付”承诺；visible/apply 必须是宿主
+            # 真实接纳边界（物理步 n 对应运行时），拒绝/过期时亦然。
+            host_runtime = getattr(
+                self, "_timed_accept_host_runtime_s", None,
+            )
+            if host_runtime is None:
+                host_runtime = float(
+                    getattr(self, "_timed_clock", ready)
+                )
+            apply_step = (
+                None if physical_step is None else int(physical_step)
+            )
+            entry.update(
+                {
+                    "submit_runtime_s": submitted,
+                    "submit_step": origin_step,
+                    "origin_step": origin_step,
+                    "origin_runtime_s": submitted,
+                    "ready_runtime_s": ready,
+                    "visible_runtime_s": float(host_runtime),
+                    "apply_runtime_s": float(host_runtime),
+                    "apply_step": apply_step,
+                    "boundary_source": "host_physical_step",
+                }
+            )
+        if extra:
+            for key, value in extra.items():
+                if value is not None:
+                    entry[str(key)] = value
+        # 保留先前“已提交/已求解”阶段记录的真实 wall 等事实（R2-05）。
+        existing = merged.get(rid)
+        if isinstance(existing, Mapping):
+            entry = {**existing, **entry}
+        merged[rid] = entry
+        self._timed_request_outcomes = merged
+
+    def accept_timed_result(
+        self,
+        result: PlanResult,
+        *,
+        physical_step: int,
+        host_runtime_s: float | None = None,
+    ) -> str:
+        """安装延迟可见的首计划结果（按发球绝对物理步裁前缀）。
+
+        只处理首计划接纳：旧代结果先拒收；error/unreachable 锁存终止；
+        过期/空前缀/负 elapsed 拒收并记录诊断，不安装任何字段。
+
+        Args:
+            result: 延迟可见的首计划结果（``timing.origin_step`` 指示轨迹起点）。
+            physical_step: 接纳时刻的绝对物理步 n（发球后已完成步数）。
+            host_runtime_s: 宿主真实接纳/可见边界运行时（秒）；None 时按
+                ``发球运行时 + n*dt`` 推导。不得用 ready 时间冒充真实可见时间
+                （R3-04.2）。
+
+        Returns:
+            ``"applied"`` / ``"ignored"`` / ``"error"`` / ``"unreachable"``。
+        """
+        outcome = self._result_outcome(result)
+        step = max(0, int(physical_step))
+        timing = getattr(result, "timing", None)
+        # R3-04.2：真实接纳/可见边界由宿主传入；None 时按绝对物理步推导，
+        # 绝不使用 ready 时间或过期虚拟时钟冒充可见边界。
+        if host_runtime_s is None:
+            host_runtime = float(
+                getattr(self, "_timed_release_runtime_s", 0.0)
+                + step * float(getattr(self._config, "dt", 0.0) or 0.0)
+            )
+        else:
+            host_runtime = float(host_runtime_s)
+        self._timed_accept_host_runtime_s = host_runtime
+        # R2-05：本次接纳上下文的提交/可见/起点时间，供逐请求账本自动补齐。
+        self._timed_accept_timing = timing
+        request_id = (
+            int(getattr(timing, "request_id", -1))
+            if timing is not None
+            else -1
+        )
+        # R1-05：同一请求结果只接纳一次；重复消费不得改写活动计划/缓冲。
+        if request_id >= 0 and request_id in self._timed_applied_request_ids:
+            self._record_async_rejection(
+                result, step, "timed_duplicate_request",
+                source="U_buffer",
+                source_len=len(getattr(result, "U_buffer", ())),
+            )
+            self._last_plan_outcome = "stale"
+            self._record_timed_request_outcome(
+                request_id,
+                "ignored",
+                "timed_duplicate_request",
+                physical_step=step,
+            )
+            return "ignored"
+        # 旧代/过期结果不得进入任何接纳分支（规范 §2.2/§3.2 情况①—④）。
+        result_generation = int(getattr(result, "generation", 0))
+        current_generation = int(getattr(self, "_timed_generation", 0))
+        if result_generation != current_generation:
+            self._record_async_rejection(
+                result, step, "timed_generation",
+                source="U_buffer",
+                source_len=len(getattr(result, "U_buffer", ())),
+            )
+            self._last_plan_outcome = "stale"
+            self._record_timed_request_outcome(
+                request_id,
+                "ignored",
+                "timed_generation",
+                physical_step=step,
+            )
+            return "ignored"
+        # 当前代响应已到达（无论接纳/拒收），首响应不再处于“等待中”。
+        self._timed_first_response_pending = False
+        if outcome == "error":
+            self._last_plan_outcome = "error"
+            self._timed_stop_reason = "planner_error"
+            self._record_plan_attempt(result, step)
+            self._planning_failed = True
+            self._planning_error = (
+                getattr(result, "error", None)
+                or getattr(result, "failure_reason", None)
+                or "planner_error"
+            )
+            self._done = True
+            logger.error(
+                "MPCController.accept_timed_result: 规划异常终止, error=%s",
+                self._planning_error,
+            )
+            self._record_timed_request_outcome(
+                request_id,
+                "rejected",
+                "planner_error",
+                physical_step=step,
+            )
+            return "error"
+        if outcome == "unreachable" or bool(
+            getattr(result, "ball_unreachable", False)
+        ):
+            self._last_plan_outcome = "unreachable"
+            self._timed_stop_reason = "unreachable"
+            self._record_plan_attempt(result, step)
+            self._ball_unreachable = True
+            self._done = True
+            self._planning_error = (
+                getattr(result, "failure_reason", None) or "ball_unreachable"
+            )
+            logger.warning("MPCController.accept_timed_result: 球不可达")
+            self._record_timed_request_outcome(
+                request_id,
+                "rejected",
+                "ball_unreachable",
+                physical_step=step,
+            )
+            return "unreachable"
+
+        origin_step = (
+            int(getattr(timing, "origin_step", 0)) if timing is not None else 0
+        )
+        elapsed = step - origin_step
+        # 延迟首响应按规范 §3.2 使用同步 U_buffer（可执行序列）作来源，
+        # 不拿 U_mpc_full 换取免费的未来控制。
+        source = result.U_buffer
+        source_len = len(source)
+        if elapsed < 0:
+            self._record_async_rejection(
+                result, step, "timed_negative_elapsed", elapsed=elapsed,
+                source="U_buffer", source_len=source_len,
+            )
+            self._last_plan_outcome = "stale"
+            self._record_timed_request_outcome(
+                request_id,
+                "ignored",
+                "timed_negative_elapsed",
+                physical_step=step,
+            )
+            return "ignored"
+        if source_len == 0 or elapsed >= source_len:
+            self._record_async_rejection(
+                result, step, "timed_expired_prefix", elapsed=elapsed,
+                source="U_buffer", source_len=source_len,
+            )
+            self._last_plan_outcome = "stale"
+            self._record_timed_request_outcome(
+                request_id,
+                "ignored",
+                "timed_expired_prefix",
+                physical_step=step,
+            )
+            return "ignored"
+        if elapsed >= int(result.k_hit_new):
+            self._record_async_rejection(
+                result, step, "timed_k_hit_expired", elapsed=elapsed,
+                source="U_buffer", source_len=source_len,
+            )
+            self._last_plan_outcome = "stale"
+            self._record_timed_request_outcome(
+                request_id,
+                "ignored",
+                "timed_k_hit_expired",
+                physical_step=step,
+            )
+            return "ignored"
+
+        u_shifted = source[elapsed:]
+        self._last_plan_outcome = "ok"
+        self._k_hit = max(1, int(result.k_hit_new) - elapsed)
+        self._apply_plan_fields(result)
+        assert self._replan_state is not None
+        self._replan_state.is_first_plan = False
+        # refine 只产出建议（与旧 start 语义一致），控制事实来自求解结果。
+        ball_vel = getattr(self, "_deferred_ball_vel", None)
+        refine_result = self._refine_preserving_live_env(
+            ball_pos=self._p_hit.copy(),
+            ball_vel=(
+                np.zeros(3) if ball_vel is None else np.asarray(ball_vel).copy()
+            ),
+            p_hit=self._p_hit, k_hit=self._k_hit,
+            remaining=self._config.total_horizon,
+            arm_state=self._x_current,
+            robot_limits=getattr(
+                self,
+                "_frozen_robot_limits",
+                getattr(self, "_robot_limits", None),
+            ),
+        )
+        self._refine_suggestion = refine_result
         logger.info(
-            "MPCController.start 完成: k_hit=%d, p_hit=%s, buffer=%d",
-            self._k_hit, np.round(self._p_hit, 3), len(self._U_buffer),
+            "REFINE_SUGGEST timed step=%d solved=(p_hit=%s, k_hit=%d) "
+            "suggest=(p_hit=%s, k_hit=%d) refine=%s applied=False",
+            step, np.round(self._p_hit, 4), self._k_hit,
+            np.round(refine_result.p_hit, 4), refine_result.k_hit,
+            refine_result.log,
+        )
+        self._U_buffer = u_shifted.copy()
+        self._buffer_idx = 0
+        self._async_prefix_len = len(self._U_buffer)
+        self._async_short_prefix = False
+        plan_id = self._record_plan_attempt(result, step)
+        self._accept_plan(
+            result, step, plan_id=plan_id,
+            accepted_prefix_len=len(self._U_buffer), source_offset=elapsed,
+        )
+        self._install_warm_start_source(
+            result, step, source_kind="first_plan",
+        )
+        self._timed_has_accepted_plan = True
+        self._timed_awaiting_first = False
+        # R1-03：接纳只记录安装事实，不回拨绝对物理步；物理步由 step() 的
+        # 显式 physical_step 驱动，避免下一控制边界重复使用同一步。
+        if request_id >= 0:
+            self._timed_applied_request_ids = set(
+                self._timed_applied_request_ids
+            ) | {int(request_id)}
+        solver_wall = getattr(result, "solve_wall_s", None)
+        self._record_timed_request_outcome(
+            request_id,
+            "applied",
+            physical_step=step,
+            extra={
+                "plan_id": int(plan_id),
+                "install_offset": int(elapsed),
+                "accepted_prefix_len": len(u_shifted),
+                "source_prefix_sha256": _sha256_controls(u_shifted),
+                "solver_control_hash": getattr(
+                    result, "solver_control_hash", None
+                ),
+                "installed_source_hash": getattr(
+                    result, "installed_source_hash", None
+                ),
+                "solver_wall_s": (
+                    None if solver_wall is None else float(solver_wall)
+                ),
+                "wall_source": "perf_counter",
+            },
+        )
+        self._mpc_horizon = self._config.total_horizon
+        # R1-05：首响应占用请求号 0；后续重规划请求号必须从 1 起唯一递增。
+        # 把已接纳请求号回写为模式的下一号，避免“首响应 0 + 重规划从 0”
+        # 在同一回合内产生重复号（也覆盖测试替身/旧配置入口）。
+        if request_id >= 0:
+            reserve = getattr(self._replan_mode, "reserve_request_id", None)
+            if callable(reserve):
+                reserve(int(request_id) + 1)
+        logger.info(
+            "MPCController.accept_timed_result: applied step=%d origin=%d "
+            "k_hit=%d prefix=%d",
+            step, origin_step, self._k_hit, len(self._U_buffer),
+        )
+        return "applied"
+
+    def advance_timed_clock(self, runtime_s: float) -> None:
+        """推进显式 timing 模式的虚拟运行时钟（只影响结果可见性）。
+
+        发球前的逻辑等待与发球后的绝对物理步边界都由回合宿主调用本方法
+        推进虚拟时间；未到 ``ready_runtime_s`` 的候选结果保持不可见，不
+        提前安装、不泄漏目标。
+
+        Args:
+            runtime_s: 虚拟运行时间（秒），从回合开始计，必须单调不减。
+
+        Raises:
+            RuntimeError: 当前控制器未启用显式 timing 模式。
+            TypeError: ``runtime_s`` 不是有限实数。
+            ValueError: ``runtime_s`` 为负或小于已推进时钟。
+        """
+        if self._timing_spec is None:
+            raise RuntimeError(
+                "advance_timed_clock 仅用于显式 timing 模式"
+            )
+        mode = self._replan_mode
+        advance_to = getattr(mode, "advance_to", None)
+        if advance_to is None:
+            raise RuntimeError(
+                "当前重规划模式不支持虚拟时钟（非 DelayedReplanMode）"
+            )
+        advance_to(validate_runtime_s(runtime_s, name="runtime_s"))
+
+    def submit_timed_retry(
+        self,
+        ball_pos: np.ndarray,
+        ball_vel: np.ndarray,
+        arm_state: np.ndarray,
+        *,
+        physical_step: int = 0,
+    ) -> bool:
+        """发球前首包普通拒绝后的重提（从当前观测、原预算剩余量）。
+
+        只在尚未接受任何计划、重规划模式空闲时提交；请求仍是“首计划”
+        语义（``is_first_plan=True``），使用当前球/臂观测与原始预算剩余
+        量，不复用被拒结果的目标/热启动。重复调用不消耗请求序号。
+
+        Args:
+            ball_pos: 当前球位置 (3,)。
+            ball_vel: 当前球速度 (3,)。
+            arm_state: 当前臂状态 [q(NQ), qdot(NV)]。
+            physical_step: 发球后已完成物理步数；发球前固定 0。
+
+        Returns:
+            ``True`` 表示已提交；``False`` 表示已有已接受计划/模式 busy。
+
+        Raises:
+            RuntimeError: 当前控制器未启用显式 timing 模式。
+        """
+        if self._timing_spec is None:
+            raise RuntimeError("submit_timed_retry 仅用于显式 timing 模式")
+        if bool(getattr(self, "_timed_has_accepted_plan", False)):
+            return False
+        if self._replan_mode.is_busy():
+            return False
+        step = int(physical_step)
+        request = self._build_timed_first_request(
+            ball_pos, ball_vel, arm_state, step,
+        )
+        self._replan_mode.submit(request)
+        self._timed_last_submit_step = step
+        logger.info(
+            "MPCController.submit_timed_retry: submitted step=%d k_hit_current=%d",
+            step, self._k_hit,
+        )
+        return True
+
+    # ──────────────────────────────────────────────────────────────────
+    # 显式 timing 实验模式：配置 / 发球激活 / 每步切换（S3）
+    # ──────────────────────────────────────────────────────────────────
+
+    def timed_pending_ready_runtime_s(self) -> float | None:
+        """返回当前在途 timed 请求的虚拟可见时刻；无在途请求返回 None。"""
+        mode = self._replan_mode
+        if not isinstance(mode, DelayedReplanMode):
+            return None
+        pending = getattr(mode, "_pending", None)
+        timing = getattr(pending, "timing", None)
+        if timing is None:
+            return None
+        return float(timing.ready_runtime_s)
+
+    def poll_timed_service_result(self, *, physical_step: int) -> str:
+        """只消费可见 timed 结果而不产生控制（发球前规划服务用）。
+
+        W=None 等必须在发球前重提的场景没有物理步推进；本方法把虚拟时钟
+        推进到在途请求的可见时刻，消费其结果并按控制器规则接纳。它不提取
+        控制、不推进步计数，只返回状态字符串。
+
+        Args:
+            physical_step: 当前绝对物理步（发球前恒为 0）。
+
+        Returns:
+            ``"none"``（无可见结果）、``"applied"``、``"ignored"``、
+            ``"error"`` 或 ``"unreachable"``。
+
+        Raises:
+            TypeError: 当前不是延迟重规划模式。
+        """
+        mode = self._replan_mode
+        if not isinstance(mode, DelayedReplanMode):
+            raise TypeError("timed 模式需要 DelayedReplanMode")
+        if self._timing_spec is None:
+            raise RuntimeError("timed 规划服务未配置")
+        # R2-01：不得把宿主虚拟时钟快进到 future ready；只消费当前时钟
+        # 已真实可见的结果（时钟由宿主按物理步推进）。
+        if not mode.has_result():
+            return "none"
+        result = mode.get_result()
+        if result is None:
+            return "none"
+        dt = float(getattr(self._config, "dt", 0.0) or 0.0)
+        host_runtime = float(
+            getattr(self, "_timed_release_runtime_s", 0.0)
+            + int(physical_step) * dt
+        )
+        outcome = self._result_outcome(result)
+        if outcome in ("error", "unreachable") or bool(
+            getattr(result, "ball_unreachable", False)
+        ):
+            self.accept_timed_result(
+                result,
+                physical_step=int(physical_step),
+                host_runtime_s=host_runtime,
+            )
+            return "unreachable" if outcome != "error" else "error"
+        return str(
+            self.accept_timed_result(
+                result,
+                physical_step=int(physical_step),
+                host_runtime_s=host_runtime,
+            )
+        )
+
+    def configure_timed_mode(self, spec: TimingExperimentSpec) -> None:
+        """配置本控制器使用显式 timing 实验模式（``timing=None`` 旧路径不变）。
+
+        必须在回合开始前调用；启用后 ``_make_replan_mode`` 返回
+        :class:`DelayedReplanMode`，由 :meth:`activate_timed_serving` 在到期发球
+        后激活，并由 :meth:`step` 的 timed 分支接管每步切换。
+
+        Args:
+            spec: 冻结的时序实验规格。
+
+        Raises:
+            TypeError: ``spec`` 不是 :class:`TimingExperimentSpec`。
+            ValueError: 与真实异步模式（``async_mode=True``）同时开启。
+            RuntimeError: 回合已经开始。
+        """
+        if not isinstance(spec, TimingExperimentSpec):
+            raise TypeError(
+                "configure_timed_mode 需要 TimingExperimentSpec，"
+                f"实际 {type(spec).__name__}"
+            )
+        if bool(getattr(self._config, "async_mode", False)):
+            raise ValueError(
+                "显式 timing 模式禁止与真实异步模式（async_mode=True）同时开启"
+            )
+        if bool(getattr(self, "_episode_started", False)):
+            raise RuntimeError("回合已开始，禁止切换到显式 timing 模式")
+        self._timing_spec = spec
+        self._replan_mode = self._make_replan_mode()
+
+    def activate_timed_serving(
+        self,
+        release_runtime_s: float,
+        *,
+        physical_step: int = 0,
+        main_cutoff_step: int | None = None,
+        first_response_pending: bool = True,
+    ) -> None:
+        """发球逻辑时刻到达：激活显式 timing 的绝对物理步时间轴。
+
+        发球后所有切换按“发球起已完成物理步数 n”驱动；虚拟时钟只为延迟
+        可见性服务（``r = release_runtime_s + n*dt``），不反向影响物理步。
+        等待首计划不重置原规划期限（主控制截止仍为 total_horizon）。
+
+        Args:
+            release_runtime_s: 发球对应的虚拟运行时刻（秒）。
+            physical_step: 发球时刻绝对物理步（当前实现为 0，保留参数）。
+            main_cutoff_step: 主控制截止步；``None`` 时取 ``total_horizon``。
+            first_response_pending: 首响应是否仍在途（过期/错误后由
+                :meth:`accept_timed_result` 清除）。
+
+        Raises:
+            RuntimeError: 未配置 timing 模式或重规划模式不可延迟。
+            ValueError: 时间/步数非法。
+        """
+        if self._timing_spec is None:
+            raise RuntimeError("未配置 timing 模式，不能激活发球")
+        release = validate_runtime_s(release_runtime_s)
+        step = int(physical_step)
+        if step < 0:
+            raise ValueError(f"physical_step 必须非负，实际 {physical_step!r}")
+        if not isinstance(self._replan_mode, DelayedReplanMode):
+            raise TypeError(
+                "timed 模式需要 DelayedReplanMode；请先 configure_timed_mode"
+            )
+        self._timed_served = True
+        self._timed_release_runtime_s = release
+        self._timed_clock = release
+        mark_served = getattr(self._replan_mode, "mark_served", None)
+        if callable(mark_served):
+            mark_served()
+        self._replan_mode.advance_to(release)
+        self._step_count = step
+        self._timed_deadline_step = int(self._config.total_horizon)
+        cutoff = (
+            self._timed_deadline_step
+            if main_cutoff_step is None
+            else int(main_cutoff_step)
+        )
+        if cutoff < 0:
+            raise ValueError(f"main_cutoff_step 必须非负，实际 {main_cutoff_step!r}")
+        self._timed_main_cutoff_step = cutoff
+        self._timed_last_submit_step = None
+        self._timed_awaiting_first = (
+            bool(first_response_pending) and not self._timed_has_accepted_plan
+        )
+        self._timed_first_response_pending = bool(first_response_pending)
+        self._timed_jt_active = False
+
+    @property
+    def timed_stop_reason(self) -> str | None:
+        """timed 模式已锁存的停止原因（无停止为 None）。"""
+        return self._timed_stop_reason
+
+    @property
+    def timed_request_ledger(self) -> dict[int, dict[str, Any]]:
+        """逐请求账本只读副本（R2-05；request_id 从 0 连续）。
+
+        Returns:
+            ``{request_id: 事实字典}`` 的浅拷贝，事实字典为独立副本。
+        """
+        raw = getattr(self, "_timed_request_outcomes", None)
+        if not isinstance(raw, Mapping):
+            return {}
+        return {
+            int(key): dict(value)
+            for key, value in raw.items()
+            if isinstance(value, Mapping)
+        }
+
+    @property
+    def timed_has_accepted_plan(self) -> bool:
+        """timed 模式是否已接纳过一份有效计划（JT 只允许在接纳之后）。"""
+        return self._timed_has_accepted_plan
+
+    @property
+    def timed_generation(self) -> int:
+        """当前 timed 规划代际（只读整数，供首响应 0 号来源记录使用）。"""
+        return int(getattr(self, "_timed_generation", 0))
+
+    @property
+    def timed_main_cutoff_step(self) -> int:
+        """timed 模式主控制截止步（等待不重置该期限）。"""
+        return self._timed_main_cutoff_step
+
+    @property
+    def timed_deadline_step(self) -> int:
+        """timed 模式首计划规划期限步（= 原 total_horizon）。"""
+        return self._timed_deadline_step
+
+    def _build_timed_first_request(
+        self,
+        ball_pos: np.ndarray,
+        ball_vel: np.ndarray,
+        arm_state: np.ndarray,
+        step: int,
+    ) -> PlanRequest:
+        """构造 timed 模式重提的首计划请求（从当前观测、原预算剩余量）。
+
+        Args:
+            ball_pos: 当前球位置。
+            ball_vel: 当前球速度。
+            arm_state: 当前臂状态。
+            step: 当前绝对物理步 n（发球后已完成步数）。
+
+        Returns:
+            仍标记 ``is_first_plan=True`` 的首计划请求（真正接纳前一直如此）。
+        """
+        n = max(0, int(step))
+        remaining = max(1, int(self._config.total_horizon) - n)
+        return PlanRequest(
+            x_current=arm_state.copy(),
+            ball_pos=ball_pos.copy(),
+            ball_vel=ball_vel.copy(),
+            step=n,
+            k_hit_current=remaining,
+            U_prev=np.zeros((0, self._NU)),
+            p_hit_current=ball_pos.copy(),
+            v_hit_desired=self._v_hit_desired.copy(),
+            n_des_current=self._d_hat.copy(),
+            d_hat=self._d_hat.copy(),
+            is_first_plan=True,
+            generation=int(getattr(self, "_timed_generation", 0)),
+        )
+
+    def _timed_public_step(
+        self,
+        ball_pos: np.ndarray,
+        ball_vel: np.ndarray,
+        arm_state: np.ndarray,
+        physical_step: int | None,
+    ) -> MPCStepResult:
+        """timed 模式公共单步入口：显式绝对物理步驱动。
+
+        R1-03：timed 模式不再依赖 ``_step_count`` 自增/回拨推断物理步，
+        由回合宿主传入本边界对应物理步 ``n``（发球后已完成物理步数）；
+        物理步只能单调前进，回退/非整数一律 fail-closed。
+
+        Args:
+            ball_pos: 球当前位置 (3,)。
+            ball_vel: 球当前速度 (3,)。
+            arm_state: 臂状态 [q, qdot]。
+            physical_step: 本控制边界对应的发球后绝对物理步；None 时退化为
+                当前 ``_step_count``（兼容测试替身）。
+
+        Returns:
+            :class:`MPCStepResult`（timed 阶段/来源标记）。
+
+        Raises:
+            ValueError: physical_step 为负或小于已推进的物理步。
+        """
+        if physical_step is None:
+            n = int(self._step_count)
+        else:
+            if isinstance(physical_step, bool) or not isinstance(
+                physical_step, (int, np.integer),
+            ):
+                raise ValueError(
+                    f"physical_step 必须是整数，实际 {physical_step!r}"
+                )
+            n = int(physical_step)
+        if n < 0:
+            raise ValueError(f"physical_step 必须非负，实际 {physical_step!r}")
+        if n < int(self._step_count):
+            raise ValueError(
+                f"timed 物理步不得倒退：{n} < 已推进 {self._step_count}"
+            )
+        self._step_count = n
+        self._x_current = arm_state.copy()
+        result = self._timed_step(ball_pos, ball_vel, arm_state, n)
+        # R1-03：timed 单步完成后绝对物理步前进一步（n → n+1）；
+        # 接纳结果不得再回拨计数，下一控制边界由宿主显式传入 n+1。
+        self._step_count = n + 1
+        return result
+
+    def _timed_policy_stop_result(self, arm_state: np.ndarray) -> MPCStepResult:
+        """构造已锁存停止的 timed 步结果（hold + policy_stop 相位）。"""
+        return MPCStepResult(
+            u_cmd=self._hold_control(arm_state),
+            phase="policy_stop",
+            k_hit=0,
+            ball_unreachable=self._ball_unreachable,
+            info={"timed_stop_reason": self._timed_stop_reason},
+            control_source="policy_stop",
+        )
+
+    def _consume_visible_timed_results(
+        self,
+        arm_state: np.ndarray,
+        physical_step: int,
+        *,
+        host_runtime_s: float | None = None,
+    ) -> tuple[MPCStepResult | None, bool]:
+        """消费当前控制边界所有可见的重规划结果。
+
+        虚拟时钟已推进到边界后调用；单在途模式最多交付一次，但零延迟重提
+        可能在同一边界再次可见，故循环消费直到无结果。可见 error/unreachable
+        在此锁存终态并返回终止步；普通拒绝/旧代只记诊断不安装。
+
+        Args:
+            arm_state: 臂状态 [q, qdot]（终止 hold 用）。
+            physical_step: 当前绝对物理步 n。
+            host_runtime_s: 当前边界真实运行时（秒），传给接纳账本。
+
+        Returns:
+            ``(terminal_result, applied)``：``terminal_result`` 非 None 表示
+            已锁存 error/unreachable 终止；``applied`` 表示本边界是否安装过
+            新计划。
+        """
+        applied = False
+        while self._replan_mode.has_result():
+            result = self._replan_mode.get_result()
+            if result is None:
+                break
+            generation = int(getattr(result, "generation", 0))
+            if generation != int(getattr(self, "_timed_generation", 0)):
+                self._record_async_rejection(
+                    result, int(physical_step), "timed_generation",
+                    source="U_buffer",
+                    source_len=len(getattr(result, "U_buffer", ())),
+                )
+                self._last_plan_outcome = "stale"
+                continue
+            outcome = self._result_outcome(result)
+            if outcome in ("error", "unreachable") or bool(
+                getattr(result, "ball_unreachable", False)
+            ):
+                # 当前代计算终态：可见时刻锁存，不重试、不安装。
+                self.accept_timed_result(
+                    result,
+                    physical_step=int(physical_step),
+                    host_runtime_s=host_runtime_s,
+                )
+                return self._terminal_step_result(arm_state), applied
+            status = self.accept_timed_result(
+                result,
+                physical_step=int(physical_step),
+                host_runtime_s=host_runtime_s,
+            )
+            if status == "applied":
+                applied = True
+                self._timed_has_accepted_plan = True
+                self._timed_awaiting_first = False
+            if status in ("error", "unreachable"):
+                return self._terminal_step_result(arm_state), applied
+        return None, applied
+
+    def _timed_step(
+        self,
+        ball_pos: np.ndarray,
+        ball_vel: np.ndarray,
+        arm_state: np.ndarray,
+        sc: int,
+    ) -> MPCStepResult:
+        """timed 模式的一步切换：可见性轮询 → 提交 → 控制选择 → 停止决定。
+
+        顺序严格遵循规范 §2.2/§3.2：先消费本边界可见的新候选（含零延迟
+        重提/重规划），再判旧缓冲是否耗尽与停止策略；error/unreachable
+        可见即锁存；主控制截止为原 ``total_horizon+follow_through_steps``，
+        等待首计划不重置该期限；JT 只在已接纳计划之后使用。
+
+        Args:
+            ball_pos: 球当前位置。
+            ball_vel: 球当前速度。
+            arm_state: 臂状态 [q, qdot]。
+            sc: 发球后已完成物理步数 n（本边界）。
+
+        Returns:
+            :class:`MPCStepResult`（phase/control_source 显式标记 timed 阶段）。
+        """
+        assert self._timing_spec is not None
+        sc = int(sc)
+        dt = float(getattr(self._config, "dt", 0.0))
+        replan_interval = int(getattr(self._config, "replan_interval", 0) or 0)
+        if not isinstance(self._replan_mode, DelayedReplanMode):
+            raise TypeError("timed 模式需要 DelayedReplanMode")
+
+        # 0) 已结束（主截止/终止）：保持 hold，不再产生新运动。
+        if self._done:
+            return MPCStepResult(
+                u_cmd=self._hold_control(arm_state),
+                phase="done",
+                k_hit=0,
+                ball_unreachable=self._ball_unreachable,
+                info={"timed_stop_reason": self._timed_stop_reason},
+                control_source="hold",
+            )
+
+        # 虚拟时钟只服务延迟可见性；物理切换始终按绝对物理步 n 驱动。
+        self._timed_clock = self._timed_release_runtime_s + sc * dt
+        self._replan_mode.advance_to(self._timed_clock)
+        self._x_current = arm_state.copy()
+
+        # 已锁存的停止决定优先于接纳（R1-07：安全/停止锁存先于新结果消费）。
+        if self._timed_stop_reason is not None:
+            return self._timed_policy_stop_result(arm_state)
+
+        boundary_runtime = self._timed_release_runtime_s + sc * dt
+        # 1) R1-04：先消费本边界可见结果（新候选优先于旧缓冲耗尽/停止判定）。
+        terminal, replanned = self._consume_visible_timed_results(
+            arm_state, sc, host_runtime_s=boundary_runtime,
+        )
+        if terminal is not None:
+            return terminal
+
+        # 2) 首计划仍等待：到期停止；普通拒绝后按绝对边界从当前观测重提。
+        #    无计划时原规划期限优先于主控制截止（等待不重置期限）。
+        if not self._timed_has_accepted_plan:
+            if sc >= self._timed_deadline_step:
+                self._timed_stop_reason = "no_usable_initial_plan"
+                return self._timed_policy_stop_result(arm_state)
+            submitted = False
+            if (
+                not self._timed_first_response_pending
+                and not self._replan_mode.is_busy()
+                and replan_interval > 0
+                and sc % replan_interval == 0
+                and self._timed_last_submit_step != sc
+            ):
+                request = self._build_timed_first_request(
+                    ball_pos, ball_vel, arm_state, sc,
+                )
+                self._replan_mode.submit(request)
+                self._timed_last_submit_step = sc
+                submitted = True
+            # R1-04：零延迟重提在同一边界就绪时立即消费，不得拖到下一步。
+            if submitted:
+                terminal, applied_now = self._consume_visible_timed_results(
+                    arm_state, sc, host_runtime_s=boundary_runtime,
+                )
+                replanned = replanned or applied_now
+                if terminal is not None:
+                    return terminal
+                if self._timed_stop_reason is not None:
+                    return self._timed_policy_stop_result(arm_state)
+            if not self._timed_has_accepted_plan:
+                return MPCStepResult(
+                    u_cmd=self._hold_control(arm_state),
+                    phase="waiting",
+                    k_hit=0,
+                    p_hit=self._p_hit.copy(),
+                    n_des=self._n_des.copy(),
+                    info={"timed_awaiting_first_plan": True},
+                    control_source="startup_hold",
+                )
+
+        # 3) 已接纳计划的真实随挥：优先于主截止判断（R2-02）。随挥按原
+        #    FollowThroughPolicy 从触发步连续运行 follow_through_steps 步；
+        #    随挥完成即正常规划终态（mpc_done，后续由恢复段填满观察）。
+        # R2-02：是否触发由原 FollowThroughPolicy 自身判断（步数=0 时其
+        # should_trigger 返回 False），不在此处用配置二次门禁。
+        if getattr(self, "_follow_through", None) is not None:
+            follow_result = self._timed_follow_through_step(
+                ball_pos, ball_vel, arm_state, sc,
+            )
+            if follow_result is not None:
+                return follow_result
+
+        # 4) 主控制截止（H + 随挥）：随挥异常未结束时兜底锁存 main_cutoff。
+        if sc >= self._timed_main_cutoff_step:
+            self._timed_stop_reason = "main_cutoff"
+            self._done = True
+            return MPCStepResult(
+                u_cmd=self._hold_control(arm_state),
+                phase="done",
+                k_hit=0,
+                ball_unreachable=self._ball_unreachable,
+                info={"timed_stop_reason": "main_cutoff"},
+                control_source="hold",
+            )
+
+        # 5) 已接纳计划：按发球绝对步的重规划节奏提交下一次请求。
+        submitted = False
+        if (
+            not self._replan_mode.is_busy()
+            and replan_interval > 0
+            and sc > 0
+            and sc < int(self._mpc_horizon)
+            and sc % replan_interval == 0
+            and self._timed_last_submit_step != sc
+        ):
+            request = self._build_replan_request(
+                ball_pos, ball_vel, arm_state, sc,
+            )
+            request.generation = int(getattr(self, "_timed_generation", 0))
+            self._replan_mode.submit(request)
+            self._timed_last_submit_step = sc
+            submitted = True
+
+        # 6) R1-04：新候选与旧缓冲耗尽同边界时，先检查新候选再判耗尽。
+        if submitted:
+            terminal, applied_now = self._consume_visible_timed_results(
+                arm_state, sc, host_runtime_s=boundary_runtime,
+            )
+            replanned = replanned or applied_now
+            if terminal is not None:
+                return terminal
+            if self._timed_stop_reason is not None:
+                return self._timed_policy_stop_result(arm_state)
+
+        # 7) 提取当前边界控制（旧有效缓冲优先；耗尽后才按策略决定 JT/停止）。
+        accepted_buffer_index: int | None = None
+        consumed_plan_id: int | None = None
+        if self._buffer_idx < len(self._U_buffer):
+            u_cmd = self._U_buffer[self._buffer_idx].copy()
+            accepted_buffer_index = self._buffer_idx
+            consumed_plan_id = getattr(self, "_active_plan_id", None)
+            control_source = getattr(
+                self, "_active_plan_control_source", "unknown",
+            )
+            self._buffer_idx += 1
+        elif self._timing_spec.exhaustion_policy == "jt":
+            # 首计划之前不得借用旧目标 JT（上面 waiting 分支已返回）。
+            if self._k_hit > 0:
+                u_cmd = self._jt_control(arm_state)
+                # R2-02：原计划耗尽回退来源名保持 buffer_fallback，
+                # 并关联最近一次已接受计划（不改 JT 控制公式）。
+                control_source = "buffer_fallback"
+                consumed_plan_id = getattr(self, "_active_plan_id", None)
+                self._timed_jt_active = True
+            else:
+                u_cmd = self._hold_control(arm_state)
+                control_source = "hold"
+        else:
+            # 停止组：缓冲耗尽即锁存停止决定（结果不消费、不再产出新运动）。
+            self._timed_stop_reason = "plan_exhausted"
+            return MPCStepResult(
+                u_cmd=self._hold_control(arm_state),
+                phase="policy_stop",
+                k_hit=0,
+                info={"timed_stop_reason": "plan_exhausted"},
+                control_source="policy_stop",
+            )
+
+        self._k_hit = max(0, self._k_hit - 1)
+        phase = self._phase_schedule.classify(self._k_hit)
+        return MPCStepResult(
+            u_cmd=u_cmd,
+            phase=phase,
+            k_hit=self._k_hit,
+            replanned=replanned,
+            p_hit=self._p_hit.copy(),
+            n_des=self._n_des.copy(),
+            info={
+                "effective_far_plan_policy": self._last_plan_far_policy,
+                "effective_solver_step_policy": (
+                    self._last_plan_solver_step_policy
+                ),
+                "objective_id": self._last_plan_objective_id,
+                "formula_version": self._last_plan_formula_version,
+                "timed_jt_active": self._timed_jt_active,
+            },
+            control_source=control_source,
+            plan_id=consumed_plan_id,
+            accepted_buffer_index=accepted_buffer_index,
+        )
+
+    def _timed_follow_through_step(
+        self,
+        ball_pos: np.ndarray,
+        ball_vel: np.ndarray,
+        arm_state: np.ndarray,
+        sc: int,
+    ) -> MPCStepResult | None:
+        """timed 模式的真实随挥判断（复用原 FollowThroughPolicy）。
+
+        R2-02：显式 timing 模式不得绕开原随挥控制。仅在已接纳计划且原配置
+        ``follow_through_steps > 0`` 时检查：触发当步进入随挥；已在随挥则按
+        原策略继续；随挥完成后返回 hold/done。返回 None 表示本步不进入随挥。
+
+        Args:
+            ball_pos: 球当前位置。
+            ball_vel: 球当前速度。
+            arm_state: 臂状态 [q, qdot]。
+            sc: 发球后已完成物理步数。
+
+        Returns:
+            随挥/完成步结果；不需要随挥时返回 None。
+        """
+        follow_ctx = FollowContext(
+            step_count=int(sc),
+            mpc_horizon=int(self._mpc_horizon),
+            k_hit=self._k_hit,
+            arm_state=arm_state,
+            ball_pos=ball_pos,
+            d_follow=self._d_follow,
+            v_hit_desired=self._v_hit_desired,
+            env=self._env,
+            robot_limits=getattr(
+                self,
+                "_frozen_robot_limits",
+                getattr(self, "_robot_limits", None),
+            ),
+        )
+        cutoff = int(self._timed_main_cutoff_step)
+        if not self._follow_through.is_active:
+            if self._follow_through.should_trigger(follow_ctx):
+                # R3-01：H+follow 绝对截止后不得再返回任何随挥动作。
+                if int(sc) >= cutoff:
+                    return None
+                u_cmd = self._follow_through.compute_control(follow_ctx, 0)
+                self._timed_jt_active = False
+                return MPCStepResult(
+                    u_cmd=u_cmd,
+                    phase="follow_through",
+                    k_hit=0,
+                    p_hit=self._p_hit.copy(),
+                    n_des=self._n_des.copy(),
+                    info={"follow_step": 0, "timed_follow_through": True},
+                    control_source="follow_through",
+                )
+            return None
+        step_in_follow = int(sc) - int(
+            self._follow_through.follow_through_start
+        )
+        if not self._follow_through.is_done(step_in_follow, follow_ctx):
+            # R3-01：绝对截止后不得返回随挥动作；完成判定仍按原 “>” 语义。
+            if int(sc) >= cutoff:
+                return None
+            u_cmd = self._follow_through.compute_control(
+                follow_ctx, step_in_follow,
+            )
+            self._timed_jt_active = False
+            return MPCStepResult(
+                u_cmd=u_cmd,
+                phase="follow_through",
+                k_hit=0,
+                p_hit=self._p_hit.copy(),
+                n_des=self._n_des.copy(),
+                info={
+                    "follow_step": step_in_follow,
+                    "timed_follow_through": True,
+                },
+                control_source="follow_through",
+            )
+        # 随挥完成：保持 hold，回合由宿主按原截止结束（不重复进入随挥）。
+        self._done = True
+        return MPCStepResult(
+            u_cmd=self._hold_control(arm_state),
+            phase="done",
+            k_hit=0,
+            ball_unreachable=self._ball_unreachable,
+            info={
+                "timed_follow_through": True,
+                "timed_stop_reason": "follow_through_done",
+            },
+            control_source="hold",
         )
 
     def step(self, ball_pos: np.ndarray, ball_vel: np.ndarray,
-             arm_state: np.ndarray) -> MPCStepResult:
+             arm_state: np.ndarray, *,
+             physical_step: int | None = None) -> MPCStepResult:
         """一步 MPC 循环。
 
         1. 检查随挥触发（step_count >= mpc_horizon 或 k_hit <= 1）
@@ -921,10 +2253,20 @@ class MPCController:
             ball_pos: 球当前位置 (3,)。
             ball_vel: 球当前速度 (3,)。
             arm_state: 臂状态 [q(NQ), qdot(NV)]，形状 (NQ+NV,)；NQ/NV 由环境决定（R1D 7、RM65 6）。
+            physical_step: 显式 timing 模式下本控制边界对应的发球后绝对物理步
+                n；仅 timed 模式生效，None 时由内部步计数推断。
 
         Returns:
             MPCStepResult（含 u_cmd, phase, k_hit 等）。
         """
+        # 显式 timing 模式：等待/停止/JT/延迟可见切换全部由
+        # _timed_public_step 接管，绝不进入普通随挥或旧异步调度
+        # （R1-03/R1-04：随挥分支曾屏蔽可见 error 并越过主截止）。
+        if self._timing_spec is not None:
+            return self._timed_public_step(
+                ball_pos, ball_vel, arm_state, physical_step,
+            )
+
         sc = self._step_count
         self._step_count += 1
         self._x_current = arm_state.copy()
@@ -1303,6 +2645,14 @@ class MPCController:
             "rejection_records": [dict(record) for record in records],
             "rejection_overflow": int(state["rejection_overflow"]),
             "plan_attempts": int(getattr(self, "_plan_id_counter", 0)),
+            "timed_request_outcomes": {
+                str(int(key)): dict(value)
+                for key, value in sorted(
+                    dict(
+                        getattr(self, "_timed_request_outcomes", {}) or {}
+                    ).items()
+                )
+            },
         }
 
         worker_part: dict[str, object] | None = None
@@ -1416,6 +2766,13 @@ class MPCController:
             "formula_version": str(getattr(result, "formula_version", "")),
             "solver_control_hash": getattr(result, "solver_control_hash", None),
             "installed_source_hash": getattr(result, "installed_source_hash", None),
+            # R2-05：实际安装（裁剪后）控制前缀哈希，供请求账本与
+            # accepted_plans 事实关联；与 request ledger 的
+            # ``source_prefix_sha256`` 同源。
+            "installed_prefix_sha256": _sha256_controls(
+                getattr(self, "_U_buffer", np.zeros((0, 0)))
+            ),
+            "installed_prefix_len": len(getattr(self, "_U_buffer", ())),
             "objective_report": self._objective_report_mapping(result),
         }
         evidence.accept_plan(record)
@@ -2074,11 +3431,14 @@ class MPCController:
     # 私有方法：辅助
     # ──────────────────────────────────────────────────────────────────
 
-    def _compute_buffer_fallback(self, arm_state: np.ndarray) -> np.ndarray:
-        """buffer 耗尽 fallback（V11 行 1892-1909）。
+    def _jt_control(self, arm_state: np.ndarray) -> np.ndarray:
+        """JT 保持控制律原语（旧 buffer fallback 的计算公式，唯一实现）。
 
         位置模式：``q + clip(J_p.T @ err, ±0.05)``
         力矩模式：``clip(J_p.T @ err * 30 - 2*qdot, ctrlrange)``
+
+        显式 timing 的 JT 组（有限 degraded 计划耗尽后的持续兜底）与本方法的
+        旧 buffer fallback 共用同一实现，不得复制第二份公式。
 
         Args:
             arm_state: 臂状态 [q(NQ), qdot(NV)]，形状 (NQ+NV,)。
@@ -2102,6 +3462,17 @@ class MPCController:
                 ctrl_range = np.asarray(self._env.control_range, dtype=np.float64)
                 return np.clip(tau_backup, ctrl_range[:, 0], ctrl_range[:, 1])
         return self._hold_control(arm_state)
+
+    def _compute_buffer_fallback(self, arm_state: np.ndarray) -> np.ndarray:
+        """buffer 耗尽 fallback（V11 行 1892-1909）：复用 :meth:`_jt_control`。
+
+        Args:
+            arm_state: 臂状态 [q(NQ), qdot(NV)]，形状 (NQ+NV,)。
+
+        Returns:
+            控制指令 (NU,)，NU 由环境决定（R1D 7、RM65 6）。
+        """
+        return self._jt_control(arm_state)
 
     def _hold_control(self, arm_state: np.ndarray) -> np.ndarray:
         """保持当前角度（done/buffer 耗尽时的兜底）。

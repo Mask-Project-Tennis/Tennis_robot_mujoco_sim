@@ -205,6 +205,37 @@ class RecoveryWindow:
         if int(self.remaining_main_steps) + int(self.remaining_post_hit_steps) <= 0:
             raise ValueError("RecoveryWindow 有限恢复预算必须大于 0")
 
+    @classmethod
+    def for_braking_continuation(
+        cls, *, physical_step: int, total_steps: int
+    ) -> RecoveryWindow:
+        """构造 timed 制动续段窗口 ``(n, T−n, 0)``（R1-06）。
+
+        当前候选步使用真实相位事实，其后每一步都按既有制动律在有限预算
+        内验证；不再沿用 ``(n, 0, T−n)`` 的旧恢复语义。
+
+        Args:
+            physical_step: 当前待执行物理步 n。
+            total_steps: 原评价协议总观察步数 T。
+
+        Returns:
+            :class:`RecoveryWindow`。
+
+        Raises:
+            ValueError: ``T <= n``（无剩余预算，不构造窗口）。
+        """
+        n = int(physical_step)
+        total = int(total_steps)
+        if total <= n:
+            raise ValueError(
+                f"制动续段窗口要求 total_steps>physical_step，收到 {n}/{total}"
+            )
+        return cls(
+            physical_step=n,
+            remaining_main_steps=total - n,
+            remaining_post_hit_steps=0,
+        )
+
 
 
 def _callable_accepts_kwarg(fn: Any, name: str) -> bool:
@@ -558,6 +589,10 @@ class PredictiveSafetyFilter:
 
         # 运行时状态（上层每拍更新）
         self.k_hit_remaining: int = 99
+        # 显式 timing 模式：候选步沿用当前接受窗口倒计时，进入"当前候选
+        # 一步 + 其后既有制动"的有限恢复续段后不再有击球窗口（k_hit=None）。
+        # 关闭时完全保持旧协议模式语义（续段沿用同一 k_hit_remaining）。
+        self._timed_braking_continuation: bool = False
         self.emergency_stop_count: int = 0
         # 最近一次 filter 的拒绝原因（调参评价统计用；不改变返回值语义）。
         self.last_stop_reason: str | None = None
@@ -624,6 +659,35 @@ class PredictiveSafetyFilter:
         return np.asarray(
             model.actuator_ctrlrange[: self._nu], dtype=np.float64
         )
+
+    def set_timed_braking_continuation(self, enabled: bool) -> None:
+        """设置有限恢复续段是否按"无击球窗口"处理（显式 timing 模式）。
+
+        Args:
+            enabled: True 时，候选步使用执行层当前窗口事实（可无窗口），
+                其后制动续段一律以 ``k_hit=None`` 验证（不触发终段豁免、
+                保持首次真实接触通道）；False 保持旧协议模式逐位语义。
+        """
+        self._timed_braking_continuation = bool(enabled)
+
+    def _candidate_k_hit(
+        self, facts: ExecutionPhysicsFacts
+    ) -> int | None:
+        """候选当前步使用的 k_hit（timed 模式允许 None）。"""
+        if self._timed_braking_continuation:
+            # R1-06：timed 相位的事实窗口只用于碰撞门控，绝不进入
+            # strict_braking_check 的终段豁免预算（None 永不触发豁免）。
+            return None
+        return int(self.k_hit_remaining)
+
+    def _continuation_k_hit(
+        self, facts: ExecutionPhysicsFacts, index: int
+    ) -> int | None:
+        """有限恢复续段第 index 步使用的 k_hit（timed 模式续段无窗口）。"""
+        if not self._timed_braking_continuation:
+            return int(self.k_hit_remaining)
+        # R1-06：timed 候选步与续段一律无豁免预算。
+        return None
 
     def set_recovery_window(self, window: RecoveryWindow | None) -> None:
         """设置/清除下一次 ``filter`` 使用的有限恢复窗口。
@@ -716,12 +780,22 @@ class PredictiveSafetyFilter:
         return self._workspace
 
     def _gate_for_index(self, ws: _PredictionWorkspace, index: int) -> bool:
-        """按执行层事实与回放序号判断是否启用球—拍碰撞。"""
+        """按执行层事实与回放序号判断是否启用球—拍碰撞。
+
+        timed 续段（index>0 且启用制动续段上下文）没有击球窗口，按
+        ``k_hit=None`` 保留首次真实接触通道；旧整数路径逐位不变。
+        """
         facts = ws.facts
+        if facts.k_hit is None:
+            k_hit: int | None = None
+        elif self._timed_braking_continuation and index > 0:
+            k_hit = None
+        else:
+            k_hit = max(0, int(facts.k_hit) - int(index))
         return collision_gate_enabled(
             ball_was_hit=ws.ball_was_hit,
             always_collision=bool(facts.always_collision),
-            k_hit=max(0, int(facts.k_hit) - int(index)),
+            k_hit=k_hit,
             distance=ws.distance(),
         )
 
@@ -930,13 +1004,14 @@ class PredictiveSafetyFilter:
             check_env: object | None = (
                 query_env if hasattr(query_env, "data") else None
             )
+            facts = ws.facts if ws is not None else self._prediction_facts()
             ok, reason = strict_braking_check(
                 arm_state,
                 x_pred,
                 u_try,
                 self._limits,
                 self._dt,
-                k_hit_remaining=self.k_hit_remaining,
+                k_hit_remaining=self._candidate_k_hit(facts),
                 env=check_env,  # type: ignore[arg-type]
                 actuator_mode=int(getattr(env, "actuator_mode", 0)),
             )
@@ -985,9 +1060,10 @@ class PredictiveSafetyFilter:
         ctrl_lo = ctrl_range[:, 0]
         ctrl_hi = ctrl_range[:, 1]
         current = np.asarray(arm_state, dtype=np.float64).copy()
+        facts = ws.facts if ws is not None else self._prediction_facts()
         if ws is None:
             return self._finite_recovery_fake(
-                u_first, current, window, ctrl_lo, ctrl_hi
+                u_first, current, window, ctrl_lo, ctrl_hi, facts
             )
         ws.reset()
         env = ws.env
@@ -1040,7 +1116,7 @@ class PredictiveSafetyFilter:
                     u_try,
                     self._limits,
                     self._dt,
-                    k_hit_remaining=self.k_hit_remaining,
+                    k_hit_remaining=self._continuation_k_hit(facts, index),
                     env=query_env,  # type: ignore[arg-type]
                     actuator_mode=actuator_mode,
                 )
@@ -1079,6 +1155,7 @@ class PredictiveSafetyFilter:
         window: RecoveryWindow,
         ctrl_lo: NDArray[np.floating],
         ctrl_hi: NDArray[np.floating],
+        facts: ExecutionPhysicsFacts,
     ) -> str | None:
         """无真实 MjModel 的测试假环境回放（不写 live；能力边界同旧测试）。"""
         main_steps = int(window.remaining_main_steps)
@@ -1113,7 +1190,7 @@ class PredictiveSafetyFilter:
                 u_try,
                 self._limits,
                 self._dt,
-                k_hit_remaining=self.k_hit_remaining,
+                k_hit_remaining=self._continuation_k_hit(facts, index),
                 env=check_env,  # type: ignore[arg-type]
                 actuator_mode=int(getattr(work, "actuator_mode", 0)),
             )

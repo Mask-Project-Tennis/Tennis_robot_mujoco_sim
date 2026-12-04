@@ -1,7 +1,17 @@
 """V12 回合的准备阶段（配置解析 → 机器人事实 → 发球 → 击打点/Tube）。
 
 本模块承担原 ``run_v12_episode`` 前半段（约 1–5 步）的全部职责，并把结果
-收敛为不可变的 :class:`EpisodePreparation`：
+收敛为不可变的准备记录。为支持 R1D 显式 timing 实验（到期发球不依赖目标
+计算成功），准备过程拆成两段事实：
+
+* :class:`EpisodeWorld`（:func:`prepare_episode_world`）：配置解析/机器人
+  bundle/限位、唯一 RNG 与来球采样、初始物理状态 ``p0_real/v0_real/x0``、
+  主控制截止所需的 ``follow_through_steps`` 等"无需目标知识即可成立"的事实；
+* :class:`EpisodeTargetPreparation`（:func:`prepare_episode_target`）：在
+  **隔离查询环境**上计算的击打点/IK 过滤/方向/阶段阈值/候选窗口/Tube。
+
+旧 ``timing=None`` 路径仍由 :func:`prepare_episode` 按旧顺序组合两段并返回
+:class:`EpisodePreparation`，行为与拆分前逐位一致：
 
 1. 收集显式运行时覆盖、解析 ``ResolvedV12Config``、构建机器人 bundle 并
    把限位覆盖真正落到 bundle；
@@ -15,6 +25,9 @@
 
 * 本模块不构造 MPC/组件/runner（由 ``assembly`` 负责），也不写任何文件；
 * RNG 只在这里创建一次，发球分支的消费次数/顺序与旧实现逐字一致；
+* Target 计算只在隔离查询环境（``clone_prediction_environment``）上执行，
+  不得改写 live 执行环境或 World 事实；``query_env`` 直接传 live execution
+  会被拒绝（fail-closed）；
 * 早退（``hit_info is None``）时返回 ``hit_info=None`` 的实例，由
   ``execution`` 阶段转交 ``results.build_unreachable_result``；
 * 状态所有权：``bundle``/``execution``/``planning``/``rng`` 由本阶段创建，
@@ -535,7 +548,159 @@ class EpisodePreparation:
 # ---------------------------------------------------------------------------
 
 
-def prepare_episode(
+# ---------------------------------------------------------------------------
+# World / Target 两段事实（S2：R1D 显式 timing 实验准备拆分）
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class EpisodeWorld:
+    """准备阶段前半段的全部事实（不可变快照）：配置、模型、发球与 RNG。
+
+    这一记录只承载"无需任何击打目标知识即可成立"的事实：配置解析/模型
+    构建/限位、唯一 RNG 与来球采样、初始物理状态 ``p0_real/v0_real/x0``、
+    主控制截止所需的纯配置派生量（``follow_through_steps``）、以及本回合
+    目标工厂/冻结输入。它必须先于 Target 建立，且不得被 Target 计算改写。
+
+    Attributes:
+        config: 已解析并应用运行时限位覆盖的配置。
+        bundle: 机器人 bundle（执行/规划环境、限位、初态）。
+        execution: 本回合唯一执行环境。
+        planning: 规划环境。
+        dt: 控制周期（秒）。
+        robot_id: 机器人标识（``rm65`` / R1D side）。
+        is_position_mode: 是否位置模式。
+        runtime: 应用覆盖后的 ``runtime_overrides`` 副本。
+        init_q: 初始关节角副本。
+        limits: 机器人限位。
+        backend: 后端请求/生效事实。
+        first_plan_flight_value: 首规划飞行开关实际生效值。
+        always_collision_value: 球-拍碰撞常开实际生效值。
+        ball_speed_perturb_value: 球速耦合扰动百分比实际生效值。
+        fixed_direction_value: 固定随挥方向实际生效值。
+        hit_direction_vec: 配置/覆盖解析出的单位方向向量。
+        hit_direction_config_source: 该向量的来源标签。
+        scene_cfg: ``scene`` 配置节副本。
+        serve_cfg: ``serve`` 配置节副本。
+        mpc_cfg: ``mpc`` 配置节副本（Target 阶段派生阈值不回写本记录）。
+        cost_cfg: ``cost`` 配置节副本。
+        total_horizon: 主评估段步数。
+        total_steps: 主评估段步数（不含随挥；组合阶段按 Target/配置扩展）。
+        workspace_radius: 工作空间半径。
+        target_center: 目标中心副本。
+        target_offset: 目标偏移。
+        g: 重力（或 ``None``，由发球生成器取默认）。
+        tube_cfg: Tube 配置。
+        rng: 本回合唯一 RNG（发球分支已消费）。
+        p_racket_init: 初始拍心位置副本。
+        shoulder_pos: 肩部位置副本。
+        shoulder_pos_source: 肩点来源标签。
+        p0: 发球生成器原始球初态位置。
+        v0: 发球生成器原始球初态速度。
+        physics_snapshot: P3 物理覆盖快照；未覆盖为 ``None``。
+        workspace_center: MPC 工作空间中心显式值（RM65 ``None`` 回退肩点）。
+        target_metadata: 目标区域来源元数据。
+        objective_factory: 本回合目标工厂（prepare 恰一次后原样保存）。
+        objective_inputs: 本回合冻结目标输入。
+        p0_real: 应用球速扰动后的环境实际初态位置。
+        v0_real: 应用球速扰动后的环境实际初态速度。
+        x0: 初始状态向量（前 NQ 为 ``init_q``）。
+        follow_through_steps: 主段之后的受控随挥步数（纯配置派生）。
+    """
+
+    config: ResolvedV12Config
+    bundle: V12RobotBundle
+    execution: Any
+    planning: Any
+    dt: float
+    robot_id: str
+    is_position_mode: bool
+    runtime: dict[str, Any]
+    init_q: np.ndarray
+    limits: Any
+    backend: dict[str, str]
+    first_plan_flight_value: bool
+    always_collision_value: bool
+    ball_speed_perturb_value: float
+    fixed_direction_value: bool
+    hit_direction_vec: np.ndarray
+    hit_direction_config_source: str
+    scene_cfg: dict[str, Any]
+    serve_cfg: dict[str, Any]
+    mpc_cfg: dict[str, Any]
+    cost_cfg: dict[str, Any]
+    total_horizon: int
+    total_steps: int
+    workspace_radius: float
+    target_center: np.ndarray
+    target_offset: float
+    g: Any
+    tube_cfg: TubeConfig
+    rng: np.random.Generator
+    p_racket_init: np.ndarray
+    shoulder_pos: np.ndarray
+    shoulder_pos_source: str
+    p0: np.ndarray
+    v0: np.ndarray
+    physics_snapshot: dict[str, Any] | None = None
+    workspace_center: np.ndarray | None = None
+    target_metadata: dict[str, Any] | None = None
+    objective_factory: Any = None
+    objective_inputs: Any = None
+    p0_real: np.ndarray = field(default_factory=lambda: np.zeros(3))
+    v0_real: np.ndarray = field(default_factory=lambda: np.zeros(3))
+    x0: np.ndarray = field(default_factory=lambda: np.zeros(0))
+    follow_through_steps: int = 0
+
+
+@dataclass(frozen=True)
+class EpisodeTargetPreparation:
+    """准备阶段后半段的目标事实（不可变快照）：击打窗口/IK/Tube/方向。
+
+    全部字段都在**隔离查询环境**上计算；``hit_info is None`` 表示球不可达，
+    此时其余目标字段保持缺省占位，不能被当作零向量/第 0 步目标使用。
+    到期发球不依赖本记录成功与否（有限等待语义）。
+
+    Attributes:
+        hit_info: 击打点字典；``None`` 表示不可达。
+        k_hit_total: 命中步（IK 过滤后的最终值）。
+        p_hit: 击打点位置。
+        v_ball_hit: 击球点来球速度。
+        n_des_single: 单候选期望拍面法向。
+        near_threshold: near 阶段阈值（组合时写入 ``mpc_cfg`` 副本）。
+        far_threshold: far 阶段阈值（组合时写入 ``mpc_cfg`` 副本）。
+        d_follow: 随挥方向单位向量。
+        hit_direction_source: 随挥方向实际来源标签。
+        target_speed: 期望来球反方向速度标量。
+        v_hit_at_contact: 期望击球速度向量。
+        racket_speed: 球拍速度阈值。
+        ablation_mode: 消融模式字符串。
+        need_candidates: 是否需要候选窗口/Tube。
+        initial_hitting_tube: 初始 Tube（未搜索到时为 ``None``）。
+        hit_window: 候选击打窗口（未搜索到时为 ``None``）。
+        query_env_isolated: 本次计算是否在隔离查询环境上完成（证据字段）。
+    """
+
+    hit_info: Mapping[str, Any] | None = None
+    k_hit_total: int = 0
+    p_hit: np.ndarray = field(default_factory=lambda: np.zeros(3))
+    v_ball_hit: np.ndarray = field(default_factory=lambda: np.zeros(3))
+    n_des_single: np.ndarray = field(default_factory=lambda: np.zeros(3))
+    near_threshold: int = 50
+    far_threshold: int = 50
+    d_follow: np.ndarray = field(default_factory=lambda: np.zeros(3))
+    hit_direction_source: str = "reflect"
+    target_speed: float = 1.8
+    v_hit_at_contact: np.ndarray = field(default_factory=lambda: np.zeros(3))
+    racket_speed: float = 1.8
+    ablation_mode: str = "full"
+    need_candidates: bool = True
+    initial_hitting_tube: HittingTube | None = None
+    hit_window: HitWindow | None = None
+    query_env_isolated: bool = False
+
+
+def prepare_episode_world(
     config: ResolvedV12Config,
     *,
     first_plan_flight: bool | UnsetType = UNSET,
@@ -550,23 +715,15 @@ def prepare_episode(
     ball_initial_state: tuple[np.ndarray, np.ndarray] | None = None,
     physics_override: PhysicsOverride | None = None,
     robot_builder: Callable[[ResolvedV12Config], V12RobotBundle] = build_v12_robot,
-) -> EpisodePreparation:
-    """执行 V12 准备阶段并返回不可变快照。
+) -> EpisodeWorld:
+    """执行准备阶段前半段：配置/模型/限位 → 唯一 RNG → 来球 → 初始物理状态。
 
-    调用顺序与原 ``run_v12_episode`` 前半段完全一致：
-    ``resolve_runtime_options`` → ``robot_builder`` → ``apply_runtime_limits``
-    → 配置/场景事实 → RNG/发球 → 击打点/IK 过滤 → 阈值/方向 → 候选窗口
-    → 球速扰动 → 环境重置/球初态。
-
-    行数说明（contracts §1.7）：本函数约 350 行，是刻意保留的单一路径协议
-    函数。长度来自上述严格顺序中共享的局部状态（config/bundle/rng/p0/ik 结果/
-    窗口）；抽段需要可变上下文或 30+ 参数透传，且任何顺序漂移都会改变 RNG
-    消费，风险高于收益。可独立复用的纯逻辑已抽为模块级 helper
-    （``_build_tube_config``、``_resolve_serve_box_*``、``_effective_backend`` 等）。
+    与旧 ``prepare_episode`` 的区别只在返回值：本函数不计算任何击打目标，
+    因此可以在拿到球后立即可用于"到期发球"；重复调用会重新建立环境与 RNG，
+    不共享任何回合级可写状态。RNG 消费顺序与旧实现逐字一致。
 
     Args:
-        config: 已解析配置（本函数只接受 ``ResolvedV12Config``，类型校验在
-            ``run_v12_episode_impl`` 完成，以保持原报错文案）。
+        config: 已解析配置。
         first_plan_flight: 首规划飞行覆盖（``UNSET`` 继承已保存值）。
         always_collision: 球-拍碰撞常开覆盖（``UNSET`` 继承）。
         ball_speed_perturb_pct: 球速耦合扰动覆盖（``UNSET`` 继承）。
@@ -576,11 +733,12 @@ def prepare_episode(
         max_tcp: TCP 上限覆盖（``None`` 清除已保存覆盖）。
         terminal_exempt_steps: 终段豁免步数覆盖（``None`` 清除）。
         dq_max_fraction: 关节增量分数覆盖（``None`` 清除）。
-        robot_builder: 机器人构建函数；facade 在调用时注入当前模块属性，使
-            monkeypatch 生效。
+        ball_initial_state: 显式来球初态（不消费发球 RNG）。
+        physics_override: P3 物理覆盖。
+        robot_builder: 机器人构建函数。
 
     Returns:
-        :class:`EpisodePreparation`；``hit_info is None`` 表示球不可达。
+        :class:`EpisodeWorld`；执行环境处于首次 reset 后的发球前状态。
     """
     from src.sim.episode.results import _explicit_runtime_options
 
@@ -753,57 +911,142 @@ def prepare_episode(
     p0 = np.asarray(p0, dtype=np.float64).copy()
     v0 = np.asarray(v0, dtype=np.float64).copy()
 
-    common: dict[str, Any] = {
-        "config": config,
-        "bundle": bundle,
-        "execution": execution,
-        "planning": planning,
-        "dt": dt,
-        "robot_id": robot_id,
-        "is_position_mode": is_position_mode,
-        "runtime": runtime,
-        "init_q": init_q,
-        "limits": limits,
-        "backend": backend,
-        "first_plan_flight_value": first_plan_flight_value,
-        "always_collision_value": always_collision_value,
-        "ball_speed_perturb_value": ball_speed_perturb_value,
-        "fixed_direction_value": fixed_direction_value,
-        "hit_direction_vec": hit_direction_vec,
-        "hit_direction_config_source": hit_direction_config_source,
-        "scene_cfg": scene_cfg,
-        "serve_cfg": serve_cfg,
-        "mpc_cfg": mpc_cfg,
-        "cost_cfg": cost_cfg,
-        "total_horizon": total_horizon,
-        "total_steps": total_horizon,
-        "workspace_radius": workspace_radius,
-        "target_center": target_center,
-        "target_offset": target_offset,
-        "g": g,
-        "tube_cfg": tube_cfg,
-        "rng": rng,
-        "p_racket_init": p_racket_init,
-        "shoulder_pos": shoulder_pos,
-        "shoulder_pos_source": shoulder_pos_source,
-        "p0": p0,
-        "v0": v0,
-        "physics_snapshot": physics_snapshot,
+
+    # 跟随段步数是纯配置派生控制事实（到期发球与主控制截止不依赖 Target）。
+    if bool(mpc_cfg.get("no_follow_through", False)):
+        follow_through_steps = 0
+    else:
+        follow_through_steps = int(mpc_cfg.get("follow_through_steps", 0) or 0)
+
+    # ── 2b. 球速耦合扰动与初始物理状态（World 事实，不消费 RNG）──────────
+    if abs(ball_speed_perturb_value) > 0.01:
+        v0_norm = float(np.linalg.norm(v0))
+        if v0_norm > 0.1:
+            v0_dir = v0 / v0_norm
+            offset_m = ball_speed_perturb_value / 100.0 * 2.0
+            p0_real = p0 + v0_dir * offset_m
+            v0_real = v0.copy()
+        else:
+            p0_real, v0_real = p0, v0
+    else:
+        p0_real, v0_real = p0, v0
+    x0 = np.zeros(execution.NX)
+    x0[:execution.NQ] = init_q
+    # R1-01：在本回合唯一的初始 reset 之后、任何物理推进/目标克隆之前，
+    # 把真实球初态安装到 live 执行环境；使历史、初始安全观测与规划输入
+    # 和物理世界同源（旧路径 compose 的第二次 reset 语义保持不变）。
+    execution.set_ball_state(p0_real, v0_real)
+
+    return EpisodeWorld(
+        config=config,
+        bundle=bundle,
+        execution=execution,
+        planning=planning,
+        dt=dt,
+        robot_id=robot_id,
+        is_position_mode=is_position_mode,
+        runtime=runtime,
+        init_q=init_q,
+        limits=limits,
+        backend=backend,
+        first_plan_flight_value=first_plan_flight_value,
+        always_collision_value=always_collision_value,
+        ball_speed_perturb_value=ball_speed_perturb_value,
+        fixed_direction_value=fixed_direction_value,
+        hit_direction_vec=hit_direction_vec,
+        hit_direction_config_source=hit_direction_config_source,
+        scene_cfg=scene_cfg,
+        serve_cfg=serve_cfg,
+        mpc_cfg=mpc_cfg,
+        cost_cfg=cost_cfg,
+        total_horizon=total_horizon,
+        total_steps=total_horizon,
+        workspace_radius=workspace_radius,
+        target_center=target_center,
+        target_offset=target_offset,
+        g=g,
+        tube_cfg=tube_cfg,
+        rng=rng,
+        p_racket_init=p_racket_init,
+        shoulder_pos=shoulder_pos,
+        shoulder_pos_source=shoulder_pos_source,
+        p0=p0,
+        v0=v0,
+        physics_snapshot=physics_snapshot,
         # B-005：工作空间中心走独立字段；RM65 None 保持旧 shoulder_pos 语义
-        "workspace_center": _mpc_explicit_workspace_center(config),
+        workspace_center=_mpc_explicit_workspace_center(config),
         # A-004/F-007：目标区域元数据随回合携带（产物层据此写 target_metadata）
-        "target_metadata": config.target_metadata,
+        target_metadata=config.target_metadata,
         # B2/T6：本回合目标工厂/冻结输入（同一对象进入 assembly 与结果层）
-        "objective_factory": objective_factory,
-        "objective_inputs": objective_inputs,
-    }
+        objective_factory=objective_factory,
+        objective_inputs=objective_inputs,
+        p0_real=np.asarray(p0_real, dtype=np.float64).copy(),
+        v0_real=np.asarray(v0_real, dtype=np.float64).copy(),
+        x0=np.asarray(x0, dtype=np.float64),
+        follow_through_steps=int(follow_through_steps),
+    )
+
+
+def prepare_episode_target(
+    world: EpisodeWorld,
+    *,
+    query_env: Any | None = None,
+) -> EpisodeTargetPreparation:
+    """在隔离查询环境上计算击打窗口/IK/Tube/方向（不改写 World）。
+
+    隔离查询环境默认由 :func:`clone_prediction_environment` 从 World 的执行
+    环境复制一次（独立 MjModel/MjData），因此这里的所有 IK/预测/状态写入都
+    不会触碰 live 执行环境、RNG（除已用过的发球采样外不再消费）或模型动态
+    数组。显式传入的 ``query_env`` 必须是隔离副本；传入 World 的 live
+    ``execution`` 会被拒绝（fail-closed，不静默污染执行环境）。
+
+    Args:
+        world: 准备阶段 World 事实。
+        query_env: 隔离查询环境；缺省自动克隆一次。
+
+    Returns:
+        :class:`EpisodeTargetPreparation`；``hit_info is None`` 表示不可达。
+
+    Raises:
+        ValueError: ``query_env`` 就是 World 的 live 执行环境。
+    """
+    if query_env is None:
+        from src.ilqt.components.predictive_safety import (
+            clone_prediction_environment,
+        )
+
+        query_env = clone_prediction_environment(world.execution)
+        isolated = True
+    elif query_env is world.execution:
+        raise ValueError(
+            "prepare_episode_target: query_env 不得为 World 的 live 执行"
+            "环境；目标计算必须在隔离查询环境上完成"
+        )
+    else:
+        isolated = True
+
+    # 旧体使用 execution 作为查询环境名；这里重绑定到隔离副本。
+    execution = query_env
+    mpc_cfg = world.mpc_cfg
+    hit_direction_vec = world.hit_direction_vec
+    hit_direction_config_source = world.hit_direction_config_source
+    fixed_direction_value = world.fixed_direction_value
+    total_horizon = world.total_horizon
+    p0 = world.p0
+    v0 = world.v0
+    shoulder_pos = world.shoulder_pos
+    workspace_radius = world.workspace_radius
+    tube_cfg = world.tube_cfg
+    limits = world.limits
+    init_q = world.init_q
 
     # ── 3. 击打点 + IK 可达性后过滤（旧 L716-758）───────────────────────
     hit_info = find_hitting_point_physics(
         execution, p0, v0, shoulder_pos, workspace_radius, total_horizon,
     )
     if hit_info is None:
-        return EpisodePreparation(**common)
+        # 不可达：不伪造击打窗口/Tube；到期发球仍由 World 事实决定。
+        return EpisodeTargetPreparation(query_env_isolated=isolated)
 
     k_hit_total = int(hit_info["k_hit"])
     p_hit = np.asarray(hit_info["p_hit"], dtype=np.float64).copy()
@@ -866,8 +1109,7 @@ def prepare_episode(
         if mpc_cfg.get("far_threshold") is not None
         else 50
     )
-    mpc_cfg["near_threshold"] = near_threshold
-    mpc_cfg["far_threshold"] = far_threshold
+    # 不写回 world.mpc_cfg：Target 不得改写 World 事实；由组合函数写入副本。
 
     d_follow, hit_direction_source = _select_follow_direction(
         fixed_direction=fixed_direction_value,
@@ -878,10 +1120,6 @@ def prepare_episode(
     target_speed = float(mpc_cfg.get("target_speed", 1.8) or 1.8)
     v_hit_at_contact = target_speed * d_follow
 
-    if bool(mpc_cfg.get("no_follow_through", False)):
-        follow_through_steps = 0
-    else:
-        follow_through_steps = int(mpc_cfg.get("follow_through_steps", 0) or 0)
     racket_speed = float(mpc_cfg.get("racket_speed", 1.8) or 1.8)
 
     # ── 4. 候选窗口 / 初始 Tube（旧 L788-807）──────────────────────────
@@ -910,31 +1148,7 @@ def prepare_episode(
                 hit_window, racket_speed, d_follow, tube_cfg,
             )
 
-    # ── 5. 球速耦合扰动（旧 L809-825）──────────────────────────────────
-    if abs(ball_speed_perturb_value) > 0.01:
-        v0_norm = float(np.linalg.norm(v0))
-        if v0_norm > 0.1:
-            v0_dir = v0 / v0_norm
-            offset_m = ball_speed_perturb_value / 100.0 * 2.0
-            p0_real = p0 + v0_dir * offset_m
-            v0_real = v0.copy()
-        else:
-            p0_real, v0_real = p0, v0
-    else:
-        p0_real, v0_real = p0, v0
-
-    # ── 6. 重置环境 + 球初态（旧 L827-834）────────────────────────────
-    bundle.reset()
-    if robot_id == "rm65":
-        _set_rm65_left_arm(execution, np.asarray(INIT_Q_LEFT, dtype=np.float64))
-    execution.update_kinematics()
-    execution.set_ball_state(p0_real, v0_real)
-    x0 = np.zeros(execution.NX)
-    x0[:execution.NQ] = init_q
-
-    common["total_steps"] = total_horizon + follow_through_steps
-    return EpisodePreparation(
-        **common,
+    return EpisodeTargetPreparation(
         hit_info=hit_info,
         k_hit_total=k_hit_total,
         p_hit=p_hit,
@@ -946,13 +1160,152 @@ def prepare_episode(
         hit_direction_source=hit_direction_source,
         target_speed=target_speed,
         v_hit_at_contact=v_hit_at_contact,
-        follow_through_steps=follow_through_steps,
         racket_speed=racket_speed,
         ablation_mode=ablation_mode,
         need_candidates=need_candidates,
         initial_hitting_tube=initial_hitting_tube,
         hit_window=hit_window,
-        p0_real=np.asarray(p0_real, dtype=np.float64).copy(),
-        v0_real=np.asarray(v0_real, dtype=np.float64).copy(),
-        x0=np.asarray(x0, dtype=np.float64),
+        query_env_isolated=isolated,
     )
+
+
+#: 旧不可达早退路径**不**携带的 World 字段（保持旧 ``EpisodePreparation`` 缺省值）。
+_LEGACY_UNREACHABLE_EXCLUDED: frozenset[str] = frozenset(
+    {"p0_real", "v0_real", "x0", "follow_through_steps"}
+)
+
+
+def _legacy_unreachable_preparation(world: EpisodeWorld) -> EpisodePreparation:
+    """复现旧不可达早退对象：只填旧 ``common`` 字段，其余保持缺省。
+
+    旧实现早退时 ``p0_real/v0_real`` 保持零向量、``x0`` 为空、随挥步数为 0、
+    ``mpc_cfg`` 不含 near/far 写回。这些是旧行为的一部分（``timing=None``
+    断言依赖），因此由旧路径组合函数显式复现，而不是让 World 事实泄漏进来。
+    """
+    kwargs = {
+        item.name: getattr(world, item.name)
+        for item in fields(world)
+        if item.name not in _LEGACY_UNREACHABLE_EXCLUDED
+    }
+    return EpisodePreparation(**kwargs)
+
+
+def compose_episode_preparation(
+    world: EpisodeWorld,
+    target: EpisodeTargetPreparation,
+    *,
+    reset_env: bool = True,
+) -> EpisodePreparation:
+    """按旧顺序组合 World/Target 为旧路径 ``EpisodePreparation``。
+
+    顺序与旧 ``prepare_episode`` 完全一致：Target 成功后第二次
+    ``bundle.reset()``（RM65 补左臂）→ ``update_kinematics`` →
+    ``set_ball_state(p0_real, v0_real)`` → 写回 near/far 阈值副本 → 汇总
+    ``total_steps = total_horizon + follow_through_steps``。不可达时走旧早退
+    复现，不执行第二次 reset。
+
+    Args:
+        world: 准备阶段 World 事实。
+        target: 目标准备结果。
+        reset_env: 是否执行旧路径的第二次 ``bundle.reset()`` 与球初态写回。
+            显式 timing 回合在运行结束后仍需保留执行世界时钟（安全观察证据
+            依赖 live ``data.time``），因此传 ``False`` 跳过物理复位；结果
+            构造阶段由 ``build_result`` 自行复位。旧路径保持默认 ``True``。
+
+    Returns:
+        旧路径使用的 :class:`EpisodePreparation`。
+    """
+    if target.hit_info is None:
+        return _legacy_unreachable_preparation(world)
+
+    execution = world.execution
+    if reset_env:
+        world.bundle.reset()
+        if world.robot_id == "rm65":
+            _set_rm65_left_arm(
+                execution, np.asarray(INIT_Q_LEFT, dtype=np.float64)
+            )
+        execution.update_kinematics()
+        execution.set_ball_state(world.p0_real, world.v0_real)
+
+    mpc_cfg = dict(world.mpc_cfg)
+    mpc_cfg["near_threshold"] = int(target.near_threshold)
+    mpc_cfg["far_threshold"] = int(target.far_threshold)
+
+    kwargs: dict[str, Any] = {
+        item.name: getattr(world, item.name) for item in fields(world)
+    }
+    kwargs.update(
+        {
+            item.name: getattr(target, item.name)
+            for item in fields(target)
+            if item.name != "query_env_isolated"
+        }
+    )
+    kwargs["mpc_cfg"] = mpc_cfg
+    kwargs["total_steps"] = (
+        int(world.total_horizon) + int(world.follow_through_steps)
+    )
+    return EpisodePreparation(**kwargs)
+
+
+def prepare_episode(
+    config: ResolvedV12Config,
+    *,
+    first_plan_flight: bool | UnsetType = UNSET,
+    always_collision: bool | UnsetType = UNSET,
+    ball_speed_perturb_pct: float | UnsetType = UNSET,
+    fixed_direction: bool | UnsetType = UNSET,
+    hit_direction: tuple[float, float, float] | None | UnsetType = UNSET,
+    limits_config: Path | None | UnsetType = UNSET,
+    max_tcp: float | None | UnsetType = UNSET,
+    terminal_exempt_steps: int | None | UnsetType = UNSET,
+    dq_max_fraction: float | None | UnsetType = UNSET,
+    ball_initial_state: tuple[np.ndarray, np.ndarray] | None = None,
+    physics_override: PhysicsOverride | None = None,
+    robot_builder: Callable[[ResolvedV12Config], V12RobotBundle] = build_v12_robot,
+) -> EpisodePreparation:
+    """执行完整 V12 准备阶段并返回旧路径不可变快照。
+
+    本函数保持旧的调用顺序与对外合同：``prepare_episode_world`` 建立
+    World 事实，``prepare_episode_target`` 在隔离查询环境上计算目标，
+    ``compose_episode_preparation`` 按旧顺序组合（含不可达早退复现）。
+    目标计算不再触碰 live 执行环境，因此旧路径与 ``timing`` 新路径共享同一
+    套准备知识，而不是两份实现。
+
+    Args:
+        config: 已解析配置。
+        first_plan_flight: 首规划飞行覆盖（``UNSET`` 继承已保存值）。
+        always_collision: 球-拍碰撞常开覆盖（``UNSET`` 继承）。
+        ball_speed_perturb_pct: 球速耦合扰动覆盖（``UNSET`` 继承）。
+        fixed_direction: 固定随挥方向覆盖（``UNSET`` 继承）。
+        hit_direction: 固定击打方向覆盖（``None`` 回落到配置/默认）。
+        limits_config: 显式限位文件（``None`` 清除已保存文件层）。
+        max_tcp: TCP 上限覆盖（``None`` 清除已保存覆盖）。
+        terminal_exempt_steps: 终段豁免步数覆盖（``None`` 清除）。
+        dq_max_fraction: 关节增量分数覆盖（``None`` 清除）。
+        ball_initial_state: 显式来球初态（不消费发球 RNG）。
+        physics_override: P3 物理覆盖。
+        robot_builder: 机器人构建函数；facade 在调用时注入当前模块属性，使
+            monkeypatch 生效。
+
+    Returns:
+        :class:`EpisodePreparation`；``hit_info is None`` 表示球不可达。
+    """
+    world = prepare_episode_world(
+        config,
+        first_plan_flight=first_plan_flight,
+        always_collision=always_collision,
+        ball_speed_perturb_pct=ball_speed_perturb_pct,
+        fixed_direction=fixed_direction,
+        hit_direction=hit_direction,
+        limits_config=limits_config,
+        max_tcp=max_tcp,
+        terminal_exempt_steps=terminal_exempt_steps,
+        dq_max_fraction=dq_max_fraction,
+        ball_initial_state=ball_initial_state,
+        physics_override=physics_override,
+        robot_builder=robot_builder,
+    )
+    target = prepare_episode_target(world)
+    return compose_episode_preparation(world, target)
