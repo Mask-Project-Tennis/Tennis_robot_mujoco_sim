@@ -46,9 +46,9 @@
   脚本完整清单（这些各有单一事实来源）。
 - 目录职责变化时同步：模块 README → 根 AGENTS 路由 → `scripts/README.md`；根文档只保留
   全局约束与路由，不复制局部细节。
-- 是否拆分模块/文件按**变更场景**判断（共同变更/共享知识/变化概率），不以行数硬阈值；
-  原则见 [framework_design.md §可维护性治理](framework_design.md#可维护性治理)
-  与 [docs/agent_maintainability_governance.md](../docs/agent_maintainability_governance.md)。
+- 模块/文件重组前，按具体变更场景检查共享知识、共同变更关系和拆分后的调用成本；采用
+  [框架设计技能](framework_design.md#可维护性治理) 与
+  [治理文档](../docs/agent_maintainability_governance.md) 中的设计与拆分判断，再确定目录结构。
 
 ## 文件创建检查清单
 
