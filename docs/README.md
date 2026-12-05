@@ -43,6 +43,7 @@ docs/
 | `rm65_evaluate_usage.md` | 评估脚本：反弹球模式、图表生成 | 运行评估 |
 | `rm65_mpc_fast_group_report.md` | 快速版方法框架，面向组会汇报 | 组会准备 |
 | `r1d_v12_usage.md` | R1D×V12：两模式固定案例、配置分层、v2 产物/回放、论文 smoke、留出集限制 | 复现 / 验收 / 维护 |
+| [experiments/design/r1d_timing_simulation.md](experiments/design/r1d_timing_simulation.md) | R1D 右臂显式 timing 实验模式：延迟发球/虚拟可见/JT↔停止对照的语义、安全 None 语义、timing_report 与限制（`timing=None` 旧行为不变） | 实验复现 / 维护 |
 | [unitree_real_acceptance.md](unitree_real_acceptance.md) | Unitree R1-A7-D 分级验收工具现场使用说明：SDK 能力矩阵、01–07 分项顺序、G3/G4 前置、参数冻结、失败判据、产物与汇总读取（**待现场执行，不是已运行报告**） | 现场操作员 / 维护者 |
 | [r1d_v12_parallel_repair_plan.md](r1d_v12_parallel_repair_plan.md) | 2026-11-20 复审问题、A–E 文件独占分工、接口与依赖、球场白线验收；已实施并提交（第 15 节） | 协调者 / subagent 实施与复审 |
 | [agent_maintainability_governance.md](agent_maintainability_governance.md) | Agent 可维护性治理：文档分工（单一事实来源）、按变更场景判断耦合、导入/依赖检查与合理例外、来源证据与访问核对、持续收敛与验收标准 | 维护者 / 规划重构 / 迁移历史资料 |

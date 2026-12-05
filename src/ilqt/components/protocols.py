@@ -21,8 +21,14 @@ if TYPE_CHECKING:
 class PerceptionComponent(Protocol):
     """感知组件接口 — 提供球状态。"""
 
-    def get_ball_state(self) -> tuple[NDArray[np.floating], NDArray[np.floating]] | None:
+    def get_ball_state(
+        self, step: int = 0
+    ) -> tuple[NDArray[np.floating], NDArray[np.floating]] | None:
         """获取最新球状态。
+
+        Args:
+            step: 当前物理步数（``BallObservationGate`` 观测间隔判定使用；
+                不使用该参数的实现可以忽略）。
 
         Returns:
             (pos(3,), vel(3,)) 或 None（无数据时）。
@@ -48,6 +54,40 @@ class ExecutorComponent(Protocol):
 
     def get_metrics(self) -> dict:
         """返回汇总指标（碰撞检测、history、安全统计等）。"""
+        ...
+
+
+@runtime_checkable
+class TimedExecutorComponent(ExecutorComponent, Protocol):
+    """timed 回合扩展执行器接口 — 无计划物理步与保持/制动控制入口。
+
+    旧执行器不必实现这些方法；只有显式 timing 实验模式的回合编排
+    （``EpisodeRunner.run_timed``）会把执行器视为该扩展接口使用。
+    """
+
+    def execute_unplanned(
+        self,
+        u_cmd: NDArray[np.floating],
+        *,
+        control_source: str,
+        physical_step: int,
+    ) -> None:
+        """执行一个无计划（等待/停止/失败）物理步并记录真实接触事实。"""
+        ...
+
+    def wait_hold_control(
+        self,
+        arm_state: NDArray[np.floating],
+        *,
+        q_hold: NDArray[np.floating],
+    ) -> NDArray[np.floating]:
+        """返回等待相位固定入口 q_hold 的原始控制（未裁剪前）。"""
+        ...
+
+    def stop_braking_control(
+        self, arm_state: NDArray[np.floating]
+    ) -> NDArray[np.floating]:
+        """返回既有制动控制律（含重力前馈与原始控制盒裁剪）。"""
         ...
 
 

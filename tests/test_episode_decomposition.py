@@ -186,6 +186,8 @@ def test_facade_signature_unchanged() -> None:
         "cancellation",
         # B3/T8：目标/执行证据记录器作为尾部 keyword-only 参数追加。
         "objective_evidence",
+        # S5：显式 timing 实验模式作为尾部 keyword-only 参数追加（规范 §3.2）。
+        "timing",
     ]
     defaults = inspect.signature(v12_episode.run_v12_episode).parameters
     for name in (

@@ -849,64 +849,40 @@ def _error_sample_row(t_read: float, message: str) -> SampleRecord:
     )
 
 
-def _read_state_frame(arm: UnitreeR1DInterface, *, now: float) -> R1DStateFrame:
-    """读取驱动状态缓存的最新整帧（只读用例不依赖模型序映射）。
-
-    只读阶段 hardware 配置不要求校准/布局已冻结，``get_arm_state()`` 会因
-    映射不可用而拒绝；只读证据只需要“整帧原始槽位反馈 + 接收时刻”，因此直接
-    使用与诊断采集相同的同帧原子入口（``arm._buffer`` + 会话号），不换算模型序。
-
-    Args:
-        arm: 已连接（READ_ONLY）的驱动。
-        now: 调用方注入的单调时钟秒。
-
-    Returns:
-        最新可用状态帧。
-
-    Raises:
-        RuntimeError: 驱动未提供状态缓存（state_timeout 未配置或未连接）。
-    """
-    buffer = getattr(arm, "_buffer", None)
-    if buffer is None:
-        raise RuntimeError(
-            "驱动未提供状态缓存（arm._buffer），无法采集只读原始状态帧"
-        )
-    status = arm.get_status()
-    return buffer.latest(now=float(now), session_id=int(status.session_id))
-
-
 def _read_frame_state(
-    arm: UnitreeR1DInterface, *, now: float
-) -> tuple[np.ndarray, R1DStateFrame | None]:
-    """读取一帧反馈并尽量从**同一帧**换算模型序状态（M3：接收时刻可归因）。
+    arm: UnitreeR1DInterface,
+) -> tuple[np.ndarray | None, R1DStateFrame | None, str | None]:
+    """读取一帧反馈：优先同帧模型序+原始帧，模型换算失败时补读 raw-only。
 
-    这是运动/停止采样的唯一取数入口：先按 ``now`` 取驱动状态缓存的最新整帧，
-    再用与 ``get_arm_state()`` 相同的同帧换算入口
-    （``arm._model_state_from_frame``，仅只读访问、不修改驱动接口）得到 14 维
-    模型序状态。这样样本的 ``received_at`` 可以写“该帧自身的接收时刻”，而不是
-    “本次读取完成时刻”（后者在真实异步发布下会把相位起点附近的反馈误判为
-    早于目标发布）。
+    S2：运动/停止采样的唯一取数入口，只走驱动正式状态帧接口——
+    ``arm.get_arm_state_with_frame()`` 一次读缓存返回模型序 14 维与同帧原始
+    35 槽；模型换算失败（如故障/校准不可用）时补读 ``arm.get_state_frame()``
+    保留原始帧证据，返回 ``state=None`` 与模型错误说明：调用方据此把
+    ``q/dq`` 记为 None（不伪造模型序、不丢原始帧时间戳）。不再读取驱动私有
+    状态缓存或私有映射函数。
 
     Args:
-        arm: 已连接（READ_ONLY/ACTIVE）的驱动。
-        now: 调用方注入的单调时钟秒（用于选取最新帧）。
+        arm: 已连接（READ_ONLY/ACTIVE/STOPPING，或 FAULT 缓存尚新鲜）的驱动。
 
     Returns:
-        ``(model_state, frame)``。若驱动未暴露同帧换算入口，返回
-        ``(get_arm_state() 结果, None)``：调用方据此把 ``received_at`` 记为
-        None（该样本不构成“同帧对齐”证据，``frame_aligned=False``）。
+        ``(model_state, frame, model_error)``：
 
-    Raises:
-        RuntimeError: 驱动未提供状态缓存，或取帧失败。
+        - 全部成功：``(14 维模型序状态, 同帧原始帧, None)``；
+        - 模型失败但原始帧可用：``(None, 同帧原始帧, 模型错误说明)``；
+        - 原始帧也不可用：抛出合并了两段失败原因的 ``RuntimeError``。
     """
-    frame = _read_state_frame(arm, now=now)
-    extractor = getattr(arm, "_model_state_from_frame", None)
-    if not callable(extractor):
-        # 退化路径：只能独立读取模型序状态，时间戳无法归因到同一帧。
-        state = np.asarray(arm.get_arm_state(), dtype=np.float64).reshape(-1)
-        return state, None
-    state = np.asarray(extractor(frame), dtype=np.float64).reshape(-1)
-    return state, frame
+    try:
+        state, frame = arm.get_arm_state_with_frame()
+    except Exception as model_error:  # noqa: BLE001 - 模型序不可用如实记录
+        try:
+            frame = arm.get_state_frame()
+        except Exception as raw_error:  # noqa: BLE001 - 原始帧亦不可用
+            raise RuntimeError(
+                f"获取状态失败：{type(model_error).__name__}: {model_error}；"
+                f"补读原始帧失败：{type(raw_error).__name__}: {raw_error}"
+            ) from model_error
+        return None, frame, f"{type(model_error).__name__}: {model_error}"
+    return np.asarray(state, dtype=np.float64).reshape(-1), frame, None
 
 
 def _frame_sample_row(
@@ -914,6 +890,7 @@ def _frame_sample_row(
     frame: R1DStateFrame | None,
     *,
     model_state: np.ndarray | None = None,
+    model_error: str | None = None,
 ) -> SampleRecord:
     """把**同一帧**反馈转换成采样行（R03：运动/停止也保留原始 35 槽）。
 
@@ -926,7 +903,9 @@ def _frame_sample_row(
         t_read: 读取时刻（调用方时钟）。
         frame: 同帧原始反馈帧；None 表示本次未取得同帧帧。
         model_state: 同帧换算的模型序 14 维状态（运动/停止用例给出；
-            只读用例不换算模型序，保持 None）。
+            只读用例与模型换算失败时保持 None）。
+        model_error: 模型序缺失的真实原因（模型换算失败时给出；None 表示
+            按“只读用例不换算模型序”的固定说明记录）。
 
     Returns:
         采样行：frame 存在时 ``full_q``/``full_dq`` 为真实 35 槽原始反馈。
@@ -937,10 +916,11 @@ def _frame_sample_row(
     if model_state is None:
         q_value: np.ndarray | None = None
         dq_value: np.ndarray | None = None
-        model_error: str | None = (
-            "未冻结校准/布局：只读阶段记录 SDK 槽位原始反馈，不换算模型序"
-            "（运动用例才要求模型序 q/dq）"
-        )
+        if model_error is None:
+            model_error = (
+                "未冻结校准/布局：只读阶段记录 SDK 槽位原始反馈，不换算模型序"
+                "（运动用例才要求模型序 q/dq）"
+            )
     else:
         values = np.asarray(model_state, dtype=np.float64).reshape(-1)
         if values.size != _ARM_STATE_SIZE:
@@ -1195,7 +1175,9 @@ def _send_motion_target(
             f"{target_values.size} 与契约 {R1D_ACCEPTANCE_ARM_JOINT_COUNT} 不符"
         )
         return False
-    accepted_at = float(clock())
+    # S3：记录真实调用开始/返回时刻（不是驱动内部受理时刻，也不解释为
+    # 硬件接受）；调用抛异常时保持既有处理，不补造发送行。
+    call_started_at = float(clock())
     try:
         code = int(arm.send_joint_command(np.array(target_values, copy=True)))
     except Exception as exc:  # noqa: BLE001 - 兜底记录所有异常，不得漏记驱动故障
@@ -1203,10 +1185,12 @@ def _send_motion_target(
             f"发送异常：{type(exc).__name__}: {exc}"
         )
         return False
+    call_returned_at = float(clock())
     evidence.sends.append(
         SendRecord(
             step=int(step),
-            accepted_at=accepted_at,
+            call_started_at=call_started_at,
+            call_returned_at=call_returned_at,
             target=np.array(target_values, copy=True),
             code=code,
         )
@@ -1234,7 +1218,7 @@ def _sample_motion_state(
     ``q``/``dq`` 与原始槽位出自同一帧（配对/过时判定按真实反馈接收时刻）。
     """
     try:
-        state, frame = _read_frame_state(arm, now=t_read)
+        state, frame, model_error = _read_frame_state(arm)
     except Exception as exc:  # noqa: BLE001 - 兜底记录所有异常，不得漏记驱动故障
         evidence.samples.append(
             _error_sample_row(
@@ -1242,7 +1226,11 @@ def _sample_motion_state(
             )
         )
         return None
-    evidence.samples.append(_frame_sample_row(t_read, frame, model_state=state))
+    evidence.samples.append(
+        _frame_sample_row(
+            t_read, frame, model_state=state, model_error=model_error
+        )
+    )
     return state
 
 
@@ -1443,7 +1431,7 @@ def _request_stop_with_evidence(
         wait_until(float(clock()) + probe_interval)
         t_read = float(clock())
         try:
-            state, frame = _read_frame_state(arm, now=t_read)
+            state, frame, model_error = _read_frame_state(arm)
         except Exception as exc:  # noqa: BLE001 - 兜底记录所有异常，不得漏记驱动故障
             evidence.samples.append(
                 _error_sample_row(
@@ -1451,8 +1439,16 @@ def _request_stop_with_evidence(
                 )
             )
             continue
-        # R03：停止探测样本同样记录同帧原始 35 槽反馈 + 帧时间戳/序号。
-        evidence.samples.append(_frame_sample_row(t_read, frame, model_state=state))
+        # R03：停止探测样本同样记录同帧原始 35 槽反馈 + 帧时间戳/序号；
+        # S2：模型换算失败时 raw-only 样本仍保留（q/dq=None，model_error 记因），
+        # 但不能据此判反馈降速——继续探测下一拍。
+        evidence.samples.append(
+            _frame_sample_row(
+                t_read, frame, model_state=state, model_error=model_error
+            )
+        )
+        if state is None:
+            continue
         dq = state[R1D_ACCEPTANCE_ARM_JOINT_COUNT:]
         if t_read > requested_at and float(np.max(np.abs(dq))) <= float(threshold):
             stop["feedback_below_threshold_at_s"] = t_read
@@ -1531,7 +1527,8 @@ def _run_read_only_case(
         _append_status_event(arm, clock, evidence.status_events)
         _drain_case_publishes(arm, evidence)
         try:
-            first_frame = _read_state_frame(arm, now=float(clock()))
+            # S2：只读用例不要求模型标定，只用正式 raw 帧接口取首帧。
+            first_frame = arm.get_state_frame()
         except Exception:  # noqa: BLE001 - 验收流程必须兜底记录所有异常，避免漏记驱动故障
             first_frame = None
         if first_frame is not None:
@@ -1551,7 +1548,7 @@ def _run_read_only_case(
         _append_status_event(arm, clock, evidence.status_events)
         _drain_case_publishes(arm, evidence)
         try:
-            frame = _read_state_frame(arm, now=t_read)
+            frame = arm.get_state_frame()
         except Exception as exc:  # noqa: BLE001 - 兜底记录所有异常，不得漏记驱动故障
             evidence.samples.append(
                 _error_sample_row(

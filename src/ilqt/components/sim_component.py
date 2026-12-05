@@ -15,7 +15,7 @@ from __future__ import annotations
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 
@@ -28,6 +28,7 @@ from src.ilqt.components.execution_physics import (
     collision_gate_enabled,
     compute_rebound_velocity,
     contact_face_speed,
+    gravity_feedforward,
     is_ball_racket_contact,
     refresh_kinematic_queries,
 )
@@ -43,6 +44,13 @@ if TYPE_CHECKING:
 # 主动命中判定的拍面速度阈值 [m/s]（接触时拍速 > 该值为主动击球，
 # ≤ 为被动接触；V11 约定，R1D 复用同一阈值）
 ACTIVE_HIT_FACE_SPEED_THRESHOLD = _EXEC_ACTIVE_SPEED_THRESHOLD
+
+#: ``execute_unplanned`` 允许的控制来源（显式 timing 的 WAIT/停止/失败相位）。
+UNPLANNED_CONTROL_SOURCES: tuple[str, ...] = (
+    "startup_hold",
+    "policy_stop",
+    "planner_failure",
+)
 
 # 球-拍接近门控的 V12 缺省几何（RM65 旧路径逐字保持；R1D 由
 # bundle.racket / 场景参数注入覆盖，见 Task 5 brief §4.5）
@@ -364,6 +372,40 @@ def classify_contact_hit_type(
 
 
 
+def _hold_control_for(
+    arm_state: np.ndarray,
+    *,
+    q_hold: np.ndarray,
+    is_position_mode: bool,
+    control_range: Any,
+) -> np.ndarray:
+    """等待/首次飞行保持控制律（唯一实现，供两条执行路径共用）。
+
+    R1-12：``wait_hold_control`` 与首次飞行 ``advance_ball`` 的保持律必须
+    同源，禁止复制同一 PD/裁剪公式；位置模式直接保持冻结的 ``q_hold``，
+    力矩模式使用同一 ``100*(q_ref-q) - 10*qdot`` 增益并裁剪到 ``ctrl_range``。
+
+    Args:
+        arm_state: 当前完整臂状态 ``[q, qdot]``，形状 ``(2*nq,)``。
+        q_hold: 进入等待相位时冻结的保持目标关节角，形状 ``(nq,)``。
+        is_position_mode: 执行环境是否为位置模式。
+        control_range: 执行环境控制范围 ``(nu, 2)``。
+
+    Returns:
+        未经安全滤波的保持控制，形状 ``(nu,)``。
+    """
+    q_ref = np.asarray(q_hold, dtype=np.float64).ravel()
+    if is_position_mode:
+        return q_ref.copy()
+    arm = np.asarray(arm_state, dtype=np.float64).ravel()
+    ctrl_range = np.asarray(control_range, dtype=np.float64)
+    return np.clip(
+        100.0 * (q_ref - arm[: q_ref.size]) - 10.0 * arm[q_ref.size :],
+        ctrl_range[:, 0],
+        ctrl_range[:, 1],
+    )
+
+
 class SimComponent:
     """仿真执行+诊断一体化组件（实现 Executor + Diagnostics Protocol）。
 
@@ -386,7 +428,7 @@ class SimComponent:
     def __init__(
         self,
         env: SimExecutionEnv,
-        mpc: MPCController,
+        mpc: MPCController | None,
         robot_limits: RobotLimits,
         init_q: np.ndarray,
         is_position_mode: bool,
@@ -410,7 +452,9 @@ class SimComponent:
         Args:
             env: 仿真执行环境（RM65Env / ProfileSimEnv，按
                 ``SimExecutionEnv`` 协议消费）。
-            mpc: MPCController（读取 _k_hit / _p_hit / _n_des）。
+            mpc: MPCController，或显式 ``None``（显式 timing 的 World 阶段：
+                目标候选尚未可见，执行端不得读取任何候选 MPC 事实；普通
+                ``execute`` 在绑定前会明确拒绝）。
             robot_limits: 关节约束参数。
             init_q: 初始关节角度（PD 推回用）。
             is_position_mode: 位置模式标志。
@@ -464,7 +508,7 @@ class SimComponent:
                 f"{x_wall_limit!r}"
             )
         self._env = env
-        self._mpc = mpc
+        self._mpc: MPCController | None = mpc
         self._limits = robot_limits
         self._init_q = init_q
         self._is_position_mode = is_position_mode
@@ -557,6 +601,24 @@ class SimComponent:
         # ``_step_count`` 分开：前者是安全窗口/预测事实的唯一步号来源，
         # 后者保留原主段 budget/index 语义。
         self._physical_step: int = 0
+        # 无计划相位标志：等待首计划/策略停止/规划失败时由
+        # ``execute_unplanned`` 置真，普通 ``execute`` 复位；用于让预测侧
+        # ``prediction_facts().k_hit`` 返回 None，不把窗口事实伪装成 0。
+        self._unplanned_phase: bool = False
+        # R1-06：timed 阶段契约默认关闭。启用后由 ``prepare_execution_phase``
+        # 在安全滤波前固定本步相位事实，保证“滤波器看到的窗口”与“执行器
+        # 实际使用的窗口”同源；旧装配/旧测试替身不启用，逐字保持旧语义。
+        self._timed_phase_contract: bool = False
+        self._prepared_step_phase: str | None = None
+        self._prepared_physical_step: int | None = None
+        # R2-07/R2-09：执行证据与半帧事实。只通过只读属性对外暴露，
+        # 不写入 ``get_metrics`` 旧键集（避免改变既有产物序列化口径）。
+        # ``step_full`` 成功后物理推进事实立即固化；记录/诊断抛错只锁存
+        # ``_record_error`` 并回滚半帧 history，不回退已推进物理计数。
+        self._completed_execute_count: int = 0
+        self._execute_attempts: int = 0
+        self._record_error: dict[str, Any] | None = None
+        self._last_executed_facts: dict[str, Any] | None = None
         # assemble_episode 会把初始状态放到 X_history[0]；评价时需扣除
         # 这一帧，避免把 500 个物理步统计成 501 帧。
         self.history_includes_initial_state: bool = False
@@ -567,6 +629,30 @@ class SimComponent:
         """返回当前臂状态 [q(n), qdot(n)]，形状 (2n,)（n=env.NQ）。"""
         return self._env.get_arm_state()
 
+    def bind_controller(
+        self,
+        mpc: MPCController,
+        *,
+        initial_hitting_tube: HittingTube | None,
+    ) -> None:
+        """绑定本回合唯一 MPC 控制器与初始候选 Tube（只允许首次绑定）。
+
+        显式 timing 路径先以 ``mpc=None`` 构造 World 阶段执行端，待首响应
+        整包在 D0 可见且门禁通过后再绑定；不得在未绑定状态读取候选 MPC 的
+        目标/窗口事实。
+
+        Args:
+            mpc: 本回合唯一的 MPC 控制器实例。
+            initial_hitting_tube: 首响应 Target 携带的初始候选窗口。
+
+        Raises:
+            RuntimeError: 重复绑定（每回合只允许一次）。
+        """
+        if self._mpc is not None:
+            raise RuntimeError("SimComponent 已绑定 MPC 控制器，禁止重复绑定")
+        self._mpc = mpc
+        self._initial_tube = initial_hitting_tube
+
     def prediction_facts(self) -> ExecutionPhysicsFacts:
         """导出预测侧可复用的执行层只读物理事实（R1-S04）。"""
         ball_geom_id: int | None = None
@@ -574,14 +660,166 @@ class SimComponent:
         if self._contact_geom_ids is not None:
             ball_geom_id = int(self._contact_geom_ids[0])
             racket_geom_ids = tuple(int(v) for v in self._contact_geom_ids[1])
+        if self._timed_phase_contract:
+            k_hit = self._prepared_step_k_hit()
+            step = (
+                int(self._prepared_physical_step)
+                if self._prepared_physical_step is not None
+                else int(self._physical_step)
+            )
+        else:
+            if self._mpc is None or self._unplanned_phase:
+                k_hit = None
+            else:
+                k_hit = int(self._mpc._k_hit)
+            step = int(self._physical_step)
         return ExecutionPhysicsFacts(
-            k_hit=int(getattr(self._mpc, "_k_hit", 0)),
-            step=int(self._physical_step),
+            k_hit=k_hit,
+            step=step,
             ball_was_hit=bool(self.ball_was_hit),
             always_collision=bool(self._always_collision),
             ball_geom_id=ball_geom_id,
             racket_geom_ids=racket_geom_ids,
         )
+
+    def enable_timed_phase_contract(self) -> None:
+        """启用 timed 阶段“滤波/执行同源事实”契约（默认关闭）。
+
+        仅显式 timing 回合在绑定控制器后启用；旧 ``execute`` /
+        ``advance_ball`` / 旧装配路径不启用，保持逐字旧行为。
+        """
+        self._timed_phase_contract = True
+
+    def prepare_execution_phase(self, phase: str, *, physical_step: int) -> None:
+        """在安全滤波前固定本步相位事实（R1-06/R1-09 共用边界）。
+
+        四阶段事实必须与随后真正执行的物理步一致，否则滤波器会按上一步
+        的 ``_unplanned_phase`` 读取窗口（旧缺陷）：WAIT/策略停止/规划失败/
+        正常恢复固定为空击球窗口（``k_hit=None``，碰撞门控仍取真实首次
+        接触通道）；ACTIVE 使用控制器当前真实窗口。本方法只记录事实，
+        不推进物理、不产生控制，也不改变旧路径。
+
+        相位语义（R2-03）：``active`` 保留真实接受窗口——``prediction_facts``
+        的 ``k_hit`` 为控制器当前真实窗口，安全滤波、``execute`` 与单击
+        执行消费同一 prepared 事实，不得在滤波后改写；其他相位固定
+        ``k_hit=None`` 且目标诊断中性（不读旧窗口方向），也不得回退到
+        “控制器当前窗口”猜测。``execute`` 在 timed 契约下要求本方法先被
+        调用（未 prepare 显式报错），保证“滤波看到的窗口”与“执行实际使用
+        的窗口”同源。
+
+        Args:
+            phase: 本步相位，允许 ``waiting`` / ``active`` /
+                ``policy_stop`` / ``planner_failure`` / ``recovery``。
+            physical_step: 本步在发球后绝对物理步号。
+
+        Raises:
+            ValueError: phase 非法或 physical_step 越界/倒退。
+        """
+        allowed = (
+            "waiting",
+            "active",
+            "policy_stop",
+            "planner_failure",
+            "recovery",
+        )
+        if phase not in allowed:
+            raise ValueError(
+                f"prepare_execution_phase 非法相位 {phase!r}，允许 {allowed}"
+            )
+        n = int(physical_step)
+        if n < 0:
+            raise ValueError(f"physical_step 必须非负，收到 {physical_step!r}")
+        if n > int(self._physical_step):
+            raise ValueError(
+                "prepare_execution_phase physical_step 超出执行器物理步："
+                f"{n} > {int(self._physical_step)}"
+            )
+        self._prepared_step_phase = phase
+        self._prepared_physical_step = n
+        # 非 ACTIVE 相位（含恢复候选）一律无“当前击球窗口”，防止滤波器
+        # 把猜测窗口当作可豁免预算；真实碰撞门控仍由 ballistic 事实决定。
+        self._unplanned_phase = phase != "active"
+
+    def _prepared_step_k_hit(self) -> int | None:
+        """返回本步预置相位对应的物理窗口事实（timed 契约开启时）。"""
+        if not self._timed_phase_contract:
+            if self._mpc is None or self._unplanned_phase:
+                return None
+            return int(self._mpc._k_hit)
+        phase = self._prepared_step_phase
+        if phase != "active" or self._mpc is None:
+            return None
+        return int(self._mpc._k_hit)
+
+    # ── R2-07/R2-09：执行证据只读事实 ──────────────────────────────────
+
+    @property
+    def physical_step(self) -> int:
+        """发球后已完成的绝对物理步数（R2-07 的唯一步号来源）。
+
+        包含等待首计划的 ``execute_unplanned`` 步与 ``advance_ball`` 飞球
+        步；与主控制逻辑 ``_step_count`` 分离，接触/预测事实一律使用本步号。
+
+        Returns:
+            已完成物理步数（非负整数）。
+        """
+        return int(self._physical_step)
+
+    @property
+    def logical_step(self) -> int:
+        """主控制逻辑步计数（旧 budget/index 语义，仅主段 execute 递增）。"""
+        return int(self._step_count)
+
+    @property
+    def completed_execute_count(self) -> int:
+        """完整返回的 ``execute``/``execute_unplanned`` 次数（R2-09）。
+
+        每次 execute 完整返回（``_execute_common`` 成功结束）即为 +1；执行
+        自身抛错（含半帧记录故障）不计入。runner/recovery 可在 execute
+        返回后、任何可能抛错的 hook 之前读取本属性并写入 metrics，保证
+        完整返回次数不因 hook 故障而丢失。
+
+        Returns:
+            完整返回次数（非负整数）。
+        """
+        return int(self._completed_execute_count)
+
+    @property
+    def completed_execute_calls(self) -> int:
+        """``completed_execute_count`` 的只读别名（runner/recovery 兼容名）。"""
+        return int(self._completed_execute_count)
+
+    @property
+    def execute_attempts(self) -> int:
+        """进入 ``execute``/``execute_unplanned`` 的尝试次数（含异常半帧）。"""
+        return int(self._execute_attempts)
+
+    @property
+    def record_error(self) -> dict[str, Any] | None:
+        """最近一次 post-step 记录故障的结构化证据（只读副本）。
+
+        ``env.step_full`` 已成功推进物理步后，若诊断/接触/击球/
+        ``_record_step_histories`` 任一处抛错，本属性给出明确失败/截断
+        信息（error_type/error_message/source/physical_step_index/
+        physical_step_count/logical_step/phase/history_truncated/
+        history_rows）。无故障时为 ``None``；返回浅拷贝，调用方无法篡改
+        内部证据。
+        """
+        if self._record_error is None:
+            return None
+        return dict(self._record_error)
+
+    @property
+    def last_executed_facts(self) -> dict[str, Any] | None:
+        """最近一个已推进物理步的执行事实（只读副本，hook 前可查）。
+
+        包含本步控制、臂/球状态、相位与来源、物理步/逻辑步计数以及
+        ``history_committed``（是否在记录故障前完整写入 history）。供
+        runner/recovery 在 hooks 前固定 consumed 证据，不依赖可抛错记录。
+        """
+        if self._last_executed_facts is None:
+            return None
+        return dict(self._last_executed_facts)
 
     @property
     def execution_stop_reason(self) -> str | None:
@@ -631,32 +869,261 @@ class SimComponent:
                 self._execution_stop_reason = "x_wall_violation"
         return self._execution_stop_reason
 
+    def hold_target(self, arm_state: np.ndarray) -> np.ndarray:
+        """取完整臂状态中的保持目标关节角（进入等待相位时冻结一次）。
+
+        Args:
+            arm_state: 当前完整机械臂状态 ``[q, qdot]``，形状 ``2*nq``。
+
+        Returns:
+            保持目标关节角副本，形状 ``(nq,)``。
+        """
+        arm = np.asarray(arm_state, dtype=np.float64).ravel()
+        if arm.size < self._nq:
+            raise ValueError(
+                f"arm_state 维度应至少为 {self._nq}，实际 {arm.size}"
+            )
+        return arm[: self._nq].copy()
+
+    def wait_hold_control(
+        self,
+        arm_state: np.ndarray,
+        *,
+        q_hold: np.ndarray,
+    ) -> np.ndarray:
+        """返回等待首计划/发球保持相位的受检前控制（默认主入口）。
+
+        与 :meth:`advance_ball` 的保持律同源（位置模式直接保持进入时冻结
+        的 ``q_hold``；力矩模式用同一 PD 增益与 ``ctrl_range`` 裁剪），
+        以便显式 timing 模式逐物理步复用同一控制知识而不复制公式。
+
+        Args:
+            arm_state: 当前完整机械臂状态 ``[q, qdot]``，形状 (nx,)。
+            q_hold: 进入等待相位时冻结的保持目标关节角，形状 (nq,)。
+
+        Returns:
+            未经安全滤波的保持控制，形状 (nu,)。
+        """
+        arm = np.asarray(arm_state, dtype=np.float64).ravel()
+        q_ref = np.asarray(q_hold, dtype=np.float64).ravel()
+        if q_ref.size != self._nq:
+            raise ValueError(
+                f"q_hold 维度应为 {self._nq}，实际 {q_ref.size}"
+            )
+        return _hold_control_for(
+            arm,
+            q_hold=q_ref,
+            is_position_mode=bool(self._is_position_mode),
+            control_range=self._env.control_range,
+        )
+
+    def stop_braking_control(self, arm_state: np.ndarray) -> np.ndarray:
+        """返回策略停止/规划失败观察相位的前控制（既有制动律）。
+
+        不新增控制律：位置模式直接返回当前关节角（保持），力矩模式复用
+        :func:`src.ilqt.components.predictive_safety.braking_control` 的
+        ``-20*qdot + g(q)`` 并裁剪到 ``ctrl_range``；制动律定义仍只保留
+        在安全模块一处。
+
+        Args:
+            arm_state: 当前完整机械臂状态 ``[q, qdot]``，形状 (nx,)。
+
+        Returns:
+            未经安全滤波的制动控制，形状 (nu,)。
+        """
+        # 延迟导入避免执行组件在 import 期依赖安全模块的重型依赖链。
+        from src.ilqt.components.predictive_safety import braking_control
+
+        arm = np.asarray(arm_state, dtype=np.float64).ravel()
+        gravity = None
+        if not self._is_position_mode:
+            gravity = gravity_feedforward(self._env, arm)
+        u_brake = braking_control(
+            arm,
+            is_position_mode=bool(self._is_position_mode),
+            nq=self._nq,
+            gravity=gravity,
+        )
+        ctrl_range = np.asarray(self._env.control_range, dtype=np.float64)
+        return np.clip(u_brake, ctrl_range[:, 0], ctrl_range[:, 1])
+
+    def begin_recovery_phase(self) -> bool:
+        """把接触观察器单调推进到 ``recovery`` 相位（R2-07 制动观察）。
+
+        策略停止后的制动观察阶段由 runner 调用本入口：观察器只允许向前
+        推进，本方法在需要时先经过 ``execution`` 再到 ``recovery``，绝不
+        回退到 ``execution``。已在 ``recovery`` 时幂等返回 ``False``；旧
+        执行环境没有 ``contact_observer``（未挂接观察器）时安全 no-op 返回
+        ``False``，不新增执行环境必须接口。
+
+        Returns:
+            本次调用是否真正推进了观察相位。
+        """
+        observer = getattr(self._env, "contact_observer", None)
+        if observer is None:
+            return False
+        begin_phase = getattr(observer, "begin_phase", None)
+        if not callable(begin_phase):
+            return False
+        current = getattr(observer, "phase", None)
+        if current == "recovery":
+            return False
+        # first_plan_flight→execution→recovery：若尚未声明 execution，先补
+        # 一次向前推进，避免跨相位跳跃掩盖“主执行阶段已发生”的事实。
+        if current in (None, "initial", "first_plan_flight"):
+            begin_phase("execution")
+        begin_phase("recovery")
+        return True
+
     def execute(self, u_cmd: np.ndarray) -> None:
         """执行控制指令 — 封装 V11 逐步仿真逻辑。
 
+        普通（已接受计划）路径：从 MPC 读取本步目标/窗口事实后交给共享
+        物理步原语 ``_execute_common``。无计划相位必须走
+        :meth:`execute_unplanned`，不得在未绑定/无计划时调用本方法。
+
+        timed 相位契约开启时（R2-03）：本方法只消费
+        :meth:`prepare_execution_phase` 已固定的本步相位事实——ACTIVE 使用
+        真实接受窗口（k_hit/p_hit/n_des），其他相位窗口与目标为空；未
+        prepare 时显式报错，禁止隐式复用“控制器当前窗口”。旧路径（未启用
+        契约）保持逐字旧行为（读控制器当前 ``_k_hit/_p_hit/_n_des``）。
+
         Args:
             u_cmd: 安全滤波后的控制指令 (n,)。
+
+        Raises:
+            RuntimeError: 未绑定控制器，或 timed 契约下未先 prepare 本步
+                相位事实。
         """
+        if self._mpc is None:
+            raise RuntimeError(
+                "SimComponent 尚未绑定 MPC 控制器，禁止普通 execute；"
+                "无计划步进必须走显式的无计划执行入口"
+            )
+        self._execute_attempts += 1
+        if self._timed_phase_contract:
+            if self._prepared_step_phase is None:
+                raise RuntimeError(
+                    "timed 阶段契约已启用，execute 前必须调用 "
+                    "prepare_execution_phase 固定本步相位事实"
+                )
+            k_hit = self._prepared_step_k_hit()
+            if self._prepared_step_phase == "active":
+                p_hit = self._mpc._p_hit.copy()
+                n_des = self._mpc._n_des
+            else:
+                p_hit = None
+                n_des = None
+        else:
+            self._unplanned_phase = False
+            k_hit = int(self._mpc._k_hit)
+            p_hit = self._mpc._p_hit.copy()
+            n_des = self._mpc._n_des
+        self._execute_common(
+            u_cmd,
+            k_hit=k_hit,
+            p_hit=p_hit,
+            n_des=n_des,
+            advance_observer_phase=True,
+        )
+
+    def execute_unplanned(
+        self,
+        u_cmd: np.ndarray,
+        *,
+        control_source: Literal[
+            "startup_hold", "policy_stop", "planner_failure"
+        ],
+        physical_step: int,
+    ) -> None:
+        """执行一个"无已接受计划"的受检物理步（显式 timing 相位）。
+
+        与普通 ``execute`` 共用同一物理步/接触/反弹/history 记录原语，但
+        **不读取**控制器私有的 ``p_hit/k_hit/n_des``：等待首计划、策略停止
+        与规划失败相位只执行安全滤波后的控制，仍观察真实球—拍接触、禁止
+        接触与 X 墙锁存。目标相关的诊断历史记录 NaN（明确表示无目标），
+        不伪造零误差。
+
+        Args:
+            u_cmd: 安全滤波后的控制指令，形状 (n,)。
+            control_source: 控制来源，仅允许 ``startup_hold`` /
+                ``policy_stop`` / ``planner_failure``。
+            physical_step: 该物理步在"发球后已完成物理步数"坐标系中的
+                编号；必须与执行器实际物理步计数一致（错位即报错，不吞
+                已执行半帧）。
+
+        Raises:
+            ValueError: 控制来源不在白名单内。
+            RuntimeError: ``physical_step`` 与实际物理步计数不一致。
+        """
+        if control_source not in UNPLANNED_CONTROL_SOURCES:
+            raise ValueError(
+                "execute_unplanned 控制来源非法: "
+                f"{control_source!r}，仅允许 {UNPLANNED_CONTROL_SOURCES}"
+            )
+        if int(physical_step) != int(self._physical_step):
+            raise RuntimeError(
+                "execute_unplanned physical_step 与执行器实际物理步不一致: "
+                f"传入 {int(physical_step)}，实际 {int(self._physical_step)}"
+            )
+        self._execute_attempts += 1
+        self._unplanned_phase = True
+        self._execute_common(
+            u_cmd,
+            k_hit=None,
+            p_hit=None,
+            n_des=None,
+            advance_observer_phase=False,
+            step_override=int(self._physical_step),
+            update_logical_step=False,
+            control_source=control_source,
+        )
+
+    # 约定：本方法保留旧 ``execute`` 的全部物理/接触/记录语义，并把
+    # 目标/窗口事实参数化；``execute`` 与 ``execute_unplanned`` 只是两个
+    # 事实来源不同，不产生第二份物理实现。
+    def _execute_common(
+        self,
+        u_cmd: np.ndarray,
+        *,
+        k_hit: int | None,
+        p_hit: np.ndarray | None,
+        n_des: np.ndarray | None,
+        advance_observer_phase: bool,
+        step_override: int | None = None,
+        update_logical_step: bool = True,
+        control_source: str | None = None,
+    ) -> None:
         env = self._env
-        step = self._step_count
-        k_hit = self._mpc._k_hit
-        p_hit = self._mpc._p_hit.copy()
+        # R2-07：timed 契约开启后本步步号取“发球后绝对物理步”，与
+        # ``prediction_facts().step`` 同源；旧路径仍用逻辑 ``_step_count``
+        # （逐位不变）。``step_override`` 是无计划步的显式物理步号。
+        if step_override is not None:
+            step = int(step_override)
+        elif self._timed_phase_contract:
+            step = int(self._physical_step)
+        else:
+            step = int(self._step_count)
+        # R2-07：无已接受计划（k_hit=None）时不得读取旧初始窗口方向做
+        # 诊断；旧路径有计划时保持原诊断来源。
+        plan_available = k_hit is not None
 
         # ---- B3/S4：声明 execution 相位（recovery 相位由 recovery 侧先行设置，
         # 此处只在初始/首次飞行相位时推进，绝不覆盖 recovery）----
         # ``initial`` 相位由装配阶段的 ``check_initial`` 隐含设置；即使本回合
         # 未执行 first_plan_flight 直接步进，首个 execute 也必须从 initial
         # 前进到 execution（否则真实回合相位停在 initial 被判不完整）。
-        observer = getattr(env, "contact_observer", None)
-        if observer is not None:
-            begin_phase = getattr(observer, "begin_phase", None)
-            observer_phase = getattr(observer, "phase", None)
-            if callable(begin_phase) and observer_phase in (
-                None,
-                "initial",
-                "first_plan_flight",
-            ):
-                begin_phase("execution")
+        if advance_observer_phase:
+            observer = getattr(env, "contact_observer", None)
+            if observer is not None:
+                begin_phase = getattr(observer, "begin_phase", None)
+                observer_phase = getattr(observer, "phase", None)
+                if callable(begin_phase) and observer_phase in (
+                    None,
+                    "initial",
+                    "first_plan_flight",
+                ):
+                    begin_phase("execution")
 
         # ---- PRE-step 诊断（V11 1428-1471）----
         refresh_kinematic_queries(env)
@@ -666,12 +1133,23 @@ class SimComponent:
         dist_cur = float(np.linalg.norm(p_ee_cur - ball_pos))
         self.distances_history.append(dist_cur)
 
-        # normal_align
-        if self._initial_tube is not None and len(self._initial_tube.n_racket_des) > 0:
-            n_des_cur = self._initial_tube.n_racket_des[0]
+        # normal_align：无已接受目标（等待/停止/失败相位）时记录 NaN，
+        # 让证据层能区分"无计划"与"目标误差为零"，不用零向量伪装目标。
+        # R2-07：无计划步（k_hit=None）不读旧 ``_initial_tube`` 方向，避免
+        # 把上一计划窗口伪装成本步目标；有计划时保持旧诊断来源。
+        if (
+            plan_available
+            and self._initial_tube is not None
+            and len(self._initial_tube.n_racket_des) > 0
+        ):
+            n_des_cur: np.ndarray | None = self._initial_tube.n_racket_des[0]
         else:
-            n_des_cur = self._mpc._n_des
-        n_align = float(n_rack_cur @ n_des_cur)
+            n_des_cur = n_des
+        n_align = (
+            float(n_rack_cur @ n_des_cur)
+            if n_des_cur is not None
+            else float("nan")
+        )
         self.normal_align_history.append(n_align)
 
         # ball_near（Task 5：球/拍半径由构造参数提供，缺省值与旧判据逐位一致）
@@ -680,9 +1158,14 @@ class SimComponent:
         )
         self.ball_near_history.append(is_ball_near)
 
-        # tube_ready
+        # tube_ready（R2-07：仅已有接受计划时计算；无计划步固定 False，
+        # 不借旧初始窗口的 p_ball/best_k 伪造窗口就绪诊断）
         is_tube_ready = False
-        if self._initial_tube is not None and len(self._initial_tube.p_ball) > 0:
+        if (
+            plan_available
+            and self._initial_tube is not None
+            and len(self._initial_tube.p_ball) > 0
+        ):
             window_half_steps = round(self._tube_cfg.window_half_ms / 1000.0 / self._dt)
             tube_center = self._initial_tube.best_k
             if abs(step - tube_center) <= window_half_steps:
@@ -715,6 +1198,96 @@ class SimComponent:
         # ---- 前向物理步进 ----
         x_new, ball_pos_new, ball_vel_new = env.step_full(u_cmd)
 
+        # ---- R2-07 半帧证据：物理推进事实先于可能抛错的记录/诊断固化 ----
+        # step_full 成功返回即表示本步物理已推进：物理步计数、逻辑步计数与
+        # 执行事实必须先固定；之后 ``_record_step_histories``/诊断/击球记录
+        # 任一处抛错都不得把已推进物理步回退为 0，也不得补成功 U。已追加的
+        # 半帧 history 在 except 中按步前快照回滚，避免同帧历史错位。
+        physical_step_index = int(self._physical_step)
+        self._physical_step = physical_step_index + 1
+        if update_logical_step:
+            self._step_count += 1
+        # R2-07：接触/命中证据步号——timed 契约为绝对物理步，旧路径为逻辑步。
+        record_step = (
+            physical_step_index if self._timed_phase_contract else step
+        )
+        execution_kind = (
+            "unplanned" if step_override is not None else "planned"
+        )
+        self._last_executed_facts = {
+            "control": np.asarray(u_cmd, dtype=np.float64).copy(),
+            "arm_state": np.asarray(x_new, dtype=np.float64).copy(),
+            "ball_pos": np.asarray(ball_pos_new, dtype=np.float64).copy(),
+            "ball_vel": np.asarray(ball_vel_new, dtype=np.float64).copy(),
+            "phase": self._prepared_step_phase,
+            "control_source": control_source,
+            "execution_kind": execution_kind,
+            "physical_step_index": physical_step_index,
+            "physical_step_count": int(self._physical_step),
+            "logical_step": int(self._step_count),
+            "history_committed": False,
+        }
+        history_lengths = self._history_lengths()
+        try:
+            self._finish_executed_step(
+                u_cmd=u_cmd,
+                x_new=x_new,
+                ball_pos_new=ball_pos_new,
+                ball_vel_new=ball_vel_new,
+                record_step=record_step,
+                enable_collision=enable_collision,
+                ball_vel_before_step=ball_vel_before_step,
+                p_hit=p_hit,
+            )
+        except BaseException as exc:
+            self._latch_record_error(
+                exc,
+                source=execution_kind,
+                physical_step_index=physical_step_index,
+                history_lengths=history_lengths,
+            )
+            self._rollback_step_histories(history_lengths)
+            raise
+        self._last_executed_facts["history_committed"] = True
+        # R2-09：完整返回计数在 execute 返回边界前固定，hooks 抛错不丢失。
+        self._completed_execute_count += 1
+
+    def _finish_executed_step(
+        self,
+        *,
+        u_cmd: np.ndarray,
+        x_new: np.ndarray,
+        ball_pos_new: np.ndarray,
+        ball_vel_new: np.ndarray,
+        record_step: int,
+        enable_collision: bool,
+        ball_vel_before_step: np.ndarray,
+        p_hit: np.ndarray | None,
+    ) -> None:
+        """完成一个已推进物理步的 X 墙/接触/诊断/击球/history 记录。
+
+        由 :meth:`_execute_common` 在 ``env.step_full`` 成功返回后调用；
+        本方法只做诊断与记录，不再推进物理。``record_step`` 是写入接触/
+        命中证据的步号（timed 契约为发球后绝对物理步，旧路径为逻辑步，
+        逐位保持）。物理步计数与完整返回计数由调用方在可能抛错的记录之前
+        固化，因此本方法抛错不会丢失“物理已推进”的事实。
+
+        Args:
+            u_cmd: 本物理步实际执行控制，形状 (nu,)。
+            x_new: 本物理步末臂状态 [q, qdot]，形状 (2n,)。假设
+                ``step_full`` 已更新环境状态。
+            ball_pos_new: 本物理步末球位置，形状 (3,)。
+            ball_vel_new: 本物理步末球速度（击球反弹前），形状 (3,)。
+            record_step: 接触/命中证据的步号。
+            enable_collision: 本步碰撞门控是否开启。
+            ball_vel_before_step: 本物理步前球速度，形状 (3,)。
+            p_hit: 本步接受计划的目标拍面位置，无计划时为 ``None``。
+
+        Raises:
+            Exception: 环境诊断/接触/记录任一环节故障（原样上抛，由调用方
+                记录半帧证据并回滚 history）。
+        """
+        env = self._env
         # ---- POST-step X 平面墙执行层锁存（C-003/C-008）----
         # 越界只锁存结构化停止原因，**不做** PD 推回：一次 execute 只推进
         # 一个 dt，因此本步真实 X/U/history/接触证据不被隐藏的补步覆盖。
@@ -728,7 +1301,7 @@ class SimComponent:
         if enable_collision and not self.ball_was_hit:
             # T6：先采集本物理步的全部球—拍接触事件（含正距离 margin），
             # 再执行下方 legacy 第一接触判定（判据/阈值/break 一字不改）。
-            self._collect_contact_events(step)
+            self._collect_contact_events(record_step)
             n_contacts = env.data.ncon
             if n_contacts > 0:
                 for ci in range(n_contacts):
@@ -759,7 +1332,11 @@ class SimComponent:
 
         # ---- pos_error 记录（V11 2071-2073）----
         refresh_kinematic_queries(env)
-        pos_err = float(np.linalg.norm(env.get_ee_pos() - p_hit))
+        pos_err = (
+            float(np.linalg.norm(env.get_ee_pos() - p_hit))
+            if p_hit is not None
+            else float("nan")
+        )
         self.pos_error_history.append(pos_err)
 
         # ---- 执行层指标（V11 2090-2098）----
@@ -775,7 +1352,7 @@ class SimComponent:
         # ---- 击球追踪 + 弹性反弹（V11 2105-2123）----
         if ball_racket_hit and not self.ball_was_hit:
             self.ball_was_hit = True
-            self.hit_step = step
+            self.hit_step = record_step
             refresh_kinematic_queries(env)
             self.p_ee_at_hit = env.get_ee_pos().copy()
             self.ball_pos_at_hit = ball_pos_new.copy()
@@ -797,8 +1374,59 @@ class SimComponent:
             x_new, u_cmd, ball_pos_new, ball_vel_new,
         )
 
-        self._step_count += 1
-        self._physical_step += 1
+    def _history_lengths(self) -> dict[str, int]:
+        """快照六类逐步 history 的当前长度（半帧故障回滚/证据用）。"""
+        return {
+            "X_history": len(self.X_history),
+            "U_history": len(self.U_history),
+            "ball_pos_history": len(self.ball_pos_history),
+            "ball_vel_history": len(self.ball_vel_history),
+            "tcp_speed_history": len(self.tcp_speed_history),
+            "tau_history": len(self.tau_history),
+        }
+
+    def _rollback_step_histories(self, lengths: dict[str, int]) -> None:
+        """把六类逐步 history 回滚到 ``lengths`` 快照（同帧对齐）。
+
+        仅在 ``env.step_full`` 已成功推进、但后续记录/诊断抛错时调用：
+        已追加的“半帧”行被截断，避免出现 U/X/球帧数不一致的伪造历史。
+        诊断类 history（distances 等）不在此列——它们不是执行事实主证据，
+        且可能先于六类 history 追加。
+
+        Args:
+            lengths: :meth:`_history_lengths` 返回的步前长度快照。
+        """
+        for name, length in lengths.items():
+            history = getattr(self, name)
+            del history[int(length):]
+
+    def _latch_record_error(
+        self,
+        exc: BaseException,
+        *,
+        source: str,
+        physical_step_index: int,
+        history_lengths: dict[str, int],
+    ) -> None:
+        """锁存“物理已推进但记录/诊断失败”的结构化截断证据。
+
+        Args:
+            exc: 记录/诊断环节抛出的原始异常。
+            source: 失败入口（``planned``/``unplanned``/``advance_ball``）。
+            physical_step_index: 已推进物理步的绝对索引。
+            history_lengths: 步前六类 history 长度快照。
+        """
+        self._record_error = {
+            "error_type": type(exc).__name__,
+            "error_message": str(exc),
+            "source": source,
+            "physical_step_index": int(physical_step_index),
+            "physical_step_count": int(self._physical_step),
+            "logical_step": int(self._step_count),
+            "phase": self._prepared_step_phase,
+            "history_truncated": True,
+            "history_rows": dict(history_lengths),
+        }
 
     def _record_step_histories(
         self,
@@ -1071,20 +1699,48 @@ class SimComponent:
                 begin_phase = getattr(observer, "begin_phase", None)
                 if callable(begin_phase):
                     begin_phase("first_plan_flight")
-            if self._is_position_mode:
-                u_hold = q_hold.copy()
-            else:
-                u_hold = (
-                    100.0 * (q_hold - x_current[: self._nq])
-                    - 10.0 * x_current[self._nq:]
-                )
-                u_hold = np.clip(u_hold, ctrl_range[:, 0], ctrl_range[:, 1])
-            x_current, ball_pos_adv, _ = env.step_full(u_hold)
-            # C-004：六类 history 与 execute 同口径同顺序（含 tcp/tau）。
-            self._record_step_histories(
-                x_current, u_hold, ball_pos_adv, env.get_ball_vel(),
+            u_hold = _hold_control_for(
+                x_current,
+                q_hold=q_hold,
+                is_position_mode=bool(self._is_position_mode),
+                control_range=ctrl_range,
             )
-            self._physical_step += 1
+            x_current, ball_pos_adv, ball_vel_adv = env.step_full(u_hold)
+            # R2-07：物理已推进事实先于可能抛错的记录固化。首飞等待期的
+            # 每步也是真实物理步：记录故障时保留物理计数、锁存截断证据，
+            # 不把已推进步算 0、不补成功 U/history。
+            physical_step_index = int(self._physical_step)
+            self._physical_step = physical_step_index + 1
+            history_lengths = self._history_lengths()
+            self._last_executed_facts = {
+                "control": np.asarray(u_hold, dtype=np.float64).copy(),
+                "arm_state": np.asarray(x_current, dtype=np.float64).copy(),
+                "ball_pos": np.asarray(ball_pos_adv, dtype=np.float64).copy(),
+                "ball_vel": np.asarray(ball_vel_adv, dtype=np.float64).copy(),
+                "phase": "first_plan_flight",
+                "control_source": "advance_ball",
+                "execution_kind": "advance_ball",
+                "physical_step_index": physical_step_index,
+                "physical_step_count": int(self._physical_step),
+                "logical_step": int(self._step_count),
+                "history_committed": False,
+            }
+            try:
+                # C-004：六类 history 与 execute 同口径同顺序（含 tcp/tau）；
+                # 球速度保持旧口径从环境重读，逐步记录与旧路径逐位一致。
+                self._record_step_histories(
+                    x_current, u_hold, ball_pos_adv, env.get_ball_vel(),
+                )
+            except BaseException as exc:
+                self._latch_record_error(
+                    exc,
+                    source="advance_ball",
+                    physical_step_index=physical_step_index,
+                    history_lengths=history_lengths,
+                )
+                self._rollback_step_histories(history_lengths)
+                raise
+            self._last_executed_facts["history_committed"] = True
             completed_steps += 1
             # B3/S4：已完成步记录保留；观测器一旦锁存停止原因立即截断后续步进
             if observer is not None and getattr(observer, "stop_reason", None) is not None:

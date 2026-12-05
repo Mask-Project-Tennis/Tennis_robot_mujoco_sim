@@ -139,3 +139,85 @@ def test_contact_face_speed_paths_match_original_semantics() -> None:
     rm65 = SimpleNamespace(ball_geom_id=None, racket_geom_ids=None)
     assert contact_face_speed(env, r1d) == 1.25  # type: ignore[arg-type]
     assert contact_face_speed(env, rm65) == 5.0  # type: ignore[arg-type]
+
+
+# ── S4：无计划相位（k_hit=None）的碰撞通道与终段豁免传递 ──────────────
+
+
+def test_collision_gate_none_keeps_first_real_contact_channel() -> None:
+    """k_hit=None 表示无已接受击球窗口：不得屏蔽首次真实球—拍接触。"""
+    from src.ilqt.components.execution_physics import collision_gate_enabled
+
+    # 未命中：无窗口时仍保留碰撞通道（第一次真实接触必须能被观察）。
+    assert (
+        collision_gate_enabled(
+            ball_was_hit=False,
+            always_collision=False,
+            k_hit=None,
+            distance=10.0,
+        )
+        is True
+    )
+    # 已命中后与旧语义一致：不再重复启用碰撞。
+    assert (
+        collision_gate_enabled(
+            ball_was_hit=True,
+            always_collision=False,
+            k_hit=None,
+            distance=0.0,
+        )
+        is False
+    )
+    # 旧整数语义逐位保留（不得因新增 None 分支改变既有门槛）。
+    assert (
+        collision_gate_enabled(
+            ball_was_hit=False,
+            always_collision=False,
+            k_hit=99,
+            distance=10.0,
+        )
+        is False
+    )
+    assert (
+        collision_gate_enabled(
+            ball_was_hit=False,
+            always_collision=False,
+            k_hit=0,
+            distance=10.0,
+        )
+        is True
+    )
+
+
+def test_no_plan_never_uses_terminal_exemption() -> None:
+    """k_hit=None 时不得触发终段速度豁免；整数旧结果保持不变。"""
+    from src.ilqt.robot_limits import RobotLimits, strict_braking_check
+
+    nq = 2
+    limits = RobotLimits(
+        q_lower=np.full(nq, -3.0),
+        q_upper=np.full(nq, 3.0),
+        qdot_max=np.full(nq, 1.0),
+        qddot_max=np.full(nq, 100.0),
+        u_min=np.full(nq, -50.0),
+        u_max=np.full(nq, 50.0),
+        terminal_exempt_steps=20,
+    )
+    x_prev = np.zeros(2 * nq)
+    # 下一步新进入超速：严格检查应拒绝。
+    x_next = np.concatenate([np.zeros(nq), np.full(nq, 2.0)])
+    u_try = np.zeros(nq)
+    ok, reason = strict_braking_check(
+        x_prev, x_next, u_try, limits, 0.005, k_hit_remaining=None
+    )
+    assert ok is False and "qdot" in reason
+    # 终段内的旧整数语义仍触发豁免（不改旧行为）。
+    ok_exempt, _ = strict_braking_check(
+        x_prev, x_next, u_try, limits, 0.005, k_hit_remaining=0
+    )
+    assert ok_exempt is True
+    # 终段外的旧整数语义照旧拒绝。
+    ok_normal, _ = strict_braking_check(
+        x_prev, x_next, u_try, limits, 0.005, k_hit_remaining=99
+    )
+    assert ok_normal is False

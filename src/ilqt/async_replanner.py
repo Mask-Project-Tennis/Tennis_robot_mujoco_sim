@@ -35,6 +35,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+from src.ilqt.plan_timing import PlanTiming
 from src.sim.rm65_env import RM65Env
 
 if TYPE_CHECKING:
@@ -68,6 +69,9 @@ class PlanRequest:
     # 代际标记：AsyncReplanner.submit() 在锁内写入提交时刻的 epoch，
     # 后台线程发布结果前校验是否仍属当前代际（迟到结果丢弃，B-001）。
     generation: int = 0
+    # 显式 timing 实验的时序事实（None = 旧行为，不参与调度）。
+    # 由回合宿主或 DelayedReplanMode 在提交时刻写入；不重复保存代际/回合。
+    timing: PlanTiming | None = None
 
 
 @dataclass
@@ -112,6 +116,12 @@ class PlanResult:
     control_origin: str = "unknown"
     solver_control_hash: str | None = None
     installed_source_hash: str | None = None
+    # 显式 timing 实验的时序事实（None = 旧行为）：请求序号、提交/可见时刻、
+    # 相对发球的物理步原点；由提交方按同一份 PlanTiming 写回请求与结果。
+    timing: PlanTiming | None = None
+    # R2-05：求解/延迟处理实测耗时（秒，perf_counter）；仅记录事实。
+    solve_wall_s: float | None = None
+    request_delay_s: float | None = None
 
     def __post_init__(self) -> None:
         """按 ``nu`` 归一化三条控制序列的形状。

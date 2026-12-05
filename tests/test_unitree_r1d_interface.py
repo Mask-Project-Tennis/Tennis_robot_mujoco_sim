@@ -1222,6 +1222,167 @@ def test_get_state_failure_raises_explicit_error(
         arm.get_arm_state()  # 状态过期
     arm.disconnect()
 
+def test_arm_state_with_frame_uses_one_feedback_frame(
+    tmp_path: Path, clock: FakeClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """get_arm_state_with_frame：一次读缓存，模型序 14 维与返回帧严格同源。"""
+    arm, transport = _make_arm(tmp_path, clock)
+    assert arm.connect() is True
+    q_sentinel = np.array([0.1 * slot - 2.0 for slot in range(35)])
+    dq_sentinel = np.array([0.01 * (slot + 1) for slot in range(35)])
+    _feed(transport, clock, q=q_sentinel, dq=dq_sentinel)
+    received_at = clock()
+    q_second = q_sentinel + 0.5
+    dq_second = np.full(35, 9.0, dtype=np.float64)
+    read_count = {"n": 0}
+    interleaved: dict[str, float | None] = {"received_at": None}
+    original_latest = arm._buffer.latest
+
+    def _counted_latest(*args: Any, **kwargs: Any) -> R1DStateFrame:
+        read_count["n"] += 1
+        frame = original_latest(*args, **kwargs)
+        # 取到 A 之后、调用方拼装/返回之前，向缓存插入另一帧 B：
+        # 返回的帧与模型序必须完整来自 A，不得与 B 拼接。
+        clock.advance(0.001)
+        second = R1DStateFrame(
+            q=q_second,
+            dq=dq_second,
+            sequence=5,
+            source_time=clock(),
+            received_at=clock(),
+            mode_machine=_MODE_MACHINE,
+            session_id=1,
+        )
+        if interleaved["received_at"] is None:
+            interleaved["received_at"] = float(second.received_at)
+        arm._buffer.push(second)
+        return frame
+
+    monkeypatch.setattr(arm._buffer, "latest", _counted_latest)
+    state, frame = arm.get_arm_state_with_frame()
+    # 只读一次缓存：状态与元数据出自同一次取帧，不存在第二次独立读取
+    assert read_count["n"] == 1
+    assert isinstance(frame, R1DStateFrame)
+    assert frame.received_at == received_at
+    assert_allclose(np.asarray(frame.q, dtype=np.float64), q_sentinel, atol=1e-12)
+    assert_allclose(np.asarray(frame.dq, dtype=np.float64), dq_sentinel, atol=1e-12)
+    # 14 维模型序 = [q(7), dq(7)]，与返回帧的手算映射逐元素一致
+    expected_q = tuple(
+        sign * (sdk - offset)
+        for sign, sdk, offset in zip(
+            _TEST_SIGNS, _LEFT_MEASURED_SDK, _TEST_OFFSETS
+        )
+    )
+    dq_sdk = tuple(0.01 * (slot + 1) for slot in range(15, 22))
+    expected_dq = tuple(sign * value for sign, value in zip(_TEST_SIGNS, dq_sdk))
+    assert state.shape == (14,)
+    assert_allclose(state[:7], expected_q, atol=1e-12)
+    assert_allclose(state[7:], expected_dq, atol=1e-12)
+    # 交错插入的 B 确实已进入缓存（序号/数据均不同），但未混入 A 的返回结果。
+    cached = arm.get_state_frame()
+    assert cached.sequence == 5
+    assert_allclose(np.asarray(cached.q, dtype=np.float64), q_second, atol=1e-12)
+    assert cached.received_at == interleaved["received_at"]
+    # 新接口不接受调用方 now：新鲜度只由驱动时钟判定（传入即参数错误）
+    with pytest.raises(TypeError):
+        arm.get_state_frame(received_at)  # type: ignore[call-arg]
+    arm.disconnect()
+
+
+def test_raw_frame_available_without_model_calibration(
+    tmp_path: Path, clock: FakeClock
+) -> None:
+    """校准 null：raw 帧读取可用；模型序出口仍显式失败（不代填标定）。"""
+
+    def _mutate(data: dict[str, Any]) -> None:
+        data["calibration"] = {
+            "verified": False,
+            "joint_signs": None,
+            "joint_offsets_rad": None,
+        }
+
+    arm, transport = _make_arm(tmp_path, clock, config_mutate=_mutate)
+    assert arm.connect() is True
+    _feed(transport, clock)
+    frame = arm.get_state_frame()
+    assert frame.q.shape == (35,)
+    assert float(frame.received_at) == clock()
+    with pytest.raises(R1DStateError, match="映射"):
+        arm.get_arm_state_with_frame()
+    with pytest.raises(R1DStateError, match="映射"):
+        arm.get_arm_state()
+    arm.disconnect()
+
+
+def test_arm_state_with_frame_rejects_session_change(
+    tmp_path: Path, clock: FakeClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """读取/映射期间重连：旧会话帧不得作为新会话反馈返回。"""
+    arm, transport = _make_arm(tmp_path, clock)
+    assert arm.connect() is True
+    _feed(transport, clock)
+    original = arm._model_state_from_frame
+
+    def _disconnect_then_map(frame: R1DStateFrame) -> np.ndarray:
+        arm.disconnect()  # 模拟读取过程中会话被重建（世代变化）
+        return original(frame)
+
+    monkeypatch.setattr(arm, "_model_state_from_frame", _disconnect_then_map)
+    with pytest.raises(R1DStateError, match="会话已更换"):
+        arm.get_arm_state_with_frame()
+    assert arm.get_status().phase == "CLOSED"
+
+
+def test_state_frame_freshness_uses_driver_clock(
+    tmp_path: Path, clock: FakeClock
+) -> None:
+    """新鲜度只按驱动时钟 + 既有 state_timeout 判定，边界语义不变。"""
+    arm, transport = _make_arm(tmp_path, clock)
+    assert arm.connect() is True
+    _feed(transport, clock)
+    frame = arm.get_state_frame()
+    assert float(frame.received_at) == clock()
+    # 边界内仍可读
+    clock.advance(_TIMEOUT - 0.001)
+    assert arm.get_state_frame().received_at == frame.received_at
+    # 超过既有 state_timeout 即显式失败（不是返回旧缓存）
+    clock.advance(0.002)
+    with pytest.raises(R1DStateError, match="过期"):
+        arm.get_state_frame()
+    with pytest.raises(R1DStateError, match="过期"):
+        arm.get_arm_state_with_frame()
+    arm.disconnect()
+
+
+def test_fault_evidence_read_does_not_enable_control_read(
+    tmp_path: Path, clock: FakeClock
+) -> None:
+    """FAULT 仅当前会话尚新鲜缓存可供证据读取；控制读取/发令限制不放开。"""
+    arm, transport = _make_arm(tmp_path, clock)
+    assert arm.connect() is True
+    _feed(transport, clock)
+    with arm._lock:  # 构造 FAULT 现场（当前会话缓存仍新鲜）
+        arm._phase = "FAULT"
+        arm._fault_reason = "测试注入故障（非实机）"
+    # 证据读取：缓存仍新鲜，可读
+    frame = arm.get_state_frame()
+    assert isinstance(frame, R1DStateFrame)
+    state, same_frame = arm.get_arm_state_with_frame()
+    assert state.shape == (14,)
+    assert same_frame.received_at == frame.received_at
+    # 控制读取仍按既有阶段限制拒绝（FAULT 不放开）
+    with pytest.raises(R1DStateError, match="FAULT"):
+        arm.get_arm_state()
+    # 发令仍拒绝（锁存），且不产生任何发布
+    before_publish = transport.publish_count
+    assert arm.send_joint_command(_Q_ANCHORED) == 3
+    assert transport.publish_count == before_publish
+    # 缓存过期后证据也不可读（不得把故障前旧反馈当作故障后证据）
+    clock.advance(_TIMEOUT + 0.01)
+    with pytest.raises(R1DStateError, match="过期"):
+        arm.get_state_frame()
+    arm.disconnect()
+
 
 def test_send_rejected_before_active(tmp_path: Path, clock: FakeClock) -> None:
     """非 ACTIVE 下 send 返回非零拒绝码，且零发布。"""

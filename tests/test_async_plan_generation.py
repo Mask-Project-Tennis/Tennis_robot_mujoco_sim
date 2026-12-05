@@ -17,6 +17,7 @@ refine 建议覆写控制事实 / 远段参考量错误）的测试合同，全�
 
 from __future__ import annotations
 
+import copy
 import threading
 from types import SimpleNamespace
 from typing import Any
@@ -27,6 +28,8 @@ import pytest
 from src.ilqt import replan_core
 from src.ilqt.async_replanner import AsyncReplanner, PlanRequest, PlanResult
 from src.ilqt.mpc_controller import MPCController
+from src.ilqt.plan_timing import PlanTiming, TimingExperimentSpec
+from src.ilqt.strategies.replan_mode import DelayedReplanMode
 from src.ilqt.tube_types import ReplanState
 
 _NU = 6
@@ -905,3 +908,572 @@ class TestAsyncDegradedInstallSource:
         assert accepted["control_origin"] == "jt"
         assert accepted["solver_control_hash"] is None
         assert accepted["installed_source_hash"] == replan_core._array_sha256(jt_seq)
+
+# ──────────────────────────────────────────────────────────────────────
+# S3：显式 timing 集中切换、停止决定与 JT 选择
+# ──────────────────────────────────────────────────────────────────────
+class _FakeKinematicsEnv:
+    """timed JT/保持控制所需的最小运动学替身（位置模式）。"""
+
+    NQ = _NQ
+    NU = _NU
+    NV = _NQ
+    NX = 2 * _NQ
+    dt = 0.005
+    control_range = np.tile(np.array([[-10.0, 10.0]]), (_NU, 1))
+
+    def set_arm_state(self, arm_state: np.ndarray) -> None:
+        self._arm = np.asarray(arm_state, dtype=np.float64).copy()
+
+    def get_ee_pos(self) -> np.ndarray:
+        return np.zeros(3)
+
+    def get_ee_jacp(self) -> np.ndarray:
+        return np.zeros((3, _NQ))
+
+
+def _timed_result(
+    *,
+    length: int = 20,
+    k_hit_new: int = 15,
+    solver_ok: bool = True,
+    outcome: str = "ok",
+    generation: int = 0,
+    request_step: int = 0,
+    failure_reason: str | None = None,
+    error: str | None = None,
+) -> PlanResult:
+    """构造带可辨认行值的定时计划结果（第 0 列为绝对行号）。"""
+    rows = np.arange(length, dtype=np.float64)
+    u_buffer = np.zeros((length, _NU), dtype=np.float64)
+    u_buffer[:, 0] = rows
+    u_mpc_full = np.full((length, _NU), -1.0, dtype=np.float64)
+    result = PlanResult(
+        U_buffer=u_buffer,
+        nu=_NU,
+        U_prev=u_buffer[:2].copy(),
+        U_mpc_full=u_mpc_full,
+        k_hit_new=k_hit_new,
+        p_hit_new=np.array([0.30, 0.0, 1.00]),
+        v_ball_hit_new=np.array([0.0, -4.0, 0.0]),
+        n_des_new=np.array([0.0, -1.0, 0.0]),
+        solver_ok=solver_ok,
+        request_step=request_step,
+        generation=generation,
+        outcome=outcome,
+        failure_reason=failure_reason,
+        error=error,
+    )
+    result.timing = PlanTiming(
+        request_id=0,
+        submitted_runtime_s=0.0,
+        ready_runtime_s=0.0,
+        origin_step=0,
+    )
+    return result
+
+
+def _make_timed_controller(
+    *,
+    replan_interval: int = 5,
+    total_horizon: int = 100,
+    dt: float = 0.005,
+    exhaustion_policy: str = "jt",
+    delays: tuple[float, ...] = (0.0,),
+    replan_fn: Any | None = None,
+    submitted: list[PlanRequest] | None = None,
+) -> MPCController:
+    """``object.__new__`` 构造只带 timed 切换路径依赖的控制器替身。"""
+    controller = _make_controller(
+        generation=0, replan_interval=replan_interval,
+    )
+    controller._config = SimpleNamespace(
+        replan_interval=replan_interval,
+        total_horizon=total_horizon,
+        far_threshold=60,
+        is_position_mode=True,
+        dt=dt,
+        async_mode=False,
+    )
+    controller._NQ = _NQ
+    controller._NU = _NU
+    controller._env = _FakeKinematicsEnv()
+    controller._v_hit_desired = np.array([0.0, -1.8, 0.4])
+    controller._d_hat = np.array([0.0, -1.0, 0.3])
+    controller._d_follow = np.array([0.0, -1.0, 0.3])
+    controller._replanner = None
+    controller._phase_schedule = SimpleNamespace(classify=lambda k_hit: "near")
+    controller._episode_started = True
+    controller._deferred_ball_vel = np.zeros(3)
+    controller._timing_spec = TimingExperimentSpec(
+        prepare_wait_s=None,
+        first_response_delay_s=0.0,
+        replan_delay_cycle_s=tuple(delays),
+        exhaustion_policy=exhaustion_policy,  # type: ignore[arg-type]
+    )
+    controller._timed_generation = 0
+    controller._timed_served = False
+    controller._timed_has_accepted_plan = False
+    controller._timed_stop_reason = None
+    controller._timed_awaiting_first = False
+    controller._timed_first_response_pending = False
+    controller._timed_release_runtime_s = 0.0
+    controller._timed_clock = 0.0
+    controller._timed_deadline_step = total_horizon
+    controller._timed_main_cutoff_step = total_horizon
+    controller._timed_last_submit_step = None
+    controller._timed_jt_active = False
+    controller._mpc_horizon = total_horizon
+    controller._refine_preserving_live_env = lambda **kwargs: SimpleNamespace(
+        p_hit=np.zeros(3), k_hit=0, log="", applied=False,
+    )
+
+    requests = submitted if submitted is not None else []
+    default_fn = lambda request: _timed_result(
+        request_step=request.step,
+        generation=request.generation,
+    )
+
+    def recording_fn(request: PlanRequest) -> PlanResult:
+        requests.append(copy.deepcopy(request))
+        return (replan_fn or default_fn)(request)
+
+    controller._submitted_requests = requests
+    controller._replan_mode = DelayedReplanMode(
+        recording_fn, tuple(delays), start_runtime_s=0.0,
+    )
+    return controller
+
+
+def _activate(controller: MPCController, **kwargs: Any) -> None:
+    controller.activate_timed_serving(**kwargs)
+
+
+def _arm_state() -> np.ndarray:
+    return np.concatenate([np.linspace(0.1, 0.7, _NQ), np.zeros(_NQ)])
+
+
+def test_elapsed_prefix_is_never_replayed() -> None:
+    """已消耗绝对前缀只裁去、不重播：首步从 origin+elapsed 行开始。"""
+    submitted: list[PlanRequest] = []
+    controller = _make_timed_controller(submitted=submitted)
+    _activate(controller, release_runtime_s=0.0)
+    result = _timed_result(length=20, k_hit_new=15)
+    result.timing = PlanTiming(0, 0.0, 0.0, 0)
+    full_rows = result.U_buffer[:, 0].copy()
+
+    status = controller.accept_timed_result(result, physical_step=3)
+
+    assert status == "applied"
+    assert np.array_equal(full_rows, np.arange(20, dtype=np.float64))
+    assert np.array_equal(controller._U_buffer[:, 0], full_rows[3:])
+    arm = _arm_state()
+    first = controller._timed_step(np.zeros(3), np.zeros(3), arm, 3)
+    second = controller._timed_step(np.zeros(3), np.zeros(3), arm, 4)
+    assert first.u_cmd[0] == full_rows[3]
+    assert second.u_cmd[0] == full_rows[4]
+    assert first.u_cmd[0] != full_rows[0]
+
+
+def test_rejected_candidate_preserves_all_active_fields() -> None:
+    """过期候选被拒时不得局部改写任何已生效计划字段。"""
+    controller = _make_timed_controller()
+    _activate(controller, release_runtime_s=0.0)
+    active_buffer = np.arange(4 * _NU, dtype=np.float64).reshape(4, _NU)
+    controller._U_buffer = active_buffer.copy()
+    controller._buffer_idx = 2
+    controller._k_hit = 9
+    controller._p_hit = np.array([0.2, 0.1, 1.1])
+    controller._n_des = np.array([0.0, -1.0, 0.0])
+    controller._active_plan_id = 7
+    controller._active_plan_control_source = "accepted_plan"
+    controller._x_current = _arm_state()
+    before = {
+        "U_buffer": controller._U_buffer.copy(),
+        "buffer_idx": controller._buffer_idx,
+        "k_hit": controller._k_hit,
+        "p_hit": controller._p_hit.copy(),
+        "n_des": controller._n_des.copy(),
+        "plan_id": controller._active_plan_id,
+        "source": controller._active_plan_control_source,
+    }
+    expired = _timed_result(length=10, k_hit_new=15)
+    expired.timing = PlanTiming(0, 0.0, 0.0, 0)
+
+    status = controller.accept_timed_result(expired, physical_step=11)
+
+    assert status == "ignored"
+    assert np.array_equal(controller._U_buffer, before["U_buffer"])
+    assert controller._buffer_idx == before["buffer_idx"]
+    assert controller._k_hit == before["k_hit"]
+    assert np.array_equal(controller._p_hit, before["p_hit"])
+    assert np.array_equal(controller._n_des, before["n_des"])
+    assert controller._active_plan_id == before["plan_id"]
+    assert controller._active_plan_control_source == before["source"]
+    assert controller._timed_has_accepted_plan is False
+
+
+def test_stop_latch_wins_over_ready_result() -> None:
+    """停止决定锁存后：即使有可见结果也不消费、不再产生计划运动。"""
+    submitted: list[PlanRequest] = []
+    controller = _make_timed_controller(
+        exhaustion_policy="stop", submitted=submitted,
+    )
+    _activate(controller, release_runtime_s=0.0)
+    controller._timed_stop_reason = "plan_exhausted"
+    controller._replan_mode.submit(_make_request(step=0))
+    assert controller._replan_mode.has_result() is True
+
+    arm = _arm_state()
+    step_result = controller._timed_step(np.zeros(3), np.zeros(3), arm, 5)
+
+    assert step_result.phase == "policy_stop"
+    assert step_result.control_source == "policy_stop"
+    assert np.array_equal(step_result.u_cmd, controller._hold_control(arm))
+    assert controller._replan_mode.has_result() is True
+    # 停止锁存后控制步不得再提交新请求（submitted 里只有测试手动提交的一条）。
+    assert len(submitted) == 1
+    assert controller._timed_last_submit_step is None
+
+
+def test_current_error_terminates_but_stale_error_does_not() -> None:
+    """当前代求解错误必须终止；旧代错误只记拒收、不终止尝试。"""
+    current = _make_timed_controller()
+    _activate(current, release_runtime_s=0.0)
+    current_error = _timed_result(
+        length=0, outcome="error", error="solver boom", k_hit_new=0,
+    )
+    current_error.timing = PlanTiming(0, 0.0, 0.0, 0)
+    status = current.accept_timed_result(current_error, physical_step=0)
+    assert status == "error"
+    assert current._done is True
+    assert current._planning_failed is True
+    assert current._planning_error == "solver boom"
+
+    stale = _make_timed_controller()
+    _activate(stale, release_runtime_s=0.0)
+    stale._timed_generation = 1
+    stale_error = _timed_result(length=0, outcome="error", k_hit_new=0)
+    stale_error.generation = 0
+    stale_error.timing = PlanTiming(0, 0.0, 0.0, 0)
+    status = stale.accept_timed_result(stale_error, physical_step=0)
+    assert status == "ignored"
+    assert stale._done is False
+    assert stale._planning_failed is False
+    assert stale._last_plan_outcome == "stale"
+
+
+def test_timed_degraded_uses_actual_buffer() -> None:
+    """降级候选只装实际 U_buffer；不得用 U_mpc_full 换取未来控制。"""
+    controller = _make_timed_controller()
+    _activate(controller, release_runtime_s=0.0)
+    result = _timed_result(length=12, k_hit_new=10, solver_ok=False)
+    result.timing = PlanTiming(0, 0.0, 0.0, 0)
+    buffer_rows = result.U_buffer[:, 0].copy()
+
+    status = controller.accept_timed_result(result, physical_step=2)
+
+    assert status == "applied"
+    assert np.array_equal(controller._U_buffer[:, 0], buffer_rows[2:])
+    assert not np.array_equal(controller._U_buffer[:, 0], result.U_mpc_full[:, 0])
+    assert controller._warm_start_source.source_kind == "jt"
+
+
+def test_jt_formula_matches_existing_fallback() -> None:
+    """计划耗尽后的 JT 控制复用原 fallback 原语，且只取已接受目标。"""
+    controller = _make_timed_controller(exhaustion_policy="jt")
+    _activate(controller, release_runtime_s=0.0)
+    controller._timed_has_accepted_plan = True
+    controller._k_hit = 5
+    controller._p_hit = np.array([0.30, 0.0, 1.00])
+    controller._U_buffer = np.zeros((0, _NU))
+    controller._buffer_idx = 0
+    arm = _arm_state()
+    expected = controller._compute_buffer_fallback(arm)
+
+    step_result = controller._timed_step(np.zeros(3), np.zeros(3), arm, 6)
+
+    # R2-02：JT 耗尽来源按原计划字面为 buffer_fallback（公式不变）。
+    assert step_result.control_source == "buffer_fallback"
+    assert np.array_equal(step_result.u_cmd, expected)
+    assert controller._timed_jt_active is True
+    assert step_result.plan_id == controller._active_plan_id
+
+    early = _make_timed_controller()
+    _activate(early, release_runtime_s=0.0)
+    early._k_hit = 5
+    early._U_buffer = np.zeros((0, _NU))
+    waiting = early._timed_step(np.zeros(3), np.zeros(3), arm, 3)
+    assert waiting.control_source == "startup_hold"
+    assert waiting.phase == "waiting"
+    assert early._timed_jt_active is False
+
+
+def test_expired_first_plan_resubmits_from_current_observation() -> None:
+    """首包过期后从当前观测重提，仍标首次、按剩余预算，且不在同边界重复提交。
+
+    R1-04 后，零延迟重提在同一边界就绪时立即消费（不得拖到下一步），
+    因此本用例断言重提后立即安装而不是保持 startup_hold。
+    """
+    submitted: list[PlanRequest] = []
+    controller = _make_timed_controller(total_horizon=100, submitted=submitted)
+    _activate(controller, release_runtime_s=0.0)
+    expired = _timed_result(length=0, k_hit_new=0)
+    expired.timing = PlanTiming(0, 0.0, 0.0, 0)
+    assert controller.accept_timed_result(expired, physical_step=0) == "ignored"
+    ball = np.array([0.31, -0.55, 2.02])
+    arm = _arm_state()
+
+    step_result = controller._timed_step(ball, np.zeros(3), arm, 0)
+
+    # R1-04：重提结果零延迟即可见，同边界先消费新候选再进入旧缓冲。
+    assert step_result.control_source == "accepted_plan"
+    assert len(submitted) == 1
+    request = submitted[0]
+    assert request.step == 0
+    assert request.is_first_plan is True
+    assert request.k_hit_current == 100
+    assert np.array_equal(request.ball_pos, ball)
+    assert np.array_equal(request.x_current, arm)
+    assert request.U_prev.shape == (0, _NU)
+    controller._timed_step(ball, np.zeros(3), arm, 0)
+    assert len(submitted) == 1
+
+
+def test_late_first_plan_uses_absolute_replan_boundary() -> None:
+    """迟到首计划被接受后，仍按发球绝对步的 replan 边界提交。"""
+    submitted: list[PlanRequest] = []
+    controller = _make_timed_controller(
+        replan_interval=5, total_horizon=100, submitted=submitted,
+    )
+    _activate(controller, release_runtime_s=0.0)
+    result = _timed_result(length=30, k_hit_new=20)
+    result.timing = PlanTiming(0, 0.0, 0.0, 0)
+    assert controller.accept_timed_result(result, physical_step=7) == "applied"
+    arm = _arm_state()
+
+    controller._timed_step(np.zeros(3), np.zeros(3), arm, 8)
+    controller._timed_step(np.zeros(3), np.zeros(3), arm, 9)
+    assert submitted == []
+    controller._timed_step(np.zeros(3), np.zeros(3), arm, 10)
+
+    assert len(submitted) == 1
+    assert submitted[0].step == 10
+    assert submitted[0].is_first_plan is False
+
+
+def test_wait_consumes_original_planning_deadline() -> None:
+    """等待首计划消耗原规划期限；到期锁存无可用首计划，不重置期限。"""
+    submitted: list[PlanRequest] = []
+    controller = _make_timed_controller(
+        replan_interval=5, total_horizon=20, submitted=submitted,
+    )
+    _activate(controller, release_runtime_s=0.0)
+    arm = _arm_state()
+    before = controller._timed_deadline_step
+
+    waiting = controller._timed_step(np.zeros(3), np.zeros(3), arm, 19)
+    assert waiting.control_source == "startup_hold"
+    outcome = controller._timed_step(np.zeros(3), np.zeros(3), arm, 20)
+
+    assert controller._timed_deadline_step == before == 20
+    assert outcome.phase == "policy_stop"
+    assert controller.timed_stop_reason == "no_usable_initial_plan"
+    assert submitted == []
+
+
+def test_late_acceptance_does_not_extend_main_cutoff() -> None:
+    """迟到接纳不得延长主控制截止；截止步给出明确结束。"""
+    controller = _make_timed_controller(total_horizon=100)
+    _activate(
+        controller, release_runtime_s=0.0, main_cutoff_step=12,
+    )
+    result = _timed_result(length=30, k_hit_new=20)
+    result.timing = PlanTiming(0, 0.0, 0.0, 0)
+    assert controller.accept_timed_result(result, physical_step=10) == "applied"
+    arm = _arm_state()
+
+    inside = controller._timed_step(np.zeros(3), np.zeros(3), arm, 11)
+    assert inside.phase != "done"
+    cutoff = controller._timed_step(np.zeros(3), np.zeros(3), arm, 12)
+
+    assert controller._timed_main_cutoff_step == 12
+    assert cutoff.phase == "done"
+    assert cutoff.control_source == "hold"
+    assert controller.timed_stop_reason == "main_cutoff"
+
+
+
+# ──────────────────────────────────────────────────────────────────────
+# R2 回归：首包重试不得跳过 future ready、随挥/截止/耗尽来源语义
+# （对应 review.md “Codex第2轮 R2-01 / R2-02”）
+# ──────────────────────────────────────────────────────────────────────
+
+
+def _empty_replan(request: PlanRequest) -> PlanResult:
+    """普通拒绝：返回空前缀的可执行结果（由接纳门禁按过期前缀拒收）。"""
+    result = _timed_result(length=0, k_hit_new=5)
+    result.request_step = request.step
+    result.generation = request.generation
+    result.timing = request.timing
+    return result
+
+
+def test_r2_retry_never_skips_future_ready_boundary() -> None:
+    """R2-01：普通拒绝后的重提只按真实推进时钟提交，不推进到 future ready。
+
+    旧实现 ``poll_timed_service_result`` 会把虚拟时钟直接设到 ready 时刻，
+    造成下一 step 时钟倒退、同一物理步重复提交或跳过中间物理步。修复后：
+    每个物理边界时钟严格为 ``release + n*dt``，重提提交时刻等于该边界，
+    同一边界最多一次提交，ready 只在真实推进后可见。
+    """
+    submitted: list[PlanRequest] = []
+    controller = _make_timed_controller(
+        replan_interval=5,
+        total_horizon=20,
+        dt=0.1,
+        delays=(0.2,),
+        replan_fn=_empty_replan,
+        submitted=submitted,
+    )
+    _activate(controller, release_runtime_s=0.0, first_response_pending=False)
+    arm = _arm_state()
+    clocks: list[float] = []
+    for n in range(6):
+        result = controller.step(
+            np.zeros(3), np.zeros(3), arm, physical_step=n,
+        )
+        clocks.append(controller._replan_mode.clock)
+        if n == 0:
+            # 首边界提交一次；零延迟/未来延迟都不得同边界二次提交。
+            assert len(submitted) == 1
+            assert submitted[0].step == 0
+            assert result.control_source == "startup_hold"
+            # 在途结果未到可见时刻：busy=True 保证同一边界不会二次提交。
+            assert controller._replan_mode.is_busy()
+            assert controller._replan_mode.pending_ready_runtime_s == (
+                pytest.approx(0.2)
+            )
+            assert controller._replan_mode.clock == 0.0
+        if n == 1:
+            # 真实推进 0.1s < ready(0.2s)，不得因重试而把时钟快进到 0.2。
+            assert controller._replan_mode.clock == pytest.approx(0.1)
+            assert controller._replan_mode.is_busy()
+            assert len(submitted) == 1, "同一边界不应重复提交"
+        if n == 2:
+            # 0.2s 可见时刻才可能消费（普通拒绝按过期前缀忽略），但重提
+            # 仍受重规划节奏约束，不得在非 RI 边界提交。
+            assert controller._replan_mode.clock == pytest.approx(0.2)
+            assert not controller._replan_mode.is_busy()
+            assert len(submitted) == 1
+        if n == 5:
+            # 下一个 RI 绝对边界：提交时刻必须是当前真实推进时刻 0.5s。
+            assert len(submitted) == 2
+            assert submitted[1].step == 5
+            assert submitted[1].timing is not None
+            assert submitted[1].timing.submitted_runtime_s == pytest.approx(
+                0.5
+            )
+            assert submitted[1].timing.ready_runtime_s == pytest.approx(
+                0.7
+            )
+    assert clocks == sorted(clocks)
+    assert clocks[5] == pytest.approx(0.5)
+
+
+def test_r2_timed_jt_exhaustion_source_is_buffer_fallback() -> None:
+    """R2-02：原计划耗尽回退来源保持 ``buffer_fallback`` 并关联已接受计划。"""
+    controller = _make_timed_controller(
+        replan_interval=5, total_horizon=20, dt=0.1,
+        exhaustion_policy="jt",
+    )
+    _activate(controller, release_runtime_s=0.0, first_response_pending=False)
+    controller._timed_has_accepted_plan = True
+    controller._timed_awaiting_first = False
+    controller._U_buffer = np.zeros((0, _NU))
+    controller._buffer_idx = 0
+    controller._k_hit = 7
+    controller._active_plan_id = 42
+    arm = _arm_state()
+
+    result = controller._timed_step(np.zeros(3), np.zeros(3), arm, 1)
+
+    assert result.control_source == "buffer_fallback"
+    assert result.plan_id == 42
+    assert result.info["timed_jt_active"] is True
+    # 公式本身不变：与既有 fallback 原语逐位一致。
+    expected = controller._compute_buffer_fallback(arm)
+    assert np.array_equal(result.u_cmd, expected)
+
+
+def test_r2_timed_follow_through_uses_original_policy_until_cutoff() -> None:
+    """R2-02：timed 模式恢复原 FollowThroughPolicy，求解截止 H 后不再提交。
+
+    构造：H=10、follow=3、截止 H+follow=13；已接纳 10 行计划。k_hit 在
+    n=9 触发 planned 随挥，随后 3 步沿用原随挥控制，n=12 正常完成；
+    n>=H 期间不得再提交任何重规划请求（旧实现会提交 remaining=0 请求）。
+    """
+    from src.ilqt.strategies.follow_through import PlannedFollowThrough
+
+    submitted: list[PlanRequest] = []
+    controller = _make_timed_controller(
+        replan_interval=5, total_horizon=10, dt=0.005,
+        delays=(0.0,), replan_fn=_empty_replan, submitted=submitted,
+    )
+    # R1D 随挥控制维数是 7（测试替身默认控制界是 RM65 的 6 维）。
+    follow_env = _FakeKinematicsEnv()
+    follow_env.control_range = np.tile(
+        np.array([[-10.0, 10.0]]), (_NQ, 1),
+    )
+    controller._env = follow_env
+    _activate(
+        controller,
+        release_runtime_s=0.0,
+        physical_step=0,
+        main_cutoff_step=13,
+        first_response_pending=False,
+    )
+    controller._config.follow_through_steps = 3
+    controller._follow_through = PlannedFollowThrough(
+        follow_through_steps=3,
+        follow_trigger="planned",
+        dt=0.005,
+        is_position_mode=False,
+        NQ=_NQ,
+        NU=_NQ,
+    )
+    controller._timed_has_accepted_plan = True
+    controller._timed_awaiting_first = False
+    controller._U_buffer = np.arange(10 * _NU, dtype=np.float64).reshape(
+        10, _NU,
+    )
+    controller._buffer_idx = 0
+    controller._k_hit = 10
+    controller._active_plan_id = 7
+    controller._p_hit = np.zeros(3)
+    controller._n_des = np.zeros(3)
+    arm = _arm_state()
+
+    phases: list[str] = []
+    sources: list[str] = []
+    for n in range(14):
+        step = controller.step(
+            np.array([0.0, 0.5, 1.0]), np.zeros(3), arm, physical_step=n,
+        )
+        phases.append(step.phase)
+        sources.append(step.control_source)
+        if n < 9:
+            assert "follow_through" not in sources
+
+    assert controller._follow_through.follow_through_start == 9
+    # 原策略语义：step_in_follow=0 触发步，随后 1..3 继续，>3 完成。
+    assert phases[9:13] == ["follow_through"] * 4
+    assert sources[9:13] == ["follow_through"] * 4
+    assert phases[13] == "done"
+    assert controller._done is True
+    # 求解截止 H=10：随挥期间不再提交重规划请求。
+    assert all(request.step < 10 for request in submitted), (
+        [request.step for request in submitted]
+    )
+    # 旧实现会在 n=10 用 remaining=0 提交并产生 planner_error；这里必须没有。
+    assert controller.timed_stop_reason is None

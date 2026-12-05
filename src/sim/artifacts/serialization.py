@@ -456,4 +456,9 @@ def build_episode_payload(
             )
         payload["artifact_commit_version"] = version
         payload["generation_id"] = str(generation_id)
+    # S5：显式 timing 时序报告只在该回合确实创建时透传；旧产物键集/顺序
+    # 保持不变（缺失不写、不伪造 None）。
+    timing_report = getattr(result, "timing_report", None)
+    if timing_report is not None:
+        payload["timing_report"] = _jsonable(timing_report)
     return payload

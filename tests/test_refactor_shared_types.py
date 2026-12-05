@@ -119,6 +119,8 @@ _EPISODE_FIELDS = (
     "evaluation_evidence",
     # B2/T7：目标声明输入的加载时中性快照（默认空元组，旧构造点兼容）
     "input_snapshots",
+    # B2/S5：显式 timing 实验模式的时序/控制来源证据（默认 None，旧产物不含）
+    "timing_report",
 )
 
 
@@ -393,14 +395,14 @@ def test_v12_episode_result_fields_and_default_factories() -> None:
     """V12EpisodeResult 字段顺序与两个可变默认工厂保持不变。"""
     fields = {field.name: field for field in dataclasses.fields(V12EpisodeResult)}
     assert tuple(fields) == _EPISODE_FIELDS
-    # 尾部五个可选字段：两个可变默认工厂 + 三个默认 None。
+    # 尾部可选字段：两个可变默认工厂 + 四个默认 None + 一个默认空元组。
     for name in _EPISODE_FIELDS[:-5]:
         assert fields[name].default is dataclasses.MISSING
     assert fields["metrics"].default is dataclasses.MISSING
     assert fields["metrics"].default_factory is dict
     assert fields["model_dependency_manifest"].default is dataclasses.MISSING
     assert fields["model_dependency_manifest"].default_factory is list
-    for name in ("evaluation", "physics_snapshot", "evaluation_evidence"):
+    for name in ("evaluation", "physics_snapshot", "evaluation_evidence", "timing_report"):
         assert fields[name].default is None
         assert fields[name].default_factory is dataclasses.MISSING
     assert fields["input_snapshots"].default == ()
@@ -418,6 +420,7 @@ def test_v12_episode_result_fields_and_default_factories() -> None:
     assert first.physics_snapshot is None
     assert first.evaluation_evidence is None
     assert first.input_snapshots == ()
+    assert first.timing_report is None
 
     with pytest.raises(dataclasses.FrozenInstanceError):
         first.hit_step = 0  # type: ignore[misc]

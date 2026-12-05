@@ -38,6 +38,13 @@ from numpy.typing import NDArray
 # 缺失项用 None 表示；快照会复制数组并置为只读。
 FloatArray = NDArray[np.float64]
 
+# 诊断原始记录格式标识（S3，r1d-state-evidence-contract-v1）。
+# 与旧产物 ``r1d_diagnostic_v1`` 的差别：发送记录记录真实调用窗口
+# （call_started_at=调用前取时、call_returned_at=返回后取时）；旧格式
+# accepted_at 的精确采时事件未核实，不解释为“驱动接受调用返回时刻”。
+# 落盘后同时出现在 CSV 表头、NPZ 字段与两类摘要根键。
+R1D_RECORDS_FORMAT = "r1d_records_v2"
+
 
 class SampleRecord(TypedDict):
     """单次状态采样记录。
@@ -62,10 +69,17 @@ class SampleRecord(TypedDict):
 
 
 class SendRecord(TypedDict):
-    """单次发送记录（``accepted_at`` 是驱动接受调用返回时刻，不是发布时刻）。"""
+    """单次发送记录（真实调用开始/返回时刻，不是发布或硬件接受时刻）。
+
+    ``call_started_at`` 在调用 ``send_joint_command`` 之前取，
+    ``call_returned_at`` 在该调用返回后立刻取；二者都不代表驱动内部受理
+    时刻或硬件接受时刻。``None`` 只服务旧产物归一化：``r1d_records_v2``
+    写盘前会统一拒绝 None/NaN/Inf/返回早于开始。
+    """
 
     step: int
-    accepted_at: float
+    call_started_at: float | None
+    call_returned_at: float | None
     target: FloatArray
     code: int
 

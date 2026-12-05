@@ -12,15 +12,35 @@ import inspect
 import logging
 import time
 from collections.abc import Callable, Mapping
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
+
+import numpy as np
 
 from src.ilqt.run_control import cancellation_requested, deadline_reached
+
+#: timed 模式中不经控制器计划、必须走 execute_unplanned 的控制来源。
+_UNPLANNED_CONTROL_SOURCES = frozenset(
+    {"startup_hold", "policy_stop", "planner_failure"}
+)
+# R2-03：这些来源代表真实的已接纳/计划控制，必须按 ACTIVE 相位准备事实；
+# 仅 startup_hold/hold/waiting 属于 WAIT 相位。
+_ACTIVE_CONTROL_SOURCES = frozenset(
+    {
+        "accepted_plan",
+        "planned",
+        "jt",
+        "buffer_fallback",
+        "follow_through",
+        "degraded_plan",
+    }
+)
 
 if TYPE_CHECKING:
     from src.ilqt.components.protocols import (
         ExecutorComponent,
         PerceptionComponent,
         SafetyComponent,
+        TimedExecutorComponent,
     )
     from src.ilqt.mpc_controller import MPCController
     from src.ilqt.run_control import CancellationToken
@@ -119,6 +139,18 @@ def _build_control_record(
     if reason is not None:
         record["reason"] = reason
     return record
+
+
+class _TimedStepView:
+    """轻量属性视图：把映射字段暴露为属性（WAIT 步证据/on_done 兼容）。
+
+    timed 模式中部分“无控制器”的等待步没有 ``MPCStepResult``；证据构造与
+    ``on_done`` hook 只按属性读取字段，因此用本视图承载同一组字段，避免
+    伪造控制器结果，也不改变 hook 的既有访问面。
+    """
+
+    def __init__(self, fields: Mapping[str, object]) -> None:
+        self.__dict__.update(fields)
 
 
 class EpisodeRunner:
@@ -255,7 +287,26 @@ class EpisodeRunner:
         elif stop_reason == "timeout":
             self._timed_out = True
 
-    def _planning_failure_text(self) -> str | None:
+    def _timed_record_cooperative_fact(
+        self,
+        deadline_monotonic: float | None,
+        cancellation: CancellationToken | None,
+    ) -> None:
+        """保留与硬安全停止并存的取消/超时事实（R1-07）。
+
+        硬安全停止优先于取消/超时归因，但取消/超时事实不得被覆盖删除；
+        metrics 中的 ``cancelled``/``timed_out`` 需与其并存。
+
+        Args:
+            deadline_monotonic: 绝对软 deadline。
+            cancellation: 协作取消令牌。
+        """
+        if cancellation_requested(cancellation):
+            self._cancelled = True
+        elif deadline_reached(deadline_monotonic, clock=time.monotonic):
+            self._timed_out = True
+
+    def _planning_failure_text(self, mpc: Any = None) -> str | None:
         """返回控制器可见的规划失败文本；未失败或仅“不可达”时返回 ``None``。
 
         真实 ``MPCController`` 在 ``outcome="error"`` 时置 ``planning_failed=True``
@@ -266,25 +317,25 @@ class EpisodeRunner:
         兼容旧控制器/测试替身：若未暴露 ``planning_failed`` 属性，则退化为
         ``planner_error``（或 ``planning_error``）非空判定。
         """
-        mpc = self._mpc
+        source = self._mpc if mpc is None else mpc
         # 不可达优先排除，避免把正常终止误判为规划失败。
-        if bool(getattr(mpc, "ball_unreachable", False)):
+        if bool(getattr(source, "ball_unreachable", False)):
             return None
-        planning_failed = getattr(mpc, "planning_failed", None)
+        planning_failed = getattr(source, "planning_failed", None)
         if planning_failed is not None:
             if not bool(planning_failed):
                 return None
-            error = getattr(mpc, "planner_error", None)
+            error = getattr(source, "planner_error", None)
             if error is None:
-                error = getattr(mpc, "planning_error", None)
+                error = getattr(source, "planning_error", None)
             return str(error) if error is not None else "planner_error"
         # 旧式控制器没有 planning_failed 属性，只能看错误文本是否存在。
-        error = getattr(mpc, "planner_error", None)
+        error = getattr(source, "planner_error", None)
         if error is None:
-            error = getattr(mpc, "planning_error", None)
+            error = getattr(source, "planning_error", None)
         return None if error is None else str(error)
 
-    def _latch_planning_failure(self) -> bool:
+    def _latch_planning_failure(self, mpc: Any = None) -> bool:
         """检查并锁存规划失败，返回本回合是否已处于（新锁存或既有）失败态。
 
         Returns:
@@ -292,7 +343,7 @@ class EpisodeRunner:
         """
         if self._planning_failed:
             return True
-        failure = self._planning_failure_text()
+        failure = self._planning_failure_text(mpc)
         if failure is None:
             return False
         self._planning_failed = True
@@ -436,6 +487,1359 @@ class EpisodeRunner:
             str(exc),
             suppress_base_exceptions=True,
         )
+
+    # ── S5：显式 timing 回合驱动（虚拟延迟、有限发送、停止策略）──
+
+    def _bind_timed_controller(self, package: Any) -> None:
+        """在首响应可见后把候选控制器绑定到执行器（同回合仅一次）。
+
+        Args:
+            package: ``InitialResponse.release`` 返回的首响应整包。
+
+        Raises:
+            RuntimeError: 整包缺少控制器、执行器不支持绑定，或重复绑定不同
+                控制器。
+        """
+        mpc = getattr(package, "mpc", None)
+        if mpc is None:
+            raise RuntimeError("首响应包缺少候选控制器，无法绑定执行器")
+        current = getattr(self, "_mpc", None)
+        if current is not None:
+            if current is not mpc:
+                raise RuntimeError("timed 回合只允许绑定同一候选控制器")
+            return
+        target = getattr(package, "target", None)
+        tube = getattr(target, "initial_hitting_tube", None)
+        bind = getattr(self._executor, "bind_controller", None)
+        if not callable(bind):
+            raise RuntimeError(  # noqa: TRY004 - 缺少能力属于装配错误
+                "执行器缺少 bind_controller，无法接入候选控制器"
+            )
+        bind(mpc, initial_hitting_tube=tube)
+        self._mpc = mpc
+
+    def _timed_release(
+        self, response: Any, *, physical_step: int, runtime_s: float
+    ) -> str:
+        """消费一次首响应整包，返回 ``applied``/``ignored``/``error``/``unreachable``。
+
+        R1-02 顺序固定：先让控制器接纳结果，只有 ``applied`` 才绑定执行器；
+        普通过期/空前缀的 ``ignored`` 保留未绑定控制器作规划服务，由宿主在
+        绝对物理步边界从当前观测重提，拒绝结果不得被当作目标使用。
+
+        Args:
+            response: ``InitialResponse`` 实例。
+            physical_step: 释放边界对应的发球后物理步数。
+            runtime_s: 释放边界的虚拟运行时间（秒）。
+
+        Returns:
+            分类状态字符串。
+        """
+        advance = getattr(response, "advance_to", None)
+        if callable(advance):
+            advance(float(runtime_s))
+        package = response.release()
+        if package is None:
+            return "ignored"
+        outcome = str(getattr(package, "outcome", "ok"))
+        # S9/F-03：记录真实交付边界（package 实际交给宿主的时刻）。
+        # 报告的 visible 事实随实际交付（release）产生，与是否发球（served）
+        # 无关：已交付未发球的路径同样保留 visible；未交付路径仍由 metrics
+        # 导出 disposition，不提前泄漏私有错误。
+        self._timed_release_boundary_runtime_s = float(runtime_s)
+        self._timed_release_boundary_physical_step = int(physical_step)
+        self._timed_release_boundary_outcome = outcome
+        self._timed_released_package = package
+        package_mpc = getattr(package, "mpc", None)
+        if package_mpc is not None:
+            self._planning_ledger_mpc = package_mpc
+        if outcome == "unreachable":
+            return "unreachable"
+        if outcome == "error":
+            self._planning_failed = True
+            self._planner_error = str(
+                getattr(package, "error", "timed_first_response_error")
+            )
+            return "error"
+        mpc = getattr(package, "mpc", None)
+        if mpc is None:
+            self._planning_failed = True
+            self._planner_error = "timed_first_response_missing_controller"
+            return "error"
+        self._planning_ledger_mpc = mpc
+        status = str(
+            mpc.accept_timed_result(
+                package.result,
+                physical_step=int(physical_step),
+                host_runtime_s=float(runtime_s),
+            )
+        )
+        if status == "applied":
+            self._timed_attach_controller(mpc, package)
+            return "applied"
+        if status in ("error", "unreachable"):
+            # R2-08：此处尚未绑定 self._mpc，必须显式传入来源控制器，
+            # 否则首求解错误只会终止而不留下 planning_failed/planner_error。
+            self._latch_planning_failure(mpc)
+            return status
+        self._mpc = mpc
+        return "ignored"
+
+    def _sync_completed_execute_calls(self) -> None:
+        """把执行器权威“完整返回 execute 次数”同步到 runner 内部计数。
+
+        R3-03：on_executed/post hook 或 history 记录抛错时，runner 的局部
+        计数不能落后于执行器已真实完成的事实；异常日志与证据必须使用该
+        权威值。
+        """
+        completed = getattr(self._executor, "completed_execute_count", None)
+        if isinstance(completed, int) and not isinstance(completed, bool):
+            self._timed_completed_execute_calls = int(completed)
+
+    def _timed_set_window(self, physical_step: int, total_steps: int) -> None:
+        """为当前物理步设置有限恢复窗口（剩余主预算 T−n、尾段 0）。"""
+        from src.ilqt.components.predictive_safety import RecoveryWindow
+
+        set_window = getattr(self._safety, "set_recovery_window", None)
+        if not callable(set_window):
+            return
+        if physical_step >= total_steps:
+            set_window(None)
+            return
+        set_window(
+            RecoveryWindow.for_braking_continuation(
+                physical_step=int(physical_step),
+                total_steps=int(total_steps),
+            )
+        )
+
+    def _timed_executor(self) -> TimedExecutorComponent:
+        """把执行器视图收紧为 timed 扩展接口（仅 run_timed 内部使用）。"""
+        return cast("TimedExecutorComponent", self._executor)
+
+    def _timed_begin_observation_phases(self) -> None:
+        """把接触观测器从 ``initial`` 推进到执行相位。
+
+        旧路径由 ``SimComponent.execute`` / ``advance_ball`` 自动推进相位；
+        timed 分支用 ``execute_unplanned`` 执行无计划物理步，不会触发相位推进，
+        若不显式推进，观察器会因“只有 initial 相位却已有执行物理步”判为
+        证据不完整（fail-closed）。本 helper 允许同相重复调用。
+        """
+        env = getattr(self._executor, "_env", None)
+        observer = getattr(env, "contact_observer", None)
+        begin_phase = getattr(observer, "begin_phase", None)
+        if not callable(begin_phase):
+            return
+        try:
+            begin_phase("first_plan_flight")
+            begin_phase("execution")
+        except ValueError:
+            # 相位只允许向前推进；已处于 execution 之后时保持现状。
+            logger.debug("timed 回合观测相位推进跳过（已处于执行相位之后）")
+
+    def _timed_safety_stop(self) -> str | None:
+        """读取执行侧硬安全锁存（含装配阶段已经确定的初始禁止接触）。
+
+        旧 ``run`` 的每步执行后都会查 ``executor.execution_stop_reason``；
+        timed 模式在 WAIT/ACTIVE/制动三条路径都必须以同一事实为先（R1-07）：
+        初始禁止接触在执行器装配时已写入观察器，不得因为“还没有执行步”
+        而被忽略。
+
+        Returns:
+            结构化停止原因；无停止事实返回 ``None``。
+        """
+        reason = getattr(self._executor, "execution_stop_reason", None)
+        if reason is not None:
+            return str(reason)
+        env = getattr(self._executor, "_env", None)
+        observer = getattr(env, "contact_observer", None)
+        initial = getattr(observer, "initial_forbidden_contact", None)
+        if initial is True:
+            return "observed_forbidden_contact"
+        return None
+
+    def _timed_attach_controller(self, mpc: Any, package: Any = None) -> None:
+        """把候选控制器接入执行器（仅在首响应已接纳后才允许绑定）。
+
+        R1-02：受理前不得绑定；普通拒绝只保留未绑定的规划服务。本方法
+        幂等——同一控制器重复调用不重复绑定。
+
+        Args:
+            mpc: 候选控制器对象。
+            package: 可选首响应整包（提供 target 的初始 Tube）。
+        """
+        self._mpc = mpc
+        if getattr(self, "_timed_executor_bound", False):
+            return
+        tube = None
+        target = getattr(package, "target", None) if package is not None else None
+        if target is not None:
+            tube = getattr(target, "initial_hitting_tube", None)
+        if tube is None and getattr(self, "_timed_released_package", None) is not None:
+            fallback_target = getattr(
+                self._timed_released_package, "target", None,
+            )
+            tube = getattr(fallback_target, "initial_hitting_tube", None)
+        bind = getattr(self._executor, "bind_controller", None)
+        if callable(bind):
+            bind(mpc, initial_hitting_tube=tube)
+            self._timed_executor_bound = True
+        enable_contract = getattr(
+            self._executor, "enable_timed_phase_contract", None
+        )
+        if callable(enable_contract):
+            # R1-06：绑定后启用滤波/执行同源事实契约（旧路径不启用）。
+            enable_contract()
+
+    @staticmethod
+    def _timed_phase_for_source(control_source: str) -> str:
+        """把控制来源映射为 ``prepare_execution_phase`` 四阶段相位名。
+
+        Args:
+            control_source: 控制来源（``planned``/``startup_hold`` 等）。
+
+        Returns:
+            ``waiting`` / ``active`` / ``policy_stop`` / ``planner_failure``。
+        """
+        if control_source in _ACTIVE_CONTROL_SOURCES:
+            return "active"
+        if control_source == "policy_stop":
+            return "policy_stop"
+        if control_source == "planner_failure":
+            return "planner_failure"
+        return "waiting"
+
+    def _timed_execute_checked_step(
+        self,
+        *,
+        step_count: int,
+        total_steps: int,
+        arm_state: Any,
+        ball_pos: Any,
+        ball_vel: Any,
+        raw_control: Any,
+        result: Any,
+        phase: str,
+        control_source: str,
+        trace: list[dict[str, object]],
+        serve_runtime_s: float,
+        dt: float,
+        hook_metrics: dict[str, object],
+        deadline_monotonic: float | None,
+        cancellation: CancellationToken | None,
+    ) -> tuple[bool, str | None]:
+        """执行一个受检 timed 物理步（WAIT/ACTIVE/策略停止共用同一边界）。
+
+        顺序与旧 ``run`` 主循环一致：固定恢复窗口 → 安全滤波 → 停止复查 →
+        consumed 证据 → begin_execute → 真实执行（计划来源用 ``execute``，
+        无计划来源用 ``execute_unplanned``）→ complete → ``on_executed``
+        hooks → 执行锁存检查。R1-09：等待/停止/恢复不再绕开证据与 hook。
+
+        Args:
+            step_count: 当前发球后绝对物理步 n（0 基数）。
+            total_steps: 原评价协议总观察步数 T。
+            arm_state: 当前臂状态 [q, qdot]。
+            ball_pos: 当前球位置（未知时 None）。
+            ball_vel: 当前球速度（未知时 None）。
+            raw_control: 控制器/保持律输出（尚未过滤）。
+            result: 本步结果对象（提供 phase/控制来源等证据字段）。
+            phase: 本步 phase 标记。
+            control_source: 控制来源（启动保持/策略停止/规划失败/已接纳计划）。
+            trace: 控制来源追溯列表（原地追加）。
+            serve_runtime_s: 发球虚拟时刻 L。
+            dt: 物理步长（秒）。
+            hook_metrics: 回合级自定义指标（hooks 可写）。
+            deadline_monotonic: 绝对软 deadline。
+            cancellation: 协作取消令牌。
+
+        Returns:
+            ``(executed, stop_reason)``：``executed`` 表示是否真实完成一次
+            execute；``stop_reason`` 非 None 表示本步后必须终止
+            （``unsafe``/``cancelled``/``timeout``/``execution_stop``）。
+        """
+        from src.ilqt.step_context import StepContext
+
+        self._timed_set_window(step_count, total_steps)
+        prepare_phase = getattr(self._executor, "prepare_execution_phase", None)
+        if callable(prepare_phase):
+            prepare_phase(
+                self._timed_phase_for_source(control_source),
+                physical_step=int(step_count),
+            )
+        safe_u, is_safe = self._safety.filter(raw_control, arm_state)
+        if not is_safe:
+            self._record_step_consumption(
+                step_count=step_count, result=result,
+                call_status="not_called", reason="unsafe",
+            )
+            return False, "unsafe"
+        stop_request = self._stop_requested(deadline_monotonic, cancellation)
+        if stop_request is not None:
+            self._latch_stop(stop_request)
+            self._record_step_consumption(
+                step_count=step_count, result=result,
+                call_status="not_called", reason=stop_request,
+            )
+            return False, stop_request
+        ctx = StepContext(
+            step_count=step_count,
+            arm_state=arm_state,
+            ball_pos=ball_pos,
+            ball_vel=ball_vel,
+            metrics=hook_metrics,
+        )
+        ctx.mpc_result = result
+        ctx.u_cmd = safe_u
+        ctx.is_safe = True
+        controller_u = getattr(result, "u_cmd", raw_control)
+        start_record = _build_control_record(
+            step_count=step_count,
+            result=result,
+            controller_u=controller_u,
+            executor_input_u=safe_u,
+            call_status="started",
+        )
+        consumed_record = _build_control_record(
+            step_count=step_count,
+            result=result,
+            controller_u=controller_u,
+            executor_input_u=safe_u,
+            call_status="called",
+        )
+        self._record_consumed_evidence(consumed_record)
+        call_id = self._begin_execute_evidence(start_record)
+        use_unplanned = (
+            control_source in _UNPLANNED_CONTROL_SOURCES
+            or not getattr(self, "_timed_executor_bound", False)
+        )
+        try:
+            if use_unplanned:
+                source = (
+                    control_source
+                    if control_source in _UNPLANNED_CONTROL_SOURCES
+                    else "startup_hold"
+                )
+                self._timed_executor().execute_unplanned(
+                    safe_u,
+                    control_source=cast("Any", source),
+                    physical_step=step_count,
+                )
+            else:
+                self._executor.execute(safe_u)
+        except BaseException as exc:
+            self._fail_execute_evidence(call_id, exc)
+            # R3-03：即使 execute 抛错，也先同步执行器已真实完成的返回次数。
+            self._sync_completed_execute_calls()
+            raise
+        self._complete_execute_evidence(call_id)
+        # R3-03：先固定“完整返回/已真实推进 + trace”事实，再运行可能抛错的
+        # on_executed hooks；hook 故障不得抹掉这些证据。
+        self._sync_completed_execute_calls()
+        # R2-07/R2-09：半帧记录故障（物理已推进但 post-step 记录抛错）的
+        # 证据由执行器锁存；runner 按物理步去重后落账，不伪造成功控制。
+        record_error = getattr(self._executor, "record_error", None)
+        if isinstance(record_error, dict):
+            observed_step = record_error.get("physical_step_index")
+            known = {
+                item.get("physical_step_index")
+                for item in self._timed_record_errors
+            }
+            if observed_step not in known:
+                self._timed_record_errors.append(dict(record_error))
+        trace.append(
+            {
+                "physical_step": int(step_count),
+                "phase": str(phase),
+                "control_source": str(control_source),
+                "plan_id": getattr(result, "plan_id", None),
+                "accepted_buffer_index": getattr(
+                    result, "accepted_buffer_index", None
+                ),
+                "runtime_s": float(serve_runtime_s)
+                + int(step_count) * float(dt),
+            }
+        )
+        try:
+            for hook in self._on_executed_hooks:
+                hook(ctx)
+        except BaseException as exc:
+            self._timed_hook_errors.append(
+                {
+                    "hook": "on_executed",
+                    "error": f"{type(exc).__name__}: {exc}",
+                    "physical_step": int(step_count),
+                }
+            )
+            raise
+        # R1-09：执行侧停止优先于同一边界的取消/超时（安全事实主因）。
+        if self._timed_safety_stop() is not None:
+            if not self._stop_latched:
+                stop_request = self._stop_requested(
+                    deadline_monotonic, cancellation
+                )
+                if stop_request is not None:
+                    self._latch_stop(stop_request)
+            return True, "execution_stop"
+        # 协作终止（取消/超时）在执行后仍然成立时，本步已真实执行并计数，
+        # 但不是安全步；返回终止原因供主循环按总步数计入。
+        stop_request = self._stop_requested(deadline_monotonic, cancellation)
+        if stop_request is not None:
+            self._latch_stop(stop_request)
+            return True, stop_request
+        # 完整通过停止判定的一步才运行外部副作用 hook；hook 后再次以安全
+        # 事实优先收尾（hook 可能触发执行侧锁存）。
+        try:
+            for hook in self._post_exec_hooks:
+                hook(ctx)
+        except BaseException as exc:
+            self._timed_hook_errors.append(
+                {
+                    "hook": "post_exec",
+                    "error": f"{type(exc).__name__}: {exc}",
+                    "physical_step": int(step_count),
+                }
+            )
+            raise
+        if self._timed_safety_stop() is not None:
+            return True, "execution_stop"
+        return True, None
+
+    def _timed_braking_observation(
+        self,
+        *,
+        start_step: int,
+        total_steps: int,
+        dt: float,
+        control_source: str,
+        deadline_monotonic: float | None,
+        cancellation: CancellationToken | None,
+        trace: list[dict[str, object]],
+        serve_runtime_s: float,
+        hook_metrics: dict[str, object] | None = None,
+    ) -> tuple[int, int, bool, str | None, str | None]:
+        """策略停止/规划失败后的受检制动观察（原制动律、不补步）。
+
+        与主循环共用 ``_timed_execute_checked_step``：每步真实臂状态 →
+        执行器侧原 ``braking_control``（含重力前馈与裁剪）→ 本步有限恢复
+        窗口（``RecoveryWindow(n, T−n, 0)``）→ 安全滤波 → 仅当安全通过才
+        执行；滤波拒绝时不执行未验证制动并立即返回 ``unsafe``。
+
+        Returns:
+            ``(step_count, safe_steps, unsafe, execution_stop_reason,
+            stop_reason)``。
+        """
+        from types import SimpleNamespace
+
+        self._timed_begin_observation_phases()
+        # R2-07：优先走执行器暴露的单调相位入口，避免从
+        # first_plan_flight 直接跨相到 recovery；旧执行器回退到观察器入口。
+        advance_recovery = getattr(
+            self._executor, "begin_recovery_phase", None
+        )
+        if callable(advance_recovery):
+            advance_recovery()
+        else:
+            env = getattr(self._executor, "_env", None)
+            observer = getattr(env, "contact_observer", None)
+            begin_phase = getattr(observer, "begin_phase", None)
+            if callable(begin_phase):
+                try:
+                    begin_phase("recovery")
+                except ValueError:
+                    logger.debug(
+                        "timed 制动观察进入 recovery 相位跳过（相位已在前）"
+                    )
+        metrics = hook_metrics if hook_metrics is not None else {}
+        step_count = int(start_step)
+        safe_steps = 0
+        unsafe = False
+        execution_stop_reason: str | None = None
+        stop_reason: str | None = None
+        while step_count < int(total_steps):
+            safety_reason = self._timed_safety_stop()
+            if safety_reason is not None:
+                execution_stop_reason = safety_reason
+                break
+            arm_state = self._executor.get_arm_state()
+            ball = self._perception.get_ball_state(step=step_count)
+            ball_pos = ball[0] if ball is not None else None
+            ball_vel = ball[1] if ball is not None else None
+            control = self._timed_executor().stop_braking_control(arm_state)
+            result = SimpleNamespace(
+                phase="policy_stop",
+                control_source=control_source,
+                plan_id=None,
+                accepted_buffer_index=None,
+                u_cmd=control,
+            )
+            executed, step_stop = self._timed_execute_checked_step(
+                step_count=step_count,
+                total_steps=total_steps,
+                arm_state=arm_state,
+                ball_pos=ball_pos,
+                ball_vel=ball_vel,
+                raw_control=control,
+                result=result,
+                phase="policy_stop",
+                control_source=control_source,
+                trace=trace,
+                serve_runtime_s=serve_runtime_s,
+                dt=dt,
+                hook_metrics=metrics,
+                deadline_monotonic=deadline_monotonic,
+                cancellation=cancellation,
+            )
+            if executed:
+                step_count += 1
+                if step_stop is None:
+                    safe_steps += 1
+            if step_stop == "execution_stop":
+                execution_stop_reason = self._timed_safety_stop() or (
+                    "execution_stop"
+                )
+                self._timed_record_cooperative_fact(
+                    deadline_monotonic, cancellation
+                )
+                break
+            if step_stop is not None:
+                if step_stop == "unsafe":
+                    unsafe = True
+                else:
+                    stop_reason = step_stop
+                break
+        return (
+            step_count,
+            safe_steps,
+            unsafe,
+            execution_stop_reason,
+            stop_reason,
+        )
+
+    def _timed_controller_ready(self) -> bool:
+        """timed 控制器是否已进入 ACTIVE（接纳过可行首计划）。
+
+        真实 :class:`MPCController` 暴露 ``timed_has_accepted_plan``；
+        旧/替身控制器没有该属性时，以“已由发球/交付边界绑定”为就绪
+        依据（绑定发生在 accept 之后，不能先绑定再等待），保持 fail-safe。
+
+        Returns:
+            已可提取计划控制时为 True。
+        """
+        if self._mpc is None:
+            return False
+        accepted = getattr(self._mpc, "timed_has_accepted_plan", None)
+        if accepted is None:
+            return True
+        return bool(accepted)
+
+    def run_timed(
+        self,
+        *,
+        response: Any,
+        timing: Any,
+        serve_runtime_s: float | None,
+        observation_steps: int,
+        main_cutoff_step: int,
+        dt: float,
+        max_steps: int = 500,
+        plan_deadline_step: int | None = None,
+        deadline_monotonic: float | None = None,
+        cancellation: CancellationToken | None = None,
+    ) -> dict[str, Any]:
+        """显式 timing 回合主驱动（虚拟延迟、有限发送、停止策略）。
+
+        语义（规范 plan.md §2.2/§3.2/§3.3，R1 修复后）：发球前只推进虚拟
+        时钟不推进物理；有限 ``W`` 精确在 ``W`` 发球，``W=None`` 只在有效首
+        结果就绪时发球；整包 D0 到时释放，先接纳后绑定，普通拒绝保留未绑定
+        规划服务并在绝对边界重提（R1-02）；发球后 ``n`` 为已完成物理步数，
+        每步先消费本边界可见结果再判耗尽（R1-04）；安全/执行停止优先于
+        取消/超时，违规帧计 total 不计 safe（R1-07）；策略停止/规划失败后
+        用原 ``braking_control`` 受检观察到 ``T``（R1-08/09）。
+
+        Args:
+            response: 首响应对象（含 ``release_runtime_s``/``release``/
+                ``preparation_wall_s``/``timing_snapshot``）。
+            timing: :class:`TimingExperimentSpec`。
+            serve_runtime_s: 发球虚拟时刻 ``W``；``None`` 表示等首结果就绪。
+            observation_steps: 原评价协议总观察步数 ``T``。
+            main_cutoff_step: 主控制截止步数（原 total_horizon + 随挥）。
+            dt: 物理步长（秒）。
+            max_steps: 旧接口位置参数；timed 模式真实上限是 ``T``。
+            plan_deadline_step: 原规划截止步数（原 total_horizon）。
+            deadline_monotonic: 绝对软 deadline（墙钟协作边界）。
+            cancellation: 协作取消令牌。
+
+        Returns:
+            与 :meth:`run` 同形的指标字典，另含 timed 事实键。
+        """
+        from src.ilqt.plan_timing import TimingExperimentSpec, validate_runtime_s
+
+        if not isinstance(timing, TimingExperimentSpec):
+            raise TypeError("timing 必须是 TimingExperimentSpec")
+        total_steps = int(observation_steps)
+        if total_steps <= 0:
+            raise ValueError(
+                f"observation_steps 必须为正，收到 {observation_steps!r}"
+            )
+        dt_value = float(dt)
+        if not np.isfinite(dt_value) or dt_value <= 0.0:
+            raise ValueError(f"dt 必须是有限正数，收到 {dt!r}")
+        if serve_runtime_s is not None:
+            serve_runtime_s = validate_runtime_s(serve_runtime_s)
+        release_runtime = getattr(response, "release_runtime_s", None)
+        if release_runtime is not None:
+            release_runtime = validate_runtime_s(
+                release_runtime, name="release_runtime_s"
+            )
+        if serve_runtime_s is None and release_runtime is None:
+            raise ValueError("W=None 时 D0 必须有限（规范 §2.2）")
+        if int(main_cutoff_step) <= 0:
+            raise ValueError(
+                f"main_cutoff_step 必须为正，收到 {main_cutoff_step!r}"
+            )
+        plan_deadline = (
+            int(main_cutoff_step)
+            if plan_deadline_step is None
+            else int(plan_deadline_step)
+        )
+        if plan_deadline <= 0:
+            raise ValueError(
+                f"plan_deadline_step 必须为正，收到 {plan_deadline_step!r}"
+            )
+
+        self._timed_out = False
+        self._cancelled = False
+        self._planning_failed = False
+        self._planner_error = None
+        self._timed_released_package = None
+        self._timed_record_errors: list[dict[str, object]] = []
+        self._timed_hook_errors: list[dict[str, object]] = []
+        self._timed_executor_bound = False
+        # R3-03：完整返回的 execute 次数在 hook 之前固定。
+        self._timed_completed_execute_calls = 0
+        # R3-04.3：首响应可能未绑定执行控制器（error/未交付），其权威账本
+        # 仍要从已可见整包/规划服务导出，不能因未绑定而丢失 request0。
+        self._planning_ledger_mpc = None
+        if hasattr(self._perception, "reset"):
+            self._perception.reset()
+
+        t_start = time.perf_counter()
+        arm_state = self._executor.get_arm_state()
+        ball = self._perception.get_ball_state(step=0)
+        if ball is None:
+            logger.error("EpisodeRunner: 初始球状态不可用")
+            # R1-04：no_ball 早退发生在首响应准备链已开始之后，必须仍保留
+            # 0 号来源与“未交付”disposition（不伪造 visible/apply/plan_id）。
+            metrics_no_ball: dict[str, Any] = {
+                "total_steps": 0,
+                "safe_steps": 0,
+                "error": "no_ball",
+                "stop_reason": "no_ball",
+                "unsafe": False,
+                "timing_first_response_delivery": {
+                    "released": False,
+                    "release_runtime_s": None,
+                    "release_physical_step": None,
+                    "release_outcome": None,
+                    "served": False,
+                    "serve_runtime_s": None,
+                    "visible_runtime_s": None,
+                    "visible_physical_step": None,
+                    # R2-02：有限 D0 但提前结束属于“可见前结束”；
+                    # 只有 D0=None（永不交付）才是 never_visible。
+                    "disposition": (
+                        "ended_before_visible"
+                        if getattr(response, "release_runtime_s", None)
+                        is not None
+                        else "never_visible"
+                    ),
+                },
+            }
+            snapshot_fn = getattr(response, "timing_snapshot", None)
+            if callable(snapshot_fn):
+                try:
+                    metrics_no_ball["timing_initial_response"] = (
+                        snapshot_fn()
+                    )
+                except Exception:
+                    logger.exception(
+                        "EpisodeRunner: 首响应 0 号时序快照失败"
+                    )
+            return metrics_no_ball
+
+        hook_metrics: dict[str, object] = {}
+        trace: list[dict[str, object]] = []
+        served = False
+        serve_at: float | None = None
+        step_count = 0
+        safe_steps = 0
+        unsafe = False
+        execution_stop_reason: str | None = None
+        stop_reason: str | None = None
+        release_done = False
+        release_outcome: str | None = None
+        release_physical_step: int | None = None
+        first_plan_applied = False
+        first_plan_s = 0.0
+        observation_complete = False
+        controller_terminal = False
+        completed_execute_calls = 0
+        timed_activated = False
+        hold_target = getattr(self._executor, "hold_target", None)
+        q_hold = (
+            np.asarray(hold_target(arm_state), dtype=float).copy()
+            if callable(hold_target)
+            else np.array(arm_state[: len(arm_state) // 2], copy=True)
+        )
+
+        initial_stop = self._timed_safety_stop()
+        if initial_stop is not None:
+            execution_stop_reason = initial_stop
+            stop_reason = "execution_stop"
+            self._timed_record_cooperative_fact(
+                deadline_monotonic, cancellation
+            )
+
+        if stop_reason is None:
+            pre_stop = self._stop_requested(deadline_monotonic, cancellation)
+            if pre_stop is not None:
+                self._latch_stop(pre_stop)
+                stop_reason = pre_stop
+
+        first_terminal: str | None = None
+        if stop_reason is None:
+            if serve_runtime_s is not None:
+                serve_at = float(serve_runtime_s)
+                if release_runtime is not None and (
+                    release_runtime <= serve_at
+                ):
+                    # C2：D0 是虚拟可见事件，不按准备墙钟 sleep；准备墙钟
+                    # 只作为证据保留。真实 deadline/cancel 已在进入本分支
+                    # 前检查，释放后仍由主循环逐步检查。
+                    release_outcome = self._timed_release(
+                        response,
+                        physical_step=0,
+                        runtime_s=float(release_runtime),
+                    )
+                    release_done = True
+                    release_physical_step = 0
+                    first_plan_s = time.perf_counter() - t_start
+                    if release_outcome == "applied":
+                        first_plan_applied = True
+                    elif release_outcome in ("error", "unreachable"):
+                        first_terminal = (
+                            "planner_error"
+                            if release_outcome == "error"
+                            else "unreachable"
+                        )
+            else:
+                if release_runtime is None:  # pragma: no cover - 校验已排除
+                    raise RuntimeError(
+                        "W=None 的 timed 模式必须先有有限 D0（规范 §2.2）"
+                    )
+                release_value = float(release_runtime)
+                # C2：W=None 的释放同样是虚拟事件，不等待准备墙钟。
+                release_outcome = self._timed_release(
+                    response,
+                    physical_step=0,
+                    runtime_s=release_value,
+                )
+                release_done = True
+                release_physical_step = 0
+                first_plan_s = time.perf_counter() - t_start
+                if release_outcome == "applied":
+                    serve_at = release_value
+                    first_plan_applied = True
+                elif release_outcome == "error":
+                    stop_reason = "planner_error"
+                elif release_outcome == "unreachable":
+                    stop_reason = "unreachable"
+                else:
+                    # R1-02（plan.md §3.2 情况②/④）：W=None 且首响应
+                    # 仅普通拒绝时没有物理步可重提，也不能借用隐藏
+                    # 目标继续规划；未发球结束并记录 no_usable_initial_plan。
+                    stop_reason = "no_usable_initial_plan"
+
+        # R1-04：release/accept 已完成但尚未 serve/activate 之间，协作
+        # 取消或真实截止仍必须生效；已发生的交付事实（released/visible/
+        # release_outcome）保留，served 保持 False，不启动未真实发球的
+        # timed 激活与主段执行。
+        if stop_reason is None:
+            post_release_stop = self._stop_requested(
+                deadline_monotonic, cancellation
+            )
+            if post_release_stop is not None:
+                self._latch_stop(post_release_stop)
+                stop_reason = post_release_stop
+
+        if stop_reason is None and serve_at is not None:
+            served = True
+            self._timed_begin_observation_phases()
+            if timed_activated is False and self._mpc is not None:
+                activate = getattr(self._mpc, "activate_timed_serving", None)
+                if not callable(activate):
+                    raise RuntimeError(
+                        "控制器缺少 activate_timed_serving，无法进入 timed 模式"
+                    )
+                if first_plan_applied:
+                    self._timed_attach_controller(
+                        self._mpc,
+                        getattr(self, "_timed_released_package", None),
+                    )
+                activate(
+                    float(serve_at),
+                    physical_step=0,
+                    main_cutoff_step=int(main_cutoff_step),
+                    # R2-01：首响应已交付（applied 或普通拒绝）即结束等待；
+                    # 只有尚未交付（W>D0 发球时）才等待首个整包。
+                    first_response_pending=not release_done,
+                )
+                timed_activated = True
+            if first_terminal is not None:
+                stop_reason = first_terminal
+        serve_runtime_value: float = (
+            float(serve_at) if serve_at is not None else 0.0
+        )
+
+        try:
+            while (
+                served
+                and step_count < total_steps
+                and stop_reason is None
+            ):
+                stop_request = self._stop_requested(
+                    deadline_monotonic, cancellation
+                )
+                if stop_request is not None:
+                    self._latch_stop(stop_request)
+                    stop_reason = stop_request
+                    break
+                safety_reason = self._timed_safety_stop()
+                if safety_reason is not None:
+                    execution_stop_reason = safety_reason
+                    stop_reason = "execution_stop"
+                    self._timed_record_cooperative_fact(
+                        deadline_monotonic, cancellation
+                    )
+                    break
+                if (
+                    not release_done
+                    and release_runtime is not None
+                    and serve_at is not None
+                ):
+                    runtime_now = serve_runtime_value + step_count * dt_value
+                    if runtime_now + 1e-12 >= float(release_runtime):
+                        release_outcome = self._timed_release(
+                            response,
+                            physical_step=step_count,
+                            runtime_s=runtime_now,
+                        )
+                        release_done = True
+                        release_physical_step = step_count
+                        first_plan_s = time.perf_counter() - t_start
+                        if release_outcome in ("error", "unreachable"):
+                            stop_reason = (
+                                "planner_error"
+                                if release_outcome == "error"
+                                else "unreachable"
+                            )
+                            break
+                        if self._mpc is not None:
+                            activate = getattr(
+                                self._mpc, "activate_timed_serving", None
+                            )
+                            if not callable(activate):
+                                raise RuntimeError(
+                                    "控制器缺少 activate_timed_serving，"
+                                    "无法进入 timed 模式"
+                                )
+                            activate(
+                                serve_runtime_value,
+                                physical_step=int(step_count),
+                                main_cutoff_step=int(main_cutoff_step),
+                                # 释放边界刚消费过响应：不再等待首响应。
+                                first_response_pending=False,
+                            )
+                            timed_activated = True
+                        continue
+                if self._planning_failed:
+                    stop_reason = "planner_error"
+                    break
+                controller_ready = self._timed_controller_ready()
+                service_result: Any | None = None
+                if not controller_ready:
+                    # R1-02/R2-01：D0 尚未交付 / 普通拒绝后等待——统一以原
+                    # 规划截止结束尝试（等待不重置期限），随后受检停止观察。
+                    if step_count >= plan_deadline:
+                        stop_reason = "no_usable_initial_plan"
+                        break
+                    # 已交付但仅普通拒绝：保留未绑定规划服务，在真实控制
+                    # 边界（宿主按 r = L + n·dt 推进）从当前观测重提；每个
+                    # 边界至多一次提交/消费，禁止把虚拟时钟快进到 future
+                    # ready（R2-01），也不在发球前阻塞等待。
+                    service_mpc = self._mpc
+                    if release_done and service_mpc is not None:
+                        ball_service = self._perception.get_ball_state(
+                            step=step_count
+                        )
+                        arm_service = self._executor.get_arm_state()
+                        if ball_service is not None:
+                            service_result = service_mpc.step(
+                                ball_service[0],
+                                ball_service[1],
+                                arm_service,
+                                physical_step=int(step_count),
+                            )
+                            self._latch_planning_failure(service_mpc)
+                            if self._planning_failed:
+                                stop_reason = "planner_error"
+                                break
+                            if bool(
+                                getattr(
+                                    service_mpc,
+                                    "ball_unreachable",
+                                    False,
+                                )
+                            ):
+                                stop_reason = "unreachable"
+                                break
+                            controller_ready = bool(
+                                getattr(
+                                    service_mpc,
+                                    "timed_has_accepted_plan",
+                                    True,
+                                )
+                            )
+                            if controller_ready:
+                                self._timed_attach_controller(
+                                    service_mpc,
+                                    getattr(
+                                        self,
+                                        "_timed_released_package",
+                                        None,
+                                    ),
+                                )
+                if not controller_ready:
+                    arm_state = self._executor.get_arm_state()
+                    ball_now = self._perception.get_ball_state(
+                        step=step_count
+                    )
+                    wait_control = self._timed_executor().wait_hold_control(
+                        arm_state, q_hold=q_hold
+                    )
+                    wait_view = _TimedStepView(
+                        {
+                            "phase": "waiting",
+                            "control_source": "startup_hold",
+                            "plan_id": None,
+                            "accepted_buffer_index": None,
+                            "u_cmd": wait_control,
+                        }
+                    )
+                    executed, step_stop = self._timed_execute_checked_step(
+                        step_count=step_count,
+                        total_steps=total_steps,
+                        arm_state=arm_state,
+                        ball_pos=(
+                            ball_now[0] if ball_now is not None else None
+                        ),
+                        ball_vel=(
+                            ball_now[1] if ball_now is not None else None
+                        ),
+                        raw_control=wait_control,
+                        result=wait_view,
+                        phase="waiting",
+                        control_source="startup_hold",
+                        trace=trace,
+                        serve_runtime_s=serve_runtime_value,
+                        dt=dt_value,
+                        hook_metrics=hook_metrics,
+                        deadline_monotonic=deadline_monotonic,
+                        cancellation=cancellation,
+                    )
+                    if executed:
+                        step_count += 1
+                        completed_execute_calls += 1
+                        if step_stop is None:
+                            safe_steps += 1
+                    if step_stop == "execution_stop":
+                        execution_stop_reason = (
+                            self._timed_safety_stop() or "execution_stop"
+                        )
+                        self._timed_record_cooperative_fact(
+                            deadline_monotonic, cancellation
+                        )
+                    if step_stop is not None:
+                        if step_stop == "unsafe":
+                            unsafe = True
+                        else:
+                            stop_reason = step_stop
+                        break
+                    continue
+                ball = self._perception.get_ball_state(step=step_count)
+                arm_state = self._executor.get_arm_state()
+                if ball is None:
+                    stop_reason = "no_ball"
+                    break
+                if service_result is not None:
+                    # R2-01：等待期服务步在同一真实边界接纳后，当边界
+                    # 直接使用其控制（不再重复 step/重提）。
+                    result = service_result
+                else:
+                    result = self._mpc.step(
+                        ball[0], ball[1], arm_state,
+                        physical_step=step_count,
+                    )
+                self._latch_planning_failure()
+                phase = str(getattr(result, "phase", ""))
+                control_source = str(
+                    getattr(result, "control_source", "unknown")
+                )
+                latched_stop = getattr(self._mpc, "timed_stop_reason", None)
+                if self._planning_failed:
+                    stop_reason = "planner_error"
+                    self._record_step_consumption(
+                        step_count=step_count,
+                        result=result,
+                        call_status="not_called",
+                        reason="planner_error",
+                    )
+                    break
+                if latched_stop is not None or phase == "policy_stop":
+                    stop_reason = str(latched_stop or "plan_exhausted")
+                    self._record_step_consumption(
+                        step_count=step_count,
+                        result=result,
+                        call_status="not_called",
+                        reason=str(stop_reason),
+                    )
+                    break
+                if phase == "done":
+                    terminal_outcome = str(
+                        (getattr(result, "info", None) or {}).get(
+                            "plan_outcome", ""
+                        )
+                        or ""
+                    )
+                    if terminal_outcome == "unreachable" or bool(
+                        getattr(self._mpc, "ball_unreachable", False)
+                    ):
+                        stop_reason = "unreachable"
+                        self._record_step_consumption(
+                            step_count=step_count,
+                            result=result,
+                            call_status="not_called",
+                            reason="unreachable",
+                        )
+                        break
+                    if terminal_outcome == "error":
+                        stop_reason = "planner_error"
+                        self._record_step_consumption(
+                            step_count=step_count,
+                            result=result,
+                            call_status="not_called",
+                            reason="planner_error",
+                        )
+                        break
+                    # R2-11：控制器正常终态与观察完整性分开记录；
+                    # 提前 done（如随挥完成）也是真实 mpc_done。
+                    controller_terminal = True
+                    stop_reason = "mpc_done"
+                    break
+                if control_source == "startup_hold" or phase == "waiting":
+                    raw_control = self._timed_executor().wait_hold_control(
+                        arm_state, q_hold=q_hold
+                    )
+                    effective_source = "startup_hold"
+                else:
+                    raw_control = result.u_cmd
+                    effective_source = control_source
+                executed, step_stop = self._timed_execute_checked_step(
+                    step_count=step_count,
+                    total_steps=total_steps,
+                    arm_state=arm_state,
+                    ball_pos=ball[0],
+                    ball_vel=ball[1],
+                    raw_control=raw_control,
+                    result=result,
+                    phase=phase,
+                    control_source=effective_source,
+                    trace=trace,
+                    serve_runtime_s=serve_runtime_value,
+                    dt=dt_value,
+                    hook_metrics=hook_metrics,
+                    deadline_monotonic=deadline_monotonic,
+                    cancellation=cancellation,
+                )
+                if executed:
+                    step_count += 1
+                    completed_execute_calls += 1
+                    if step_stop is None:
+                        safe_steps += 1
+                if step_stop == "execution_stop":
+                    execution_stop_reason = (
+                        self._timed_safety_stop() or "execution_stop"
+                    )
+                    self._timed_record_cooperative_fact(
+                        deadline_monotonic, cancellation
+                    )
+                if step_stop is not None:
+                    if step_stop == "unsafe":
+                        unsafe = True
+                    else:
+                        stop_reason = step_stop
+                    break
+
+            if (
+                served
+                and step_count < total_steps
+                and not self._cancelled
+                and not self._timed_out
+                and stop_reason
+                in {
+                    "plan_exhausted",
+                    "no_usable_initial_plan",
+                    "planner_error",
+                    "unreachable",
+                    "main_cutoff",
+                }
+            ):
+                brake_source = (
+                    "planner_failure"
+                    if stop_reason in ("planner_error", "unreachable")
+                    else "policy_stop"
+                )
+                brake_start_step = step_count
+                (
+                    step_count,
+                    brake_safe,
+                    brake_unsafe,
+                    execution_stop_reason,
+                    cut_stop,
+                ) = self._timed_braking_observation(
+                    start_step=step_count,
+                    total_steps=total_steps,
+                    dt=dt_value,
+                    control_source=brake_source,
+                    deadline_monotonic=deadline_monotonic,
+                    cancellation=cancellation,
+                    trace=trace,
+                    serve_runtime_s=serve_runtime_value,
+                    hook_metrics=hook_metrics,
+                )
+                safe_steps += brake_safe
+                completed_execute_calls += max(
+                    0, step_count - brake_start_step,
+                )
+                if brake_unsafe:
+                    unsafe = True
+                # R1-07：硬安全停止是主因，取消/超时只作为并存事实保留，
+                # 不得覆盖末帧执行锁存。
+                if execution_stop_reason is not None:
+                    stop_reason = "execution_stop"
+                elif cut_stop is not None:
+                    stop_reason = cut_stop
+            if served and step_count >= total_steps:
+                observation_complete = True
+        except BaseException:
+            logger.exception(
+                "EpisodeRunner.run_timed: 回合执行异常（确认完整返回的 execute "
+                "次数=%d），清理控制器后原样重抛",
+                self._timed_completed_execute_calls,
+            )
+            if self._mpc is not None:
+                try:
+                    self._mpc.stop()
+                except BaseException:
+                    logger.exception("EpisodeRunner: 异常清理时 mpc.stop 失败")
+            raise
+        else:
+            if self._mpc is not None:
+                self._mpc.stop()
+            for hook in self._on_done_hooks:
+                hook(
+                    _TimedStepView(
+                        {
+                            "step_count": step_count,
+                            "arm_state": self._executor.get_arm_state(),
+                            "metrics": hook_metrics,
+                        }
+                    )
+                )
+
+        if execution_stop_reason is not None:
+            final_stop_reason = "execution_stop"
+        elif unsafe:
+            final_stop_reason = "unsafe"
+        elif self._cancelled:
+            final_stop_reason = "cancelled"
+        elif self._timed_out:
+            final_stop_reason = "timeout"
+        elif self._planning_failed:
+            final_stop_reason = "planner_error"
+        elif controller_terminal and stop_reason in (None, "mpc_done"):
+            final_stop_reason = "mpc_done"
+        elif stop_reason is None:
+            final_stop_reason = (
+                "no_usable_initial_plan" if not served else "max_steps"
+            )
+        else:
+            final_stop_reason = str(stop_reason)
+
+        metrics: dict[str, Any] = {
+            "total_steps": int(step_count),
+            "safe_steps": int(safe_steps),
+            "mpc_done": bool(controller_terminal),
+            # R2-11：规划/控制器终态与 observation_complete 显式分开。
+            "controller_terminal": bool(controller_terminal),
+            "first_plan_ms": round(first_plan_s * 1000.0, 1),
+            "stop_reason": final_stop_reason,
+            "unsafe": bool(unsafe),
+            "served": bool(served),
+            "serve_runtime_s": serve_at,
+            "release_runtime_s": release_runtime,
+            "release_outcome": release_outcome,
+            "release_physical_step": release_physical_step,
+            "observation_complete": bool(observation_complete),
+            "timed_out": bool(self._timed_out),
+            "cancelled": bool(self._cancelled),
+            "planning_failed": bool(self._planning_failed),
+            "completed_execute_calls": int(completed_execute_calls),
+            "timed_control_trace": trace,
+        }
+        if self._planner_error is not None:
+            metrics["planner_error"] = str(self._planner_error)
+        if execution_stop_reason is not None:
+            metrics["execution_stop_reason"] = str(execution_stop_reason)
+        observer = getattr(
+            getattr(self._executor, "_env", None), "contact_observer", None,
+        )
+        sampling_complete = getattr(observer, "sampling_complete", None)
+        if sampling_complete is not None:
+            metrics["sampling_complete"] = bool(sampling_complete)
+        initial_contact = getattr(observer, "initial_forbidden_contact", None)
+        if initial_contact is not None:
+            metrics["initial_forbidden_contact"] = bool(initial_contact)
+        timed_events: dict[str, object] = {
+            "schema": "r1d_timing_v1",
+            "spec": {
+                "prepare_wait_s": timing.prepare_wait_s,
+                "first_response_delay_s": timing.first_response_delay_s,
+                "replan_delay_cycle_s": tuple(timing.replan_delay_cycle_s),
+                "exhaustion_policy": str(timing.exhaustion_policy),
+            },
+            "served": bool(served),
+            "serve_runtime_s": serve_at,
+            "release_runtime_s": release_runtime,
+            "preparation_wall_s": float(
+                getattr(response, "preparation_wall_s", 0.0) or 0.0
+            ),
+            "first_response_outcome": release_outcome,
+            "first_response_physical_step": release_physical_step,
+            "observation_steps": total_steps,
+            "main_cutoff_step": int(main_cutoff_step),
+            "dt": dt_value,
+        }
+        # C3：事件字典只保留边界事实（spec/发球/释放/准备墙钟/首响应对
+        # 象/观察与截止参数），不再携带 control_trace 或 stop/观察/采样
+        # 终态副本；报告层按最终事实一次投影这些别名。
+        metrics["timing_events"] = timed_events
+        # S9/F-03：首响应 0 号来源 = InitialResponse 准备链快照 + 宿主真实
+        # 交付边界。ready 只在快照里（D0 资格时刻）；visible 是 package
+        # 实际交付给宿主的时刻（release 边界，不要求已发球；serve 独立）；
+        # 未交付路径保留 disposition。
+        release_boundary_runtime = getattr(
+            self, "_timed_release_boundary_runtime_s", None
+        )
+        release_boundary_step = getattr(
+            self, "_timed_release_boundary_physical_step", None
+        )
+        if not release_done:
+            first_disposition = (
+                "ended_before_visible"
+                if release_runtime is not None
+                else "never_visible"
+            )
+        elif served:
+            first_disposition = "served"
+        else:
+            first_disposition = "released_not_served"
+        metrics["timing_first_response_delivery"] = {
+            "released": bool(release_done),
+            "release_runtime_s": release_boundary_runtime,
+            "release_physical_step": release_boundary_step,
+            "release_outcome": release_outcome,
+            "served": bool(served),
+            "serve_runtime_s": None if serve_at is None else float(serve_at),
+            # R2-02：released 即有真实交付/可见边界；是否发球（served）
+            # 与 serve_runtime_s 独立，不能用 served 抹掉 visible 事实。
+            "visible_runtime_s": release_boundary_runtime,
+            "visible_physical_step": release_boundary_step,
+            "disposition": first_disposition,
+        }
+        snapshot_fn = getattr(response, "timing_snapshot", None)
+        if callable(snapshot_fn):
+            try:
+                metrics["timing_initial_response"] = snapshot_fn()
+            except Exception:
+                logger.exception(
+                    "EpisodeRunner: 首响应 0 号时序快照失败"
+                )
+        get_metrics = getattr(self._executor, "get_metrics", None)
+        if callable(get_metrics):
+            try:
+                executor_metrics = get_metrics()
+            except Exception:
+                logger.exception("EpisodeRunner: executor.get_metrics 失败")
+                executor_metrics = {}
+            if isinstance(executor_metrics, dict):
+                for key, value in executor_metrics.items():
+                    if key in ("total_steps", "safe_steps"):
+                        continue
+                    metrics[key] = value
+        # R2-09：完整返回的 execute 次数以执行器只读事实为权威（hook 故障
+        # 不掩盖真实完成证据）；同时落最近一次半帧记录故障证据。
+        executor_completed = getattr(
+            self._executor, "completed_execute_count", None
+        )
+        if isinstance(executor_completed, int) and not isinstance(
+            executor_completed, bool
+        ):
+            self._timed_completed_execute_calls = int(executor_completed)
+        metrics["completed_execute_calls"] = int(
+            self._timed_completed_execute_calls
+        )
+        if self._timed_record_errors:
+            metrics["timed_record_errors"] = list(self._timed_record_errors)
+        if self._timed_hook_errors:
+            metrics["timed_hook_errors"] = list(self._timed_hook_errors)
+        metrics.update(hook_metrics)
+        # R3-04.3：请求账本来源用“已交付首整包的权威控制器”（可能未绑定到
+        # 执行器，例如首求解 error），不能因为未绑定而丢 request0。
+        ledger_mpc = getattr(self, "_planning_ledger_mpc", None) or self._mpc
+        mode = getattr(ledger_mpc, "_replan_mode", None)
+        request_log = getattr(mode, "request_log", None)
+        if request_log is not None:
+            metrics["timing_request_log"] = list(request_log)
+        snapshot = getattr(ledger_mpc, "diagnostic_snapshot", None)
+        if callable(snapshot):
+            try:
+                metrics["timing_diagnostics"] = snapshot()
+            except Exception:
+                logger.exception("EpisodeRunner: 诊断快照失败")
+        logger.info(
+            "EpisodeRunner(timed): served=%s W=%s steps=%d/%d safe_steps=%d "
+            "stop_reason=%s unsafe=%s observe_complete=%s",
+            served,
+            serve_at,
+            step_count,
+            total_steps,
+            safe_steps,
+            final_stop_reason,
+            unsafe,
+            observation_complete,
+        )
+        return metrics
 
     def run(
         self,

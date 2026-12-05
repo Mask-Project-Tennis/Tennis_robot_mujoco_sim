@@ -19,27 +19,37 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import math
 import os
 import time
-from collections.abc import Callable, Mapping
+import types
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 
 from src.ilqt.components.sim_component import SimComponent
 from src.ilqt.mpc_controller import MPCController
+from src.ilqt.plan_timing import TimingExperimentSpec
 from src.ilqt.run_control import cancellation_requested, deadline_reached
+from src.robot.robot_profile import load_robot_profile
 from src.sim.configuration.types import ResolvedV12Config
 from src.sim.episode.assembly import (
     EpisodeAssembly,
+    _default_timed_controller_factory,
     assemble_episode,
+    assemble_timed_world,
     build_episode_contact_observer,
+    prepare_initial_response,
 )
 from src.sim.episode.assessment import evidence as evidence_module
 from src.sim.episode.assessment import scoring as scoring_module
+from src.sim.episode.assessment.records import RecoveryOutcome
 from src.sim.episode.assessment.recovery import (
     RECOVERY_TIMED_OUT_REASON,
     run_recovery_hold,
@@ -53,7 +63,12 @@ from src.sim.episode.assessment.scoring import (
 from src.sim.episode.evaluation_protocol import EvaluationProtocol
 from src.sim.episode.physics import PhysicsOverride
 from src.sim.episode.post_hit import run_post_hit
-from src.sim.episode.preparation import prepare_episode
+from src.sim.episode.preparation import (
+    _legacy_unreachable_preparation,
+    compose_episode_preparation,
+    prepare_episode,
+    prepare_episode_world,
+)
 from src.sim.episode.results import (
     _aggregate_safety_stop_count,
     build_early_stop_result,
@@ -61,7 +76,7 @@ from src.sim.episode.results import (
     build_unreachable_result,
 )
 from src.sim.episode.types import V12EpisodeResult
-from src.sim.episode_runtime import UNSET, UnsetType
+from src.sim.episode_runtime import UNSET, UnsetType, resolve_runtime_options
 from src.sim.v12_robot_adapter import V12RobotBundle, build_v12_robot
 
 if TYPE_CHECKING:  # 仅类型检查期导入，运行时零额外依赖
@@ -298,6 +313,21 @@ def _resolve_prepare_early_stop(
     return None
 
 
+def _resolve_contract_version(
+    config: ResolvedV12Config,
+    evaluation_protocol: EvaluationProtocol | None,
+) -> str | None:
+    """在 prepare 之前解析评分合同版本（无评价协议则不解析）。"""
+    if evaluation_protocol is None:
+        return None
+    return _resolve_run_contract_version(
+        evaluation_protocol,
+        # 兼容测试/旧入口用 object.__new__ 构造的局部配置 stub；
+        # 真实 ResolvedV12Config 始终带 robot_id。
+        robot_id=getattr(config, "robot_id", None),
+    )
+
+
 def _resolve_run_contract_version(
     protocol: EvaluationProtocol,
     *,
@@ -356,6 +386,47 @@ def _resolve_run_contract_version(
     return raw
 
 
+def _apply_recovery_terminal_facts(
+    run_metrics: Any,
+    recovery: Any,
+) -> None:
+    """把恢复段最终事实映射回原运行指标终态通道（F-01，新旧流程共用）。
+
+    旧流程（``_run_after_main_phase``）早已把恢复段的安全停止桥接到
+    ``run_metrics["execution_stop_reason"]``，使 ``finalize_execution_status``
+    归一为 failed；timed 流程此前漏接，导致恢复段安全失败后回合仍报
+    ok/completed。本 helper 是唯一实现，两条路径都必须调用，不得在编排层
+    各自复制。
+
+    映射规则（窄、只写既有字段）：
+    - 恢复段超时/取消：写 ``run_metrics["timed_out"]/["cancelled"]``，保留
+      独立终态事实（不覆盖安全停止原因）；
+    - 恢复段失败且观测到安全停止原因：仅在
+      ``run_metrics["execution_stop_reason"]`` 仍空缺时补写（首个停止原因
+      优先，硬安全事实不被后续普通失败覆盖）；
+    - 恢复段成功或不安全失败：不写任何终态键（不伪造）。
+
+    Args:
+        run_metrics: 主段运行指标（可变 dict）。
+        recovery: ``RecoveryOutcome`` 或同字段替身；``None`` 不动作。
+    """
+    if recovery is None or not isinstance(run_metrics, dict):
+        return
+    failed = bool(getattr(recovery, "failed", False))
+    failure_reason = getattr(recovery, "failure_reason", None)
+    if failed and failure_reason == RECOVERY_TIMED_OUT_REASON:
+        run_metrics["timed_out"] = True
+    elif failed and failure_reason == _RECOVERY_CANCELLED_REASON:
+        run_metrics["cancelled"] = True
+    safety_reason = getattr(recovery, "safety_stop_reason", None)
+    if (
+        failed
+        and safety_reason is not None
+        and run_metrics.get("execution_stop_reason") is None
+    ):
+        run_metrics["execution_stop_reason"] = str(safety_reason)
+
+
 def _run_after_main_phase(
     *,
     prep: EpisodePreparation,
@@ -412,35 +483,12 @@ def _run_after_main_phase(
             if cancellation is not None:
                 recovery_kwargs["cancellation"] = cancellation
             recovery = run_recovery_hold(**recovery_kwargs)
-            # S11/C-002 + R1-08：恢复段命中 deadline 时把事实回写到 run_metrics，
-            # 结果层/上层监督看到同一份 timed_out；随后跳过恢复后证据/评分
-            # （评价口径不成立），但仍固化已发生安全证据。
-            recovery_failure_reason = getattr(recovery, "failure_reason", None)
-            if (
-                bool(getattr(recovery, "failed", False))
-                and recovery_failure_reason == RECOVERY_TIMED_OUT_REASON
-            ):
-                timed_out = True
-                if isinstance(run_metrics, dict):
-                    run_metrics["timed_out"] = True
-            # R2-05：恢复段因协作取消而失败时，把取消事实回写到同一份
-            # run_metrics（评价口径不成立，交由结果层记录 cancelled/error）。
-            elif (
-                bool(getattr(recovery, "failed", False))
-                and recovery_failure_reason == _RECOVERY_CANCELLED_REASON
-            ):
-                cancelled = True
-                if isinstance(run_metrics, dict):
-                    run_metrics["cancelled"] = True
-            # S3/S5：recovery 期间观测到的安全停止也要让结果层判 failed；runner
-            # 不覆盖已有原因（首个停止原因优先），这里只在空缺时补写。
-            recovery_stop = getattr(recovery, "safety_stop_reason", None)
-            if (
-                bool(getattr(recovery, "failed", False))
-                and recovery_stop is not None
-                and run_metrics.get("execution_stop_reason") is None
-            ):
-                run_metrics["execution_stop_reason"] = str(recovery_stop)
+            # S11/C-002 + R1-08 + F-01/S8：恢复段终态（超时/取消/安全停止）
+            # 由共享 helper 映射回原运行指标终态通道——旧流程与 timed 流程
+            # 必须走同一实现，timed 流程漏接会让恢复安全失败退化为 ok。
+            _apply_recovery_terminal_facts(run_metrics, recovery)
+            timed_out = bool(run_metrics.get("timed_out", timed_out))
+            cancelled = bool(run_metrics.get("cancelled", cancelled))
             # C2-01：恢复段的安全失败（滤波拒绝/执行侧安全停止）可以与同一
             # 边界发生的取消/超时并存。recovery 已把独立终态事实锁存到既有
             # run_metrics 通道（安全原因仍由 failure_reason/execution_stop_reason
@@ -662,6 +710,7 @@ def run_v12_episode_impl(
     sim_component_cls: Callable[..., Any] = SimComponent,
     cancellation: CancellationToken | None = None,
     objective_evidence: Any | None = None,
+    timing: TimingExperimentSpec | None = None,
 ) -> V12EpisodeResult:
     """执行一次 V12 共享闭环回合（阶段编排版）。
 
@@ -711,6 +760,9 @@ def run_v12_episode_impl(
             实例（``src.ilqt.objectives.reporting`` 未就绪时静默跳过）。正常
             结果在与结果层边界读取一次中性快照，经 ``build_*_result`` 冻结为
             ``metrics["objective"]``（``schema_version=1``）段。
+        timing: 显式 timing 实验规格（S5）。``None`` 时完全走旧路径、旧产物
+            字节不变；非 None 时走专用编排（右臂 R1D + 原完整评价协议），
+            在准备/组装/模型推进之前拒绝不支持的组合。
 
     Returns:
         :class:`V12EpisodeResult`。
@@ -730,30 +782,44 @@ def run_v12_episode_impl(
             f"{type(config).__name__}"
         )
 
-    # B5/S12：评价路径的评分合同版本在 prepare 之前确定（环境变量显式覆盖
-    # 优先，未设置默认 v3）；非法版本必须尽早失败，不留下半初始化执行状态。
-    # R1-07：评分合同版本是机器人作用域事实（RM65 → legacy_v1；R1D → 默认
-    # v3，环境变量仅对 R1D 可覆盖），必须在 prepare 之前解析并尽早失败。
-    run_contract_version = (
-        _resolve_run_contract_version(
-            evaluation_protocol,
-            # 兼容测试/旧入口用 object.__new__ 构造的局部配置 stub；
-            # 真实 ResolvedV12Config 始终带 robot_id。
-            robot_id=getattr(config, "robot_id", None),
-        )
-        if evaluation_protocol is not None
-        else None
-    )
+    # B5/S12 + S5：评分合同版本必须在 prepare/模型推进之前确定为机器人作用域
+    # 事实（RM65 → legacy_v1；R1D → 默认 v3，环境变量仅 R1D 可覆盖）。
+    run_contract_version = _resolve_contract_version(config, evaluation_protocol)
 
     # S11/C-002：软 deadline（显式参数或 worker 环境变量注入）一次性折算为
     # 绝对 monotonic 时刻，覆盖 prepare/assemble/runner 的墙钟。
     deadline_monotonic = _resolve_deadline_monotonic(soft_deadline_s)
-
     # B3/T8：未显式传入记录器时创建本回合实例；目标证据模块未就绪时为
     # None（不阻塞、不改变旧调用语义）。
     if objective_evidence is None:
         objective_evidence = _create_objective_evidence()
 
+    if timing is not None:
+        return _run_timed_v12_episode(
+            config,
+            timing=timing,
+            dump_trajectory=dump_trajectory,
+            first_plan_flight=first_plan_flight,
+            always_collision=always_collision,
+            ball_speed_perturb_pct=ball_speed_perturb_pct,
+            fixed_direction=fixed_direction,
+            hit_direction=hit_direction,
+            post_exec_hooks=post_exec_hooks,
+            limits_config=limits_config,
+            max_tcp=max_tcp,
+            terminal_exempt_steps=terminal_exempt_steps,
+            dq_max_fraction=dq_max_fraction,
+            ball_initial_state=ball_initial_state,
+            evaluation_protocol=evaluation_protocol,
+            physics_override=physics_override,
+            deadline_monotonic=deadline_monotonic,
+            robot_builder=robot_builder,
+            mpc_controller_cls=mpc_controller_cls,
+            sim_component_cls=sim_component_cls,
+            cancellation=cancellation,
+            objective_evidence=objective_evidence,
+            run_contract_version=run_contract_version,
+        )
     try:
         prep = prepare_episode(
             config,
@@ -920,3 +986,1499 @@ def run_v12_episode_impl(
         safety_evidence=safety_evidence,
         objective_evidence=objective_snapshot,
     )
+
+
+# ---------------------------------------------------------------------------
+# 显式 timing 回合编排（S5，规范 plan §3.2/§3.4）
+# ---------------------------------------------------------------------------
+
+
+def _timed_explicit_overrides(
+    *,
+    first_plan_flight: bool | UnsetType,
+    always_collision: bool | UnsetType,
+    ball_speed_perturb_pct: float | UnsetType,
+    fixed_direction: bool | UnsetType,
+    hit_direction: tuple[float, float, float] | None | UnsetType,
+    limits_config: Path | None | UnsetType,
+    max_tcp: float | None | UnsetType,
+    terminal_exempt_steps: int | None | UnsetType,
+    dq_max_fraction: float | None | UnsetType,
+) -> dict[str, Any]:
+    """收集 timed 编排真正传入的运行时覆盖键（与旧路径同口径）。"""
+    explicit: dict[str, Any] = {}
+    for key, value in (
+        ("first_plan_flight", first_plan_flight),
+        ("always_collision", always_collision),
+        ("ball_speed_perturb_pct", ball_speed_perturb_pct),
+        ("fixed_direction", fixed_direction),
+        ("hit_direction", hit_direction),
+        ("limits_config", limits_config),
+        ("max_tcp", max_tcp),
+        ("terminal_exempt_steps", terminal_exempt_steps),
+        ("dq_max_fraction", dq_max_fraction),
+    ):
+        if value is not UNSET:
+            explicit[key] = value
+    return explicit
+
+
+def _validate_timed_options(
+    config: ResolvedV12Config,
+    *,
+    timing: TimingExperimentSpec,
+    dump_trajectory: Path | None,
+    physics_override: PhysicsOverride | None,
+    evaluation_protocol: EvaluationProtocol | None,
+    first_plan_flight: bool | UnsetType,
+    always_collision: bool | UnsetType,
+    ball_speed_perturb_pct: float | UnsetType,
+    fixed_direction: bool | UnsetType,
+    hit_direction: tuple[float, float, float] | None | UnsetType,
+    limits_config: Path | None | UnsetType,
+    max_tcp: float | None | UnsetType,
+    terminal_exempt_steps: int | None | UnsetType,
+    dq_max_fraction: float | None | UnsetType,
+) -> None:
+    """在准备/模型推进前拒绝 timed 不支持组合（fail-closed，不静默降级）。"""
+    if not isinstance(timing, TimingExperimentSpec):
+        raise TypeError(
+            "timing 必须是 TimingExperimentSpec（或 None），收到 "
+            f"{type(timing).__name__}"
+        )
+    if dump_trajectory is not None:
+        raise ValueError("显式 timing 模式不支持 dump_trajectory")
+    if physics_override is not None:
+        raise ValueError("显式 timing 模式不允许 physics_override")
+    if evaluation_protocol is None:
+        raise ValueError("显式 timing 模式必须提供原 evaluation_protocol")
+    if getattr(config, "robot_id", None) != "unitree_r1d":
+        raise ValueError(
+            "显式 timing 模式仅支持 Unitree R1D 右臂，机器人="
+            f"{getattr(config, 'robot_id', None)!r}"
+        )
+    # R1-12：显式 timing 只支持右臂；左臂击球不恢复兼容，不静默降级。
+    profile_path = getattr(config, "robot_profile_path", None)
+    if profile_path is not None:
+        profile = load_robot_profile(Path(profile_path))
+        names = tuple(str(name) for name in profile.active_joint_names)
+        if names and all(name.startswith("left_") for name in names):
+            raise ValueError(
+                "显式 timing 模式仅支持 R1D 右臂；左臂击球不恢复兼容"
+            )
+    mpc_config = getattr(config, "mpc_config", {}) or {}
+    if bool(mpc_config.get("async_mode", False)):
+        raise ValueError("显式 timing 模式不支持 async_mode=True")
+    resolved = resolve_runtime_options(
+        config,
+        _timed_explicit_overrides(
+            first_plan_flight=first_plan_flight,
+            always_collision=always_collision,
+            ball_speed_perturb_pct=ball_speed_perturb_pct,
+            fixed_direction=fixed_direction,
+            hit_direction=hit_direction,
+            limits_config=limits_config,
+            max_tcp=max_tcp,
+            terminal_exempt_steps=terminal_exempt_steps,
+            dq_max_fraction=dq_max_fraction,
+        ),
+    )
+    if bool(resolved.runtime_overrides.get("first_plan_flight", False)):
+        raise ValueError("显式 timing 模式不允许 first_plan_flight=True")
+
+
+def _build_timed_episode_assembly(
+    *,
+    world: Any,
+    timed_assembly: Any,
+    runner: Any,
+    mpc: Any,
+    objective_evidence: Any | None,
+) -> EpisodeAssembly:
+    """把 timed 运行后的对象集合包装成既有 ``EpisodeAssembly``（证据/评分复用）。"""
+    geometry = dict(getattr(timed_assembly, "geometry", {}) or {})
+    bound_config = getattr(mpc, "_config", None)
+    if bound_config is None:
+        raise RuntimeError("timed 编排缺少候选控制器的 MPCConfig，无法构造证据装配")
+    return EpisodeAssembly(
+        mpc=mpc,
+        mpc_config=bound_config,
+        perception=timed_assembly.perception,
+        safety=timed_assembly.safety,
+        sim_component=timed_assembly.sim_component,
+        runner=runner,
+        recorder=None,
+        on_executed_hooks=[],
+        backend=dict(getattr(timed_assembly, "backend", {}) or {}),
+        hard_x_body_ids=list(getattr(timed_assembly, "hard_x_body_ids", ()) or ()),
+        ball_radius=float(geometry.get("ball_radius", 0.033)),
+        racket_radius=float(geometry.get("racket_radius", 0.12)),
+        proximity_margin=float(geometry.get("proximity_margin", 0.03)),
+        contact_ball_geom_id=geometry.get("contact_ball_geom_id"),
+        contact_racket_geom_ids=geometry.get("contact_racket_geom_ids"),
+        obs_gate=getattr(timed_assembly, "obs_gate", None),
+        contact_observer=getattr(timed_assembly, "contact_observer", None),
+        contact_face_geom_name=getattr(timed_assembly, "contact_face_geom_name", None),
+        recovery_window_state=None,
+    )
+
+
+def _ensure_timing_report_facts(
+    metrics: dict[str, Any], result: V12EpisodeResult
+) -> None:
+    """在报告投影前补齐最终 metrics 的唯一事实来源（C3）。
+
+    - 请求：回合结束只调用一次 :func:`_timing_request_facts`，把规范记录
+      写入 ``metrics["timing_request_facts"]``；报告不再自行归并。
+    - 评价：原评价对象以 ``timing_evaluation`` 随最终 metrics 进入报告。
+    - 发球/释放：``served`` 是运行层唯一事实，缺失时按未发球记录。
+    """
+    metrics.setdefault("served", False)
+    if metrics.get("planning_stop_reason") is None:
+        # 未进入恢复的回合：当前 stop_reason 即主段/准备阶段最终原因。
+        metrics["planning_stop_reason"] = metrics.get("stop_reason")
+    if "timing_request_facts" not in metrics:
+        metrics["timing_request_facts"] = _timing_request_facts(
+            list(metrics.get("timing_request_log") or ()),
+            metrics.get("timing_diagnostics"),
+            initial_response=metrics.get("timing_initial_response"),
+            delivery=metrics.get("timing_first_response_delivery"),
+        )
+    if "timing_evaluation" not in metrics:
+        metrics["timing_evaluation"] = getattr(result, "evaluation", None)
+
+
+_TIMED_EVIDENCE_METRIC_KEYS = (
+    # 首响应交付/释放与发球事实（served/serve_runtime 由结果层持有终态）。
+    "served",
+    "serve_runtime_s",
+    "planning_stop_reason",
+    "release_runtime_s",
+    "release_outcome",
+    "release_physical_step",
+    # 执行/请求/事件证据。
+    "timed_control_trace",
+    "timing_request_log",
+    "timing_request_facts",
+    "timing_events",
+    "timing_diagnostics",
+    "timing_initial_response",
+    "timing_first_response_delivery",
+    "timing_evaluation",
+    "timed_final_state",
+    "timed_final_ball",
+    "timed_evidence_source",
+    "timed_contact_outcome",
+    "timed_evaluation_skipped_reason",
+    "timed_record_errors",
+    "timed_hook_errors",
+    "completed_execute_calls",
+    # 恢复/观察/终态证据：仅在 build_result 已归一字段缺失时回填，
+    # 已存在的终态事实不会被覆盖。
+    "recovery_start_step",
+    "recovery_end_step",
+    "recovery_hold_steps",
+    "recovery_terminal_fact",
+    "recovery_attempted",
+    "recovery_failed",
+    "recovery_steps",
+    "recovery_safe_steps",
+    "recovery_violation_steps",
+    "recovery_executed_physical_steps",
+    "recovery_failure_reason",
+    "recovery_safety_stop_reason",
+    "recovery_zero_step_failure",
+    "recovery_hold_completed",
+    "observation_complete",
+    "timed_out",
+    "cancelled",
+    "planning_failed",
+    "planner_error",
+    "execution_stop_reason",
+    "safety_stop_count",
+    "sampling_complete",
+    "contact_outcome",
+)
+
+
+def _merge_timed_metrics(result: V12EpisodeResult, metrics: Mapping[str, Any]) -> None:
+    """把 timed 证据一次性投影进最终结果 metrics（C3）。
+
+    只补充证据键；``build_result``/``_unreachable_result`` 经
+    ``finalize_execution_status`` 归一出的 ``status``/``execution_outcome``/
+    ``execution_stop_reason``/``unsafe``/采样与接触结论等终态事实不在本
+    函数覆盖范围内，因此不存在“raw 字段覆盖归一终态”的路径。
+
+    Args:
+        result: 已构造的回合结果（metrics 为普通 dict）。
+        metrics: 回合结束时的 timed 证据 metrics。
+    """
+    merged = result.metrics
+    for key in _TIMED_EVIDENCE_METRIC_KEYS:
+        if key in merged:
+            continue
+        if key not in metrics:
+            continue
+        value = metrics[key]
+        if value is None and key not in (
+            "release_outcome",
+            "timing_evaluation",
+            "recovery_terminal_fact",
+        ):
+            continue
+        merged[key] = value
+
+
+def _merge_timed_recovery_metrics(
+    metrics: dict[str, Any],
+    *,
+    recovery: RecoveryOutcome,
+    observation_steps: int,
+    dt: float,
+) -> None:
+    """把恢复保持段的真实事实并入 timed 运行指标（观测窗口口径 T）。
+
+    R3-03：恢复失败不得抹掉此前已确认安全步，零步失败也必须成为独立
+    终态事实；恢复段的真实执行步号/安全步/控制输入来自共同 ledger
+    （R2-09），这里只读这些权威事实，不伪造完成。
+
+    Args:
+        metrics: timed 运行指标（与恢复段共享同一 dict）。
+        recovery: 恢复保持最终结果。
+        observation_steps: 原协议总观察步数 T。
+        dt: 物理步长（秒）。
+    """
+    # F-01/R3-07：恢复安全终态必须在原结果归一链（merge → finalize_phase_safety
+    # → finalize_execution_status）中生效，而不是只在 metrics 多放一个字段。
+    _apply_recovery_terminal_facts(metrics, recovery)
+    steps = int(getattr(recovery, "steps", 0) or 0)
+    failed = bool(getattr(recovery, "failed", False))
+    failure_reason = getattr(recovery, "failure_reason", None)
+    start_step = int(getattr(recovery, "start_step", 0) or 0)
+    end_step = int(getattr(recovery, "end_step", start_step) or start_step)
+    recorded = metrics.get("recovery_executed_physical_steps")
+    if isinstance(recorded, (list, tuple)) and recorded:
+        physical_steps = [int(step) for step in recorded]
+    elif steps > 0:
+        physical_steps = list(range(start_step, start_step + steps))
+    else:
+        physical_steps = []
+    # R3-03：零步失败（门禁拒绝/控制生成失败等）同样必须反映到回合终态，
+    # 不能因为 recovery=None 分支只看到“零步”就当作正常规划终态。
+    if not physical_steps:
+        if failed:
+            # F-01/S8：零步失败时观察窗口是否完整仍按真实结束步判断；
+            # 恢复成功事实恒为 False（未完成保持，不是缺失）。
+            metrics["observation_complete"] = bool(
+                end_step >= int(observation_steps)
+            )
+            metrics["recovery_hold_completed"] = False
+            metrics["recovery_failed"] = True
+            metrics["recovery_zero_step_failure"] = True
+            metrics["recovery_failure_reason"] = (
+                None if failure_reason is None else str(failure_reason)
+            )
+        return
+    recorded_safe = metrics.get("recovery_safe_steps")
+    safe_steps = (
+        int(recorded_safe)
+        if isinstance(recorded_safe, int) and not isinstance(recorded_safe, bool)
+        else (0 if failed else len(physical_steps))
+    )
+    metrics["total_steps"] = end_step
+    # R3-03：恢复段已确认的安全步必须保留，即便随后失败/违规；恢复失败只
+    # 作为独立失败事实，不改写主段 stop_reason 与 controller_done。
+    if safe_steps > 0:
+        metrics["safe_steps"] = int(metrics.get("safe_steps", 0)) + int(
+            safe_steps
+        )
+    metrics["recovery_failed"] = bool(failed)
+    if failure_reason is not None:
+        metrics["recovery_failure_reason"] = str(failure_reason)
+    metrics["completed_execute_calls"] = (
+        int(metrics.get("completed_execute_calls", 0)) + len(physical_steps)
+    )
+    trace = list(metrics.get("timed_control_trace") or ())
+    serve_runtime = metrics.get("serve_runtime_s")
+    for physical_step in physical_steps:
+        runtime_s: float | None = None
+        if serve_runtime is not None:
+            runtime_s = float(serve_runtime) + physical_step * float(dt)
+        trace.append(
+            {
+                "physical_step": int(physical_step),
+                "phase": "recovery",
+                "control_source": "recovery_hold",
+                "plan_id": None,
+                "accepted_buffer_index": None,
+                "runtime_s": runtime_s,
+            }
+        )
+    metrics["timed_control_trace"] = trace
+    # F-01/S8：观察完整（真实执行到窗口末）与恢复成功是独立事实。恢复
+    # 末步已到 T 时，即使该步观测到安全停止（恢复失败），观察窗口仍完整；
+    # 不得因 ``failed`` 抹掉 observation_complete。recovery_hold_completed
+    # 只在恢复成功时为 True（失败明确为 False，不是缺失）。
+    if end_step >= int(observation_steps):
+        metrics["observation_complete"] = True
+    metrics["recovery_hold_completed"] = not failed
+
+
+def _timing_request_facts(
+    requests: Sequence[Mapping[str, Any]],
+    diagnostics: Mapping[str, Any] | None,
+    *,
+    initial_response: Mapping[str, Any] | None = None,
+    delivery: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """按请求号汇总提交/可见/安装/拒绝事实（R2-05，单一权威视图）。
+
+    合并三个权威来源：
+
+    * ``DelayedReplanMode.request_log``：提交/消费事件（含真实
+      ``perf_counter`` 求解/处理耗时与请求身份哈希）；
+    * 控制器逐请求账本（``timed_request_ledger`` 或旧
+      ``timed_request_outcomes``）：接纳/拒绝/旧代/安装归属与物理步；
+    * S9/F-03：首响应 0 号来源（``InitialResponse.timing_snapshot`` 的准备链
+      事实 + 宿主 runner 记录的真实交付边界）。三者按 ``request_id`` 合并，
+      0 号只出现一次；接受/拒绝统计仍只来自控制器账本，不因额外来源重复
+      累加。已交付（released）的首响应 error/unreachable 记录真实终态，未交付
+      路径保留 disposition（visible/apply/plan_id 为空）。
+
+    Args:
+        requests: 事件日志（submit/consumed）。
+        diagnostics: 控制器 ``diagnostic_snapshot``。
+        initial_response: 首响应 0 号准备链快照（只读映射，可为 None）。
+        delivery: 宿主首响应交付事实（released/served/visible 边界，可为 None）。
+
+    Returns:
+        含 ``requests``（按 request_id 从 0 连续）与接受/拒收统计的映射。
+    """
+    def _plain(value: Any) -> Any:
+        """把只读快照递归转成 JSON-safe 普通结构。"""
+        if isinstance(value, Mapping):
+            return {str(key): _plain(item) for key, item in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [_plain(item) for item in value]
+        return value
+
+    facts: dict[int, dict[str, Any]] = {}
+    defaults: dict[str, Any] = {
+        "request_id": 0,
+        "submit_events": 0,
+        "consumed_events": 0,
+        "request_step": None,
+        "submit_step": None,
+        "submitted_runtime_s": None,
+        "submit_runtime_s": None,
+        "ready_runtime_s": None,
+        "visible_runtime_s": None,
+        "visible_physical_step": None,
+        "apply_runtime_s": None,
+        "apply_step": None,
+        "origin_step": None,
+        "origin_runtime_s": None,
+        "decision": "pending",
+        "apply_decision": "pending",
+        "reject_reason": None,
+        "generation": None,
+        "plan_id": None,
+        "install_offset": None,
+        "accepted_prefix_len": None,
+        "source_prefix_sha256": None,
+        "solver_control_hash": None,
+        "installed_source_hash": None,
+        "solver_wall_s": None,
+        "preparation_wall_s": None,
+        "wall_time_s": None,
+        "wall_source": None,
+        "identity_sha256": None,
+        "identity_hash": None,
+        "is_first_plan": None,
+        "status": "pending",
+    }
+
+    def _ensure(rid: int) -> dict[str, Any]:
+        item = facts.get(rid)
+        if item is None:
+            item = dict(defaults)
+            item["request_id"] = int(rid)
+            facts[rid] = item
+        return item
+
+    def _int_id(raw: object) -> int | None:
+        if isinstance(raw, (bool, int)):
+            return int(raw)
+        try:
+            return int(cast(Any, raw))
+        except (TypeError, ValueError):
+            return None
+
+    for event in requests:
+        rid = _int_id(event.get("request_id"))
+        if rid is None:
+            continue
+        item = _ensure(rid)
+        name = str(event.get("event", ""))
+        if name == "submit":
+            item["submit_events"] = int(item["submit_events"]) + 1
+            for key in (
+                "submitted_runtime_s",
+                "submit_runtime_s",
+                "submit_step",
+                "request_step",
+                "ready_runtime_s",
+                "visible_runtime_s",
+                "origin_step",
+                "origin_runtime_s",
+                "generation",
+                "is_first_plan",
+                "identity_sha256",
+                "identity_hash",
+                "solver_wall_s",
+                "wall_time_s",
+                "wall_source",
+            ):
+                if event.get(key) is not None and item.get(key) is None:
+                    item[key] = event.get(key)
+            if str(item.get("status")) in ("pending", "consumed"):
+                item["status"] = "submitted"
+        elif name == "consumed":
+            item["consumed_events"] = int(item["consumed_events"]) + 1
+            if event.get("consumed_runtime_s") is not None:
+                item["visible_runtime_s"] = event.get("consumed_runtime_s")
+            if str(item.get("status")) in ("pending", "submitted"):
+                item["status"] = "consumed"
+
+    controller: dict[str, Any] = {}
+    if isinstance(diagnostics, Mapping):
+        controller = dict(diagnostics.get("controller") or {})
+    ledger = controller.get("timed_request_ledger")
+    if not isinstance(ledger, Mapping) or not ledger:
+        ledger = controller.get("timed_request_outcomes")
+    ledger_ids: set[int] = set()
+    if isinstance(ledger, Mapping):
+        for raw_id, raw in ledger.items():
+            rid = _int_id(raw_id)
+            if rid is None or not isinstance(raw, Mapping):
+                continue
+            ledger_ids.add(rid)
+            item = _ensure(rid)
+            for key, value in raw.items():
+                if value is None:
+                    continue
+                if key == "decision":
+                    item["decision"] = str(value)
+                    item["apply_decision"] = str(value)
+                elif key == "physical_step":
+                    item["apply_step"] = value
+                elif key == "visible_runtime_s":
+                    item["visible_runtime_s"] = value
+                else:
+                    item[key] = value
+            decision = str(item.get("decision") or "pending")
+            item["status"] = {
+                "applied": "applied",
+                "ignored": "ignored",
+                "rejected": "rejected",
+            }.get(decision, decision)
+
+    # S9/F-03：合并首响应 0 号来源（准备链快照 + 宿主交付边界）。
+    # 该来源只补控制器账本不知道的准备阶段事实；decision/安装事实仍以
+    # 控制器账本为准（无账本时按真实交付 outcome 记录终态）。
+    initial = initial_response if isinstance(initial_response, Mapping) else None
+    delivery_facts = delivery if isinstance(delivery, Mapping) else None
+    if initial is not None or delivery_facts is not None:
+        item = _ensure(0)
+        if initial is not None:
+            snap = cast(dict[str, Any], _plain(initial))
+            for key in (
+                "submitted_runtime_s",
+                "submit_runtime_s",
+                "request_step",
+                "submit_step",
+                "ready_runtime_s",
+                "origin_step",
+                "origin_runtime_s",
+                "generation",
+            ):
+                if item.get(key) is None and snap.get(key) is not None:
+                    item[key] = snap[key]
+            if (
+                item.get("solver_wall_s") is None
+                and snap.get("solver_wall_s") is not None
+            ):
+                item["solver_wall_s"] = snap["solver_wall_s"]
+                item["wall_source"] = (
+                    snap.get("wall_source") or "perf_counter"
+                )
+            item["is_first_plan"] = True
+            # 0 号准备链事实（只读语义副本；不含私有对象）。
+            item["preparation"] = snap
+            item["preparation_outcome"] = snap.get("outcome")
+            item["preparation_error"] = snap.get("error")
+            item["preparation_wall_s"] = snap.get("preparation_wall_s")
+            item["solver_called"] = snap.get("solver_called")
+            item["failed_phase"] = snap.get("failed_phase")
+            item["phases"] = snap.get("phases")
+        if delivery_facts is not None:
+            delivered = cast(dict[str, Any], _plain(delivery_facts))
+            item["delivery"] = delivered
+            released_flag = bool(delivered.get("released"))
+            visible = delivered.get("visible_runtime_s")
+            visible_step = delivered.get("visible_physical_step")
+            if visible is None and released_flag:
+                # R1-02：已交付但未发球（W=None 的 error/unreachable）同样
+                # 有真实可见边界，不得因未发球被抹掉。
+                visible = delivered.get("release_runtime_s")
+                visible_step = delivered.get("release_physical_step")
+            outcome = str(delivered.get("release_outcome") or "")
+            if released_flag and visible is not None:
+                # 真实消费时刻覆盖“规定 ready 时刻”的任何推测。
+                item["visible_runtime_s"] = visible
+                if visible_step is not None:
+                    # R1-03：同步真实可见物理步（非网格 D0=.012/dt=.005 → 3）。
+                    item["visible_physical_step"] = int(visible_step)
+                if 0 not in ledger_ids and outcome in ("error", "unreachable"):
+                    # F-03/R1-02：已交付 error/unreachable 保留 visible 与
+                    # 真实拒绝语义（即使尚未发球）；但从未安装前缀，
+                    # apply/plan_id/安装哈希必须为空。
+                    item["decision"] = "rejected"
+                    item["apply_decision"] = "rejected"
+                    item["reject_reason"] = (
+                        "ball_unreachable"
+                        if outcome == "unreachable"
+                        else "planner_error"
+                    )
+                    item["status"] = "rejected"
+                    for key in (
+                        "apply_runtime_s",
+                        "apply_step",
+                        "plan_id",
+                        "install_offset",
+                        "accepted_prefix_len",
+                        "source_prefix_sha256",
+                        "solver_control_hash",
+                        "installed_source_hash",
+                    ):
+                        item[key] = None
+                elif 0 not in ledger_ids:
+                    # R1-03：没有真实 MPC 账本（Target 准备异常/无 controller）
+                    # 时只保留可见边界，绝不用 visible 伪造 apply/安装事实。
+                    for key in (
+                        "apply_runtime_s",
+                        "apply_step",
+                        "plan_id",
+                        "install_offset",
+                        "accepted_prefix_len",
+                        "source_prefix_sha256",
+                        "solver_control_hash",
+                        "installed_source_hash",
+                    ):
+                        item[key] = None
+            else:
+                # 未交付（发球前结束，或已开始发球但首响应始终不可见，例如
+                # D0=None）：visible/apply/plan_id 必须
+                # 为空，不把私有计算错误提前锁存为公开执行事实。
+                for key in (
+                    "visible_runtime_s",
+                    "visible_physical_step",
+                    "apply_runtime_s",
+                    "apply_step",
+                    "plan_id",
+                    "install_offset",
+                    "accepted_prefix_len",
+                    "source_prefix_sha256",
+                    "solver_control_hash",
+                    "installed_source_hash",
+                ):
+                    item[key] = None
+                # F-03/Codex 反例：未交付时 0 号来源只保留准备链与交付
+                # disposition，不得声称任何决策/安装边界（decision 也保持空）。
+                item["decision"] = None
+                item["apply_decision"] = None
+                item["status"] = "ignored"
+                disposition = str(delivered.get("disposition") or "")
+                if disposition == "never_visible":
+                    item["reject_reason"] = "first_response_never_visible"
+                elif disposition == "ended_before_visible":
+                    item["reject_reason"] = "run_ended_before_visible"
+                else:
+                    item["reject_reason"] = (
+                        "first_response_released_not_served"
+                    )
+
+    for item in facts.values():
+        if item["request_step"] is None:
+            item["request_step"] = item["submit_step"]
+        if item["submit_step"] is None:
+            item["submit_step"] = item["request_step"]
+        if item["submit_runtime_s"] is None:
+            item["submit_runtime_s"] = item["submitted_runtime_s"]
+        if item["submitted_runtime_s"] is None:
+            item["submitted_runtime_s"] = item["submit_runtime_s"]
+        if item["wall_time_s"] is None and item["solver_wall_s"] is not None:
+            item["wall_time_s"] = item["solver_wall_s"]
+            item["wall_source"] = item.get("wall_source") or "perf_counter"
+        if item["identity_sha256"] is None:
+            item["identity_sha256"] = item.get("identity_hash")
+        if item["identity_hash"] is None:
+            item["identity_hash"] = item.get("identity_sha256")
+        # R2-05：发球后虚拟时钟 clock=L+n·dt，提交边界即规划起点；事件
+        # 日志缺 origin 时按请求 step 回填，避免 pending 请求无法核对
+        # 规划 horizon 与 H 边界。
+        if item["origin_step"] is None and item["request_step"] is not None:
+            item["origin_step"] = item["request_step"]
+        if item["origin_runtime_s"] is None:
+            item["origin_runtime_s"] = item["submitted_runtime_s"]
+        # R2-05：回合结束时仍在途的请求必须落为终态 disposition，
+        # 不得留 ``pending`` 冒充完成状态（其从未安装过控制）。
+        decision = str(item.get("decision") or "pending")
+        # F-03/Codex 反例：只有真正提交过的在途请求才落终态 disposition；
+        # 未提交的首响应（submit_events=0）保持 decision/apply_decision 为空。
+        if int(item.get("submit_events") or 0) > 0 and decision in (
+            "pending",
+            "submitted",
+            "consumed",
+        ):
+            item["decision"] = "ignored"
+            item["apply_decision"] = "ignored"
+            item["reject_reason"] = "run_ended_before_visible"
+            item["status"] = "ignored"
+        if str(item.get("decision")) != "applied":
+            item["plan_id"] = None
+    ordered = [facts[key] for key in sorted(facts)]
+    rejected_by_reason = dict(controller.get("rejected_by_reason") or {})
+    return {
+        "requests": ordered,
+        "accepted_plans": int(controller.get("accepted_plans", 0) or 0),
+        "rejected_total": int(controller.get("rejected", 0) or 0),
+        "rejected_by_reason": {
+            str(reason): int(count)
+            for reason, count in rejected_by_reason.items()
+        },
+    }
+
+
+def _timing_report_hashes(
+    trace: Sequence[Mapping[str, Any]],
+    requests: Sequence[Mapping[str, Any]],
+) -> dict[str, str]:
+    """计算控制序列与请求记录的内容哈希（R1-10 可复核安装序列）。"""
+
+    def _digest(payload: Any) -> str:
+        encoded = json.dumps(
+            payload, sort_keys=True, ensure_ascii=False, default=str
+        ).encode("utf-8")
+        return hashlib.sha256(encoded).hexdigest()
+
+    return {
+        "controls_sha256": _digest([dict(item) for item in trace]),
+        "requests_sha256": _digest([dict(item) for item in requests]),
+    }
+
+
+def _build_timing_report(
+    *,
+    metrics: Mapping[str, Any],
+    timing: TimingExperimentSpec,
+    world: Any,
+    observation_steps: int,
+    main_cutoff_step: int,
+    wall_time_s: float,
+) -> dict[str, Any]:
+    """构造 ``r1d_timing_v1`` 时序报告（纯投影，不参与门禁）。
+
+    C3：报告只读取回合结束时的最终 ``result.metrics``：其中已包含首响应
+    快照/交付、唯一的规范请求记录 ``timing_request_facts``、归一后的终态、
+    接触三态与末状态。报告不再接收 raw/result 双源，也不再重新归并请求、
+    读取 live 控制器或重判评价优先级；需要追溯时可读同一 metrics 中的
+    ``timing_request_log`` 来源快照。
+
+    Args:
+        metrics: 最终结果 metrics（唯一事实来源）。
+        timing: 实验时序规格。
+        world: World 快照（dt/total_horizon/follow 等参数事实）。
+        observation_steps: 原协议总观察步数 T。
+        main_cutoff_step: 主控制段绝对截止步。
+        wall_time_s: 回合墙钟耗时（秒）。
+
+    Returns:
+        ``r1d_timing_v1`` 报告字典（JSON-safe）。
+    """
+    request_facts = metrics.get("timing_request_facts")
+    if not isinstance(request_facts, Mapping):
+        raise KeyError(
+            "timing_report 需要回合结束时的规范请求记录 "
+            "metrics['timing_request_facts']"
+        )
+    evaluation = metrics.get("timing_evaluation")
+    served = bool(metrics.get("served", False))
+    serve_runtime_s = metrics.get("serve_runtime_s")
+    release_runtime = metrics.get("release_runtime_s")
+    release_outcome = metrics.get("release_outcome")
+    final_state_raw = metrics.get("timed_final_state")
+    final_state: np.ndarray | None = (
+        np.asarray(final_state_raw, dtype=float)
+        if final_state_raw is not None
+        else None
+    )
+    trace = list(metrics.get("timed_control_trace") or ())
+    jt_steps = sum(
+        1
+        for item in trace
+        if item.get("control_source") in ("jt", "buffer_fallback")
+    )
+    policy_steps = sum(
+        1 for item in trace if item.get("control_source") == "policy_stop"
+    )
+    jt_longest = 0
+    current = 0
+    for item in trace:
+        if item.get("control_source") in ("jt", "buffer_fallback"):
+            current += 1
+            jt_longest = max(jt_longest, current)
+        else:
+            current = 0
+    events = dict(metrics.get("timing_events") or {})
+    # R2-05：timing_events 不得携带与 report.controls 冲突的控制序列
+    # 副本；控制序列唯一权威为 report.controls。
+    events.pop("control_trace", None)
+    requests = list(request_facts.get("requests") or ())
+    hashes = _timing_report_hashes(trace, requests)
+    stop_reason_value = metrics.get("stop_reason")
+    # F-02/S8：整体执行停止优先取最终归一原因（planner_error/安全停止/
+    # 超时/取消），否则退回 runner 原始 stop_reason（正常/不可达语义）。
+    normalized_stop = metrics.get("execution_stop_reason")
+    mpc_done_value = bool(metrics.get("mpc_done", False))
+    # F-02/S8：恢复是否尝试只取实际调用事实，缺失即 False；不再用
+    # ``recovery_not_run`` 反推（早退/未发球分支没有该键会被误判为尝试过）。
+    recovery_attempted = bool(metrics.get("recovery_attempted", False))
+    recovery_facts = {
+        "attempted": recovery_attempted,
+        "start_step": metrics.get("recovery_start_step"),
+        "end_step": metrics.get("recovery_end_step"),
+        "steps": metrics.get("recovery_steps"),
+        "executed_physical_steps": metrics.get(
+            "recovery_executed_physical_steps"
+        ),
+        "safe_steps": metrics.get("recovery_safe_steps"),
+        "violation_steps": metrics.get("recovery_violation_steps"),
+        "failed": metrics.get("recovery_failed"),
+        "failure_reason": metrics.get("recovery_failure_reason"),
+        "terminal_fact": metrics.get("recovery_terminal_fact"),
+        "hold_steps": metrics.get("recovery_hold_steps"),
+    }
+    record_errors = list(metrics.get("timed_record_errors") or ())
+    # R1-10：采样完整性（是否完整覆盖观察窗口）与接触结论分开；接触
+    # 结论只来自既有评价/物理接触事实，截断且无接触时为 unknown。
+    total_steps = int(metrics.get("total_steps", 0) or 0)
+    # R1-02/R2-03：采样完整性与接触三态由既有最终事实装配一次生成并写入
+    # 最终 metrics（评价采集前同步采样、_export_timed_contact_facts 生成
+    # 接触三态），报告只做纯投影；这里禁止再从嵌套原评价/其它来源二次裁决，
+    # 避免输入不变性被破坏。
+    sampling_complete = bool(metrics.get("sampling_complete", False))
+    contact_outcome = str(metrics.get("contact_outcome") or "unknown")
+    if contact_outcome not in ("qualified", "not_qualified", "unknown"):
+        raise ValueError(
+            f"最终 metrics 的 contact_outcome 非法：{contact_outcome!r}"
+        )
+    # R2-11：规划/控制器终态与观察完整性分栏；controller_done 来自
+    # runner 真实终态事实（phase=="done"），不是 observation_complete 代理。
+    controller_done = bool(
+        metrics.get("controller_terminal", mpc_done_value)
+    )
+    # R1-01：规划终态（恢复前主段原因）来自预恢复快照，避免恢复取消/
+    # 超时 latch 覆写；最终执行停止原因由归一后 execution_stop_reason 单独表达。
+    planning_stop_reason = metrics.get("planning_stop_reason")
+    if planning_stop_reason is None:
+        planning_stop_reason = stop_reason_value
+    planning_terminal = {
+        "reached": planning_stop_reason is not None,
+        "reason": planning_stop_reason,
+        "controller_done": controller_done,
+        "mpc_done": mpc_done_value,
+        "source": "pre_recovery_stop_reason",
+    }
+    # R2-02：随挥事实（原 FollowThroughPolicy：触发步 + 配置步数个控制）。
+    follow_entries = [
+        item
+        for item in trace
+        if "follow" in str(item.get("control_source", "")).lower()
+    ]
+    follow_steps_config = int(
+        getattr(world, "follow_through_steps", 0) or 0
+    )
+    follow_reason: str | None = None
+    if follow_steps_config > 0 and not follow_entries:
+        follow_reason = f"not_triggered_before_stop:{stop_reason_value}"
+    follow_through = {
+        "configured_steps": follow_steps_config,
+        "triggered": bool(follow_entries),
+        "control_count": len(follow_entries),
+        "trigger_step": (
+            int(follow_entries[0].get("physical_step", -1))
+            if follow_entries
+            else None
+        ),
+        "trigger_control_semantics": (
+            "trigger_step_plus_configured_steps"
+        ),
+        "reason": follow_reason,
+    }
+    # R2-05：timing_events 的观察/停止/采样事实同步为最终权威值。
+    events["stop_reason"] = stop_reason_value
+    events["observation_complete"] = bool(
+        metrics.get("observation_complete", False)
+    )
+    events["sampling_complete"] = bool(sampling_complete)
+    effective_parameters = {
+        "dt": float(getattr(world, "dt", 0.0)),
+        "total_horizon": int(getattr(world, "total_horizon", 0) or 0),
+        "follow_through_steps": int(
+            getattr(world, "follow_through_steps", 0) or 0
+        ),
+        "observation_steps": int(observation_steps),
+        "main_cutoff_step": int(main_cutoff_step),
+        "total_steps": total_steps,
+    }
+    timing_events_facts = metrics.get("timing_events")
+    preparation_wall = 0.0
+    if isinstance(timing_events_facts, Mapping):
+        preparation_wall = float(
+            timing_events_facts.get("preparation_wall_s") or 0.0
+        )
+    final_q = None
+    final_qdot = None
+    if final_state is not None and np.size(final_state) > 0:
+        arr = np.asarray(final_state, dtype=float)
+        final_q = arr[: max(0, arr.size // 2)]
+        final_qdot = arr[arr.size // 2 :]
+    return {
+        "schema": "r1d_timing_v1",
+        "dt": float(getattr(world, "dt", 0.0)),
+        "spec": {
+            "prepare_wait_s": timing.prepare_wait_s,
+            "first_response_delay_s": timing.first_response_delay_s,
+            "replan_delay_cycle_s": list(timing.replan_delay_cycle_s),
+            "exhaustion_policy": timing.exhaustion_policy,
+        },
+        "served": bool(served),
+        "serve_runtime_s": serve_runtime_s,
+        "release": {
+            "runtime_s": release_runtime,
+            "outcome": release_outcome,
+            "physical_step": metrics.get("release_physical_step"),
+            "preparation_wall_s": preparation_wall,
+        },
+        "observation_steps": int(observation_steps),
+        "main_cutoff_step": int(main_cutoff_step),
+        "stop": {
+            # R1-01：`reason` 优先最终归一执行停止原因（如恢复首步
+            # tcp_speed 拒绝），未发生执行停止时回退主段规划终态；
+            # planning_terminal 独立保留恢复前主段原因。
+            "reason": normalized_stop or stop_reason_value,
+            "execution_stop_reason": normalized_stop,
+            "planning_stop_reason": planning_stop_reason,
+            "observation_complete": bool(metrics.get("observation_complete", False)),
+            "mpc_done": mpc_done_value,
+            "timed_out": bool(metrics.get("timed_out", False)),
+            "cancelled": bool(metrics.get("cancelled", False)),
+            "unsafe": bool(metrics.get("unsafe", False)),
+            "recovery_attempted": recovery_attempted,
+        },
+        # R2-04/R2-11：策略停止/规划失败/执行停止与规划终态分栏记录，
+        # 不再用失败的恢复结果伪装安全停。
+        "timed_stop": {
+            "reason": normalized_stop or stop_reason_value,
+            "mpc_done": mpc_done_value,
+            "recovery_attempted": recovery_attempted,
+            "planning_failed": bool(metrics.get("planning_failed", False)),
+            "planner_error": metrics.get("planner_error"),
+            "execution_stop_reason": metrics.get("execution_stop_reason"),
+            "safety_stop_count": metrics.get("safety_stop_count"),
+        },
+        "recovery": recovery_facts,
+        "record_errors": record_errors,
+        "execution": {
+            "total_steps": int(metrics.get("total_steps", 0)),
+            "safe_steps": int(metrics.get("safe_steps", 0)),
+            "completed_execute_calls": int(
+                metrics.get("completed_execute_calls", 0)
+            ),
+            "recovery_hold_steps": sum(
+                1
+                for item in trace
+                if item.get("control_source") == "recovery_hold"
+            ),
+        },
+        "requests": requests,
+        "request_ledger": requests,
+        "request_events": list(metrics.get("timing_request_log") or ()),
+        "controls": trace,
+        "jt": {
+            "cumulative_steps": int(jt_steps),
+            "longest_run": int(jt_longest),
+        },
+        "policy_stop_steps": int(policy_steps),
+        "timing_events": events,
+        "wall_time_s": float(wall_time_s),
+        "evaluation": evaluation,
+        "final_state": {
+            "q": final_q,
+            "qdot": final_qdot,
+        },
+        "effective_parameters": effective_parameters,
+        "preview": {
+            # 预告首轨迹来自 scheduled_serve 目标准备，不等于传感器观测。
+            "mode": "scheduled_serve",
+            "source": "target_preparation",
+            "release_physical_step": metrics.get("release_physical_step"),
+        },
+        "sampling_complete": bool(sampling_complete),
+        "mpc_done": mpc_done_value,
+        "controller_done": controller_done,
+        "controller_terminal": {
+            "reached": controller_done,
+            "reason": stop_reason_value,
+        },
+        "planning_terminal": planning_terminal,
+        "follow_through": follow_through,
+        "contact_outcome": contact_outcome,
+        "recovery_hold_completed": bool(
+            metrics.get("recovery_hold_completed", False)
+        ),
+        "request_facts": request_facts,
+        "hashes": hashes,
+    }
+
+
+def _attach_timed_execution_trajectories(
+    result: V12EpisodeResult,
+    *,
+    sim_component: Any,
+    serve_runtime_s: float,
+    dt: float,
+) -> V12EpisodeResult:
+    """把真实执行器 history 投影到不可达终态结果（R1-08）。
+
+    不可达/未绑定终态此前用空轨迹重建结果，丢弃了已执行的 WAIT/制动
+    U/X/球状态。这里只读执行器公开 history（与 history 首帧同帧对齐的
+    X/ball_pos/ball_vel 与 U），通过 ``replace`` 写回，不重算任何物理量。
+
+    Args:
+        result: 旧结果对象（其余字段保持不变）。
+        sim_component: 已真实执行的 :class:`SimComponent`（或同接口替身）。
+        serve_runtime_s: 发球虚拟时刻 L（time 轴起点）。
+        dt: 物理步长（秒）。
+
+    Returns:
+        带真实轨迹的结果；history 不可用/不同帧时原样返回。
+    """
+    try:
+        X = np.asarray(
+            getattr(sim_component, "X_history", []) or [], dtype=float,
+        )
+        U = np.asarray(
+            getattr(sim_component, "U_history", []) or [], dtype=float,
+        )
+    except Exception:  # pragma: no cover - history 异常时保留旧事实
+        logger.exception("读取 timed 执行轨迹失败，保留既有证据")
+        return result
+    if U.ndim != 2 or X.ndim != 2 or U.shape[0] == 0:
+        return result
+    n_steps = int(U.shape[0])
+    if X.shape[0] != n_steps + 1:
+        return result
+    ball_pos = np.asarray(
+        getattr(sim_component, "ball_pos_history", []) or [], dtype=float,
+    )
+    ball_vel = np.asarray(
+        getattr(sim_component, "ball_vel_history", []) or [], dtype=float,
+    )
+    if ball_pos.ndim != 2 or ball_pos.shape[0] != n_steps + 1:
+        ball_pos = np.repeat(
+            np.asarray(result.ball_pos[-1], dtype=float).reshape(1, -1),
+            n_steps + 1,
+            axis=0,
+        )
+    if ball_vel.ndim != 2 or ball_vel.shape[0] != n_steps + 1:
+        ball_vel = np.repeat(
+            np.asarray(result.ball_vel[-1], dtype=float).reshape(1, -1),
+            n_steps + 1,
+            axis=0,
+        )
+    time_axis = float(serve_runtime_s) + np.arange(
+        n_steps + 1, dtype=float,
+    ) * float(dt)
+    return replace(
+        result,
+        X=X.copy(),
+        U=U.copy(),
+        ball_pos=ball_pos.copy(),
+        ball_vel=ball_vel.copy(),
+        time=time_axis,
+    )
+
+
+def _export_timed_contact_facts(
+    metrics: dict[str, Any],
+    *,
+    evaluation: Any,
+) -> None:
+    """在既有最终事实装配处一次生成接触三态（R1-02/R2-03）。
+
+    R2-03：采样完整性的唯一同步点在评价采集之前（由最终安全证据写入
+    ``metrics["sampling_complete"]`` 一次），本函数只消费该最终事实，不再
+    接收第二份安全证据、也不重复写采样键。接触三态取原评价
+    ``contact_success`` 与最终 ``sampling_complete``/``observation_complete``
+    的组合，写入最终 metrics 供结果层与报告层唯一消费；报告不再从嵌套
+    评价二次推导。
+
+    Args:
+        metrics: 回合最终可变 metrics（读 ``sampling_complete``/
+            ``observation_complete``，写入 ``contact_outcome``）。
+        evaluation: 原评价对象（可为 None/被超时取消跳过）。
+    """
+    sampling_complete = bool(metrics.get("sampling_complete", False))
+    observation_complete = bool(metrics.get("observation_complete", False))
+    contact_success: bool | None = None
+    if isinstance(evaluation, Mapping):
+        raw_success = evaluation.get("contact_success")
+        if raw_success is None:
+            contact = evaluation.get("contact")
+            if isinstance(contact, Mapping):
+                raw_success = contact.get("contact_success")
+        if isinstance(raw_success, bool):
+            contact_success = raw_success
+    if contact_success is True:
+        contact_outcome = "qualified"
+    elif contact_success is False:
+        contact_outcome = (
+            "not_qualified"
+            if (sampling_complete and observation_complete)
+            else "unknown"
+        )
+    else:
+        contact_outcome = "unknown"
+    metrics["contact_outcome"] = contact_outcome
+
+
+def _run_timed_v12_episode(
+    config: ResolvedV12Config,
+    *,
+    timing: TimingExperimentSpec,
+    dump_trajectory: Path | None,
+    first_plan_flight: bool | UnsetType,
+    always_collision: bool | UnsetType,
+    ball_speed_perturb_pct: float | UnsetType,
+    fixed_direction: bool | UnsetType,
+    hit_direction: tuple[float, float, float] | None | UnsetType,
+    post_exec_hooks: tuple[Callable[[object], None], ...],
+    limits_config: Path | None | UnsetType,
+    max_tcp: float | None | UnsetType,
+    terminal_exempt_steps: int | None | UnsetType,
+    dq_max_fraction: float | None | UnsetType,
+    ball_initial_state: tuple[np.ndarray, np.ndarray] | None,
+    evaluation_protocol: EvaluationProtocol | None,
+    physics_override: PhysicsOverride | None,
+    deadline_monotonic: float | None,
+    robot_builder: Callable[[ResolvedV12Config], V12RobotBundle],
+    mpc_controller_cls: Callable[..., Any],
+    sim_component_cls: Callable[..., Any],
+    cancellation: CancellationToken | None,
+    objective_evidence: Any | None,
+    run_contract_version: str | None,
+) -> V12EpisodeResult:
+    """执行一次显式 timing 回合（S5）：准备→延迟首响应→发球→受检执行→证据。"""
+    # 延迟导入避免 execution ↔ runner/assembly 的模块级循环。
+    from src.ilqt.episode_runner import EpisodeRunner
+
+    _validate_timed_options(
+        config,
+        timing=timing,
+        dump_trajectory=dump_trajectory,
+        physics_override=physics_override,
+        evaluation_protocol=evaluation_protocol,
+        first_plan_flight=first_plan_flight,
+        always_collision=always_collision,
+        ball_speed_perturb_pct=ball_speed_perturb_pct,
+        fixed_direction=fixed_direction,
+        hit_direction=hit_direction,
+        limits_config=limits_config,
+        max_tcp=max_tcp,
+        terminal_exempt_steps=terminal_exempt_steps,
+        dq_max_fraction=dq_max_fraction,
+    )
+    assert evaluation_protocol is not None  # _validate_timed_options 已保证
+    # R1-09：timed 回合与旧路径共用同一个目标/执行证据记录器，占位/计划尝试
+    # 与逐执行 begin/complete 都由该记录器承载（8 产物不得为空）。
+    if objective_evidence is None:
+        objective_evidence = _create_objective_evidence()
+    t_start = time.perf_counter()
+    world = prepare_episode_world(
+        config,
+        first_plan_flight=first_plan_flight,
+        always_collision=always_collision,
+        ball_speed_perturb_pct=ball_speed_perturb_pct,
+        fixed_direction=fixed_direction,
+        hit_direction=hit_direction,
+        limits_config=limits_config,
+        max_tcp=max_tcp,
+        terminal_exempt_steps=terminal_exempt_steps,
+        dq_max_fraction=dq_max_fraction,
+        ball_initial_state=ball_initial_state,
+        physics_override=None,
+        robot_builder=robot_builder,
+    )
+    observation_steps = int(evaluation_protocol.total_steps)
+    main_cutoff_step = int(world.total_horizon + world.follow_through_steps)
+    early_stop = _resolve_prepare_early_stop(deadline_monotonic, cancellation)
+    if early_stop is not None:
+        legacy_prep = _legacy_unreachable_preparation(world)
+        result = build_early_stop_result(
+            legacy_prep,
+            cause=early_stop,
+            safety_evidence=None,
+            evaluation_skipped_reason=(
+                "wall_timeout" if early_stop == "timed_out" else "cancelled"
+            ),
+        )
+        metrics: dict[str, Any] = {
+            "stop_reason": early_stop,
+            "served": False,
+            "timed_out": early_stop == "timed_out",
+            "cancelled": early_stop == "cancelled",
+            "total_steps": 0,
+            "safe_steps": 0,
+            "unsafe": False,
+            "completed_execute_calls": 0,
+            "timed_control_trace": [],
+            # F-02/S8：prepare 边界早退不是不可达、也未尝试恢复。
+            "ball_unreachable": False,
+            "recovery_attempted": False,
+        }
+        _ensure_timing_report_facts(metrics, result)
+        _merge_timed_metrics(result, metrics)
+        timing_report = _build_timing_report(
+            metrics=dict(result.metrics),
+            timing=timing,
+            world=world,
+            observation_steps=observation_steps,
+            main_cutoff_step=main_cutoff_step,
+            wall_time_s=time.perf_counter() - t_start,
+        )
+        return replace(result, timing_report=timing_report)
+
+    timed_assembly = assemble_timed_world(
+        world, sim_component_cls=sim_component_cls
+    )
+    runner = EpisodeRunner(
+        # timed 模式下候选控制器在首响应可见时经 bind_controller 绑定；
+        # 构造期显式传 None 是规范 §3.2 允许的唯一入口。
+        mpc=None,  # type: ignore[arg-type]
+        perception=timed_assembly.perception,
+        safety=timed_assembly.safety,
+        executor=timed_assembly.sim_component,
+        post_exec_hooks=list(post_exec_hooks),
+        objective_evidence=objective_evidence,
+    )
+
+    # R1-06/D-002：评价协议必须真实生效——timed 相位不以真实窗口倒计时作
+    # 豁免预算，但安全器仍需协议 k_hit 事实；它必须严格大于终段豁免步数，
+    # 否则协议约束与执行语义矛盾，直接拒绝（不改 RobotLimits/阈值）。
+    if evaluation_protocol is not None:
+        protocol_k_hit = getattr(evaluation_protocol, "k_hit_remaining", None)
+        if protocol_k_hit is not None:
+            k_hit_value = int(protocol_k_hit)
+            terminal_exempt = int(world.limits.terminal_exempt_steps)
+            if k_hit_value <= terminal_exempt:
+                raise ValueError(
+                    "评价协议 k_hit_remaining"
+                    f"({k_hit_value}) 必须大于 terminal_exempt_steps"
+                    f"({terminal_exempt})，timed 回合禁止终段豁免"
+                )
+            timed_assembly.safety.k_hit_remaining = k_hit_value
+    response = prepare_initial_response(
+        world,
+        controller_factory=lambda w, tgt: _default_timed_controller_factory(
+            w,
+            tgt,
+            timing=timing,
+            execution_safety=timed_assembly.execution_safety,
+            mpc_controller_cls=mpc_controller_cls,
+            objective_evidence=objective_evidence,
+        ),
+        delay_s=timing.first_response_delay_s,
+        start_runtime_s=0.0,
+        # R1-01：规划输入、执行器 live 球态与 history 首帧必须同源——
+        # 使用 World 阶段真实安装并记录的 p0_real/v0_real，而不是名义
+        # p0/v0（球速扰动时二者不同）。
+        ball_pos=world.p0_real,
+        ball_vel=world.v0_real,
+    )
+    dt = float(world.dt)
+    metrics = runner.run_timed(
+        response=response,
+        timing=timing,
+        serve_runtime_s=timing.prepare_wait_s,
+        observation_steps=observation_steps,
+        main_cutoff_step=main_cutoff_step,
+        dt=dt,
+        max_steps=observation_steps,
+        plan_deadline_step=int(world.total_horizon),
+        deadline_monotonic=deadline_monotonic,
+        cancellation=cancellation,
+    )
+    wall_time_s = time.perf_counter() - t_start
+    served = bool(metrics.get("served", False))
+    package = getattr(runner, "_timed_released_package", None)
+    target = getattr(package, "target", None)
+    mpc = getattr(runner, "_mpc", None)
+    # 注意：此处必须跳过旧路径的第二次 ``bundle.reset()``。timed 分支的安全
+    # 观察证据以 live ``data.time`` 为权威物理步来源（严格时间合同），运行
+    # 结束后若复位世界时钟，会把已执行 500 步的权威值归零并被判
+    # sample_count_mismatch；恢复保持与结果构造都不依赖本次复位。
+    if target is not None:
+        prep = compose_episode_preparation(world, target, reset_env=False)
+    else:
+        prep = _legacy_unreachable_preparation(world)
+    final_state: np.ndarray | None = None
+    served_with_target = bool(
+        served
+        and mpc is not None
+        and target is not None
+        and target.hit_info is not None
+    )
+    assembly: Any = None
+    eval_assembly: Any = None
+    recovery: RecoveryOutcome
+    if served_with_target:
+        assembly = _build_timed_episode_assembly(
+            world=world,
+            timed_assembly=timed_assembly,
+            runner=runner,
+            mpc=mpc,
+            objective_evidence=objective_evidence,
+        )
+        stop_reason = str(metrics.get("stop_reason") or "")
+        # R2-04/R2-11：只有控制器到达规划终态（mpc_done）才进入既有
+        # 正常完成恢复；观察窗口步数耗尽（max_steps）或策略/执行停止
+        # 都不是正常完成，不得再借恢复段伪装成功。
+        metrics["planning_stop_reason"] = stop_reason or None
+        normal_completion = (
+            stop_reason == "mpc_done"
+            and not bool(metrics.get("unsafe", False))
+            and not bool(metrics.get("timed_out", False))
+            and not bool(metrics.get("cancelled", False))
+        )
+        total_steps = int(metrics.get("total_steps", 0))
+        if normal_completion:
+            recovery = run_recovery_hold(
+                prep=prep,
+                assembly=assembly,
+                protocol=evaluation_protocol,
+                run_metrics=metrics,
+                start_step=total_steps,
+                deadline_monotonic=deadline_monotonic,
+                cancellation=cancellation,
+                step_contract="timed_braking",
+                objective_evidence=objective_evidence,
+                post_exec_hooks=post_exec_hooks,
+            )
+        else:
+            # R2-04：策略停止/规划失败/执行停止不得伪造 ``failed=True``
+            # 的恢复结果；恢复段未执行是独立状态，由 timed_stop/recovery
+            # 分栏记录真实停止来源，原评价仍照常采集。
+            recovery = RecoveryOutcome(
+                start_step=total_steps,
+                end_step=total_steps,
+                steps=0,
+                failed=False,
+                failure_reason=None,
+            )
+        _merge_timed_recovery_metrics(
+            metrics,
+            recovery=recovery,
+            observation_steps=observation_steps,
+            dt=dt,
+        )
+        # F-01/S8：恢复段安全失败进入原结果归一的桥接已下沉到 merge；
+        # 是否尝试恢复按实际调用记录。
+        metrics["recovery_attempted"] = bool(normal_completion)
+        eval_assembly = assembly
+    else:
+        metrics = dict(metrics)
+        # R3-02：不可达/错误按真实计算终态归一，不因早退构造器一律
+        # 写 ok/completed/ball_unreachable；只有真实 unreachable 才标来球
+        # 不可达，规划错误（含 Target 准备异常）保留 planner_error。
+        # F-02/S8/R2-02：所有 timed 早退分支都必须显式给出真实不可达事实。
+        _delivery = metrics.get("timing_first_response_delivery")
+        _released = bool(
+            isinstance(_delivery, Mapping) and _delivery.get("released")
+        )
+        _outcome = (
+            str(_delivery.get("release_outcome") or "")
+            if isinstance(_delivery, Mapping)
+            else ""
+        )
+        metrics["ball_unreachable"] = bool(
+            (served and str(metrics.get("stop_reason")) == "unreachable")
+            or (not served and _released and _outcome == "unreachable")
+        )
+        metrics.setdefault("planning_stop_reason", metrics.get("stop_reason"))
+        metrics["recovery_attempted"] = False
+        total_steps = int(metrics.get("total_steps", 0) or 0)
+        recovery = RecoveryOutcome(
+            start_step=total_steps,
+            end_step=total_steps,
+            steps=0,
+            failed=False,
+            failure_reason=None,
+        )
+        if served:
+            # R1-08/R2-04：served 但无可执行目标时，保留真实等待/制动
+            # 执行事实与失败来源；评价仍按同一尾部归一。
+            metrics.setdefault("timed_evidence_source", "served_runtime")
+            eval_assembly = types.SimpleNamespace(
+                sim_component=timed_assembly.sim_component,
+                safety=timed_assembly.safety,
+                contact_observer=getattr(
+                    timed_assembly, "contact_observer", None
+                ),
+                contact_face_geom_name=getattr(
+                    timed_assembly, "contact_face_geom_name", None
+                ),
+            )
+        else:
+            metrics.setdefault("timed_evaluation_skipped_reason", "never_served")
+    # C3：两条 served 分支共用一次安全归一、采样权威同步与评价采集。
+    safety_evidence: Any | None = None
+    evaluation: Any | None = None
+    evaluation_evidence: Any | None = None
+    if eval_assembly is not None:
+        _, safety_evidence = _finalize_phase_safety(
+            eval_assembly, metrics, recovery
+        )
+        # R3-04.1：采样完整性以恢复后最终原安全证据为准，不得沿用恢复前
+        # runner 的中间值；该事实与 observation_complete 分栏。
+        if isinstance(safety_evidence, Mapping):
+            final_sampling = safety_evidence.get("sampling_complete")
+            if isinstance(final_sampling, bool):
+                metrics["sampling_complete"] = final_sampling
+        if not bool(metrics.get("timed_out", False)) and not bool(
+            metrics.get("cancelled", False)
+        ):
+            # R3-02：评分异常必须按 assessment 原合同向上传播（不得吞成
+            # status=ok）；超时/取消仍不采集（真实未执行事实）。
+            evaluation_evidence = evidence_module.capture_evaluation_evidence(
+                prep=prep,
+                assembly=eval_assembly,
+                run_metrics=metrics,
+                recovery=recovery,
+                wall_time_s=wall_time_s,
+                safety_evidence=safety_evidence,
+                face_geom_name=getattr(
+                    eval_assembly, "contact_face_geom_name", None
+                ),
+            )
+            evaluation = scoring_module.evaluate_evidence(
+                evaluation_evidence,
+                evaluation_protocol,
+                evaluation_contract_version=run_contract_version,
+            )
+        else:
+            metrics["timed_evaluation_skipped_reason"] = (
+                "wall_timeout"
+                if bool(metrics.get("timed_out", False))
+                else "cancelled"
+            )
+    # R1-02/R2-03：采样完整性已在评价采集前由最终安全证据同步一次；
+    # 接触三态在此消费最终 metrics 一次生成，结果层与报告层只读。
+    _export_timed_contact_facts(metrics, evaluation=evaluation)
+    if served_with_target:
+        final_state = np.asarray(
+            timed_assembly.sim_component.get_arm_state(), dtype=float
+        ).copy()
+        result = build_result(
+            prep=prep,
+            assembly=assembly,
+            run_metrics=metrics,
+            x_current=final_state,
+            t_total_start=t_start,
+            t_mpc_end=time.perf_counter(),
+            post_hit_steps=0,
+            post_hit_skipped_reason="evaluation_protocol",
+            dump_trajectory=None,
+            evaluation=evaluation,
+            physics_snapshot=world.physics_snapshot,
+            evaluation_evidence=evaluation_evidence,
+            safety_evidence=safety_evidence,
+            objective_evidence=_objective_evidence_snapshot(objective_evidence),
+        )
+    else:
+        result = build_unreachable_result(
+            prep,
+            evaluation=evaluation,
+            physics_snapshot=world.physics_snapshot,
+            evaluation_evidence=evaluation_evidence,
+            safety_evidence=safety_evidence,
+            objective_evidence=_objective_evidence_snapshot(objective_evidence),
+            # R3-02：把真实运行终态透传给不可达结果层归一。
+            run_metrics=metrics,
+        )
+        # R1-02：真实不可达事实必须进入最终 metrics（结果层的
+        # ``unreachable`` 只表达“未进入主段”，不区分目标不可达/规划错误）。
+        if "ball_unreachable" not in result.metrics:
+            result.metrics["ball_unreachable"] = bool(
+                metrics.get("ball_unreachable")
+            )
+        # R1-08：终态不可达也不得丢弃已真实执行的 WAIT/制动轨迹。
+        result = _attach_timed_execution_trajectories(
+            result,
+            sim_component=timed_assembly.sim_component,
+            serve_runtime_s=(
+                float(metrics["serve_runtime_s"])
+                if metrics.get("serve_runtime_s") is not None
+                else 0.0
+            ),
+            dt=float(world.dt),
+        )
+
+    # R1-08：无论是否构造评价，都保留真实执行器末状态/球态/停止来源；
+    # 不可达终态不得丢弃已执行的 WAIT/制动轨迹（trace 已由 runner 记录）。
+    metrics = dict(metrics)
+    metrics.setdefault(
+        "timed_evidence_source",
+        "served_runtime" if served else "pre_serve",
+    )
+    if final_state is None:
+        try:
+            final_state = np.asarray(
+                timed_assembly.sim_component.get_arm_state(), dtype=float
+            ).copy()
+        except Exception:  # pragma: no cover - 执行器异常时保留既有事实
+            logger.exception("读取 timed 终态手臂状态失败，保留既有证据")
+    if final_state is not None:
+        metrics.setdefault(
+            "timed_final_state",
+            np.asarray(final_state, dtype=float).tolist(),
+        )
+        metrics.setdefault(
+            "timed_evidence_source", "served_runtime" if served else "pre_serve"
+        )
+    # C3：回合结束只归并一次——规范请求记录/评价随最终 metrics 进入报告；
+    # 证据投影只补证据键，不覆盖 build_result 已归一终态。
+    _ensure_timing_report_facts(metrics, result)
+    _merge_timed_metrics(result, metrics)
+    report = _build_timing_report(
+        metrics=dict(result.metrics),
+        timing=timing,
+        world=world,
+        observation_steps=observation_steps,
+        main_cutoff_step=main_cutoff_step,
+        wall_time_s=wall_time_s,
+    )
+    # V12EpisodeResult 为冻结 dataclass：timing_report 通过 replace 写入，
+    # 保持旧字段顺序与旧产物键集不变。
+    return replace(result, timing_report=report)

@@ -47,7 +47,7 @@
 | `r1d_mapping.py` | 模型序 ↔ SDK 槽位映射；`q_sdk = sign·q_model + offset` |
 | `r1d_state_buffer.py` | 状态缓存：会话隔离、序号单调、快照不可变 |
 | `r1d_transport.py` | DDS 传输：SDK 懒加载、IDL/CRC 打包、`rt/lowcmd` 发布 / `rt/lowstate` 订阅、close 幂等 |
-| `unitree_r1d_interface.py` | `UnitreeR1DInterface`：控制权获取/释放、看门狗、停止流程、逐 tick 发布 |
+| `unitree_r1d_interface.py` | `UnitreeR1DInterface`：控制权获取/释放、看门狗、停止流程、逐 tick 发布；正式状态读取入口 `get_state_frame()`（raw 35 槽只读）与 `get_arm_state_with_frame()`（同帧 model 14 维+原帧；FAULT 下仅证据读取开放，控制读取与发令限制不变） |
 | `r1d_factory.py` | `build_r1d_arm`：注入面与默认值（构造不 connect） |
 | `r1d_diagnostics.py` | 诊断配置、执行器、采集、cleanup/wait/stop、外部 Git/UTC 来源、旧公共导出；保留旧单关节波形契约 |
 | `diagnostics/` | 纯数据层（证据快照 / 纯评估 / 摘要与写盘），见 [diagnostics/README.md](diagnostics/README.md) |
@@ -98,7 +98,10 @@
 - 旧诊断 schema（保留）：`diagnostic_summary.json`（`verdict ∈ {pass, fail, aborted}`、
   `reasons`、`publish_metrics`、`tracking_metrics`、`stop`、`provenance`）+
   `diagnostic_publish_records.csv` / `diagnostic_samples.csv` / `diagnostic_send_log.csv` +
-  `diagnostic_raw.npz`；read_only 下 publish/send 表必须为空。
+  `diagnostic_raw.npz`；read_only 下 publish/send 表必须为空。发送记录自 S3 起写
+  `r1d_records_v2`：send CSV 用 `call_started_at/call_returned_at`，NPZ 以
+  `send_call_started_at`/`send_call_returned_at` 取代 `send_accepted_at`，两类摘要
+  根键与 NPZ 均带 `records_format`；未知/非有限/逆序调用时刻在任何写盘 IO 前统一拒绝。
 - 新验收 schema（已实现，仅离线/fake 验证）：`r1d_acceptance_summary.json`
   （`r1d_acceptance_v1`）；每次尝试独立目录 `<UTC>-<case>-<side>`，已存在拒绝覆盖；
   记录 code SHA/dirty、SDK/部署环境、机体/side、模板与硬件配置哈希、运行参数、原始
@@ -168,11 +171,14 @@ python -m pytest tests/test_r1d_acceptance.py tests/test_r1d_acceptance_tools.py
 - **logger 名随迁移变化**：模块 logger 由 `src.real.<mod>` 变为 `src.real.r1d.<mod>`
   （`diagnostics` 子包为 `src.real.r1d.diagnostics.<mod>`）。仓库内测试/文档已同步；
   外部日志过滤器若按旧名配置需自行更新。
-- **驱动私有属性为既有集成边界**：验收链读取 `arm._buffer` /
-  `arm._model_state_from_frame` / `arm._transport._clock` 等私有属性，基点
-  `_DiagnosticCollector` 已有同样先例（`getattr(arm, "_buffer", None)`），属于
-  机体 adapter 与诊断层既有的集成边界，不是本次新增的技术债；修改驱动内部字段时
-  需同步这些读取点（由 `tests/test_r1d_acceptance.py` 与诊断测试覆盖）。
+- **状态证据取样改走正式接口（驱动私有属性仍为集成边界）**：S2 起，诊断采集与
+  验收采样经 `get_state_frame()` / `get_arm_state_with_frame()` 读取（FAULT 仅允许
+  尚新鲜缓存的证据读取，控制读取与发令限制不放开）；不再读取 `arm._buffer` /
+  `arm._model_state_from_frame`。运动前置等待与实测锚点仍用公开
+  `arm.get_arm_state()`；共享时基仍读取 `arm._clock` / `arm._transport._clock`，
+  停止指标口径校正属后续非目标；修改驱动内部字段时需同步这些读取点（由
+  `tests/test_r1d_acceptance.py`、`tests/test_r1d_diagnostics.py` 与
+  `tests/test_unitree_r1d_interface.py` 覆盖）。
 
 ## 相关文档
 

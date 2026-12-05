@@ -1052,6 +1052,7 @@ def _unreachable_result(
     evaluation_skipped_reason: str | None = None,
     objective_inputs: Any = None,
     objective_evidence: Mapping[str, Any] | None = None,
+    run_metrics: Mapping[str, Any] | None = None,
 ) -> V12EpisodeResult:
     """构造早退结果（不可达 / prepare 边界到期或取消共用同一 metrics 字面量）。
 
@@ -1197,6 +1198,57 @@ def _unreachable_result(
         metrics["evaluation_skipped_reason"] = evaluation_skipped_reason
 
     # S3/S5：早退路径没有执行步，但仍把 R1D 初始位形检查证据与规范化运行
+    # R3-02：已进入执行但最终不可达/错误的回合必须携带真实运行终态事实
+    # （总步数/安全步/停止原因/规划错误/取消超时），不得由早退构造器一律
+    # 写 total=0、ok/completed、ball_unreachable。只合并白名单字段，避免
+    # 覆盖本构造器冻结的初始位姿/轨迹事实。
+    if run_metrics is not None:
+        for key in (
+            "total_steps",
+            "safe_steps",
+            "mpc_done",
+            "stop_reason",
+            "unsafe",
+            "first_plan_ms",
+            "wall_time_s",
+            "mpc_time_s",
+            "phase_timings",
+            "backend",
+            "planning_failed",
+            "planner_error",
+            "timed_out",
+            "cancelled",
+            "execution_stop_reason",
+            "sampling_complete",
+            "observation_complete",
+            "controller_terminal",
+            "completed_execute_calls",
+            "safety_stop_count",
+            "initial_forbidden_contact",
+            "serve_runtime_s",
+            "release_runtime_s",
+            "release_outcome",
+            "release_physical_step",
+            "recovery_failed",
+            "recovery_safe_steps",
+            "recovery_executed_physical_steps",
+            "recovery_steps",
+            "timed_stop",
+            "timed_control_trace",
+            "timed_record_errors",
+            "timed_hook_errors",
+            "timed_final_state",
+            "timed_final_ball",
+            "timed_evidence_source",
+            "timed_evaluation_skipped_reason",
+        ):
+            if key in run_metrics:
+                metrics[key] = run_metrics[key]
+        if "ball_unreachable" in run_metrics:
+            ball_unreachable = bool(run_metrics["ball_unreachable"])
+        # R3-02：顶层 ``unreachable`` 事实必须与真实终态归一一致——规划错误/
+        # 后续求解失败进入执行后不再是“球不可达”，不能沿用早退构造器的默认 True。
+        metrics["unreachable"] = bool(ball_unreachable)
     # 状态写入 metrics 顶层；RM65/测试替身传 None，只写 None 不伪造 0。
     execution_status = _inject_execution_status(
         metrics,
@@ -1241,11 +1293,11 @@ def _unreachable_result(
         artifact.update(
             episode={
                 "max_steps": int(max_steps),
-                "total_steps": 0,
-                "safe_steps": 0,
-                "mpc_done": False,
-                "first_plan_ms": 0.0,
-                "wall_time_s": 0.0,
+                "total_steps": int(metrics.get("total_steps", 0) or 0),
+                "safe_steps": int(metrics.get("safe_steps", 0) or 0),
+                "mpc_done": bool(metrics.get("mpc_done", False)),
+                "first_plan_ms": float(metrics.get("first_plan_ms", 0.0)),
+                "wall_time_s": float(metrics.get("wall_time_s", 0.0)),
                 "failure_reason": failure_reason,
             },
             hit={
@@ -1313,6 +1365,7 @@ def build_unreachable_result(
     evaluation_evidence: EvaluationEvidence | None = None,
     safety_evidence: Mapping[str, Any] | None = None,
     objective_evidence: Mapping[str, Any] | None = None,
+    run_metrics: Mapping[str, Any] | None = None,
 ) -> V12EpisodeResult:
     """早退编排入口：由准备阶段快照构造 ``ball_unreachable`` 结果。
 
@@ -1324,6 +1377,9 @@ def build_unreachable_result(
         safety_evidence: R1D 初始位形安全证据快照或 ``None``（RM65）。
         objective_evidence: 可选的目标/recorder 证据快照（JSON-safe 中性
             mapping）；``None``（默认）不写 ``objective`` 段，保持旧产物兼容。
+        run_metrics: 已进入执行的真实运行指标（R3-02）；非 None 时按白名单
+            合并真实总步数/停止原因/规划错误/取消超时等终态事实，并按真实
+            终态归一 ``status``/``failure_reason``，不伪造 ``ball_unreachable``。
 
     Returns:
         :class:`V12EpisodeResult`。
@@ -1346,6 +1402,7 @@ def build_unreachable_result(
         # B2/T7：早退路径同样把准备阶段冻结的目标输入投影进结果。
         objective_inputs=getattr(prep, "objective_inputs", None),
         objective_evidence=objective_evidence,
+        run_metrics=run_metrics,
     )
 
 

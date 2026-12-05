@@ -1,0 +1,472 @@
+"""R2-07 / R2-09 / R2-03：SimComponent 组件侧 timed 证据回归测试。
+
+覆盖 review.md 第 2 轮与 reports/R2-spec.md、reports/R2-standards.md 的
+组件侧根因（不替代 runner/recovery/execution 侧修复）：
+
+* R2-07 绝对物理步：timed 相位契约开启后，接触事件/命中步必须使用发球后
+  绝对物理步；WAIT 的 unplanned 步只增物理计数、不增逻辑计数。真实
+  SimComponent 连续 WAIT 3 步后执行 ACTIVE，接触事件步应为 ``[0, 1, 2, 3]``
+  （旧缺陷为 ``[0, 1, 2, 0]``）。
+* R2-07 半帧证据：``env.step_full`` 返回成功后物理推进事实立即固化，随后
+  ``_record_step_histories``/诊断抛错不得丢失已推进物理步；不补成功 U、
+  不保留半截伪造 history，并暴露稳定只读事实供 runner 记录。
+* R2-09 完成计数边界：``execute``/``execute_unplanned`` 完整返回的计数在
+  返回边界前固定；hooks 抛错不得丢失（runner/recovery 据此在 hook 前读取
+  并写入 metrics）。
+* R2-07 observer recovery：组件提供幂等、只向前推进
+  ``first_plan_flight → execution → recovery`` 的入口，不回退。
+* R2-03 组件侧：``prepare_execution_phase`` 的 prepared 事实（k_hit/step）
+  必须与滤波、执行同源；ACTIVE 保留真实窗口，其他相位为 None；无计划时
+  诊断中性（不读旧 ``_initial_tube`` 方向）。
+* 旧路径（未启用 timed 相位契约）行为保持：逻辑步/命中步/诊断来源不变。
+
+测试使用不推进真实 MuJoCo 的最小 fake 执行环境（``step_full`` 真实推进
+fake 状态并把控制写入臂状态），不 mock 物理步本身。
+"""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+from typing import Any
+
+import numpy as np
+import pytest
+
+from src.ilqt.components.sim_component import SimComponent
+from src.ilqt.tube_types import HittingTube, TubeConfig
+from tests.test_active_dof_addressing import (
+    _ACTIVE_DOF_INDICES,
+    _NQ,
+    _NU,
+    _FakeR1DExecutionEnv,
+)
+
+_BALL_GEOM_ID = 1
+_RACKET_GEOM_IDS = (2,)
+
+
+# ── fake 执行环境扩展（真实 step_full 推进 false 状态，不 mock 物理）────
+
+
+class _ContactEnv(_FakeR1DExecutionEnv):
+    """带球—拍接触缓存与 geom 名的 fake 执行环境。
+
+    ``dist > 0`` 的 pair-margin 接触只产生 ``ContactEvent``（真实物理接触
+    为 False），不会触发 legacy 命中，因此每步都能采集到事件，便于断言
+    事件步号——与被测的“绝对物理步”缺陷正交。
+    """
+
+    def __init__(self, *, dist: float = 0.01) -> None:
+        super().__init__()
+        self.data.ncon = 1
+        self.data.contact = [
+            SimpleNamespace(
+                geom1=_BALL_GEOM_ID, geom2=_RACKET_GEOM_IDS[0], dist=float(dist),
+            )
+        ]
+        self.collision_calls: list[bool] = []
+        self.model = SimpleNamespace(
+            nv=13, geom=self._geom_name,
+        )
+        self._ball_vel = np.zeros(3, dtype=np.float64)
+
+    @staticmethod
+    def _geom_name(geom_id: int) -> SimpleNamespace:
+        names = {0: "floor", _BALL_GEOM_ID: "ball", _RACKET_GEOM_IDS[0]: "racket_face"}
+        return SimpleNamespace(name=names[int(geom_id)])
+
+    def get_arm_state(self) -> np.ndarray:
+        return self._state.copy()
+
+    def get_ball_vel(self) -> np.ndarray:
+        return self._ball_vel.copy()
+
+    def set_ball_vel(self, ball_vel: np.ndarray) -> None:
+        self._ball_vel = np.asarray(ball_vel, dtype=np.float64).copy()
+
+    def set_arm_collision(self, enabled: bool) -> None:
+        self.collision_calls.append(bool(enabled))
+        self.collision = bool(enabled)
+
+
+class _PhaseObserver:
+    """最小相位观察器：只实现组件读取的 ``phase``/``begin_phase``。
+
+    与真实 ``ContactObservation.begin_phase`` 语义一致：允许同相重复与
+    向前推进，禁止回退；本替身额外记录调用序列供断言。
+    """
+
+    _ORDER = ("first_plan_flight", "execution", "post_hit", "recovery")
+
+    def __init__(self, phase: str | None = None) -> None:
+        self.phase = phase
+        self.calls: list[str] = []
+
+    @property
+    def stop_reason(self) -> str | None:
+        return None
+
+    def begin_phase(self, phase: str) -> None:
+        current = -1 if self.phase in (None, "initial") else self._ORDER.index(self.phase)
+        target = self._ORDER.index(phase)
+        if target < current:
+            raise ValueError(f"观测相位不允许回退：{self.phase!r} → {phase!r}")
+        self.phase = phase
+        self.calls.append(phase)
+
+
+def _component(
+    env: Any,
+    *,
+    always_collision: bool = False,
+    initial_hitting_tube: HittingTube | None = None,
+) -> SimComponent:
+    """构造被测组件（R1D fake 布局，mpc 事实固定可断言）。"""
+    return SimComponent(
+        env=env,
+        mpc=SimpleNamespace(
+            _k_hit=50,
+            _p_hit=np.array([0.30, 0.0, 1.00], dtype=np.float64),
+            _n_des=np.array([0.0, -1.0, 0.0], dtype=np.float64),
+        ),
+        robot_limits=SimpleNamespace(
+            qdot_max=np.full(_NU, 10.0, dtype=np.float64),
+        ),
+        init_q=np.zeros(_NQ, dtype=np.float64),
+        is_position_mode=False,
+        hard_x_body_ids=[],
+        initial_hitting_tube=initial_hitting_tube,
+        tube_cfg=TubeConfig(),
+        dt=env.dt,
+        always_collision=always_collision,
+        ball_geom_id=_BALL_GEOM_ID,
+        racket_geom_ids=_RACKET_GEOM_IDS,
+        active_dof_indices=_ACTIVE_DOF_INDICES,
+    )
+
+
+def _u(value: float = 0.0) -> np.ndarray:
+    return np.full(_NU, value, dtype=np.float64)
+
+
+def _hitting_tube() -> HittingTube:
+    """单候选击球窗口（法向 -Y，便于断言 normal_align 读到方向）。"""
+    return HittingTube(
+        k_candidates=np.array([0], dtype=np.int64),
+        p_racket_des=np.array([[0.30, 0.0, 1.00]], dtype=np.float64),
+        v_racket_des=np.zeros((1, 3), dtype=np.float64),
+        n_racket_des=np.array([[0.0, -1.0, 0.0]], dtype=np.float64),
+        p_ball=np.array([[0.30, 0.0, 1.00]], dtype=np.float64),
+        v_ball=np.array([[0.0, 1.0, 0.0]], dtype=np.float64),
+        weights=np.array([1.0], dtype=np.float64),
+        best_k=0,
+    )
+
+
+# ── R2-07：WAIT 3 步后 ACTIVE 的接触事件使用绝对物理步 ────────────────
+
+
+def test_contact_event_steps_use_absolute_physical_step_after_wait() -> None:
+    """WAIT×3 后 ACTIVE：接触事件步必须是 [0, 1, 2, 3]（非 [0,1,2,0]）。"""
+    env = _ContactEnv()
+    sim = _component(env, always_collision=True)
+    sim.enable_timed_phase_contract()
+
+    for expected in range(3):
+        sim.prepare_execution_phase("waiting", physical_step=expected)
+        sim.execute_unplanned(
+            _u(0.1), control_source="startup_hold", physical_step=expected,
+        )
+        assert sim.physical_step == expected + 1
+        assert sim.logical_step == 0, "WAIT 的 unplanned 步不得增加逻辑计数"
+
+    sim.prepare_execution_phase("active", physical_step=3)
+    sim.execute(_u(0.2))
+
+    assert sim.physical_step == 4
+    assert sim.logical_step == 1
+    assert [event.step for event in sim.contact_events] == [0, 1, 2, 3]
+    assert sim.physical_hit_step == -1, "正距离 pair-margin 事件不得伪造物理命中"
+
+
+def test_timed_planned_hit_step_uses_physical_index() -> None:
+    """timed 契约下真实命中步记录物理步号（legacy/物理口径同源）。"""
+    env = _ContactEnv(dist=0.01)
+    sim = _component(env, always_collision=True)
+    sim.enable_timed_phase_contract()
+
+    for expected in range(2):
+        sim.prepare_execution_phase("waiting", physical_step=expected)
+        sim.execute_unplanned(
+            _u(0.1), control_source="startup_hold", physical_step=expected,
+        )
+    assert sim.physical_hit is False, "正距离 pair-margin 事件不得判为物理命中"
+
+    # 第 3 个物理步（index 2）才出现真实接触：命中步必须是物理步 2，
+    # 而不是逻辑步 0（WAIT 步不增逻辑计数）。
+    env.data.contact[0].dist = 0.0
+    sim.prepare_execution_phase("active", physical_step=2)
+    sim.execute(_u(0.2))
+    assert sim.physical_hit is True
+    assert sim.physical_hit_step == 2 == sim.hit_step
+    assert sim.physical_step == 3
+    assert sim.logical_step == 1
+
+
+# ── R2-07：半帧证据（物理推进后记录抛错不得丢失已推进事实）────────────
+
+
+def test_physical_advance_survives_post_step_record_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """step_full 成功、记录抛错：物理计数前进、控制可查、完成计数不虚增。"""
+    env = _ContactEnv()
+    sim = _component(env, always_collision=True)
+
+    def _raise(*args: Any, **kwargs: Any) -> None:
+        raise RuntimeError("history_after_physics")
+
+    monkeypatch.setattr(sim, "_record_step_histories", _raise)
+    with pytest.raises(RuntimeError, match="history_after_physics"):
+        sim.execute(_u(0.3))
+
+    assert sim.physical_step == 1, "已推进物理步不得因记录故障回退为 0"
+    assert sim.logical_step == 1
+    assert sim.completed_execute_count == 0, "异常调用不是完整返回，不得虚增计数"
+    assert sim.execute_attempts == 1, "尝试次数必须如实记录"
+    error = sim.record_error
+    assert error is not None
+    assert error["error_type"] == "RuntimeError"
+    assert error["error_message"] == "history_after_physics"
+    assert error["physical_step_index"] == 0
+    assert error["physical_step_count"] == 1
+    # 不补成功 U、不伪造球 history（六类核心 history 全部回滚到本步之前）
+    for name in (
+        "X_history",
+        "U_history",
+        "ball_pos_history",
+        "ball_vel_history",
+        "tcp_speed_history",
+        "tau_history",
+    ):
+        assert len(getattr(sim, name)) == 0, f"{name} 不得留下半帧记录"
+    facts = sim.last_executed_facts
+    assert facts is not None
+    assert np.array_equal(facts["control"], _u(0.3))
+    assert facts["physical_step_index"] == 0
+    assert facts["history_committed"] is False
+    # 旧 get_metrics 键集保持不变（新增能力走只读属性，不污染产物键集）
+    metrics = sim.get_metrics()
+    assert "X_history" in metrics and "contact_events" in metrics
+    assert "record_error" not in metrics
+
+
+def test_partial_history_rows_are_rolled_back_on_record_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """记录中途抛错：六类 history 保持同帧对齐（回滚半截行）。"""
+    env = _ContactEnv()
+    sim = _component(env, always_collision=True)
+
+    def _partial_then_raise(self: SimComponent, *args: Any, **kwargs: Any) -> None:
+        self.X_history.append(np.zeros(2 * _NQ, dtype=np.float64))
+        self.U_history.append(np.zeros(_NU, dtype=np.float64))
+        raise RuntimeError("record_partial_failure")
+
+    monkeypatch.setattr(
+        SimComponent, "_record_step_histories", _partial_then_raise,
+    )
+    with pytest.raises(RuntimeError, match="record_partial_failure"):
+        sim.execute(_u(0.1))
+
+    assert sim.physical_step == 1
+    lengths = {
+        len(sim.X_history),
+        len(sim.U_history),
+        len(sim.ball_pos_history),
+        len(sim.ball_vel_history),
+        len(sim.tcp_speed_history),
+        len(sim.tau_history),
+    }
+    assert lengths == {0}, "六类 history 必须同帧回滚，不得留下不可对齐的半帧"
+    assert sim.record_error is not None
+    assert sim.record_error["history_truncated"] is True
+
+
+# ── R2-09：完整 execute 返回计数在返回边界固定 ─────────────────────────
+
+
+def test_completed_execute_count_fixed_at_return_boundary() -> None:
+    """每次 execute/execute_unplanned 完整返回即 +1，可先于 hooks 读取。"""
+    env = _ContactEnv()
+    sim = _component(env, always_collision=True)
+    sim.enable_timed_phase_contract()
+
+    assert sim.completed_execute_count == 0
+    sim.prepare_execution_phase("waiting", physical_step=0)
+    sim.execute_unplanned(_u(0.1), control_source="startup_hold", physical_step=0)
+    assert sim.completed_execute_count == 1
+    assert sim.execute_attempts == 1
+    # 模拟 recovery/runner：execute 返回后、hooks 之前读同一事实并固化
+    ccount = sim.completed_execute_count
+    facts = sim.last_executed_facts
+    assert ccount == 1 and facts is not None and facts["history_committed"] is True
+
+    sim.prepare_execution_phase("active", physical_step=1)
+    sim.execute(_u(0.2))
+    assert sim.completed_execute_count == 2
+    assert sim.execute_attempts == 2
+    assert sim.completed_execute_calls == sim.completed_execute_count
+
+
+def test_completed_execute_count_survives_advance_ball_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """advance_ball 记录故障也保留物理推进事实，但不计入 execute 完成次数。"""
+    env = _ContactEnv()
+    sim = _component(env, always_collision=True)
+
+    def _raise(*args: Any, **kwargs: Any) -> None:
+        raise RuntimeError("advance_history_failure")
+
+    monkeypatch.setattr(sim, "_record_step_histories", _raise)
+    with pytest.raises(RuntimeError, match="advance_history_failure"):
+        sim.advance_ball(env.dt)
+    assert sim.physical_step == 1
+    assert sim.completed_execute_count == 0
+    assert sim.record_error is not None
+    assert sim.record_error["physical_step_count"] == 1
+
+
+# ── R2-07：observer 相位推进到 recovery（幂等、不回退）────────────────
+
+
+def test_begin_recovery_phase_stages_through_execution_and_is_idempotent() -> None:
+    """首飞行前进入恢复：先 execution 再 recovery；重复调用幂等。"""
+    env = _ContactEnv()
+    observer = _PhaseObserver()
+    env.contact_observer = observer
+    sim = _component(env)
+
+    assert sim.begin_recovery_phase() is True
+    assert observer.calls == ["execution", "recovery"]
+    assert observer.phase == "recovery"
+    assert sim.begin_recovery_phase() is False
+    assert observer.calls == ["execution", "recovery"]
+
+
+def test_begin_recovery_phase_from_first_plan_flight() -> None:
+    """首次规划飞行中制动观察：必须经过 execution 再到 recovery。"""
+    env = _ContactEnv()
+    observer = _PhaseObserver("first_plan_flight")
+    env.contact_observer = observer
+    sim = _component(env)
+
+    assert sim.begin_recovery_phase() is True
+    assert observer.calls == ["execution", "recovery"]
+    assert observer.phase == "recovery"
+
+
+def test_begin_recovery_phase_from_post_hit_does_not_regress() -> None:
+    """击打后保持相位进入恢复只允许向前推进，不得回到 execution。"""
+    env = _ContactEnv()
+    observer = _PhaseObserver("post_hit")
+    env.contact_observer = observer
+    sim = _component(env)
+
+    assert sim.begin_recovery_phase() is True
+    assert observer.calls == ["recovery"]
+    # 已处于 recovery 后普通执行不得把相位回退到 execution
+    sim.prepare_execution_phase("active", physical_step=0)
+    sim.execute(_u(0.1))
+    assert observer.phase == "recovery"
+
+
+def test_begin_recovery_phase_without_observer_is_noop() -> None:
+    """旧执行环境无 contact_observer 时安全 no-op（不新增必须接口）。"""
+    env = _ContactEnv()
+    sim = _component(env)
+    assert sim.begin_recovery_phase() is False
+
+
+# ── R2-03：prepared 相位事实与滤波/执行同源 ────────────────────────────
+
+
+def test_prepared_active_phase_keeps_real_hitting_window() -> None:
+    """ACTIVE prepared：预测事实与执行同源，使用真实 k_hit 窗口。"""
+    env = _ContactEnv()
+    sim = _component(env)
+    sim.enable_timed_phase_contract()
+    sim.prepare_execution_phase("active", physical_step=0)
+
+    facts = sim.prediction_facts()  # 安全滤波在 prepare 之后、execute 之前读取
+    assert facts.k_hit == 50
+    assert facts.step == 0
+
+    sim.execute(_u(0.1))
+    # k_hit=50 > 近窗阈值：碰撞门控关闭后再统一恢复（执行事实同源）
+    assert env.collision_calls == [False, True]
+
+
+def test_prepared_non_active_phase_is_neutral_and_same_source() -> None:
+    """非 ACTIVE prepared：窗口/目标诊断中性，执行与滤波看到同一 None。"""
+    env = _ContactEnv()
+    sim = _component(env)
+    sim.enable_timed_phase_contract()
+    sim.prepare_execution_phase("recovery", physical_step=0)
+
+    facts = sim.prediction_facts()
+    assert facts.k_hit is None
+    assert facts.step == 0
+
+    sim.execute(_u(0.1))
+    # k_hit=None 时碰撞通道保持开启（真实首次接触可观测）
+    assert env.collision_calls == [True, True]
+    # 无当前计划：目标误差/法向对齐为中性 NaN，不借旧控制器事实伪造 0 误差
+    assert np.isnan(sim.pos_error_history[-1])
+    assert np.isnan(sim.normal_align_history[-1])
+
+
+def test_execute_requires_prepared_phase_under_timed_contract() -> None:
+    """timed 契约下未 prepare 直接 execute 必须显式拒绝（禁止隐式旧窗口）。"""
+    env = _ContactEnv()
+    sim = _component(env)
+    sim.enable_timed_phase_contract()
+    with pytest.raises(RuntimeError, match="prepare_execution_phase"):
+        sim.execute(_u(0.1))
+
+
+def test_unplanned_step_does_not_read_stale_initial_tube_direction() -> None:
+    """无计划步不读旧 ``_initial_tube`` 方向做诊断（中性 NaN）。"""
+    env = _ContactEnv()
+    sim = _component(env, initial_hitting_tube=_hitting_tube())
+    sim.execute_unplanned(_u(0.1), control_source="startup_hold", physical_step=0)
+    assert np.isnan(sim.normal_align_history[-1])
+    assert np.isnan(sim.pos_error_history[-1])
+
+
+def test_legacy_planned_step_still_reads_initial_tube_direction() -> None:
+    """旧路径（未启用 timed 契约）已接受计划仍用初始窗口方向诊断。"""
+    env = _ContactEnv()
+    sim = _component(env, initial_hitting_tube=_hitting_tube())
+    sim.execute(_u(0.1))
+    assert sim.normal_align_history[-1] == pytest.approx(1.0)
+    assert sim.pos_error_history[-1] == pytest.approx(
+        float(np.linalg.norm(np.zeros(3) - np.array([0.30, 0.0, 1.00])))
+    )
+
+
+# ── 旧路径逐位回归：接触步/步号仍来自逻辑执行路径 ─────────────────────
+
+
+def test_legacy_contact_steps_remain_logical_and_unchanged() -> None:
+    """未启用 timed 契约：两条 execute 的接触事件步为 [0, 1]（逻辑步）。"""
+    env = _ContactEnv()
+    sim = _component(env, always_collision=True)
+
+    sim.execute(_u(0.1))
+    sim.execute(_u(0.2))
+    assert [event.step for event in sim.contact_events] == [0, 1]
+    assert sim.physical_step == sim.logical_step == 2
+    assert sim.completed_execute_count == 2
+    assert sim.record_error is None

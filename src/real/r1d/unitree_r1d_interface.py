@@ -116,6 +116,15 @@ SEND_REJECT_LATCHED = 3  # 故障锁存后拒绝
 _RECORD_ACTIVE = "active"
 _RECORD_STOP = "stop"
 
+# 状态读取的阶段允许集合（S1：证据读取出口 vs 控制读取出口）
+# - 证据读取（get_state_frame/get_arm_state_with_frame）：READ_ONLY/ACTIVE/
+#   STOPPING，以及 FAULT 中当前会话**仍新鲜**的缓存（故障后回调不再纳入
+#   新帧，读到的最多是故障前/边界旧反馈，不代表故障后新反馈）；
+# - 控制读取（RobotArmInterface.get_arm_state）：保持既有 READ_ONLY/ACTIVE/
+#   STOPPING 限制，不因复用证据出口而放开 FAULT；证据可读不代表可发令。
+_EVIDENCE_READ_PHASES = ("READ_ONLY", "ACTIVE", "STOPPING", "FAULT")
+_CONTROL_READ_PHASES = ("READ_ONLY", "ACTIVE", "STOPPING")
+
 
 class R1DInterfaceError(RuntimeError):
     """R1D 驱动生命周期错误（activate 时机不当 / 接管失败未获权等）。"""
@@ -838,8 +847,52 @@ class UnitreeR1DInterface:
     # RobotArmInterface：状态读取 / 命令发送 / 停止
     # ------------------------------------------------------------------
 
+    def get_state_frame(self) -> R1DStateFrame:
+        """读取驱动缓存中的最新整帧原始反馈（证据读取出口，不依赖模型标定）。
+
+        返回的 ``R1DStateFrame`` 是只读快照：35 槽整机 q/dq、接收时刻
+        （``received_at``，来自驱动自身单调时钟）、序号/源时间/机型/会话号。
+        新鲜度只由驱动时钟与既有 ``timing.state_timeout_s`` 判定，调用方
+        自己的时钟不参与；本次读取不换算模型序，因此校准为 null 时仍可用。
+
+        允许阶段：READ_ONLY/ACTIVE/STOPPING，以及 FAULT 中**当前会话仍新鲜**
+        的缓存（故障后回调不再纳入新帧，读到的可能是故障前/边界旧反馈，
+        不能解释为故障后的新反馈）。未连接（CLOSED）、缓存空、状态过期或
+        机型不符仍按既有 ``R1DStateError`` 显式失败；不新增 CONNECTING。
+
+        Returns:
+            最新可用状态帧（只读快照，与模型标定无关）。
+
+        Raises:
+            R1DStateError: 阶段不允许、状态缓存未配置、缓存空、状态过期、
+                机型不符，或读取期间会话/阶段竞态变化。
+        """
+        return self._read_state_frame(_EVIDENCE_READ_PHASES)
+
+    def get_arm_state_with_frame(self) -> tuple[np.ndarray, R1DStateFrame]:
+        """一次读取同帧反馈，返回模型序状态与原始帧（证据读取出口）。
+
+        ``state`` 为 ``(14,)=[q(7), dq(7)]`` 模型序（rad, rad/s），与返回的
+        ``frame`` **严格同源**：只读取一次状态缓存，模型序映射也只作用于该
+        帧；调用方不得把返回数组贴到另一帧的接收时刻上。允许阶段与
+        :meth:`get_state_frame` 相同（含 FAULT 中当前会话尚新鲜的缓存）。
+
+        Returns:
+            ``(state, frame)``：同帧模型序 14 维状态与原始 35 槽只读帧。
+
+        Raises:
+            R1DStateError: 阶段不允许、校准 null 无法构造模型序映射、状态
+                缓存未配置、缓存空、状态过期、机型不符，或读取期间会话/阶段
+                竞态变化。
+        """
+        return self._read_arm_state(_EVIDENCE_READ_PHASES)
+
     def get_arm_state(self) -> np.ndarray:
         """读取目标臂关节状态：(14,)=[q(7), dq(7)] 模型序（rad, rad/s）。
+
+        ``RobotArmInterface`` 控制读取出口：保持既有 READ_ONLY/ACTIVE/STOPPING
+        阶段限制（FAULT 不放开），错误检查先后仍为 阶段 → 标定 → 缓存/新鲜度
+        → 映射；与证据出口复用同一底层取帧/映射实现，不复制第二套。
 
         Returns:
             拼接数组（位置在前、速度在后，按 profile.active_joint_names 序）。
@@ -848,25 +901,73 @@ class UnitreeR1DInterface:
             R1DStateError: 未连接、校准 null 无法构造模型序映射、缓存空、
                 状态过期或机型不符（显式错误，不返回旧缓存冒充新状态）。
         """
+        state, _frame = self._read_arm_state(_CONTROL_READ_PHASES)
+        return state
+
+    def _read_phase_generation(self) -> tuple[str, int]:
+        """锁内取当前阶段与会话号快照（持锁只为短读，取帧/映射在锁外）。"""
         with self._lock:
-            phase = self._phase
-            generation = self._generation
-        if phase not in ("READ_ONLY", "ACTIVE", "STOPPING"):
-            raise R1DStateError(f"状态不可用：当前 phase={phase}（未连接或已断开）")
+            return self._phase, self._generation
+
+    def _check_read_phase(self, phase: str, allowed: tuple[str, ...]) -> None:
+        """阶段门槛：不在允许集合内时抛既有显式错误（错误文案保持原样）。"""
+        if phase not in allowed:
+            raise R1DStateError(
+                f"状态不可用：当前 phase={phase}（未连接或已断开）"
+            )
+
+    def _recheck_read_state(
+        self, generation: int, allowed: tuple[str, ...]
+    ) -> None:
+        """读取返回前的会话/阶段竞态复核（不重取帧、不新增第二套期限）。
+
+        只核对本次读取期间会话是否更换、阶段是否仍属于允许集合；变化时显式
+        失败，避免把旧会话/旧阶段的帧作为当前证据返回。读取期间仅发生普通
+        新帧回调不属于竞态：允许返回已取到的有效旧帧，模型态与元数据仍出自
+        同一帧、不得混用。
+        """
+        phase, current = self._read_phase_generation()
+        if current != generation:
+            raise R1DStateError(
+                "状态读取期间会话已更换（generation "
+                f"{generation}→{current}），反馈不能归入当前会话"
+            )
+        if phase not in allowed:
+            raise R1DStateError(
+                f"状态读取期间阶段已变化（phase={phase}），"
+                "反馈不能作为当前阶段证据"
+            )
+
+    def _read_state_frame(self, allowed: tuple[str, ...]) -> R1DStateFrame:
+        """底层原始帧读取：阶段 → 缓存/新鲜度（驱动时钟）→ 会话/阶段复核。"""
+        phase, generation = self._read_phase_generation()
+        self._check_read_phase(phase, allowed)
+        buffer = self._require_buffer()
+        frame = buffer.latest(now=self._clock(), session_id=generation)
+        self._recheck_read_state(generation, allowed)
+        return frame
+
+    def _read_arm_state(
+        self, allowed: tuple[str, ...]
+    ) -> tuple[np.ndarray, R1DStateFrame]:
+        """底层同帧模型序读取：阶段 → 标定 → 缓存/新鲜度 → 映射 → 复核。"""
+        phase, generation = self._read_phase_generation()
+        self._check_read_phase(phase, allowed)
         # 校准缺失时在此显式失败（错误类型与信息保持既有契约；映射实际
         # 使用点在同帧提取入口 _model_state_from_frame）
         self._require_mapping()
         buffer = self._require_buffer()
         frame = buffer.latest(now=self._clock(), session_id=generation)
-        return self._model_state_from_frame(frame)
+        state = self._model_state_from_frame(frame)
+        self._recheck_read_state(generation, allowed)
+        return state, frame
 
     def _model_state_from_frame(self, frame: R1DStateFrame) -> np.ndarray:
-        """从给定状态帧提取模型序 [q(7), dq(7)]（同帧原子）。
+        """从给定状态帧提取模型序 [q(7), dq(7)]（同帧原子，单一映射实现）。
 
-        4.8 诊断采样的同包内部契约入口（与 _clock/_buffer 同级，跨包调用
-        方不应依赖）：调用方已从缓存取得帧时，模型序状态必须出自**同一
-        帧**——独立两次读取会让 q 与接收时刻分属不同帧，误差配对据此把
-        发布前旧缓存伪装成发布后新反馈（R5，评审 2026-11-18）。
+        仅供本类同帧读取出口使用（不是跨包契约）：模型序状态必须出自传入的
+        **同一帧**——独立两次读取会让 q 与接收时刻分属不同帧，误差配对据此
+        把发布前旧缓存伪装成发布后新反馈（R5，评审 2026-11-18）。
         """
         mapping = self._require_mapping()
         return np.concatenate(

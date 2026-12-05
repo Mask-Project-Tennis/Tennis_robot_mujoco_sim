@@ -104,3 +104,6 @@ class V12EpisodeResult:
     evaluation_evidence: EvaluationEvidence | None = None
     # B2 接线：目标声明输入的加载时快照（默认空元组，旧构造点/旧产物兼容）。
     input_snapshots: tuple[ArtifactInputSnapshot, ...] = ()
+    # S5：显式 timing 模式的时序报告（schema=r1d_timing_v1）；timing=None 的
+    # 旧回合保持 None，序列化不写该键，旧产物字节不变。
+    timing_report: dict[str, Any] | None = None

@@ -65,8 +65,12 @@ def refresh_kinematic_queries(env: Any) -> None:
 class ExecutionPhysicsFacts:
     """单次执行步开始前的执行层只读物理事实（R1-S04）。"""
 
-    k_hit: int
-    """执行层当前动态击球倒计时（``mpc._k_hit``，本步尚未递减）。"""
+    k_hit: int | None
+    """执行层当前动态击球倒计时（``mpc._k_hit``，本步尚未递减）。
+
+    ``None`` 表示当前没有已接受的击球窗口（等待首计划/策略停止/规划失败
+    的无计划相位）：不得触发终段速度豁免，也不得以 0/99 伪装窗口。
+    """
 
     step: int
     """执行层物理步计数（``SimComponent._step_count``）。"""
@@ -344,7 +348,7 @@ def collision_gate_enabled(
     *,
     ball_was_hit: bool,
     always_collision: bool,
-    k_hit: int,
+    k_hit: int | None,
     distance: float,
 ) -> bool:
     """执行层球—拍碰撞窗口判定（唯一实现）。
@@ -352,14 +356,20 @@ def collision_gate_enabled(
     Args:
         ball_was_hit: 本回合是否已命中。
         always_collision: always-collision 对照开关。
-        k_hit: 执行层动态击球倒计时。
+        k_hit: 执行层动态击球倒计时；``None`` 表示无已接受击球窗口。
         distance: 拍面中心到球的世界距离（米）。
 
     Returns:
         是否启用球—拍碰撞。
+
+    无窗口（``k_hit=None``）时只要尚未命中就保留碰撞通道：等待/停止相位
+    的真实首次接触必须能被执行层观察到，不得因缺少窗口而屏蔽真实接触；
+    已命中后与旧语义一致不再重复启用。
     """
     if ball_was_hit:
         return False
+    if k_hit is None:
+        return True
     return bool(
         always_collision
         or (int(k_hit) <= COLLISION_WINDOW_NEAR_K_HIT and float(distance) < BALL_NEAR_DISTANCE_M)

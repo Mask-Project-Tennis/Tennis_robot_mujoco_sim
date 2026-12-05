@@ -48,6 +48,7 @@ from src.real.r1d.diagnostics.evaluation import (
     evaluate_acceptance,
 )
 from src.real.r1d.diagnostics.records import (
+    R1D_RECORDS_FORMAT,
     AcceptanceAttemptIdentity,
     AcceptanceConfigView,
     AcceptanceEvaluation,
@@ -92,6 +93,24 @@ _FULL_STATE_COUNT = 35
 
 _UNVERIFIABLE_VERDICT = "unverifiable"
 
+# 验收摘要 schema：重评估只接受该精确值（未知/缺失 → unverifiable）。
+_ARTIFACT_SCHEMA = "r1d_acceptance_v1"
+
+# 发送记录 CSV 的旧/新精确表头（列序冻结；精确相等才算匹配，混合列不算）。
+_LEGACY_SEND_HEADER = ["step", "accepted_at", "code", "code_name"] + [
+    f"target_model_{index}" for index in range(_R1D_ARM_JOINT_COUNT)
+]
+_V2_SEND_HEADER = [
+    "step",
+    "call_started_at",
+    "call_returned_at",
+    "code",
+    "code_name",
+] + [f"target_model_{index}" for index in range(_R1D_ARM_JOINT_COUNT)]
+
+# 发送记录格式标记（summary 缺省=旧格式；显式 null/未知=不可验证）。
+_LEGACY_SEND_FORMAT = "legacy_accepted_at"
+
 
 class _ArtifactError(RuntimeError):
     """产物缺字段/格式不符，无法重建判定输入（显式不可验证，不伪造结论）。"""
@@ -105,18 +124,39 @@ def _artifact_path(attempt_dir: Path, name: str) -> Path:
     return path
 
 
-def _read_artifact_csv(path: Path) -> list[dict[str, str]]:
-    """读取 CSV 产物为行字典列表（表头即列名）。"""
+def _read_artifact_csv_with_header(
+    path: Path,
+) -> tuple[list[str], list[dict[str, str]]]:
+    """读取 CSV 产物并保留表头（空文件/无表头 → 显式不可验证）。
+
+    旧 helper 只返回行列表，空 CSV 时表头信息丢失；发送记录格式判定必须
+    精确比对完整表头（含“空 CSV 是否仍有合法表头”），因此在文件入口保留。
+    零数据行但表头合法的 CSV 仍返回 ``(header, [])``。
+    """
     try:
         with path.open("r", encoding="utf-8", newline="") as handle:
-            return [
+            reader = csv.DictReader(handle)
+            header = (
+                []
+                if reader.fieldnames is None
+                else [str(name) for name in reader.fieldnames]
+            )
+            rows = [
                 {str(key): ("" if value is None else value) for key, value in row.items()}
-                for row in csv.DictReader(handle)
+                for row in reader
             ]
     except OSError as exc:
         raise _ArtifactError(
             f"读取产物失败：{path.name}：{type(exc).__name__}: {exc}"
         ) from exc
+    if not header:
+        raise _ArtifactError(f"产物表头缺失：{path.name}")
+    return header, rows
+
+
+def _read_artifact_csv(path: Path) -> list[dict[str, str]]:
+    """读取 CSV 产物为行字典列表（表头即列名）。"""
+    return _read_artifact_csv_with_header(path)[1]
 
 
 def _artifact_field(row: Mapping[str, str], key: str) -> str | None:
@@ -231,25 +271,99 @@ def _artifact_publish_rows(rows: list[dict[str, str]]) -> tuple[PublishRecord, .
     return tuple(rebuilt)
 
 
-def _artifact_send_rows(rows: list[dict[str, str]]) -> tuple[SendRecord, ...]:
-    """把 ``diagnostic_send_log.csv`` 行重建为 ``SendRecord`` 快照。"""
+def _artifact_send_format(summary: Mapping[str, Any]) -> str:
+    """判定发送记录格式：summary 缺省→旧格式；显式 v2→新格式；其余不可验证。"""
+    if "records_format" not in summary:
+        return _LEGACY_SEND_FORMAT
+    value = summary.get("records_format")
+    if value == R1D_RECORDS_FORMAT:
+        return R1D_RECORDS_FORMAT
+    if value is None:
+        raise _ArtifactError(
+            "summary.records_format 为显式 null，发送记录格式不可验证"
+        )
+    raise _ArtifactError(f"未知 records_format：{value!r}")
+
+
+def _artifact_send_rows(
+    header: Sequence[str],
+    rows: list[dict[str, str]],
+    *,
+    records_format: str,
+) -> tuple[SendRecord, ...]:
+    """按已判定格式重建发送记录；表头必须与格式精确匹配（混合列拒绝）。
+
+    旧格式（summary 无 ``records_format``）：必须完整匹配旧表头，逐行把
+    ``accepted_at`` 局部核验为有限数值；归一化时把两个真实调用时间置 None
+    （旧产物没有该事件，不能伪造），``accepted_at`` 原值仍保留在原 CSV/NPZ。
+
+    新格式（``r1d_records_v2``）：必须完整匹配新表头，逐行要求
+    ``call_started_at``/``call_returned_at`` 非空且有限，且返回不早于开始。
+    """
+    if records_format == _LEGACY_SEND_FORMAT:
+        if list(header) != _LEGACY_SEND_HEADER:
+            raise _ArtifactError(
+                "summary 未声明 records_format，但发送记录 CSV 表头不是完整"
+                f"旧格式（期望 {_LEGACY_SEND_HEADER}，实际 {list(header)}）"
+            )
+    elif records_format == R1D_RECORDS_FORMAT:
+        if list(header) != _V2_SEND_HEADER:
+            raise _ArtifactError(
+                "records_format=r1d_records_v2 但发送记录 CSV 表头不匹配"
+                f"（期望 {_V2_SEND_HEADER}，实际 {list(header)}）"
+            )
+    else:  # pragma: no cover - _artifact_send_format 已拒绝其他取值
+        raise _ArtifactError(f"未知发送记录格式：{records_format!r}")
+
     rebuilt: list[SendRecord] = []
     for row in rows:
         step = _artifact_int(row, "step")
-        accepted_at = _artifact_float(row, "accepted_at")
         code = _artifact_int(row, "code")
         target = _artifact_vector(row, "target_model_", _R1D_ARM_JOINT_COUNT)
-        if (
-            step is None
-            or accepted_at is None
-            or code is None
-            or target is None
-        ):
+        if step is None or code is None or target is None:
             raise _ArtifactError("发送记录 CSV 缺少必需列值，无法重建发送行")
+        if records_format == _LEGACY_SEND_FORMAT:
+            accepted_at = _artifact_float(row, "accepted_at")
+            if accepted_at is None:
+                raise _ArtifactError(
+                    "旧格式发送记录缺少 accepted_at 列值，发送时刻不可验证"
+                )
+            if not math.isfinite(accepted_at):
+                raise _ArtifactError(
+                    f"旧格式发送记录 accepted_at={accepted_at!r} 非有限数值，"
+                    "发送时刻不可验证"
+                )
+            rebuilt.append(
+                SendRecord(
+                    step=int(step),
+                    call_started_at=None,
+                    call_returned_at=None,
+                    target=target,
+                    code=int(code),
+                )
+            )
+            continue
+        started = _artifact_float(row, "call_started_at")
+        returned = _artifact_float(row, "call_returned_at")
+        if started is None or returned is None:
+            raise _ArtifactError(
+                "r1d_records_v2 发送记录缺少 call_started_at/call_returned_at，"
+                "真实调用时刻不可验证"
+            )
+        if not math.isfinite(started) or not math.isfinite(returned):
+            raise _ArtifactError(
+                "r1d_records_v2 发送记录调用时间非有限数值，不可验证"
+            )
+        if returned < started:
+            raise _ArtifactError(
+                "r1d_records_v2 发送记录 call_returned_at 早于 call_started_at，"
+                "不可验证"
+            )
         rebuilt.append(
             SendRecord(
                 step=int(step),
-                accepted_at=float(accepted_at),
+                call_started_at=float(started),
+                call_returned_at=float(returned),
                 target=target,
                 code=int(code),
             )
@@ -854,6 +968,7 @@ def _unverifiable_result(reason: str) -> dict[str, object]:
         "tracking_metrics": None,
         "stop_metrics": None,
         "publish_metrics": None,
+        "evidence_notes": [],
     }
 
 
@@ -868,13 +983,21 @@ def evaluate_acceptance_artifacts(attempt_dir: Path) -> dict[str, object]:
     attempt 身份、执行期完成/中止标记、停止请求信息，以及关节跟踪的
     ``started_at_s``/``anchor_model`` 相位对齐元数据）。
 
+    S3：只接受 ``schema="r1d_acceptance_v1"``；发送记录按 summary 的
+    ``records_format`` 判定格式——缺省→完整旧表头（accepted_at，局部
+    isfinite 校验后归一化两新时间为 None），``r1d_records_v2``→完整新表头
+    （两个真实调用时间有限且返回不早于开始）；显式 null/未知值/混合列/
+    缺列/空 CSV 表头一律 ``unverifiable``。旧发送时间原值保留在原 CSV/NPZ，
+    结果顶层 ``evidence_notes`` 说明“精确采时事件未核实”，不改变
+    verdict/checks/differences/matches_summary 口径，也不重写旧产物。
+
     Args:
         attempt_dir: 一次验收 attempt 的输出目录。
 
     Returns:
         ``{"verdict", "reasons", "checks", "matches_summary", "differences",
         "unverifiable", "tracking_metrics", "stop_metrics", "publish_metrics",
-        "motion_executed", "nonexecution_evidence"}``。
+        "motion_executed", "nonexecution_evidence", "evidence_notes"}``。
         重建所需字段不足（老 schema / 手工目录）时 ``verdict="unverifiable"``
         且 ``unverifiable=True``，绝不伪造结论。``motion_executed`` 为 False 时
         表示已核验“明确未执行运动”（``nonexecution_evidence`` 给出证据计数），
@@ -895,6 +1018,12 @@ def evaluate_acceptance_artifacts(attempt_dir: Path) -> dict[str, object]:
         )
     if not isinstance(summary, Mapping):
         return _unverifiable_result("验收摘要不是 JSON 对象")
+    schema = summary.get("schema")
+    if schema != _ARTIFACT_SCHEMA:
+        return _unverifiable_result(
+            f"未知验收摘要 schema：{schema!r}（只接受 {_ARTIFACT_SCHEMA}）"
+        )
+    evidence_notes: list[str] = []
 
     try:
         config = _ArtifactConfigView(_require_mapping(summary, "config"))
@@ -916,7 +1045,7 @@ def evaluate_acceptance_artifacts(attempt_dir: Path) -> dict[str, object]:
         publish_rows = _read_artifact_csv(
             _artifact_path(attempt_dir, _ARTIFACT_PUBLISH_CSV)
         )
-        send_rows = _read_artifact_csv(
+        send_header, send_rows = _read_artifact_csv_with_header(
             _artifact_path(attempt_dir, _ARTIFACT_SEND_CSV)
         )
         sdk_event_rows = _read_artifact_csv(
@@ -927,7 +1056,17 @@ def evaluate_acceptance_artifacts(attempt_dir: Path) -> dict[str, object]:
         )
         samples = _artifact_sample_rows(sample_rows)
         publishes = _artifact_publish_rows(publish_rows)
-        sends = _artifact_send_rows(send_rows)
+        send_format = _artifact_send_format(summary)
+        sends = _artifact_send_rows(
+            send_header, send_rows, records_format=send_format
+        )
+        if send_format == _LEGACY_SEND_FORMAT:
+            evidence_notes.append(
+                "发送记录为旧格式（accepted_at）：accepted_at 原值保留在原始"
+                "文件中；其精确采时事件未由本次重评核实，不解释为驱动接受"
+                "时间，也不据此补造调用开始或返回时间。归一化后 "
+                "call_started_at/call_returned_at=None，不据此计算调用延迟。"
+            )
         sdk_events = _artifact_sdk_event_rows(sdk_event_rows)
 
         sdk_observation = _require_mapping(
@@ -1051,6 +1190,8 @@ def evaluate_acceptance_artifacts(attempt_dir: Path) -> dict[str, object]:
         # checks 键集合，不影响既有判定与 matches_summary 口径）。
         "motion_executed": motion_executed,
         "nonexecution_evidence": nonexecution_evidence,
+        # S3：格式/归因说明（旧格式时非空；不改变 verdict/checks 口径）。
+        "evidence_notes": evidence_notes,
     }
 
 

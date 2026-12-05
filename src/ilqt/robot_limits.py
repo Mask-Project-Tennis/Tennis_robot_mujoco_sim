@@ -448,8 +448,7 @@ def compute_tcp_speed_from_env(
         env.set_arm_state(X[k])
         v_ee = env.get_ee_vel()
         speed = float(np.linalg.norm(v_ee))
-        if speed > max_speed:
-            max_speed = speed
+        max_speed = max(max_speed, speed)
     return max_speed
 
 
@@ -480,6 +479,9 @@ def check_step_feasibility(
             False/'hard': 硬拒绝
             'braking': 制动感知
         actuator_mode: 0=力矩模式(检查 u_min/u_max), 1=位置模式(检查 dq_max)。
+    k_hit_remaining=None 表示当前没有已接受击球窗口（显式 timing 的等待/
+    停止相位）：不触发任何终段豁免，qdot/TCP 检查全程生效；旧整数调用
+    结果逐位保持不变。
 
     Returns:
         (pass, reason)
@@ -602,7 +604,7 @@ def strict_braking_check(
     u_try: np.ndarray,
     limits: RobotLimits,
     dt: float,
-    k_hit_remaining: int = 99,
+    k_hit_remaining: int | None = 99,
     env=None,
     actuator_mode: int = 0,
 ) -> tuple[bool, str]:
@@ -616,6 +618,9 @@ def strict_braking_check(
       - 只检查 q/u，不检查 qdot/TCP（击球需要速度）
       - terminal_exempt_steps=0 时全程无豁免
     actuator_mode: 0=力矩模式(检查 u_min/u_max), 1=位置模式(检查 dq_max)。
+    k_hit_remaining=None 表示当前没有已接受击球窗口（显式 timing 的等待/
+    停止相位）：不触发任何终段豁免，qdot/TCP 检查全程生效；旧整数调用
+    结果逐位保持不变。
 
     Raises:
         ValueError: 状态/控制宽度与限值维数不一致。
@@ -646,7 +651,10 @@ def strict_braking_check(
         # 位置模式：不检查 dq_max，由 qdot 检查和 forcerange 覆盖
         pass
 
-    if k_hit_remaining <= limits.terminal_exempt_steps:
+    if (
+        k_hit_remaining is not None
+        and k_hit_remaining <= limits.terminal_exempt_steps
+    ):
         return True, ""
 
     for j in range(nq):
