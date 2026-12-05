@@ -38,7 +38,6 @@ from src.robot.constants import (
     BOUNCE_TANGENTIAL_FRICTION,
     R1D_RACKET_BODY,
 )
-from src.robot.model_factory import load_robot_model
 from src.robot.robot_profile import RobotProfile
 from src.robot.runtime_parameters import (
     RobotRuntimeParameters,
@@ -400,6 +399,10 @@ def validate_simulation_inputs(
         ValueError: 身份/关节序不一致、模型组装或限位回填失败、
             simulation 完整性校验失败，或位置模式缺 kp/kd。
     """
+    # MuJoCo 模型装配只在真正做仿真预检时局部导入：纯配置解析（如 plan-only
+    # 清单展开）不得因导入本模块而加载 MuJoCo。模型装配与校验语义不变。
+    from src.robot.model_factory import load_robot_model
+
     context = f"robot_id: {profile.robot_id}，来源: {parameters.source}"
     if task.robot_id != profile.robot_id:
         _reject(

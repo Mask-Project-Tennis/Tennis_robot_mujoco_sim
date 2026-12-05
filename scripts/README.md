@@ -226,6 +226,22 @@ python scripts/exp/run_r1d_paper_smoke.py \
   不变），结束输出单行 `r1d_tuning_summary_v1` 摘要并写入 manifest `summary` 键。
   详见 `scripts/exp/README.md` §B4 失败生命周期与 worker/调度器退出码。
 
+### R1D timing 对照 pilot（B1，右臂仿真只读；入口见 `scripts/exp/README.md` §R1D timing 对照 pilot）
+
+| 文件 | 职责 |
+|------|------|
+| `run_r1d_timing_comparison.py` | 薄协调器：展开 8 case/4 pair、冻结 v5 科学身份，提供 `--plan-only`/`--run`，只保留停批/resume/退出码策略，证据判定委托 `r1d_timing_evidence.py` |
+| `_run_r1d_timing_episode.py` | 单回合 worker：工具/科学/输入/协议身份与预算校验后运行 `run_v12_episode`，写 v2 产物与 `completion.json`；软超时保留 payload/轨迹/partial |
+| `r1d_timing_contract.py` | 三脚本共享的纯函数身份/校验模块（`TOOL_VERSION=r1d_timing_comparison_v5`；condition/case/expansion/completion schema `*_v2`；工具身份闭包 7 文件） |
+| `r1d_timing_evidence.py` | 统一证据判定模块（唯一事实来源；协调器与提取器共用） |
+| `../scripts/extract/extract_r1d_timing_comparison.py` | 提取 `attempts.csv`（136 列）/`cases.csv`（20 列）/`pairs.csv`（36 列）/`completeness.json`；主分析固定 `attempt-0`，旧 v1 数据只读重提、不改写原产物 |
+
+- 设计/命令/退出码/完成合同/提取合同/验证以 `docs/experiments/design/r1d_timing_comparison.md` 为唯一事实来源；
+  数据根 `results/r1d_timing_comparison_v1/`（git-ignored），只覆盖 pilot 8 case，不改 R1D 权重/周期/
+  求解预算/物理/安全阈值，不接真机、不上电、不发 DDS。
+- 旧 pilot 8 个 run 为 f6dd4da 之前旧 v1 工具数据（0/8 `safe_complete_success`、身份
+  `legacy_unprovable`）；当前工具未完成新的真实科学验证、未验收。
+
 ## tools/ — 独立工具（阶段 2 新增 3 个，阶段 4 新增 2 个；`test_unitree_robot/` 为 R1D 分级验收分项目录）
 
 | 文件 | 用途 |

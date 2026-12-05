@@ -13,6 +13,7 @@
 | `paired_analysis/` | 论文配对统计：类型/身份/来源/数据集/指标/比较/报告/CLI |
 | `paired_stats.py` | 兼容 facade（145 个符号重导出；旧 `--help`/统计输出逐字节保持） |
 | `extract_*.py` | 各实验日志/产物的专用提取器 |
+| `extract_r1d_timing_comparison.py` | R1D timing 对照 pilot 的 v5 提取器（消费统一证据模块 `r1d_timing_evidence.py`）：`attempts.csv`（136 列）/`cases.csv`（20 列）/`pairs.csv`（36 列）/`completeness.json`；主分析固定 `attempt-0`（不 best-of）；三态 achievement、all_jt 与 exhausted_jt 分列、接触按 `contact_step` 对齐、pairs 身份/结构/可观察性三态；缺必需证据 unknown、明确冲突 invalid，不混用；legacy v1 只读重提、不改写原产物（`identity_verified=legacy_unprovable`，overall success 与 `jt_effect_observable` 记 unknown） |
 | `aux_stats.py` | 辅助统计（保留兼容） |
 
 ## 深子包与兼容 facade
@@ -34,6 +35,19 @@
 python scripts/extract/paired_stats.py --help
 python -m scripts.extract.paired_analysis.cli --help
 ```
+
+```bash
+# R1D timing 对照 pilot 提取（v5 提取器；旧 analysis/ 保留，不覆盖）
+python -m scripts.extract.extract_r1d_timing_comparison \
+  --root results/r1d_timing_comparison_v1 \
+  --output-dir results/r1d_timing_comparison_v1/analysis_r1fix
+```
+
+- 合同回归：`python -m pytest tests/test_r1d_timing_comparison.py -q`。只证明合同行为，不构成
+  科学结论；旧 pilot 8 个 run 为 f6dd4da 之前旧 v1 工具数据（0/8 `safe_complete_success`、
+  身份 `identity_verified=legacy_unprovable`），当前工具未完成新的真实科学验证、未验收。
+- 字段语义与提取合同见 `docs/experiments/design/r1d_timing_comparison.md`「提取合同（CSV 136/20/36 列）」；历史只读重提
+  结果与证据路径见 `docs/experiments/reports/2026-12-05-r1d-timing-comparison-pilot.md` §3.3/§13。
 
 ```python
 from scripts.extract.paired_analysis.types import HitPolicy, StatsContext
@@ -58,7 +72,8 @@ python -m pytest \
   tests/test_paper_stats_catalog.py \
   tests/test_stats_attempt_resume.py \
   tests/test_r1d_statistics.py \
-  tests/test_paired_analysis_imports.py -q
+  tests/test_paired_analysis_imports.py \
+  tests/test_r1d_timing_comparison.py -q
 ```
 
 ## 最小用例

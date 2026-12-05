@@ -1,0 +1,57 @@
+# R1D timing 对照 pilot（B1）冻结清单。
+#
+# 说明：
+# - 本 manifest 是 B1 pilot 的冻结清单，只负责展开 8 个 timing case（2 模式 × 2 延迟
+#   profile × 2 耗尽策略）并固定其科学身份，不覆盖任何原控制/安全参数；
+# - 所有路径均相对仓库根，禁止写入绝对路径或输出目录；
+# - 修改本文件会改变冻结 case 的身份哈希，必须重新评审，不得在 pilot 中途改动。
+schema_version: r1d_timing_comparison_v1
+comparison_id: r1d_jt_delay_comparison_v1
+phase: pilot
+subset: pilot
+replicate_id: R0
+design_source: docs/experiments/design/r1d_timing_simulation.md
+seed: 42
+scenario: configs/scenarios/r1d_v12_active.yaml
+
+# 评价协议来源：只引用既有协议小节，并冻结其规范哈希。
+protocol:
+  source: configs/experiments/r1d_v12_tuning.yaml
+  key: evaluation_protocol
+  sha256: 1757ba7e7a442a5d677f175d024a06aa98dbfdc84967da0ad376230f94ec6e6a
+
+output_root: results/r1d_timing_comparison_v1
+worker_script: scripts/exp/_run_r1d_timing_episode.py
+
+# 固定枚举：mode → delay_profile → policy 展开即 case_order。
+modes: [torque, position]
+policies: [jt, stop]
+delay_profiles: [burst, overrun]
+
+# 延迟推导参数（全部由 resolved 配置重新推导后逐项核对）。
+delay_derivation:
+  dt_s: 0.005
+  replan_interval_steps: 20
+  total_horizon_steps: 270
+  replan_interval_s: 0.1
+  horizon_s: 1.35
+  first_response_delay_s: 0.2
+  burst_replan_cycle_s: [0.05, 0.05, 0.4]
+  overrun_replan_cycle_s: [2.7]
+  rules:
+    first_response: "2R"
+    burst_cycle: ["0.5R", "0.5R", "4R"]
+    overrun_cycle: ["2H"]
+
+# 冻结的 case 展开顺序（modes → delay_profiles → policies）。
+case_order:
+  [
+    torque-burst-jt,
+    torque-burst-stop,
+    torque-overrun-jt,
+    torque-overrun-stop,
+    position-burst-jt,
+    position-burst-stop,
+    position-overrun-jt,
+    position-overrun-stop,
+  ]

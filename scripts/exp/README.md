@@ -374,6 +374,56 @@ B5/S12 起新物化的 T7 任务默认使用 `r1d_tuning_task_v3`；
   风险点，**未证实**，不得写成事实。
 - **本批范围**：Windows 7 与嵌套 Job（nested job）不在本批范围，本节不对其行为作断言。
 
+## R1D timing 对照 pilot（B1，右臂仿真只读）
+
+> 对照实验设计以 `docs/experiments/design/r1d_timing_comparison.md` 为唯一事实来源
+> （v5 合同：`r1d_timing_evidence.py` 为统一证据判定）。不修改 R1D 权重、周期、求解
+> 预算、物理与安全阈值，也不改默认策略或 `src` 默认值。
+
+| 文件 | 职责 |
+|------|------|
+| `run_r1d_timing_comparison.py` | 薄协调器：读 `configs/experiments/r1d_timing_comparison.yaml`，经 `r1d_timing_contract.py` 展开 8 case/4 pair 并冻结 v5 科学身份（统一证据模块 + tool/science 闭包）；`--plan-only` 只写 `expansion.json`（不加载 MuJoCo/不运行模型、无 runtime monkeypatch），`--run` 只读预检后串行执行/恢复 attempt 并写 `run.json`；按 attempt 扁平写 run 记录；只保留停批/resume/退出码策略，证据判定统一交给 `r1d_timing_evidence.py`；线程环境原样继承父进程并记录 |
+| `_run_r1d_timing_episode.py` | 单回合 worker：校验工具/科学/输入/resolved/协议身份→继承并记录父线程环境→折算剩余预算（`R1D_SOFT_DEADLINE_S` 为剩余秒数）→过期直接写 timeout completion→否则解析配置/协议并调用 `run_v12_episode(..., evaluation_protocol, timing)`→写 v2 产物与 `completion.json`；软超时/迟到保留 payload/轨迹/partial |
+| `r1d_timing_contract.py` | 三脚本共享的纯函数身份/校验模块（`TOOL_VERSION=r1d_timing_comparison_v5`；condition/case/expansion/completion schema `*_v2`），不加载仿真、不写文件；工具身份闭包 7 文件（5 个工具脚本 + `episode_process.py`/`r1d_tuning_schema.py` 运行期依赖），依赖漂移被 `verify_execution_identity` 拒绝；`payload_fact_evidence` 用 canonical JSON 重算/绑定 7 项 payload 事实，物理顶层 hash 只与 `input_sha256.effective_physics` 绑定 |
+| `r1d_timing_evidence.py` | 统一证据判定模块：读取 attempt 目录→`EvidenceReport`（missing/invalid/conflict + 分维度三态检查 + identity/overall/effect），协调器与提取器共用同一规则实现，不加载仿真、不写 attempt 产物 |
+
+```bash
+# 只展开清单（默认模式；不加载 MuJoCo、不运行模型）
+python -m scripts.exp.run_r1d_timing_comparison \
+  --manifest configs/experiments/r1d_timing_comparison.yaml \
+  --output-dir results/r1d_timing_comparison_v1 --phase pilot --plan-only
+
+# 正式 pilot（8 case 固定顺序、串行；每 case 剩余 900 s 资源预算）
+python -m scripts.exp.run_r1d_timing_comparison \
+  --manifest configs/experiments/r1d_timing_comparison.yaml \
+  --output-dir results/r1d_timing_comparison_v1 --phase pilot --run
+
+# 重试指定 case（保留首次 attempt 的主分析地位，不覆盖尝试历史）
+python -m scripts.exp.run_r1d_timing_comparison --retry-case torque-burst-jt \
+  --retry-reason "工程失败原因" --run
+
+# 只读提取（旧 analysis/ 保留，不覆盖）
+python -m scripts.extract.extract_r1d_timing_comparison \
+  --root results/r1d_timing_comparison_v1 \
+  --output-dir results/r1d_timing_comparison_v1/analysis_r1fix
+```
+
+- 退出码（协调器）：`0`=成功/仅展开；`2`=manifest/身份/摘要校验失败（含孤立 attempt 零写入）；
+  `3`=尝试失败或无确认完成状态（含新 attempt 退出码 0 无 completion 的工程异常，停批）；
+  `1`=其它工程错误。worker：`0`=completion 已写（含 timeout）、`2`=输入/身份/配置/协议校验失败、
+  `1`=工程错误（合法 timeout/error partial 不写伪成功 completion）。
+- 提取器输出（CSV schema 仍 v2）attempts 136 列 / cases 20 列 / pairs 36 列，主分析固定
+  `attempt-0`；读取边界统一归一 absent/bad-shape/read-error/valid-object（坏形状不崩溃、坏行
+  invalid 且 8/8/4 分母保留、工件 OSError 不中断整表）；缺必需证据 unknown、明确冲突 invalid，
+  两者不混用；legacy v1 数据只读重提（`identity_verified=legacy_unprovable`，overall success 与
+  `jt_effect_observable` 记 unknown）。
+- 验证：`python -m pytest tests/test_r1d_timing_comparison.py -q`；联合回归命令见设计文档「验证与执行门禁」。
+  合同/探针只证明工具行为，不构成科学结论；旧 pilot 8 个 run 为 f6dd4da 之前旧 v1 工具数据
+  （0/8 `safe_complete_success`、身份 `legacy_unprovable`），当前工具未完成新的真实科学验证、未验收。
+- 数据根 `results/r1d_timing_comparison_v1/`（git-ignored）；历史 pilot 共运行 **8 个 case**
+  （v1 旧工具、`f6dd4da` 之前的原始数据）。**当前工具没有运行新的真实回合**，后续任何真实
+  运行（含 208+6 完整矩阵）都需另行授权；不接真机/不上电、不发 DDS。
+
 ## 允许依赖
 
 - `scripts/exp/` 可依赖 `src` 的公开 API 与标准库；`src/` 不得反向 import `scripts/`。
