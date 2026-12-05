@@ -91,13 +91,21 @@ docs/experiments/
   pilot（8 case/4 pair）的**唯一事实来源**：科学条件矩阵、清单与工具边界、身份冻结
   （统一证据模块单一入口 + tool/science 闭包 + dirty 拒绝）、执行/资源语义、提取合同
   （136/20/36 列、attempt-0、三态、all_jt 与 exhausted_jt 分列）、复用与新增责任、全矩阵门禁。
-  当前工具 v5 **未验收**；不改变默认策略、未合 main、未推送。
+  工具 v5 的实现/文档已随前序任务收口验收（2f75bc4，`human_acceptance_only`；未合 main、未推送）；
+  不改变默认策略；本次科学 pilot 报告待用户验收（见下行）。
 - [2026-12-05-r1d-timing-comparison-pilot.md](reports/2026-12-05-r1d-timing-comparison-pilot.md)：
   上述 pilot 执行报告（8 case/4 pair）。**报告的 8 个 run 全部由 f6dd4da 之前的旧 v1 工具链
   产生**，科学结论为 **0/8 `safe_complete_success`**；按当前合同身份**无法证明**
-  （`identity_verified=legacy_unprovable`），只能作历史运行证据。**当前工具没有完成任何新
-  的真实科学验证**，合同测试/探针只证工具行为，不能据此宣称工具已验收。报告保留原 8 case
-  结果、限制与证据路径/复现命令。
+  （`identity_verified=legacy_unprovable`），只能作历史运行证据。**截至该旧报告期（B1 之前）当前
+  工具没有完成任何新的真实科学验证**（历史声明；B1 已产生 v5 首个真实 8 case 数据，见下行），
+  合同测试/探针只证工具行为。
+  报告保留原 8 case 结果、限制与证据路径/复现命令。
+- [2026-12-05-r1d-jt-pilot-validation-v1.md](reports/2026-12-05-r1d-jt-pilot-validation-v1.md)：
+  v5 工具**首个真实 pilot**（8 case/4 pair 串行，基点 `2f75bc4`）。执行/身份/后端/资源完整性全部可证
+  （8/8 completed、`identity_consistent=true`、0 重试 0 跳过）；科学结果 **0/8 `safe_complete_success`**
+  （torque 4/4 settle 未通过、position 4/4 passive 面速度不足），安全零失败；4/4 pair 可观测
+  JT 接管 57/137/166/136 步 vs stop 0 步，但**不宣布总体赢家**。旧 0/8 `legacy_unprovable` 单列、
+  不混合、不算改善率；本报告待用户验收；未合 main、未推送（工具 v5 软件/文档已随前序任务收口验收）。
 
 ### 工程扩展（非论文实验）
 
@@ -116,7 +124,7 @@ docs/experiments/
 | ext-merge-precheck-final | 2026-11-24 合并预检遗留收口（WP1–WP6，B1/B2 切片） | — | [2026-11-25](reports/2026-11-25-merge-precheck-final.md) | 2026-11-26 复核：Linux 软件范围完成（全量 5501 passed/9 skipped（collect 5509）；T0 四 NPZ 哈希不变；ruff/mypy 相对基点 0 新增）；已形成相对固定基点的单个候选提交，未合 main、未推送（审查/合并记录见任务工作流，不随仓库分发）；原生 Windows `user-deferred / pending-native`，待用户自测；未真机验收 |
 | ext-objective-refactor | 目标/代价/求解器合同整改（T0–T9）与同输入四案例 A/B | 长期公式/接口见[核心文档](../rm65_mpc_ilqr_core.md)；基线探针见 `docs/architecture/objective-refactor/baseline.md`（本地不入库） | [2026-12-01](reports/2026-12-01-objective-refactor-validation.md)；[证据索引](evidence/objective-refactor-v1/README.md) | 实现 T0–T9、R1 集中审查 28 项与 R2 集中审查 8 项的实施返修已完成于本地分支 `fix/objective-refactor-v1`（实施回执见报告附录 A/B，独立审查裁决以任务记录为准）；最终受测代码 `a4a859cc8dfaf93d8872f6b55dad5df3ee81801a`/tree `ca35069ff989488128b35b79b64911efc81747aa`（R3 最终；R2 历史核验 `5153555`、R2 被审 `77a1e60`、R1 最终与 A/B/stage3 历史身份 `be0437b`、任务基点 `8f94562`、旧算法基点 `85914aa`；R3 reference 重跑登记见证据索引 §4；未合 main、未推送）；四案例输入哈希旧/新一致，目标段 schema_version=1；A 类专项结果与最终全量/静态结果见报告 §2/§2.6（最终全量 `6 failed / 6526 passed / 9 skipped / 762.42s / EXIT=1`、ruff `1969→1920 new-only=0/removed=49`、mypy `224→195 new-only=0/removed=29`；旧回执 removed=8 为去重类型数，已被精确比较纠正）；B 类旧冻结值差异 6 条逐 ID 记录（硬安全独立核验通过、3 次确定性成立），RM65 position passive 与 R1D torque 命中后 safety_filter_stop 作为效果/完成度风险保留，不调参/不改冻结断言/不重冻结；C++ 目标模式前向发散根因定位为包装层非连续切片（6875752 引入，07c1b84 修复并有回归测试），Python/C++ 共享可行基线/驻点状态机；ruff/mypy 以 8f94562 为基线 new-only=0；证据索引含完整 SHA256/稳定位置/可用性，最终验证日志稳定路径与完整哈希见报告 §2.6/§9；仅离线单次仿真，未做 Windows/真机/实时验证 |
 | ext-objective-behavior-repair | 目标行为修复（objective-behavior-repair-v1，B1–R6 集中审查、D1/D2 因果收口与最终证据） | 数学/安全合同见 [核心文档](../rm65_mpc_ilqr_core.md) 与各模块 README；历史批次回执在任务记录根 | [2026-12-01](reports/2026-12-01-objective-behavior-repair.md) | 当前交付报告按三轴自洽重写：数学/接口（统一目标计值/导数、Qdu 增广、usable/converged、终端 J_vq、可行边界 FD、热启动绝对步、RM65 规划 pair 与 legacy sync/async 入口）、物理命中与完整安全（RM65 active、R1D V12 270+20/318+20、stage3 左右 222/101 步，禁止接触 0）、原精确冻结（六 nodeid 仍红，未重冻结/skip/改期望）。全量受测 `aaee090`/tree `017af40`：`6 failed / 6684 passed / 8 skipped / 1051.97s / EXIT=1`；静态多重集 ruff 1920→1894、mypy 195→191，新增 0；562 矩阵 pass168/fail6/not-reached388；C++ 门禁两处错误 skip 改明确 fail 后四 cpp 路径真实执行；stage3 left max_qdot_ratio 0.1005→0.9425（距腕限约 5.75%）醒目保留为余量风险；GLM v5 独立因果已采纳，RM65 include 变体与旧直连 E08 脚本能力边界如实记录；未合 main、未推送、未建 PR，候选先交审查 |
-| ext-r1d-timing-comparison | R1D JT/延迟对照 pilot（8 case/4 pair） | [设计](design/r1d_timing_comparison.md) | [2026-12-05](reports/2026-12-05-r1d-timing-comparison-pilot.md) | 工具 v5 **未验收、未合 main、未推送**；pilot 8 个 run 为 **f6dd4da 之前旧 v1 工具**数据，科学结论 **0/8 `safe_complete_success`**，身份 `legacy_unprovable`；当前工具无新真实科学运行；未运行 208+6 完整矩阵；未做 Windows/真机/实时验证 |
+| ext-r1d-timing-comparison | R1D JT/延迟对照 pilot（8 case/4 pair） | [设计](design/r1d_timing_comparison.md) | [旧 pilot 2026-12-05](reports/2026-12-05-r1d-timing-comparison-pilot.md)；[v5 pilot 验证 2026-12-05](reports/2026-12-05-r1d-jt-pilot-validation-v1.md) | 工具 v5 软件/文档已随前序任务收口验收（2f75bc4，`human_acceptance_only`）；科学 pilot 报告待用户验收、未合 main、未推送；旧 pilot 8 个 run 为 **f6dd4da 之前旧 v1 工具**数据（`legacy_unprovable`，科学结论 **0/8 `safe_complete_success`**）；2026-12-05 B1 已产生 **v5 首个真实 8 case** 数据（8/8 completed、身份/后端/资源完整性可证，科学结果 **0/8 `safe_complete_success`**、安全零失败）；未运行 208+6 完整矩阵；未做 Windows/真机/实时验证 |
 
 ## 文档类型说明
 

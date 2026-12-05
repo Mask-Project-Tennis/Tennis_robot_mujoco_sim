@@ -44,7 +44,7 @@ docs/
 | `rm65_mpc_fast_group_report.md` | 快速版方法框架，面向组会汇报 | 组会准备 |
 | `r1d_v12_usage.md` | R1D×V12：两模式固定案例、配置分层、v2 产物/回放、论文 smoke、留出集限制 | 复现 / 验收 / 维护 |
 | [experiments/design/r1d_timing_simulation.md](experiments/design/r1d_timing_simulation.md) | R1D 右臂显式 timing 实验模式：延迟发球/虚拟可见/JT↔停止对照的语义、安全 None 语义、timing_report 与限制（`timing=None` 旧行为不变） | 实验复现 / 维护 |
-| [experiments/design/r1d_timing_comparison.md](experiments/design/r1d_timing_comparison.md) | R1D JT/stop 耗尽策略配对对照 pilot 设计（8 case/4 pair）：科学条件矩阵、清单与工具边界、v5 身份冻结（统一证据模块单一入口 + tool/science 闭包）、执行/资源语义、提取合同、复用与新增责任、完整矩阵门禁；**未验收** | 实验设计与审查 |
+| [experiments/design/r1d_timing_comparison.md](experiments/design/r1d_timing_comparison.md) | R1D JT/stop 耗尽策略配对对照 pilot 设计（8 case/4 pair）：科学条件矩阵、清单与工具边界、v5 身份冻结（统一证据模块单一入口 + tool/science 闭包）、执行/资源语义、提取合同、复用与新增责任、完整矩阵门禁；**工具 v5 软件/文档已随前序任务收口验收（2f75bc4），科学 pilot 报告待用户验收；未合 main、未推送** | 实验设计与审查 |
 | [unitree_real_acceptance.md](unitree_real_acceptance.md) | Unitree R1-A7-D 分级验收工具现场使用说明：SDK 能力矩阵、01–07 分项顺序、G3/G4 前置、参数冻结、失败判据、产物与汇总读取（**待现场执行，不是已运行报告**） | 现场操作员 / 维护者 |
 | [r1d_v12_parallel_repair_plan.md](r1d_v12_parallel_repair_plan.md) | 2026-11-20 复审问题、A–E 文件独占分工、接口与依赖、球场白线验收；已实施并提交（第 15 节） | 协调者 / subagent 实施与复审 |
 | [agent_maintainability_governance.md](agent_maintainability_governance.md) | Agent 可维护性治理：文档分工（单一事实来源）、按变更场景判断耦合、导入/依赖检查与合理例外、来源证据与访问核对、持续收敛与验收标准 | 维护者 / 规划重构 / 迁移历史资料 |
@@ -52,7 +52,8 @@ docs/
 | [r1d_v12_parallel_tuning.md](experiments/design/r1d_v12_parallel_tuning.md) | 多 worker 隔离、续跑与单写入者、9,940 回合预算、完整安全恢复指标；设计存档，未运行 | 调参实验 / 数据与算力规划 |
 | `experiments/reports/2026-11-16-unitree-stage3.md` | Unitree R1-A7-D 单臂适配（阶段 3）工程验收：右臂固定案例、双侧渲染、与论文 RM-65B 的边界 | 工程验收 / 后续维护 |
 | `experiments/reports/2026-11-18-r1d-v12-parity.md` | R1D×V12 parity（T7）：两模式真实 active、20 回合留出集、估计阻尼/非实时等限制 | 验收 / 论文边界 |
-| `experiments/reports/2026-12-05-r1d-timing-comparison-pilot.md` | 上述 pilot 执行报告（8 case/4 pair）：8 个 run 为 f6dd4da 之前**旧 v1 工具**数据，科学结论 **0/8 `safe_complete_success`**，身份 `identity_verified=legacy_unprovable`；保留接触/安全/资源/停止语义/配对分歧原观测与限制；**当前工具无新真实科学运行、未验收、不宣称实时** | 实验评审 / 后续决策 |
+| `experiments/reports/2026-12-05-r1d-timing-comparison-pilot.md` | 上述 pilot 执行报告（8 case/4 pair）：8 个 run 为 f6dd4da 之前**旧 v1 工具**数据，科学结论 **0/8 `safe_complete_success`**，身份 `identity_verified=legacy_unprovable`；保留接触/安全/资源/停止语义/配对分歧原观测与限制；**以上结论限于旧报告期内**（2026-12-05 已有 v5 首个真实 8 case pilot，见下行）；不宣称实时 | 实验评审 / 后续决策 |
+| [experiments/reports/2026-12-05-r1d-jt-pilot-validation-v1.md](experiments/reports/2026-12-05-r1d-jt-pilot-validation-v1.md) | v5 工具首个真实 pilot（8 case/4 pair 串行，基点 `2f75bc4`）：8/8 completed、`identity_consistent=true`、**0/8 `safe_complete_success`**、安全零失败；4/4 pair 可观测 JT 接管 57/137/166/136 步 vs stop 0 步，不宣布总体赢家；旧 0/8 `legacy_unprovable` 单列；报告待用户验收，未合 main/未推送 | 实验评审 / 后续决策 |
 
 - 实验数据与报告位置：[experiments/README.md §数据与报告位置](experiments/README.md#数据与报告位置)。
 - R1D×V12 使用/复现/限制的快速导航：[r1d_v12_usage.md §0. 快速导航](r1d_v12_usage.md#0-快速导航)。
