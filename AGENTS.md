@@ -2,12 +2,12 @@
 
 ## 项目概述
 
-本项目使用 **MPC + iLQR + Tube** 框架，解决 **RM-65B 双臂机械臂**挥拍击打网球的场景。
-机器人模型为 RM-65B（12 自由度双臂工业机械臂），安装在垂直桩柱上方，
-物理上仅右臂装拍（左臂保持零位），在给定网球飞来轨迹的情况下计算最优挥拍轨迹，
-使末端执行器（球拍面）在正确的时间和位置以期望速度击中网球。
+项目以 **实现真机击球与科学正确性** 为目标，采用 **MPC + iLQR + Tube** 框架。
+当前优先推进 **R1D 右臂**，RM65 保留必要支持；离线仿真、软件验证与实机验收分别报告。
+RM65 为 12 自由度双臂模型，仅右臂装拍、左臂保持零位；R1D 使用单侧 7 自由度模型。
+两者共享适用的规划流程，机体配置、状态映射和硬件生命周期按各自事实维护。
 
-- 末端执行器：球拍面中心 `racket_center` site（右臂 `r_flange → r_racket_body → r_racket` 链）
+- 末端执行器：球拍面中心 `racket_center` site（RM65 右臂 `r_flange → r_racket_body → r_racket` 链；R1D 绑定见模型说明）
 - 状态/控制维度、关节布局、球自由关节索引、球拍几何：见
   [src/robot/README.md §模型维数与关节布局](src/robot/README.md#模型维数与关节布局)
 - R1-A7-D 单侧 7 自由度路径：见 [src/robot/README.md §R1D 模型与维度](src/robot/README.md#r1d-模型与维度)
@@ -46,22 +46,34 @@
   G4 全部确认项冻结前禁止 tracking 运动；阶段 3 NPZ（`simulation_only=true`）未经阶段 5 转换校验不得直接送真机。
   RM65 真机按既有安全流程执行（`--limits-config configs/real_robot.yaml`、只读脚本前置等）；本文件不新增、不取消
   任何工作流授权；现场规程见 `docs/experiments/reports/2026-11-17-r1d-field-standby-protocol.md`。
+- **击球支持范围**：R1D 右臂优先；左臂击球兼容验收已退出范围（2026-12-02 用户决策），左侧模型、配置、映射、硬件与通用安全保留，不再要求左臂击球结果兼容。
 - **历史结果引用**：历史测试数量/命中率/性能数字必须附日期或指向 `docs/experiments/reports/` 下的报告；
   已失效/无法逐项复核的历史数字不新增、不扩展，引用时以可核实报告为准；确需保留的迁移历史必须显式标注
   “未核实/待确认”并说明不代表当前复测结果。
 - **兼容 facade**：旧模块路径保留兼容入口时必须是同一对象转发（`is` 同一对象），禁止第二份实现。
 - **未验收能力**：未实机验证的能力不得表述为“已验收/已具备”；离线仿真耗时不得称实时。
 
+## 架构职责与治理约束
+
+修改跨层接口、状态传递或停止流程时，先读[架构职责图](docs/architecture_and_algorithm.md#职责边界与治理方向)；图中治理方向不等于已完成实现，也不要求每个框独立建包。
+
+- **编排**拥有观察、规划、安全准入、执行与停止的流程；算法和物理计算由各自模块实现。
+- **规划**拥有计划与热启动状态；预测在专用计算工作区进行，不改写执行环境或设备反馈。
+- **执行**维护实际执行事实，区分计划、发布、仿真步完成和硬件反馈；发布后收到反馈不自动等于设备确认了该指令。
+- **记录与评价**消费带时间语义的执行事实，沿用唯一物理推进与控制入口；不为记录再推进物理或重算一套控制。
+- **跨层数据**通过显式接口传递观测快照和命令，明确时刻、坐标系、单位与状态所有者；不集中成可任意改写的公共变量仓库。规划准入、执行检查与硬件保护各负其责。
+- **替换与减法**随新实现退出被替代的重复责任；只对现行支持范围维护兼容。技术债治理不调整现有权重、不放宽安全阈值与原断言；新增控制参数研究按单独批准的范围开展。
+
 ## 快速导航（任务 → 先读文档）
 
 | 任务/场景 | 先读 | 再深入 |
 |-----------|------|--------|
-| 项目总览、文档地图 | 本文件 → [docs/README.md](docs/README.md) | [docs/rm65_tennis_report.md](docs/rm65_tennis_report.md) |
+| 项目总览、文档地图 | 本文件 → [docs/README.md](docs/README.md) | [docs/architecture_and_algorithm.md](docs/architecture_and_algorithm.md) / [R1D 适配介绍](docs/r1d_adaptation_overview.md) |
 | 源码模块/依赖/公开入口 | [src/README.md](src/README.md) | 各模块 README（下表） |
 | 模型描述、关节布局、资产、球拍 | [src/robot/README.md](src/robot/README.md) | [model_assets/README.md](src/robot/model_assets/README.md)、[model_building/README.md](src/robot/model_building/README.md) |
 | 仿真环境/配置解析/回合编排/产物回放 | [src/sim/README.md](src/sim/README.md) | [configuration](src/sim/configuration/README.md)、[episode](src/sim/episode/README.md)、[artifacts](src/sim/artifacts/README.md) |
 | 算法、MPC/iLQR/Tube、策略/组件、感知与噪声 | [src/ilqt/README.md](src/ilqt/README.md) | [docs/rm65_mpc_ilqr_core.md](docs/rm65_mpc_ilqr_core.md) |
-| 当前管线架构、历史架构与勘误 | [docs/architecture_and_algorithm.md](docs/architecture_and_algorithm.md) | [docs/rm65_mpc_ilqr_pipeline.md](docs/rm65_mpc_ilqr_pipeline.md) |
+| 当前管线架构、历史架构与勘误 | [docs/architecture_and_algorithm.md](docs/architecture_and_algorithm.md) | [docs/history/rm65_mpc_ilqr_pipeline.md](docs/history/rm65_mpc_ilqr_pipeline.md) |
 | 真机边界层、轨迹重演、R1D 阶段 4 与分级验收 | [src/real/README.md](src/real/README.md) | 机体子包 [rm65](src/real/rm65/README.md) / [r1d](src/real/r1d/README.md)、[docs/unitree_real_acceptance.md](docs/unitree_real_acceptance.md)、[docs/r1d_v12_usage.md](docs/r1d_v12_usage.md) |
 | 脚本索引、常用命令、核心算法脚本 | [scripts/README.md](scripts/README.md) | 各脚本子包 README |
 | 实验设计/报告/数据 | [docs/experiments/README.md](docs/experiments/README.md) | [skills/experiment_design.md](skills/experiment_design.md) |
@@ -248,50 +260,6 @@ R1D×V12 使用/复现/限制见 [docs/r1d_v12_usage.md](docs/r1d_v12_usage.md)�
 
 ## 历史与验收状态记录
 
-- 工程阶段报告（R1-A7-D 阶段 1–4：验收、评审裁决、P1 修复、现场待命）索引见
-  [docs/experiments/README.md §工程阶段报告](docs/experiments/README.md#工程阶段报告r1-a7-d)。
-- 阶段 3 验收（2026-11-18 记录，本机环境 Windows / py3.11 / CPU；迁自基点 AGENTS.md；独立原始报告未找到，以下数值**未核实**，不代表当前复测/真机验收）：
-  右固定案例 seed 42 命中 `hit_type=active`（step 89、拍面接触速度 0.574 m/s > 0.3、球心—拍心距离 3.09 cm、
-  111 控制步、`mpc_done=true`、禁止机身接触 0 帧），同配置同 seed 连跑 3 次逐位一致；左臂仅作渲染/短回合验证
-  （允许未命中）；`--viewer` 真实窗口标题 `MuJoCo : r1d_right_tennis_scene` 已验证；离屏渲染见历史本地产物
-  `results/r1d_episode_right/scene.png`（本地输出，不随仓库分发）；
-  `tests/test_r1d_closed_loop.py` 4 passed；全量 `pytest tests/` 1271 passed/0 skipped（148.67 s，2026-11-18）；**2026-11-24 口径迁移**：该旧案例期望改为 `expected_hit_type: miss`（远段 JT 抢跑→规划侧安全停止、未触球；安全停止不得写成命中），active 命中验收迁至 `tests/test_r1d_v12_acceptance.py` 的 V12 两模式，旧案例保留安全性/确定性回归；上列 2026-11-18 active 数值为历史未核实记录，不代表当前复测；
-  首 plan ≈6.5–8 s、整回合 ≈8–10 s（离线量级，**不得称实时**）。可核实基线来源：
-  `git show 35565a37af8d1351eb08a813f024930885df25b8:AGENTS.md`（539–540 行）与
-  `docs/experiments/reports/2026-11-16-unitree-stage3.md`（左侧案例）。
-- R1D×V12 Parity（2026-11-19 记录）：入口链 `src/sim/v12_config.py` → `v12_robot_adapter.py` → `v12_episode.py`
-  → `episode_artifacts.py` 执行共享 V12 管线（旧 `r1d_runner.py` stage3 入口保留兼容）；执行环境
-  `nq=14/nv=13`、规划环境 `nq=nv=7`、`nu=7`；硬验收 seed 42 固定场景：torque step259 face 1.7893 m/s、
-  position step255 face 0.8412 m/s，两模式 `physical_hit_type=active`、`failure_reason=null`、禁止碰/紧急停止 0，
-  `tests/test_r1d_v12_acceptance.py` 3 passed；两模式 wall 约 59–95 s、首 plan 36–61 s（Python FD），**不得称实时**。
-  留出集（seeds 0–9 × 两模式，20/20 `status=ok`，无删行）：torque 10/10 active 但接触后 7–11 步 safety_stop，
-  position 3/10 active；如实报告，不设下限、不反向调参。限制：R1D 关节阻尼/armature 按 estimated 注入、
-  X 墙未启用（由命名保护接触对承担）、左臂仅渲染、未装 unitree_sdk2、未连真机；12F+3E 为 T0 既有旧测试，
-  逐 ID 见 [docs/experiments/reports/2026-11-18-r1d-v12-parity.md](docs/experiments/reports/2026-11-18-r1d-v12-parity.md)
-  与 [docs/r1d_v12_usage.md §9](docs/r1d_v12_usage.md#9-留出集与限制必须如实报告)。
-- **2026-11-23 K-001 复测勘误（Linux x86_64）**：`7426776`（`refresh MuJoCo derived constants
-  after overrides`）物理修复后，上条 R1D torque 固定案例 face_speed 由 `1.7893074867918355`
-  变为 `1.7893126535479662`（接触步 259、`contact_distance` 不变，物理语义未变）；冻结场景值
-  已按本机实测更新，`1e-12` 判据与常量刷新均不回退，`tests/test_r1d_v12_acceptance.py`
-  复测 3 passed；此前“3 passed”历史值为修复前口径。Windows/default 值未在本机复验，
-  不得外推。详见 parity 报告附录 D 与 [docs/r1d_v12_usage.md §4](docs/r1d_v12_usage.md#4-r1d-固定案例硬验收)。
-- **2026-11-25 R1D 左右臂固定案例复核（B2 合并预检；Linux x86_64 / Python FD / seed 42；**仅仿真、provisional**）**：
-  右臂 `configs/scenarios/r1d_stage3_reachable.yaml` → `hit_type=active`、contact step 209、
-  time 1.045 s、拍面速度 1.1019603124783244 m/s、`total_steps=safe_steps=222`、`mpc_done=true`、
-  `failure_reason=null`、`max_tcp_speed=1.7861668`（≤ 1.8）、禁止接触 0 帧，同配置同 seed 连跑 3 次逐位一致
-  （NPZ sha256 `a882465ac1b4f0c15a7b8f5d9c72a9ee239c89cd7fe07ae89eec79122a5b0050`）；
-  左臂 `configs/scenarios/r1d_stage3_left_reachable.yaml` → `hit_type=active`、contact step 93、
-  time 0.465 s、拍面速度 0.6901880178604857 m/s、`total_steps=safe_steps=101`、`mpc_done=true`、
-  `failure_reason=null`、`max_tcp_speed=0.9549870018020631`（≤ 1.2）、禁止接触 0 帧，3 次逐位一致
-  （NPZ sha256 `d372ed9101f0b5e45996fb9484006efbdaf591702b1c314457890534be08bd0f`）。
-  口径与限制：上列为本机 Linux x86_64 + Python FD 的仿真复测，**Windows/default 平台值未复验（pending-native）**，
-  不得外推；左右臂各自维护自己的场景/限位/模型事实（左臂另有一套 `r1d_sim_runtime_left` 与左场景），
-  二者不得互相代填。旧记录的右臂 step 89/0.574 m/s（2026-11-18 转述、**未核实**）与右臂最小关节裕度 1.21°
-  均**不代表当前复测结果、不构成保证**；本轮实测右臂最小裕度 2.9345°（`right_wrist_pitch_joint`，step 222）、
-  左臂 21.2512°（`left_wrist_pitch_joint`，step 0）仅为各自这条轨迹的事实，不承诺所有姿态/平台。
-  详见任务记录目录下 `reports/S5-right-calibration.md` 与 `reports/S6-left-calibration.md`
-  （本地过程资料，不入库）。
-- 出处更正（MC-34，追加不改原文）：上条“阶段 3 验收”段的 step 89 记录来自 2026-11-18
-  对基点 AGENTS.md 的**转述**；`docs/experiments/reports/2026-11-16-unitree-stage3.md` 实际记录的是
-  左臂 contact step 90 命中、右侧为短回合（允许未命中）。两处出处不得互换引用。
-- 更早脚本（V6–V10 + tube + 旧实验）已归档：见 [scripts/archive/README.md](scripts/archive/README.md)。
+- 查实验或验收结论，从[工程报告索引](docs/experiments/README.md#工程阶段报告r1-a7-d)进入；固定案例与复现范围见[使用指南](docs/r1d_v12_usage.md)。历史命中、测试数量和平台结果不代表当前提交复测。
+- 当前支持范围以本文件“事实来源与边界”为准；R1D 真机验收状态与现场流程见[真机部署边界](#真机部署边界)。
+- 本文件原逐日期记录、未核实转述及出处勘误的恢复入口见[历史索引](docs/history/README.md#agents-旧验收记录)；不在根文档重复维护实验数值。

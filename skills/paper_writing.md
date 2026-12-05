@@ -491,7 +491,7 @@ l_corr(x_k) = 0.5 · s_k · Q_p_tube · [max(0, ‖P_perp · (p_ee,k - p_ball,k)
 ### 文献搜索建议
 - Zotero 合集 `AAYPCPGP` 与 `paper/notes/`（43 篇结构化笔记，头部带 DOI/arXiv ID）
 - 笔记的综合分析：`paper/notes/线约束iLQR方案-文献对比分析.md`（核心对比对象与 Devil's Advocate）
-- 检查已有文档 `docs/rm65_tennis_report.md` 中的引用列表
+- 检查已有文档 `docs/history/rm65_tennis_report.md` 中的引用列表
 
 ---
 

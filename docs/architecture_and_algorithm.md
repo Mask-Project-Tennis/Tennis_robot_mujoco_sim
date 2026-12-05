@@ -1,4 +1,4 @@
-# RM-65 MPC 击球系统：架构与算法详解（含旧版 realtime 脚本参考）
+# RM65 / R1D 共享击球系统：当前架构与历史参考
 
 > 本文分两部分：**第 1 部分（§0）是现行 V12 架构**（`EpisodeRunner` 管线 +
 > `MPCController` 策略化 + 可组合组件）；**第 2 部分（§1–§12）是旧版
@@ -25,6 +25,8 @@
 ## §0 V12 EpisodeRunner 管线架构（当前版本）
 
 现行入口：`scripts/rm65_mpc_v12.py`（同时是 RM65 与 R1D 的仿真入口）。
+RM65 与 R1D 共用控制流程，由 `src.sim.robot_adapters` 按机体装配；机体配置、限位与真机实现分别维护。R1D 入门见[适配介绍](r1d_adaptation_overview.md)，调参进展见[调参指南](r1d_tuning_guide.md)。仿真接入不代表真机验收。
+
 四层结构：
 
 ```
@@ -32,11 +34,48 @@
                 → src/sim/configuration/（解析 default→v5→mpc→CLI/V12 字面量）
                 → src/sim/episode/（preparation → assembly → execution → results）
 编排层          src/ilqt/episode_runner.py::EpisodeRunner
-                （4 组件 + 5 hook 插入点；每 5 ms 一步）
+                （4 组件 + 5 hook 插入点；仿真时间步不等于墙钟实时周期）
 规划层          src/ilqt/mpc_controller.py::MPCController（策略注入）
                 → src/ilqt/replan_core.py::do_replan → ILQTSolver
 计算/执行层     PlanningEnv / RM65Env / ProfileSimEnv + SimComponent + 安全滤波
 ```
+
+### 职责边界与治理方向
+
+以下为 2026-12-06 确认的职责划分，服务于 R1D 右臂真机击球及 RM65 必要支持。
+它是后续修改的归属依据，不是逐框建包的要求，也不表示仿真与真机生命周期已经统一。
+全局约束以 [AGENTS.md](../AGENTS.md#架构职责与治理约束) 为准。
+
+```mermaid
+flowchart TD
+    A[任务入口与配置装配] --> O[回合编排：观察、规划、安全、执行、停止]
+    O --> P["规划：MPC / 目标 / 求解器<br/>拥有计划与热启动状态"]
+    P --> W["专用预测计算工作区<br/>FK / 动力学 / 候选状态"]
+    O --> S[规划准入与执行检查]
+    O --> X[执行接口]
+    X --> M[MuJoCo 执行环境]
+    X --> H[真机驱动与硬件保护]
+    M --> V[观测与状态估计]
+    H --> V
+    V --> O
+    O -. 生命周期记录 .-> E[执行记录与评价]
+    X -. 发布与执行事实 .-> E
+    V -. 带时刻的反馈 .-> E
+```
+
+实线表示调用或观测传递，虚线表示记录关系；图不表示线程划分、逐周期调度或所有后端都具备同一种确认机制。
+执行端持有物理世界或设备反馈，预测端持有可修改的计算副本，规划端持有计划。
+日志、数学工具与模型配置随各自职责维护，原“兼容层”收窄为接口适配；流程由编排负责。
+
+| 现有承接点 | 后续收拢方向与边界 |
+|---|---|
+| `src.sim.configuration`、`src.sim.robot_adapters`、`src.sim.episode` | 复用配置解析与装配，减少多入口重复拼装；保留机体差异 |
+| `EpisodeRunner`、`MPCController` | 分清流程和计划所有权；真机生命周期按实际时钟与反馈设计，不能套用一次 execute 等于一个物理步的假设 |
+| `PlanningEnv` 与执行环境 | 隔离预测候选和真实状态；派生物理量说明对应的观测时刻与坐标系，按实际消费者收拢 |
+| 执行组件、感知适配与 `src.real` | 复用命令转换与状态映射；缓停、保持、紧急保护按已批准的停止方案推进，不在本文宣称已完成 |
+| `src.sim.artifacts` 与现有评价模块 | 复用执行事实与现有记录，区分物理命中、完整安全成功和历史冻结兼容 |
+
+先明确所有权、时间语义与退出责任，再按稳定职责调整包。完成一次替换，应说明减少了哪份重复知识或装配；避免仅增加接口而留下第二套实现。
 
 ### §0.1 模块职责矩阵
 
@@ -108,7 +147,7 @@ post_exec_hooks                            # 诊断/外部副作用：仅判定�
 > `scripts/archive/`）。它与现行 V12 的差别包括状态维度（旧版单臂 6 DOF）、
 > 安全滤波层次、碰撞处理与 Tube 接法。**不要把本节数值当作现行默认值**；
 > 现行链路的对应机制见 [MPC+iLQR 核心机制](rm65_mpc_ilqr_core.md) 与
-> [旧版 Pipeline 文档](rm65_mpc_ilqr_pipeline.md)。
+> [旧版 Pipeline 文档](history/rm65_mpc_ilqr_pipeline.md)。
 
 ## §1 系统概览（历史）
 
@@ -251,6 +290,6 @@ post_exec_hooks                            # 诊断/外部副作用：仅判定�
 
 - [MPC+iLQR 核心机制](rm65_mpc_ilqr_core.md) — 代价/求解器/Tube/安全滤波/双模式参数与源码位置
 - [src/ilqt/README.md](../src/ilqt/README.md) — 规划层模块索引、公开入口、依赖与限制
-- [旧版 MPC+iLQR Pipeline](rm65_mpc_ilqr_pipeline.md) — 旧脚本端到端流程（历史）
+- [旧版 MPC+iLQR Pipeline](history/rm65_mpc_ilqr_pipeline.md) — 旧脚本端到端流程（历史）
 - [R1D×V12 使用/复现/限制](r1d_v12_usage.md) — 多机器人链路与固定案例
 - [源码索引](../src/README.md) / [脚本索引](../scripts/README.md) — 全仓入口

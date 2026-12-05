@@ -1,5 +1,7 @@
 # RM-65 网球机器人 MPC+iLQR 快速版方法框架
 
+> 历史材料：2026-11-28 归档，原文形成日期不完整。本页保留旧实现与旧术语，不能作为当前能力、模型维度或运行命令的依据；历史数字未经本次复测。当前入口见[共享架构](../architecture_and_algorithm.md)、[宇树适配介绍](../r1d_adaptation_overview.md)。
+
 > 面向组会汇报的进展说明文档  
 > 主要代码文件：`scripts/rm65_mpc_fast.py`  
 > 相关核心模块：`src/ilqt/cost.py`、`src/ilqt/solver.py`、`src/cpp/solver_cpp.py`、`src/tennis/hitting.py`、`src/tennis/ball.py`

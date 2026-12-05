@@ -1,6 +1,6 @@
 # R1D × V12 并行修复 Implementation Plan
 
-> **For agentic workers:** 执行时使用 `subagent-driven-development`（推荐）或 `executing-plans` 技能逐任务推进；复审使用 `requesting-code-review`。勾选项表示未来执行步骤，本次仅设计存档。
+> **For agentic workers:** 执行时使用 `subagent-driven-development`（推荐）或 `executing-plans` 技能逐任务推进；复审使用 `requesting-code-review`。本页保留原施工步骤；实施结果见第 15 节，不作为新的任务派发指令。
 
 **Goal:** 关闭复审中的 8 项 P2 和日志追溯问题，形成可以单独合并的基础修复；另行完成标准球场白线展示，为后续多 worker 调参准备可靠的数据与再现基础。
 
@@ -10,7 +10,7 @@
 
 **Spec:** 本文第 2–4 节是独立可读的修复契约；后续实验见 [多 worker 调参设计](experiments/design/r1d_v12_parallel_tuning.md)，现有边界见 [使用文档](r1d_v12_usage.md) 和 [T7 报告](experiments/reports/2026-11-18-r1d-v12-parity.md)。
 
-日期：2026-11-20。状态：**已实施并提交（F01–F08、N01、V01 全部闭环），未开始调参**。实施记录见第 15 节。
+日期：2026-11-20。状态：**已实施并提交（F01–F08、N01、V01 全部闭环）**。2026-11-20 时尚未开始调参；2026-11-28 后续调参已完成，见[调参指南](r1d_tuning_guide.md)。实施记录见第 15 节。
 
 ## Global Constraints
 
@@ -21,7 +21,7 @@
 - 安全拒绝后不额外推进物理步；合并前修复不扩大安全限值、不做参数搜索。
 - 默认复用当前 checkout，按文件独占权协作。共享工作区只有协调者操作 Git index/提交；子代理不得 reset/stash/checkout、改他人文件或自动回退已有修改。
 - 若执行时采用独立 worktree，先建立包含用户修复的完整起点，再通过环境提供的 worktree 工具创建；不能从旧 HEAD 分叉后声称包含当前修复。
-- 计划归档在可跟踪的 `docs/` 路径。`results/`、`docs/superpowers/`、`.superpowers/` 被忽略，故其中历史评审只作补充证据，本文包含执行所需的完整缺陷描述。
+- 计划归档在可跟踪的 `docs/` 路径。`results/` 与过程工作区被忽略，故其中历史评审只作补充证据，本文包含执行所需的完整缺陷描述。
 
 ## Review Focus
 

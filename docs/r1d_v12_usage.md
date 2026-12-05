@@ -1,4 +1,4 @@
-# R1D × V12 Parity 使用与复现指南
+# R1D × V12 使用与复现指南
 
 > 版本：2026-11-19（T9 交付）；2026-11-23 增补 §6.3（B5/S13 物理身份与评分版本）；
 > 2026-11-25 增补 §5.1 左右臂 stage3 固定案例（B2 合并预检 S5/S6，Linux x86_64 / Python FD 本机口径）
@@ -7,6 +7,8 @@
 > `feat/r1d-v12-parity` 已不存在，本文以当前工作区实测与带日期报告为准。
 > 本文只描述**已经实现并被测试/产物验证**的命令；超出本文范围的参数组合
 > 视为未验收。
+
+> 2026-11-28 整理：入门见[适配介绍](r1d_adaptation_overview.md)，本轮调参结果见[调参指南](r1d_tuning_guide.md)。本文保留带日期历史案例；历史案例依赖各自冻结配置；改变 stage3 准备姿态后必须重新验证，不能直接沿用历史结果。
 
 ## 0. 快速导航
 
@@ -28,10 +30,10 @@
 
 ```
 scripts/rm65_mpc_v12.py
-  └── src/sim/v12_config.py        resolve_v12_config(args, explicit) -> ResolvedV12Config
-  └── src/sim/v12_robot_adapter.py build_v12_robot(config)           -> V12RobotBundle
-  └── src/sim/v12_episode.py       run_v12_episode(config)           -> V12EpisodeResult
-  └── src/sim/episode_artifacts.py write_episode_artifacts(...)      -> v12_episode.json/.npz
+  └── src/sim/configuration/        resolve_v12_config(args, explicit) -> ResolvedV12Config
+  └── src/sim/robot_adapters/       build_v12_robot(config)           -> V12RobotBundle
+  └── src/sim/episode/              run_v12_episode(config)           -> V12EpisodeResult
+  └── src/sim/artifacts/            write_episode_artifacts(...)      -> v12_episode.json/.npz
 ```
 
 同一入口按 `--robot-config` 分派：
@@ -187,6 +189,8 @@ python scripts/rm65_mpc_v12.py \
 - 左臂配置（`r1d_left.yaml`）只作渲染/短回合验证，不承担验收。
 
 ### 5.1 阶段 3（r1d_runner）兼容入口
+
+> 支持范围更新（2026-12-02 用户决策，2026-12-06 文档整理）：左臂击球兼容验收已退出范围；保留左侧模型、配置、映射、硬件与通用安全。下文左右臂固定案例及测试数量为 2026-11-25 历史记录，不作为当前左臂验收承诺。本次仅更新文档，不删除历史配置或测试。
 
 旧 R1D 闭环（非 V12 共享管线）仍保留：`scripts/rm65_mpc_v12.py` 在旧三件套
 （`--runtime-config`/`--sim-task-config`）下经 `src/sim/r1d_runner.py::run_r1d_episode`

@@ -1,5 +1,7 @@
 # RM-65 MPC+iLQR 网球击打 Pipeline
 
+> 历史材料：2026-11-28 归档，原文形成日期不完整。本页保留旧实现与旧术语，不能作为当前能力、模型维度或运行命令的依据；历史数字未经本次复测。当前入口见[共享架构](../architecture_and_algorithm.md)、[宇树适配介绍](../r1d_adaptation_overview.md)。
+
 > 脚本文件：`scripts/rm65_mpc_ilqr_5_5.py`
 > Robot 模型：`src/robot/rm65_model.xml`
 > 方法：模型预测控制（MPC）+ 迭代线性二次调节器（iLQR）

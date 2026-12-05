@@ -158,4 +158,4 @@ class CostFunc:
 - 可维护性治理（文档分工/耦合判断/收敛标准）：[docs/agent_maintainability_governance.md](../docs/agent_maintainability_governance.md)
 - 算法机制：[docs/rm65_mpc_ilqr_core.md](../docs/rm65_mpc_ilqr_core.md)
 - 当前管线架构与历史勘误：[docs/architecture_and_algorithm.md](../docs/architecture_and_algorithm.md)
-- 数据流：[docs/rm65_mpc_ilqr_pipeline.md](../docs/rm65_mpc_ilqr_pipeline.md)
+- 数据流：[当前共享架构](../docs/architecture_and_algorithm.md) / [旧基线 Pipeline（历史）](../docs/history/rm65_mpc_ilqr_pipeline.md)

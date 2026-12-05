@@ -3,7 +3,7 @@
 > 本文件是 `src/ilqt/` 的模块级索引与机制入口。精确公式、参数与历史勘误见
 > [MPC+iLQR 核心机制](../../docs/rm65_mpc_ilqr_core.md)；
 > 现行 V12 管线架构见 [架构与算法详解](../../docs/architecture_and_algorithm.md)；
-> 旧版脚本的端到端流程见 [MPC+iLQR Pipeline](../../docs/rm65_mpc_ilqr_pipeline.md)。
+> 旧版脚本的端到端流程见 [MPC+iLQR Pipeline](../../docs/history/rm65_mpc_ilqr_pipeline.md)。
 > 机器人描述与模型文件事实来源见 [src/robot/README.md](../robot/README.md) 与
 > `src/robot/rm65_model.xml`。
 
