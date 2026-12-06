@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import logging
 import sys
+import time
 from collections.abc import Callable
 from pathlib import Path
 
@@ -57,6 +58,8 @@ logger = logging.getLogger(__name__)
 _DEFAULT_BALL_POS = np.array([0.0, -1.5, 1.8], dtype=np.float64)
 _BALL_VEL_DIR = np.array([0.0, 2.0, 1.0], dtype=np.float64)
 _BALL_VEL_DIR /= float(np.linalg.norm(_BALL_VEL_DIR))
+# mock 两帧启动的模拟设备采样间隔（s）：两帧落在最近一个 50Hz 采样窗口内
+_BOOTSTRAP_FRAME_INTERVAL = 0.02
 _DEFAULT_CONFIG_PATH = Path(__file__).resolve().parent.parent / "configs" / "real_robot.yaml"
 
 
@@ -162,17 +165,27 @@ def create_runner(
     sensor = SimulatedBallSensor()
     sensor.start()
 
-    # 4. 球感知器（bootstrap：推两次观测 + 两次 update，使有限差分速度可用）
+    # 4. 球感知器（bootstrap：两帧模拟设备观测，使有限差分速度可用）
+    #    采样只由 observe 驱动：以主机时刻为锚放两帧设备观测（最后一帧不晚于
+    #    随后 start() 的查询时刻）。模拟传感器是显式同域来源：其时间戳就是
+    #    主机单调时钟（device_time_offset=0.0）、位置就是世界系
+    #    （position_frame="world"）——映射必须显式声明，感知器不会从首帧推断。
     #    MC-03：传感器已启动，从这一步起任何构造失败都必须释放它，
     #    且不掩盖原始异常（清理异常作为 __cause__ 链式保留）。
     try:
-        perceiver = BallPerceiver(sensor, estimator_config=None, dt=config.dt)
-        sensor.push(ball_pos, 0.0)
-        perceiver.update()
-        t_obs = 0.02
-        p_obs = ball_pos + ball_vel * t_obs
-        sensor.push(p_obs, t_obs)
-        perceiver.update()
+        perceiver = BallPerceiver(
+            sensor,
+            estimator_config=None,
+            dt=config.dt,
+            device_time_offset=0.0,
+            position_frame="world",
+        )
+        t_frame = time.monotonic() - _BOOTSTRAP_FRAME_INTERVAL
+        sensor.push(ball_pos, t_frame)
+        perceiver.observe(now=t_frame)
+        p_obs = ball_pos + ball_vel * _BOOTSTRAP_FRAME_INTERVAL
+        sensor.push(p_obs, t_frame + _BOOTSTRAP_FRAME_INTERVAL)
+        perceiver.observe(now=t_frame + _BOOTSTRAP_FRAME_INTERVAL)
 
         # 5. 安全监控 — 直接用 config（config 即真相源）
         robot_limits = build_robot_limits(env, config)

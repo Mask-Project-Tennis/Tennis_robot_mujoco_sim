@@ -27,6 +27,7 @@ import pytest
 
 from src.ilqt.async_replanner import PlanResult
 from src.ilqt.mpc_controller import MPCController
+from src.perception.types import BallEstimate
 from src.sim.episode import preparation as preparation_module
 from src.sim.episode.assembly import (
     _construct_mpc,
@@ -636,6 +637,27 @@ class _TimedFakePerception:
     def get_ball_state(self, step: int = 0):
         return np.array([0.0, 1.0, 0.0]), np.array([0.0, -3.0, 0.0])
 
+    def observe(self, step: int = 0, *, now: float = 0.0) -> None:
+        """接纳本步观测（测试替身：无滤波，只记录步/时刻）。"""
+        del step, now
+
+    def get_ball_estimate(
+        self, step: int = 0, *, state_at: float = 0.0
+    ) -> BallEstimate | None:
+        """返回纯读估计（测试替身：把固定球态映射为 BallEstimate）。"""
+        state = self.get_ball_state(step=step)
+        if state is None:
+            return None
+        position, velocity = state
+        return BallEstimate(
+            sample_id=(0, int(step)),
+            observed_at=float(state_at),
+            state_at=float(state_at),
+            position=np.asarray(position, dtype=np.float64).copy(),
+            velocity=np.asarray(velocity, dtype=np.float64).copy(),
+            source="truth",
+        )
+
 
 class _TimedFakeMpc:
     def __init__(
@@ -688,7 +710,9 @@ class _TimedFakeMpc:
         self.accepted_steps.append(int(physical_step))
         return "applied"
 
-    def step(self, ball_pos, ball_vel, arm_state, *, physical_step=None):
+    def step(self, ball_pos, ball_vel, arm_state, *, physical_step=None,
+             ball_estimate=None):
+        del ball_estimate
         # R1-03：timed 宿主显式传入发球后绝对物理步；fake 记录以便断言。
         self.physical_steps: list[int | None] = getattr(
             self, "physical_steps", []
@@ -1406,8 +1430,10 @@ class _R201TimedPlanController:
         arm_state: Any,
         *,
         physical_step: int,
+        ball_estimate: Any = None,
     ) -> Any:
         """主段返回 ACTIVE 计划步；第 3 个物理步起报告 phase="done"。"""
+        del ball_estimate
         n = int(physical_step)
         self.step_calls.append(n)
         if n >= _R201_MAIN_STEPS:

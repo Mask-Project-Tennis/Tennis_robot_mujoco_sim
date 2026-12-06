@@ -69,6 +69,7 @@ from scripts.exp.r1d_tuning_schema import (
     sha256_payload,
 )
 from src.ilqt.episode_runner import EpisodeRunner
+from src.perception.types import BallEstimate
 from src.sim.artifacts.dependencies import _derive_dependency_entries
 from src.sim.artifacts.serialization import build_episode_payload
 from src.sim.episode.assessment.evidence import capture_evaluation_evidence
@@ -610,6 +611,27 @@ class _NoBallPerception:
 
     def get_ball_state(self, step: int = 0) -> None:
         """始终返回 None，等价于仿真开始即无球。"""
+
+    def observe(self, step: int = 0, *, now: float = 0.0) -> None:
+        """接纳本步观测（测试替身：无滤波，只记录步/时刻）。"""
+        del step, now
+
+    def get_ball_estimate(
+        self, step: int = 0, *, state_at: float = 0.0
+    ) -> BallEstimate | None:
+        """返回纯读估计（测试替身：把固定球态映射为 BallEstimate）。"""
+        state = self.get_ball_state(step=step)
+        if state is None:
+            return None
+        position, velocity = state
+        return BallEstimate(
+            sample_id=(0, int(step)),
+            observed_at=float(state_at),
+            state_at=float(state_at),
+            position=np.asarray(position, dtype=np.float64).copy(),
+            velocity=np.asarray(velocity, dtype=np.float64).copy(),
+            source="truth",
+        )
 
 
 class _NoBallExecutor:

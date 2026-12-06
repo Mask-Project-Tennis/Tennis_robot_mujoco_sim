@@ -72,6 +72,13 @@ class PlanRequest:
     # 显式 timing 实验的时序事实（None = 旧行为，不参与调度）。
     # 由回合宿主或 DelayedReplanMode 在提交时刻写入；不重复保存代际/回合。
     timing: PlanTiming | None = None
+    # S3：球输入快照的最小溯源事实（None = 真值/旧路径，不参与调度）。
+    # 只保存不可变标量与样本身份，不保存感知对象或估计器内部状态；worker
+    # 通过既有 deepcopy 快照读取，提交后修改源数组不影响后台求解。
+    ball_sample_id: tuple[int, int] | None = None
+    ball_observed_at: float | None = None
+    ball_state_at: float | None = None
+    ball_source: str | None = None
 
 
 @dataclass
@@ -122,6 +129,13 @@ class PlanResult:
     # R2-05：求解/延迟处理实测耗时（秒，perf_counter）；仅记录事实。
     solve_wall_s: float | None = None
     request_delay_s: float | None = None
+    # S3/R3-02：球输入快照的最小溯源事实（与 PlanRequest 同义）。
+    # 由 do_replan/worker 异常/延迟模式从请求复制；None = 真值/旧路径/未知来源，
+    # 只保存不可变标量与样本身份，不保存感知对象或估计器内部状态。
+    ball_sample_id: tuple[int, int] | None = None
+    ball_observed_at: float | None = None
+    ball_state_at: float | None = None
+    ball_source: str | None = None
 
     def __post_init__(self) -> None:
         """按 ``nu`` 归一化三条控制序列的形状。
@@ -150,6 +164,36 @@ class PlanResult:
                     f"PlanResult.{name} 列数应为 nu={nu}，实际 {value.shape[1]}"
                 )
             setattr(self, name, value)
+
+
+def carry_ball_provenance(source: object, result: PlanResult) -> PlanResult:
+    """把球输入四溯源标量从请求（或暂存副本）复制到规划结果。
+
+    R3-02：请求 → 结果 → 既有 plan 记录链的单一复制点；只搬运不可变标量，
+    不做数值换算。缺失/未知来源保持 ``None``（真值/旧路径语义不变）。
+
+    Args:
+        source: 携带四字段的请求或已暂存副本（``PlanRequest`` 或兼容替身）。
+        result: 待回填的规划结果（原地写入）。
+
+    Returns:
+        原 ``result``（便于调用方链式使用）。
+    """
+    sample_id = getattr(source, "ball_sample_id", None)
+    result.ball_sample_id = (
+        (int(sample_id[0]), int(sample_id[1]))
+        if sample_id is not None
+        else None
+    )
+    observed_at = getattr(source, "ball_observed_at", None)
+    result.ball_observed_at = (
+        None if observed_at is None else float(observed_at)
+    )
+    state_at = getattr(source, "ball_state_at", None)
+    result.ball_state_at = None if state_at is None else float(state_at)
+    source_name = getattr(source, "ball_source", None)
+    result.ball_source = None if source_name is None else str(source_name)
+    return result
 
 
 class AsyncReplanner:
@@ -694,6 +738,8 @@ class AsyncReplanner:
                     objective_report=getattr(e, "objective_report", None),
                     control_origin="unknown",
                 )
+                # R3-02：异常结果同样携带本请求的球输入溯源事实（未知保持 None）。
+                carry_ball_provenance(request, result)
             finally:
                 t_dur = (time.perf_counter() - t_start) * 1000
                 if result is not None:

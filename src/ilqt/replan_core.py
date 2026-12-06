@@ -15,7 +15,11 @@ from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 
-from src.ilqt.async_replanner import PlanRequest, PlanResult
+from src.ilqt.async_replanner import (
+    PlanRequest,
+    PlanResult,
+    carry_ball_provenance,
+)
 from src.ilqt.mpc_helpers import (
     _backswing_dispatch,
     _fix_joint5_dispatch,
@@ -189,6 +193,9 @@ def _do_replan_impl(
     trace["spec"] = getattr(objective_inputs, "spec", None)
     trace["requested_backend"] = str(getattr(config, "solver_backend", "auto"))
     result = PlanResult()
+    # R3-02：结果一创建即绑定本请求的球输入溯源事实，后续所有出口
+    # （不可达/far-JT 降级/正常返回）都携带同一份事实。
+    carry_ball_provenance(request, result)
     x_current = request.x_current.copy()
     ball_pos = request.ball_pos.copy()
     ball_vel = request.ball_vel.copy()

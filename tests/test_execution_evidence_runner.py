@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
@@ -20,6 +21,7 @@ import pytest
 from src.ilqt.episode_runner import EpisodeRunner
 from src.ilqt.mpc_controller import MPCStepResult
 from src.ilqt.run_control import CancelToken
+from src.perception.types import BallEstimate
 
 _NU = 12
 
@@ -155,6 +157,27 @@ class _FakePerception:
     def get_ball_state(self, step: int = 0) -> tuple[np.ndarray, np.ndarray]:
         return np.zeros(3, dtype=np.float64), np.zeros(3, dtype=np.float64)
 
+    def observe(self, step: int = 0, *, now: float = 0.0) -> None:
+        """接纳本步观测（测试替身：无滤波，只记录步/时刻）。"""
+        del step, now
+
+    def get_ball_estimate(
+        self, step: int = 0, *, state_at: float = 0.0
+    ) -> BallEstimate | None:
+        """返回纯读估计（测试替身：把固定球态映射为 BallEstimate）。"""
+        state = self.get_ball_state(step=step)
+        if state is None:
+            return None
+        position, velocity = state
+        return BallEstimate(
+            sample_id=(0, int(step)),
+            observed_at=float(state_at),
+            state_at=float(state_at),
+            position=np.asarray(position, dtype=np.float64).copy(),
+            velocity=np.asarray(velocity, dtype=np.float64).copy(),
+            source="truth",
+        )
+
 
 class _FakeSafety:
     """可配置安全滤波替身：默认按 0.5 缩放以区分规划指令与执行器输入。"""
@@ -191,6 +214,8 @@ class _FakeExecutor:
     ) -> None:
         self.executed = 0
         self.arm_state = np.zeros(_NU, dtype=np.float64)
+        # 供 runner 由步号换算球查询物理时刻（镜像生产 SimComponent 的 _env.dt）
+        self._env = SimpleNamespace(dt=0.005)
         self.execution_stop_reason: str | None = None
         self._fail_on_call = fail_on_call
         self._fail_exc = fail_exc

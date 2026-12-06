@@ -45,6 +45,7 @@ from src.sim.episode.assembly import (
     assemble_episode,
     assemble_timed_world,
     build_episode_contact_observer,
+    build_episode_perception,
     prepare_initial_response,
 )
 from src.sim.episode.assessment import evidence as evidence_module
@@ -66,11 +67,14 @@ from src.sim.episode.post_hit import run_post_hit
 from src.sim.episode.preparation import (
     _legacy_unreachable_preparation,
     compose_episode_preparation,
+    prepare_ball_state_unavailable,
     prepare_episode,
+    prepare_episode_target,
     prepare_episode_world,
 )
 from src.sim.episode.results import (
     _aggregate_safety_stop_count,
+    build_ball_state_unavailable_result,
     build_early_stop_result,
     build_result,
     build_unreachable_result,
@@ -687,6 +691,230 @@ def _record_prepare_failure_attempt(
         logger.exception("准备阶段失败 attempt 记录失败（保留原异常与退出语义）")
 
 
+def _perception_mode_enabled(config: ResolvedV12Config) -> bool:
+    """判断本回合是否启用带门控的感知输入。
+
+    与 ``assembly._build_obs_gate`` 使用同一配置事实：``obs_freq_effective``
+    大于 0 时才构造观测门控；其余（缺键/0/非法值）保持真值直通旧路径。
+
+    Args:
+        config: 解析后的唯一配置来源。
+
+    Returns:
+        是否启用感知模式。
+    """
+    perception_config = getattr(config, "perception_config", None) or {}
+    try:
+        return float(perception_config.get("obs_freq_effective", 0.0)) > 0.0
+    except (TypeError, ValueError):
+        return False
+
+
+def _prepare_perception_episode(
+    config: ResolvedV12Config,
+    *,
+    first_plan_flight: bool | UnsetType,
+    always_collision: bool | UnsetType,
+    ball_speed_perturb_pct: float | UnsetType,
+    fixed_direction: bool | UnsetType,
+    hit_direction: tuple[float, float, float] | None | UnsetType,
+    limits_config: Path | None | UnsetType,
+    max_tcp: float | None | UnsetType,
+    terminal_exempt_steps: int | None | UnsetType,
+    dq_max_fraction: float | None | UnsetType,
+    ball_initial_state: tuple[np.ndarray, np.ndarray] | None,
+    physics_override: PhysicsOverride | None,
+    deadline_monotonic: float | None,
+    cancellation: CancellationToken | None,
+    robot_builder: Callable[[ResolvedV12Config], V12RobotBundle],
+) -> tuple[EpisodePreparation, Any | None, Any | None, V12EpisodeResult | None]:
+    """感知模式准备回合：一次接纳首帧，再用同一快照准备目标/首请求。
+
+    只对 live 世界做一次 ``reset`` 并接纳首帧（``observe(0, now=0.0)``）；
+    ``compose_episode_preparation(reset_env=False)`` 跳过旧路径的第二次
+    ``reset``，避免把已接纳样本的物理时刻与 ``live data.time`` 清零。
+    首帧只有位置、尚不足形成完整估计时，不建目标、不启动求解，沿既有
+    ``no_ball``/``ball_state_unavailable`` 零执行口径返回；不伪造
+    ``ball_unreachable`` 或安全证据。
+
+    Returns:
+        ``(prep, perception, initial_ball_estimate, unready_result)``：
+        ``unready_result`` 非 None 表示应直接返回的早退结果；此时 ``prep``
+        为 legacy 物理快照准备，其余字段保留可读取事实。
+    """
+    world = prepare_episode_world(
+        config,
+        first_plan_flight=first_plan_flight,
+        always_collision=always_collision,
+        ball_speed_perturb_pct=ball_speed_perturb_pct,
+        fixed_direction=fixed_direction,
+        hit_direction=hit_direction,
+        limits_config=limits_config,
+        max_tcp=max_tcp,
+        terminal_exempt_steps=terminal_exempt_steps,
+        dq_max_fraction=dq_max_fraction,
+        ball_initial_state=ball_initial_state,
+        physics_override=physics_override,
+        robot_builder=robot_builder,
+    )
+    perception = build_episode_perception(world)
+    perception.reset()
+    perception.observe(0, now=0.0)
+    initial_ball_estimate = perception.get_ball_estimate(0, state_at=0.0)
+    if initial_ball_estimate is None:
+        # R1-02：球状态未就绪保留真实初态/安全事实，输出 no_ball 零执行与
+        # ball_state_unavailable 原因；不伪造“球不可达”，也不建目标/求解。
+        unavailable_prep = prepare_ball_state_unavailable(world)
+        early_stop_unready = _resolve_prepare_early_stop(
+            deadline_monotonic, cancellation
+        )
+        if early_stop_unready is not None:
+            return (
+                unavailable_prep,
+                perception,
+                None,
+                build_early_stop_result(
+                    unavailable_prep,
+                    cause=early_stop_unready,
+                    physics_snapshot=unavailable_prep.physics_snapshot,
+                    safety_evidence=None,
+                    evaluation_skipped_reason=(
+                        "wall_timeout"
+                        if early_stop_unready == "timed_out"
+                        else "cancelled"
+                    ),
+                ),
+            )
+        # R2-02/R3-04：零执行未就绪回合同样保留真实初态安全事实。安全流程
+        # 属于编排——观察器挂接、live 数据绑定与初始位形检查都在这里发生；
+        # 结果层只消费显式传入的证据快照，不再反向 import 执行模块。
+        unavailable_safety = _finalize_unreachable_safety_evidence(unavailable_prep)
+        return (
+            unavailable_prep,
+            perception,
+            None,
+            build_ball_state_unavailable_result(
+                unavailable_prep,
+                safety_evidence=unavailable_safety,
+                run_metrics={
+                    "total_steps": 0,
+                    "safe_steps": 0,
+                    "error": "no_ball",
+                    "stop_reason": "no_ball",
+                    "unsafe": False,
+                },
+            ),
+        )
+    target = prepare_episode_target(
+        world,
+        ball_estimate=initial_ball_estimate,
+        origin_step=0,
+    )
+    prep = compose_episode_preparation(world, target, reset_env=False)
+    return prep, perception, initial_ball_estimate, None
+
+
+def _prepare_episode_inputs(
+    config: ResolvedV12Config,
+    *,
+    first_plan_flight: bool | UnsetType,
+    always_collision: bool | UnsetType,
+    ball_speed_perturb_pct: float | UnsetType,
+    fixed_direction: bool | UnsetType,
+    hit_direction: tuple[float, float, float] | None | UnsetType,
+    limits_config: Path | None | UnsetType,
+    max_tcp: float | None | UnsetType,
+    terminal_exempt_steps: int | None | UnsetType,
+    dq_max_fraction: float | None | UnsetType,
+    ball_initial_state: tuple[np.ndarray, np.ndarray] | None,
+    physics_override: PhysicsOverride | None,
+    deadline_monotonic: float | None,
+    cancellation: CancellationToken | None,
+    robot_builder: Callable[[ResolvedV12Config], V12RobotBundle],
+) -> tuple[EpisodePreparation, Any | None, Any | None, V12EpisodeResult | None]:
+    """按配置选择感知/真值准备路径并返回统一回合输入。
+
+    感知模式由 :func:`_prepare_perception_episode` 完成一次接纳与同快照
+    准备；真值模式保持旧 :func:`prepare_episode` 顺序逐位不变。
+
+    Returns:
+        ``(prep, perception, initial_ball_estimate, unready_result)``；真值
+        路径后三项为 ``None``。
+    """
+    if _perception_mode_enabled(config):
+        return _prepare_perception_episode(
+            config,
+            first_plan_flight=first_plan_flight,
+            always_collision=always_collision,
+            ball_speed_perturb_pct=ball_speed_perturb_pct,
+            fixed_direction=fixed_direction,
+            hit_direction=hit_direction,
+            limits_config=limits_config,
+            max_tcp=max_tcp,
+            terminal_exempt_steps=terminal_exempt_steps,
+            dq_max_fraction=dq_max_fraction,
+            ball_initial_state=ball_initial_state,
+            physics_override=physics_override,
+            deadline_monotonic=deadline_monotonic,
+            cancellation=cancellation,
+            robot_builder=robot_builder,
+        )
+    prep = prepare_episode(
+        config,
+        first_plan_flight=first_plan_flight,
+        always_collision=always_collision,
+        ball_speed_perturb_pct=ball_speed_perturb_pct,
+        fixed_direction=fixed_direction,
+        hit_direction=hit_direction,
+        limits_config=limits_config,
+        max_tcp=max_tcp,
+        terminal_exempt_steps=terminal_exempt_steps,
+        dq_max_fraction=dq_max_fraction,
+        ball_initial_state=ball_initial_state,
+        physics_override=physics_override,
+        robot_builder=robot_builder,
+    )
+    return prep, None, None, None
+
+
+def _resolve_main_budget(
+    prep: EpisodePreparation,
+    evaluation_protocol: EvaluationProtocol | None,
+    assembly: EpisodeAssembly,
+) -> int:
+    """解析本回合主段步数预算（评价模式禁用终段豁免）。
+
+    评价模式：主段预算沿用准备阶段已算好的
+    ``total_steps = total_horizon + follow_through_steps``，只与协议总步数
+    取较小者。不能把主段扩成协议总步数：禁用随挥时真实 MPC 在规划时域结束
+    后只会走 fallback，扩预算会让它一直 fallback 到总预算耗尽（E0/F01）；
+    剩余预算由 ``run_recovery_hold`` 填到协议总步数。D-002：评价协议必须
+    真实生效——``k_hit_remaining`` 不再被 ``99`` 硬编码下限静默掩盖；评价
+    全程禁止终段豁免，因此它必须严格大于准备阶段的终段豁免步数，否则协议
+    约束与执行语义互相矛盾，直接拒绝。
+
+    Args:
+        prep: 准备快照（提供主段预算、终段豁免与限位事实）。
+        evaluation_protocol: 评价协议；None 时走普通路径。
+        assembly: 已装配对象（评价模式写入 ``safety.k_hit_remaining``）。
+
+    Returns:
+        主段最大物理步数。
+    """
+    if evaluation_protocol is None:
+        return int(prep.total_steps)
+    k_hit = int(evaluation_protocol.k_hit_remaining)
+    terminal_exempt = int(prep.limits.terminal_exempt_steps)
+    if k_hit <= terminal_exempt:
+        raise ValueError(
+            "评价协议 k_hit_remaining"
+            f"({k_hit}) 必须大于 terminal_exempt_steps"
+            f"({terminal_exempt})，评价全程禁止终段豁免"
+        )
+    assembly.safety.k_hit_remaining = k_hit
+    return min(int(prep.total_steps), int(evaluation_protocol.total_steps))
+
+
 def run_v12_episode_impl(
     config: ResolvedV12Config,
     *,
@@ -821,20 +1049,24 @@ def run_v12_episode_impl(
             run_contract_version=run_contract_version,
         )
     try:
-        prep = prepare_episode(
-            config,
-            first_plan_flight=first_plan_flight,
-            always_collision=always_collision,
-            ball_speed_perturb_pct=ball_speed_perturb_pct,
-            fixed_direction=fixed_direction,
-            hit_direction=hit_direction,
-            limits_config=limits_config,
-            max_tcp=max_tcp,
-            terminal_exempt_steps=terminal_exempt_steps,
-            dq_max_fraction=dq_max_fraction,
-            ball_initial_state=ball_initial_state,
-            physics_override=physics_override,
-            robot_builder=robot_builder,
+        prep, perception, initial_ball_estimate, unready_result = (
+            _prepare_episode_inputs(
+                config,
+                first_plan_flight=first_plan_flight,
+                always_collision=always_collision,
+                ball_speed_perturb_pct=ball_speed_perturb_pct,
+                fixed_direction=fixed_direction,
+                hit_direction=hit_direction,
+                limits_config=limits_config,
+                max_tcp=max_tcp,
+                terminal_exempt_steps=terminal_exempt_steps,
+                dq_max_fraction=dq_max_fraction,
+                ball_initial_state=ball_initial_state,
+                physics_override=physics_override,
+                deadline_monotonic=deadline_monotonic,
+                cancellation=cancellation,
+                robot_builder=robot_builder,
+            )
         )
     except BaseException as exc:
         # R1-E7：准备阶段失败（如缺 reference 输入导致 FileNotFoundError）在
@@ -842,6 +1074,8 @@ def run_v12_episode_impl(
         # 只作为次级职责，原异常对象/traceback 与既有退出语义保持不变。
         _record_prepare_failure_attempt(objective_evidence, config, exc)
         raise
+    if unready_result is not None:
+        return unready_result
     # R3-05：prepare 返回后立即用同一个绝对 deadline 与取消令牌判定终态
     # （取消优先于超时）。命中则在不可达早退、组装与首次规划之前返回锁存
     # 结果：不构造 assembly/MPC/runner/post_hit，不伪造轨迹与停止次数；保留
@@ -891,6 +1125,8 @@ def run_v12_episode_impl(
             objective_evidence=_objective_evidence_snapshot(objective_evidence),
         )
 
+    # 感知模式复用准备阶段已构造的同一感知组件（同一门控/RNG 相位），
+    # 组装阶段不再重复创建，避免观测历史分裂成两份；真值路径传 None。
     assembly: EpisodeAssembly = assemble_episode(
         prep,
         mpc_controller_cls=mpc_controller_cls,
@@ -900,41 +1136,25 @@ def run_v12_episode_impl(
         # B3/T8：同一证据记录器交给 MPC（目标生效点/消费）与 runner（执行
         # 调用 started/completed/raised）。
         objective_evidence=objective_evidence,
+        perception=perception,
     )
 
     # ── 9. 运行回合（旧 L984-998）──────────────────────────────────────
-    if evaluation_protocol is not None:
-        # 评价模式：显式禁用终段豁免（不改 MPC 内部 _k_hit）；主段预算沿用
-        # 准备阶段已算好的 total_steps = total_horizon + follow_through_steps，
-        # 只与协议总步数取较小者。不能把主段扩成协议总步数：禁用随挥时真实
-        # MPC 在规划时域结束后只会走 fallback，扩预算会让它一直 fallback 到
-        # 总预算耗尽（E0/F01）；剩余预算由 run_recovery_hold 填到协议总步数。
-        # D-002：评价协议必须真实生效——``k_hit_remaining`` 不再被 ``99``
-        # 硬编码下限静默掩盖；评价全程禁止终段豁免，因此它必须严格大于准备
-        # 阶段的终段豁免步数，否则协议约束与执行语义互相矛盾，直接拒绝。
-        k_hit = int(evaluation_protocol.k_hit_remaining)
-        terminal_exempt = int(prep.limits.terminal_exempt_steps)
-        if k_hit <= terminal_exempt:
-            raise ValueError(
-                "评价协议 k_hit_remaining"
-                f"({k_hit}) 必须大于 terminal_exempt_steps"
-                f"({terminal_exempt})，评价全程禁止终段豁免"
-            )
-        assembly.safety.k_hit_remaining = k_hit
-        max_steps = min(
-            int(prep.total_steps), int(evaluation_protocol.total_steps)
-        )
-    else:
-        max_steps = int(prep.total_steps)
+    max_steps = _resolve_main_budget(prep, evaluation_protocol, assembly)
+
     # T5：把本回合真正生效的主段预算写入装配的有限恢复窗口状态；主段 hook
     # 每步据此生成剩余的 main+post_hit 预算（不在组件层复制 270/20 常量）。
     window_state = getattr(assembly, "recovery_window_state", None)
     if isinstance(window_state, dict):
         window_state["max_steps"] = int(max_steps)
     t_total_start = time.perf_counter()
-    # R2-05：取消令牌只在显式提供时透传，避免改变既有调用参数快照；
-    # runner 内部的协作边界由 run_control 原语统一判定。
+    # R2-05：取消令牌与感知快照只在显式提供时透传，避免改变既有调用
+    # 参数快照；runner 内部的协作边界由 run_control 原语统一判定。
     runner_kwargs: dict[str, Any] = {}
+    if initial_ball_estimate is not None:
+        # 感知模式向主循环交付准备阶段同一快照，runner 不再第二次 reset/采样，
+        # 首请求与目标使用同一份输入；真值路径不传该参数（保留原调用快照）。
+        runner_kwargs["initial_ball_estimate"] = initial_ball_estimate
     if cancellation is not None:
         runner_kwargs["cancellation"] = cancellation
     run_metrics = assembly.runner.run(
@@ -2199,27 +2419,67 @@ def _run_timed_v12_episode(
                     f"({terminal_exempt})，timed 回合禁止终段豁免"
                 )
             timed_assembly.safety.k_hit_remaining = k_hit_value
-    response = prepare_initial_response(
-        world,
-        controller_factory=lambda w, tgt: _default_timed_controller_factory(
-            w,
-            tgt,
-            timing=timing,
-            execution_safety=timed_assembly.execution_safety,
-            mpc_controller_cls=mpc_controller_cls,
-            objective_evidence=objective_evidence,
-        ),
-        delay_s=timing.first_response_delay_s,
-        start_runtime_s=0.0,
-        # R1-01：规划输入、执行器 live 球态与 history 首帧必须同源——
-        # 使用 World 阶段真实安装并记录的 p0_real/v0_real，而不是名义
-        # p0/v0（球速扰动时二者不同）。
-        ball_pos=world.p0_real,
-        ball_vel=world.v0_real,
+    timed_controller_factory = lambda w, tgt: _default_timed_controller_factory(
+        w,
+        tgt,
+        timing=timing,
+        execution_safety=timed_assembly.execution_safety,
+        mpc_controller_cls=mpc_controller_cls,
+        objective_evidence=objective_evidence,
     )
+    timed_perception_mode = getattr(timed_assembly, "obs_gate", None) is not None
+    response_kwargs: dict[str, Any]
+    if timed_perception_mode:
+        # 感知模式：首响应等首个合法完整估计就绪后再构造（一次性工厂），
+        # 目标/首请求/执行初态共用同一份 BallEstimate；D0 从真正就绪时刻
+        # 起算，发球/主段/观察截止仍按原固定时间合同。
+        def _first_response_factory(
+            estimate: Any,
+            arm_state: np.ndarray,
+            physical_step: int,
+            runtime_s: float,
+        ) -> Any:
+            """用首个完整估计构造首响应（timed 感知模式一次性工厂）。
+
+            Args:
+                estimate: 首个合法完整球估计快照。
+                arm_state: 触发时刻的真实臂状态。
+                physical_step: 触发时刻已完成的发球后物理步数 n。
+                runtime_s: 触发时刻的虚拟运行时刻（发球后 ``L+n*dt``）。
+
+            Returns:
+                带 timing 的 :class:`InitialResponse`。
+            """
+            return prepare_initial_response(
+                world,
+                controller_factory=timed_controller_factory,
+                delay_s=timing.first_response_delay_s,
+                start_runtime_s=float(runtime_s),
+                arm_state=arm_state,
+                ball_estimate=estimate,
+                origin_step=int(physical_step),
+            )
+
+        response: Any | None = None
+        response_kwargs = {
+            "first_response_factory": _first_response_factory,
+        }
+    else:
+        response = prepare_initial_response(
+            world,
+            controller_factory=timed_controller_factory,
+            delay_s=timing.first_response_delay_s,
+            start_runtime_s=0.0,
+            # R1-01：规划输入、执行器 live 球态与 history 首帧必须同源——
+            # 使用 World 阶段真实安装并记录的 p0_real/v0_real，而不是名义
+            # p0/v0（球速扰动时二者不同）。
+            ball_pos=world.p0_real,
+            ball_vel=world.v0_real,
+        )
+        response_kwargs = {"response": response}
     dt = float(world.dt)
     metrics = runner.run_timed(
-        response=response,
+        **response_kwargs,
         timing=timing,
         serve_runtime_s=timing.prepare_wait_s,
         observation_steps=observation_steps,

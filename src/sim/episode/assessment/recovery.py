@@ -118,16 +118,22 @@ def _build_recovery_context(
     ball_pos: np.ndarray | None = None
     ball_vel: np.ndarray | None = None
     perception = getattr(assembly, "perception", None)
-    get_ball_state = getattr(perception, "get_ball_state", None)
-    if callable(get_ball_state):
+    observe = getattr(perception, "observe", None)
+    get_estimate = getattr(perception, "get_ball_estimate", None)
+    mpc_config = getattr(assembly, "mpc_config", None)
+    dt = getattr(mpc_config, "dt", None)
+    if callable(observe) and callable(get_estimate) and dt is not None:
+        # 恢复段球态读取也必须显式给出物理时刻：步号→物理秒（重置后虚拟 0）
+        state_at = float(int(step)) * float(dt)
         try:
-            ball_obs = get_ball_state(step=int(step))
+            observe(int(step), now=state_at)
+            estimate = get_estimate(int(step), state_at=state_at)
         except Exception:  # pragma: no cover - 感知故障不改变恢复语义
             logger.exception("恢复保持段读取球观测失败，hook 球态留空")
-            ball_obs = None
-        if ball_obs is not None:
-            ball_pos = np.asarray(ball_obs[0], dtype=float).copy()
-            ball_vel = np.asarray(ball_obs[1], dtype=float).copy()
+            estimate = None
+        if estimate is not None:
+            ball_pos = np.asarray(estimate.position, dtype=float).copy()
+            ball_vel = np.asarray(estimate.velocity, dtype=float).copy()
     # R2-09：hooks 的 ``metrics`` 必须与主段同对象（既有 on_executed_hooks
     # 合同直接持有 ``run_metrics`` 引用），恢复段不得改为拷贝；仅在调用方
     # 传入非 dict 的 MutableMapping 时退化为同内容副本，避免 hook 追加的

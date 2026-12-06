@@ -1,12 +1,15 @@
 """EpisodeRunner 管线编排器单元测试 — 全 mock，不依赖 MuJoCo。"""
 
 import logging
+from types import SimpleNamespace
+from typing import Any
 
 import numpy as np
 import pytest
 from src.ilqt.episode_runner import EpisodeRunner
 from src.ilqt.mpc_controller import MPCStepResult
 from src.ilqt.step_context import StepContext
+from src.perception.types import BallEstimate
 
 
 class FakeMPC:
@@ -15,11 +18,17 @@ class FakeMPC:
     def __init__(self) -> None:
         self._step_count = 0
         self._done = False
+        # 显式物理步长：runner 用步号换算球查询物理时刻，不猜默认值。
+        self.config = SimpleNamespace(dt=0.005)
+        # R2-03a：记录 runner 实际交付的球估计快照（None 表示未携带）。
+        self.start_estimates: list[object] = []
+        self.step_estimates: list[object] = []
 
-    def start(self, ball_pos, ball_vel, arm_state) -> None:
-        pass
+    def start(self, ball_pos, ball_vel, arm_state, *, ball_estimate=None) -> None:
+        self.start_estimates.append(ball_estimate)
 
-    def step(self, ball_pos, ball_vel, arm_state) -> MPCStepResult:
+    def step(self, ball_pos, ball_vel, arm_state, *, ball_estimate=None) -> MPCStepResult:
+        self.step_estimates.append(ball_estimate)
         self._step_count += 1
         if self._step_count >= 5:
             self._done = True
@@ -38,11 +47,33 @@ class FakeMPC:
 class FakePerception:
     """Mock 感知 — 总返回 (zeros(3), zeros(3))。
 
-    与 SimPerception 新接口对齐: get_ball_state(step) + reset()。
+    与 SimPerception 新接口对齐: observe + get_ball_estimate + reset；
+    get_ball_state 仅作为测试替身的内部取值 helper。
     """
 
     def get_ball_state(self, step: int = 0):
         return np.zeros(3), np.zeros(3)
+
+    def observe(self, step: int = 0, *, now: float = 0.0) -> None:
+        """接纳本步观测（测试替身：无滤波，只记录步/时刻）。"""
+        del step, now
+
+    def get_ball_estimate(
+        self, step: int = 0, *, state_at: float = 0.0
+    ) -> BallEstimate | None:
+        """返回纯读估计（测试替身：把固定球态映射为 BallEstimate）。"""
+        state = self.get_ball_state(step=step)
+        if state is None:
+            return None
+        position, velocity = state
+        return BallEstimate(
+            sample_id=(0, int(step)),
+            observed_at=float(state_at),
+            state_at=float(state_at),
+            position=np.asarray(position, dtype=np.float64).copy(),
+            velocity=np.asarray(velocity, dtype=np.float64).copy(),
+            source="truth",
+        )
 
     def reset(self) -> None:
         """空操作（无门控状态）。"""
@@ -188,6 +219,8 @@ class _RecordingMPC:
         stop_error: BaseException | None = None,
         done_after: int = 2,
     ) -> None:
+        # 显式物理步长：供 runner 换算显式查询时刻。
+        self.config = SimpleNamespace(dt=0.005)
         self.start_calls = 0
         self.step_calls = 0
         self.stop_calls = 0
@@ -308,6 +341,13 @@ class _NoBallPerception(FakePerception):
 
     def get_ball_state(self, step: int = 0) -> None:
         """始终返回 None（球不可用）；函数体隐式 return None。"""
+
+    def get_ball_estimate(
+        self, step: int = 0, *, state_at: float = 0.0
+    ) -> BallEstimate | None:
+        """无球语义：查询始终返回 None（保持 runner 的 no_ball 早退）。"""
+        del step, state_at
+        return None
 
 
 class _RaisingSafety:
@@ -575,3 +615,193 @@ def test_runner_metrics_error_does_not_stop_twice() -> None:
     assert excinfo.value is sentinel
     assert mpc.stop_calls == 1
     assert executor.get_metrics_calls == 1
+
+
+# ---------------------------------------------------------------------------
+# R3-04：结果打包不得反向依赖 execution 的安全流程（行为回归，非源码扫描）
+# ---------------------------------------------------------------------------
+
+_R3_NQ = 7
+_R3_NU = 7
+_R3_NX = _R3_NQ + 6
+
+
+class _FakeUnavailableExecution:
+    """记录 ``set_contact_observer`` 挂接的 live 执行环境替身（R3-04）。
+
+    结果打包若反向调用 execution 的安全证据助手，会通过
+    ``set_contact_observer`` 把观察器挂到该替身上——这就是“结果打包改变
+    live 环境”的可观察事实，而不是符号是否存在的静态判断。
+    """
+
+    NQ = _R3_NQ
+    NU = _R3_NU
+    NX = _R3_NX
+
+    def __init__(self) -> None:
+        self.data = SimpleNamespace(
+            qpos=np.zeros(_R3_NQ),
+            qvel=np.zeros(_R3_NQ),
+            time=0.0,
+        )
+        self.observers: list[Any] = []
+
+    def set_contact_observer(self, observer: Any) -> None:
+        """记录编排挂接的禁止接触观察器（真实环境会绑定 live data）。"""
+        self.observers.append(observer)
+
+
+class _RecordingContactObserver:
+    """记录 ``bind_live_data``/``check_initial`` 调用的观察器替身（R3-04）。"""
+
+    def __init__(self) -> None:
+        self.bound: Any = None
+        self.checked_initial: np.ndarray | None = None
+        self.stop_reason: str | None = None
+
+    def bind_live_data(self, live_data: Any) -> None:
+        """记录 live 数据绑定。"""
+        self.bound = live_data
+
+    def check_initial(self, qpos: np.ndarray) -> bool:
+        """记录初始位形检查（返回 False 表示未观察到禁止接触）。"""
+        self.checked_initial = np.array(qpos, copy=True)
+        return False
+
+    def finalize(
+        self, *, safety_stop_count: int, emergency_stop_count: int
+    ) -> dict[str, Any]:
+        """返回与真实观察器同形的零执行安全证据快照。"""
+        return {
+            "applicability": "applicable",
+            "sampling_complete": True,
+            "executed_physical_steps": 0,
+            "initial_forbidden_contact": False,
+            "safety_stop_count": safety_stop_count,
+            "emergency_stop_count": emergency_stop_count,
+        }
+
+
+def _make_ball_state_unavailable_prep() -> tuple[
+    Any, _FakeUnavailableExecution, _RecordingContactObserver
+]:
+    """构造“球状态未就绪”结果打包的最小 prep 替身（R3-04）。
+
+    ``robot_id="r1d_right"`` 使 HEAD 上的反向调用确实进入 R1D 安全证据分支
+    并挂接观察器；``bundle.robot_id`` 保持 ``rm65`` 以跳过与本性无关的 R1D
+    产物元数据分支。其余字段与 results 层真实读取口径一致。
+
+    Returns:
+        ``(prep, execution, observer)``：prep 替身、记录型 live 环境、观察器。
+    """
+    from src.sim.v12_config import resolve_v12_config
+
+    execution = _FakeUnavailableExecution()
+    prep = SimpleNamespace(
+        config=resolve_v12_config(),
+        bundle=SimpleNamespace(
+            init_q=np.zeros(_R3_NQ),
+            racket=None,
+            robot_id="rm65",
+            protected_contacts=(),
+            physics_identity=None,
+            joint_names=("r_joint1",),
+        ),
+        execution=execution,
+        robot_id="r1d_right",
+        backend={"requested": "cpp", "effective": "cpp"},
+        p0_real=np.array([0.3, 0.0, 1.0]),
+        v0_real=np.array([0.0, -5.0, 0.0]),
+        rng=np.random.default_rng(0),
+        target_center=np.zeros(3),
+        workspace_radius=0.5,
+        workspace_center=None,
+        physics_snapshot=None,
+    )
+    observer = _RecordingContactObserver()
+    return prep, execution, observer
+
+
+def test_ball_state_unavailable_packing_does_not_bind_live_observer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """结果打包球状态未就绪结果时不得挂接 live 观察器（R3-04）。
+
+    HEAD 行为（修复前）：``build_ball_state_unavailable_result`` 反向 import
+    并调用 execution 的安全证据助手，助手会 ``set_contact_observer`` 挂接
+    观察器、``bind_live_data`` 绑定真实数据并读取初始位形；因此本测试在未
+    修复时失败，修复后通过——用行为断言锁住“结果打包无环境副作用”。
+    """
+    import src.sim.episode.execution as execution_module
+    from src.sim.episode.results import build_ball_state_unavailable_result
+
+    prep, execution, observer = _make_ball_state_unavailable_prep()
+    monkeypatch.setattr(
+        execution_module,
+        "build_episode_contact_observer",
+        lambda unavailable_prep: observer,
+    )
+
+    result = build_ball_state_unavailable_result(
+        prep,
+        run_metrics={
+            "total_steps": 0,
+            "safe_steps": 0,
+            "error": "no_ball",
+            "stop_reason": "no_ball",
+            "unsafe": False,
+        },
+    )
+
+    # 可观察的依赖方向：结果打包不触碰 live 环境（未挂接、未绑定、未读位形）。
+    assert execution.observers == []
+    assert observer.bound is None
+    assert observer.checked_initial is None
+    # 未显式传入安全证据时如实为 None，不伪造安全通过。
+    assert result.metrics["safety_evidence"] is None
+    assert result.metrics["failure_reason"] == "ball_state_unavailable"
+    assert result.metrics["unreachable"] is False
+
+
+def test_ball_state_unavailable_result_consumes_explicit_safety_evidence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """结果打包只消费编排显式传入的安全证据，不重复挂接观察器（R3-04）。"""
+    import src.sim.episode.execution as execution_module
+    from src.sim.episode.execution import _finalize_unreachable_safety_evidence
+    from src.sim.episode.results import build_ball_state_unavailable_result
+
+    prep, execution, observer = _make_ball_state_unavailable_prep()
+    monkeypatch.setattr(
+        execution_module,
+        "build_episode_contact_observer",
+        lambda unavailable_prep: observer,
+    )
+    # 模拟 execution 编排先产生安全事实（该助手本身会挂接 live 观察器）。
+    evidence = _finalize_unreachable_safety_evidence(prep)
+    assert evidence is not None
+    assert evidence["executed_physical_steps"] == 0
+    assert execution.observers == [observer]
+    assert observer.checked_initial is not None
+    checked_before = np.array(observer.checked_initial, copy=True)
+
+    result = build_ball_state_unavailable_result(
+        prep,
+        safety_evidence=evidence,
+        run_metrics={
+            "total_steps": 0,
+            "safe_steps": 0,
+            "error": "no_ball",
+            "stop_reason": "no_ball",
+            "unsafe": False,
+        },
+    )
+
+    # 打包过程不再重复挂接/检查，只把同一份证据写进结果。
+    assert result.metrics["safety_evidence"] is evidence
+    assert execution.observers == [observer]
+    assert np.array_equal(observer.checked_initial, checked_before)
+    # 语义保留：非 unreachable、真实球初态、零执行原因不变。
+    assert result.metrics["failure_reason"] == "ball_state_unavailable"
+    assert result.metrics["unreachable"] is False
+    assert result.metrics["serve"]["p0"] == prep.p0_real.tolist()

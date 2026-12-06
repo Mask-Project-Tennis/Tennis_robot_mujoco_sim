@@ -113,14 +113,15 @@ class RM65SimulationEnv(RM65Env):
         self,
         x: Array,
         u: Array,
-        preserve_cache: bool = False,
     ) -> Array:
         """从给定状态前进一步且不污染 live 数据（T4 §4.5 约束）。
+
+        球状态缓存责任已退出环境层：trial step 只回滚/恢复物理数据，
+        不再有 ``preserve_cache`` 这类隐式缓存开关。
 
         Args:
             x: 主动臂状态 ``[q, qdot]``，形状 ``(NX,)``。
             u: 控制量，形状 ``(NU,)``。
-            preserve_cache: 是否沿用调用前的球状态缓存（trial step 语义）。
 
         Returns:
             前进一步后的主动臂状态，形状 ``(NX,)``。
@@ -132,7 +133,7 @@ class RM65SimulationEnv(RM65Env):
         qfrc_applied = data.qfrc_applied.copy()
         sim_time = float(data.time)
         try:
-            return super().step_from_state(x, u, preserve_cache=preserve_cache)
+            return super().step_from_state(x, u)
         finally:
             data.qpos[:] = qpos
             data.qvel[:] = qvel

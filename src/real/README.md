@@ -51,13 +51,39 @@ R1D 现场规程与本文都不构成实机授权。
 |---|---|---|
 | `adaptive_timer.py` | 真机/实时循环的自适应节拍 | `AdaptiveTimer` |
 | `ball_sensor.py` | 球状态来源抽象与离线替身 | `BallSensor` / `SimulatedBallSensor` |
-| `ball_perceiver.py` | 球观测 → 感知输入 | `BallPerceiver` |
-| `perception_adapter.py` | 可组合管线的感知适配 | `PerceptionAdapter` |
+| `ball_perceiver.py` | 球观测 → 感知输入（门控驱动、设备时间戳映射、显式时刻查询） | `BallPerceiver` |
+| `perception_adapter.py` | 可组合管线的感知适配（实现 `PerceptionComponent`） | `PerceptionAdapter` |
 | `resample_strategy.py` | 轨迹重采样策略 | `ResampleStrategy` / `InterpolatingResampler` |
 | `robot_arm_protocol.py` | 两套驱动共享的窄接口 | `RobotArmInterface` |
 
 共享层不得 import `rm65`/`r1d`；机体子包可以复用共享层（由
 `tests/test_real_package_contracts.py` 的静态依赖检查守护）。
+
+共享感知合同：传感器样本时间戳是唯一时间事实来源，但"设备时域→回合时域"的映射
+必须由调用方**显式声明**：`BallPerceiver` 构造参数 `device_time_offset`（设备时刻 +
+offset = 回合时刻）与 `position_frame="world"` 缺省均为 None，未知映射时 `observe`
+只记录设备时间/接收时刻、不初始化估计器、不送规划，`estimate_at` 返回 None 并以
+`time_mapping_unknown`/`position_frame_unknown` 说明；模拟/在线入口各自显式声明
+（`scripts/run_real_robot.py` 的模拟传感器声明 `device_time_offset=0.0,
+position_frame="world"`）。同一时间戳的重复样本按 `sample_id` 去重、不重复消耗
+噪声；`PerceptionAdapter` 提供 `observe(step, *, now)`（触发一次接纳）与
+`get_ball_estimate(step, *, state_at)`（纯读，不推进后验），旧 `get_ball_state` 责任
+已退出。未知时钟或未知外参不得默认有效：设备时间缺失时返回"不可用"而不是伪造速度/
+缓存。`unavailable_reason` 只读转发（R3-03）：`sensor_not_running`/
+`time_mapping_unknown` 等真实原因原样进入 timed 记录
+（`timing_initial_estimate.unavailable_reason`），不猜映射、不改写为
+`initial_estimate_requires_serving` 等可发球解决的统一文本。
+
+程序化整回合 `RealRunner.run_episode` 把显式单调钟快照（`initial_ball_estimate` 与
+`ball_state_at_offset=snapshot_now`）交给 `EpisodeRunner`，由本回合唯一 reset 后的
+显式时刻查询决定是否合法 `no_ball`。R3 起同一次 `time.monotonic` 绑定为
+`now_provider` 交给 runner，首快照与随后每个物理边界的 `observe`/查询都取该真实
+时钟读数，不再用 `offset + n·dt` 伪造本次读取时刻（首规划期间到达的新样本按真实
+时刻可被查询到）。`start()`/`_submit_replan()` 的 `PlanRequest` 携带
+`ball_sample_id`/`ball_observed_at`/`ball_state_at`/`ball_source` 四标量，
+`PlanResult` 与既有 plan attempt/accept 记录保留同名字段（见
+[src/ilqt/README.md §异步重规划结果契约](../ilqt/README.md#异步重规划结果契约b4s10b-001b-002b-007b-008)），
+只记录溯源、不改控制决策。该层只用 fake/离线替身验证，未接真实传感器。
 
 ## 机体子包与实验域
 

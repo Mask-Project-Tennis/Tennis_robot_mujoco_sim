@@ -72,10 +72,14 @@ def test_plain_step_plus_refresh_equals_step_full(mode: str) -> None:
         for name, value in snap_observed.items():
             np.testing.assert_array_equal(value, snap_plain[name], err_msg=name)
 
-    # 观测管线只在生产路径推进；plain 路径不得缓存或推进估计器。
-    assert observed._cached_ball_state is not None
-    assert plain._cached_ball_state is None
-    assert np.array_equal(observed.get_ball_vel(), plain.get_ball_vel())
+    # S2 责任退出后执行环境只读物理真值：step_full 只多读一次真值，
+    # 不推进滤波/缓存，两条路径的球态逐位一致。
+    np.testing.assert_array_equal(
+        observed.get_ball_truth_state()[0], plain.get_ball_truth_state()[0]
+    )
+    np.testing.assert_array_equal(
+        observed.get_ball_truth_state()[1], plain.get_ball_truth_state()[1]
+    )
 
 
 @pytest.mark.parametrize("mode", ["torque", "position"])
@@ -101,11 +105,10 @@ def test_without_refresh_only_derived_geometry_differs(mode: str) -> None:
 
 
 def test_clone_prediction_environment_preserves_model_mode() -> None:
-    """预测克隆保留执行器模式/模型副本，且隔离观测缓存。"""
+    """预测克隆保留执行器模式与模型副本（S2 后无执行层观测缓存需隔离）。"""
     env = _build_env("position")
     clone = clone_prediction_environment(env)
     assert clone._actuator_mode == env._actuator_mode
     assert clone.model is not env.model
     assert isinstance(clone.model, MjModel)
     np.testing.assert_allclose(clone.model.actuator_gainprm, env.model.actuator_gainprm)
-    assert clone._cached_ball_state is None

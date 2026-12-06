@@ -8,13 +8,11 @@
 """
 
 import re
-from collections.abc import Callable
 from pathlib import Path
 
 import mujoco
 import numpy as np
 
-from src.perception.ball_estimator import BallEstimator
 from src.robot.constants import BOUNCE_RESTITUTION as _BR
 from src.utils.mujoco_loader import load_mujoco_model
 
@@ -212,9 +210,6 @@ class RM65Env:
         self,
         model_path: Path,
         dt: float | None = None,
-        estimator: BallEstimator | None = None,
-        estimator_config: dict | None = None,
-        preprocessor: Callable[[np.ndarray, np.ndarray], tuple[np.ndarray, np.ndarray]] | None = None,
         planning_contact_mode: bool = False,
     ) -> None:
         """初始化 RM-65 MuJoCo 环境。
@@ -222,10 +217,6 @@ class RM65Env:
         Args:
             model_path: MuJoCo XML 模型文件路径。
             dt: 可选的覆盖时间步长。
-            estimator: 预配置的 BallEstimator 实例，None 或不存在时不滤波。
-            estimator_config: BallEstimator 参数字典，estimator 非 None 时忽略。
-            preprocessor: 观测预处理回调 (pos, vel) -> (pos, vel)，
-                          在 KF 之前调用，用于噪声注入等外部处理。
             planning_contact_mode: 为 True 时加载规划专用模型：删除球—臂
                 显式 pair、臂侧 geom 碰撞掩码清零（球—世界接触保留）。
                 仅供 ``planning_env_factory`` 使用；执行环境保持既有全局
@@ -255,13 +246,6 @@ class RM65Env:
         )
 
         self.init_q_left: np.ndarray = np.zeros(self.LEFT_ARM_NQ)
-        self._preprocessor = preprocessor
-        self._estimator = None
-        if estimator is not None:
-            self._estimator = estimator
-        elif estimator_config is not None:
-            self._estimator = BallEstimator(self.dt, **estimator_config)
-        self._cached_ball_state: tuple[np.ndarray, np.ndarray] | None = None
 
         # 保存原始力矩模式参数（configure_actuator_mode 切换时恢复用）
         self._torque_ctrlrange = self.model.actuator_ctrlrange[:self.NU].copy()
@@ -296,25 +280,6 @@ class RM65Env:
         self._jacp_cache = None
         self._jacr_cache = None
 
-    def observe(self) -> tuple[np.ndarray, np.ndarray]:
-        """推进观测处理管线：MuJoCo → preprocessor → KF → 缓存。
-
-        每 MPC 步仅应调用一次，后续用 get_ball_state() 读缓存。
-
-        Returns:
-            (pos, vel) 处理后的球状态（滤波值，或无 KF 时为 MuJoCo 真值）。
-        """
-        bq = self.BALL_QPOS_START
-        bv = self.BALL_QVEL_START
-        pos = self.data.qpos[bq: bq + 3].copy()
-        vel = self.data.qvel[bv: bv + 3].copy()
-        if self._preprocessor is not None:
-            pos, vel = self._preprocessor(pos, vel)
-        if self._estimator is not None:
-            pos, vel = self._estimator.update(pos, vel)
-        self._cached_ball_state = (pos, vel)
-        return pos, vel
-
     def reset(self, q0: np.ndarray | None = None) -> np.ndarray:
         """重置仿真状态。
 
@@ -330,9 +295,6 @@ class RM65Env:
         self.data.qvel[: self.NQ] = 0.0
         self._set_ball_pos_vel(np.array([5.0, 0.0, 2.0]), np.zeros(3))
         mujoco.mj_forward(self.model, self.data)
-        if self._estimator is not None:
-            self._estimator.reset()
-        self._cached_ball_state = None
         self._invalidate_jacobian_cache()
         return self.get_arm_state()
 
@@ -407,7 +369,6 @@ class RM65Env:
             self.data.qfrc_applied[:self.NQ] = 0.0
 
         mujoco.mj_step(self.model, self.data)
-        self._cached_ball_state = None  # 球物理状态已变，缓存作废
         self._invalidate_jacobian_cache()
         self._handle_ball_bounce()
         return self.get_arm_state()
@@ -429,23 +390,15 @@ class RM65Env:
             self.model.geom_contype[:ball_geom_start] = 0
             self.model.geom_conaffinity[:ball_geom_start] = 0
 
-    def step_from_state(self, x: np.ndarray, u: np.ndarray,
-                        preserve_cache: bool = False) -> np.ndarray:
+    def step_from_state(self, x: np.ndarray, u: np.ndarray) -> np.ndarray:
         """从指定右臂状态出发，施加控制并前进一步。
 
         Args:
             x: 右臂状态 [q, qdot]，形状 (12,)。
             u: 控制力矩，形状 (NU,)。
-            preserve_cache: 为 True 时保留球状态缓存，
-                用于 trial step 场景（X 平面墙 / safety filter），
-                调用端会在之后恢复球状态，缓存应随之保留。
         """
-        cache = self._cached_ball_state if preserve_cache else None
         self.set_arm_state(x)
-        result = self.step(u)
-        if preserve_cache:
-            self._cached_ball_state = cache
-        return result
+        return self.step(u)
 
     def _handle_ball_bounce(self) -> None:
         """检测球是否触碰地面并应用解析弹跳。"""
@@ -563,7 +516,6 @@ class RM65Env:
         """设置球的位置和速度并刷新。"""
         self._set_ball_pos_vel(pos, vel)
         mujoco.mj_forward(self.model, self.data)
-        self._cached_ball_state = None  # 物理状态已变，缓存作废
 
     def set_ball_vel(self, vel: np.ndarray) -> None:
         """仅设置球的速度（不改变位置）。"""
@@ -571,26 +523,20 @@ class RM65Env:
         self.data.qvel[bv:bv + 3] = vel[:3]
         if vel.shape[0] >= 6:
             self.data.qvel[bv + 3:bv + 6] = vel[3:6]
-        self._cached_ball_state = None  # 物理状态已变，缓存作废
 
     def get_ball_state(self) -> tuple[np.ndarray, np.ndarray]:
-        """获取球的当前位置和速度（如有缓存则返回缓存值，否则读 MuJoCo）。"""
-        if self._cached_ball_state is not None:
-            return self._cached_ball_state
-        bq = self.BALL_QPOS_START
-        bv = self.BALL_QVEL_START
-        pos = self.data.qpos[bq: bq + 3].copy()
-        vel = self.data.qvel[bv: bv + 3].copy()
-        if self._estimator is not None:
-            pos, vel = self._estimator.update(pos, vel)
-            self._cached_ball_state = (pos, vel)
-        return pos, vel
+        """读取当前物理球状态 ``(pos, vel)``（世界系副本，纯真值）。
+
+        S2 责任退出：本类只承担物理执行与真值读取；观测加噪、滤波与
+        估计时刻由 ``src.perception`` 的感知组件在显式时刻完成。
+        """
+        return self.get_ball_truth_state()
 
     def get_ball_truth_state(self) -> tuple[np.ndarray, np.ndarray]:
-        """读取物理球真值 (pos, vel)，绕过 BallEstimator 与缓存。
+        """读取物理球真值 (pos, vel)（纯 ``data`` 读取）。
 
-        R1-S04：隔离预测必须从物理真值出发，不能把执行层 KF 估计当作
-        预测起点；本方法只读 ``data``，不推进滤波器、不写缓存。
+        R1-S04：隔离预测必须从物理真值出发，不能把估计当作预测起点；
+        本方法只读 ``data``，不写任何观测/估计状态。
 
         Returns:
             ``(pos, vel)`` 各 ``(3,)`` 副本（世界系）。
@@ -603,28 +549,12 @@ class RM65Env:
         )
 
     def get_ball_pos(self) -> np.ndarray:
-        """获取球的当前世界坐标位置（如有缓存则优先返回缓存滤波值）。
-
-        不会驱动滤波器前进一步。主循环应使用 observe() 以确保每帧滤波推进。
-        """
-        if self._cached_ball_state is not None:
-            return self._cached_ball_state[0]
-        if self._estimator is not None and self._estimator.initialized:
-            return self._estimator.state[0]
-        bq = self.BALL_QPOS_START
-        return self.data.qpos[bq: bq + 3].copy()
+        """读取球当前世界坐标位置（物理真值副本，不推进任何估计器）。"""
+        return self.get_ball_truth_state()[0]
 
     def get_ball_vel(self) -> np.ndarray:
-        """获取球的当前线速度（如有缓存则优先返回缓存滤波值）。
-
-        不会驱动滤波器前进一步。主循环应使用 observe() 以确保每帧滤波推进。
-        """
-        if self._cached_ball_state is not None:
-            return self._cached_ball_state[1]
-        if self._estimator is not None and self._estimator.initialized:
-            return self._estimator.state[1]
-        bv = self.BALL_QVEL_START
-        return self.data.qvel[bv: bv + 3].copy()
+        """读取球当前世界系线速度（物理真值副本，不推进任何估计器）。"""
+        return self.get_ball_truth_state()[1]
 
     def set_hit_target(self, pos: np.ndarray) -> None:
         """设置击打目标标记位置。"""
@@ -747,12 +677,13 @@ class RM65Env:
             target_env.configure_feedforward(self._use_feedforward)
 
     def step_full(self, u: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """施加控制力矩并前进一步，返回右臂状态和球状态。
+        """施加控制力矩并前进一步，返回右臂状态与同刻物理球真值。
 
-        调用 step() 后自动推进观测管线，保持缓存与物理状态同步。
+        S2 责任退出：本方法只做物理执行并读取同一时刻真值，不再推进
+        观测管线（加噪/滤波由上层感知组件在显式时刻完成）。
         """
         x_arm = self.step(u)
-        ball_pos, ball_vel = self.observe()
+        ball_pos, ball_vel = self.get_ball_truth_state()
         return x_arm, ball_pos, ball_vel
 
     def predict_ball_trajectory(

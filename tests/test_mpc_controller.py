@@ -16,6 +16,7 @@ from src.ilqt.episode_runner import EpisodeRunner
 from src.ilqt.mpc_controller import MPCConfig, MPCController, MPCStepResult
 from src.ilqt.planning_env import PlanningEnv
 from src.ilqt.strategies.follow_through import FollowContext, PlannedFollowThrough
+from src.perception.types import BallEstimate
 from src.real.config import RealRobotConfig
 from src.real.runner_factory import (
     DT,
@@ -201,6 +202,27 @@ class _StaticPerception:
         """返回固定球状态。"""
         return self._ball_pos.copy(), self._ball_vel.copy()
 
+    def observe(self, step: int = 0, *, now: float = 0.0) -> None:
+        """接纳本步观测（测试替身：无滤波，只记录步/时刻）。"""
+        del step, now
+
+    def get_ball_estimate(
+        self, step: int = 0, *, state_at: float = 0.0
+    ) -> BallEstimate | None:
+        """返回纯读估计（测试替身：把固定球态映射为 BallEstimate）。"""
+        state = self.get_ball_state(step=step)
+        if state is None:
+            return None
+        position, velocity = state
+        return BallEstimate(
+            sample_id=(0, int(step)),
+            observed_at=float(state_at),
+            state_at=float(state_at),
+            position=np.asarray(position, dtype=np.float64).copy(),
+            velocity=np.asarray(velocity, dtype=np.float64).copy(),
+            source="truth",
+        )
+
 
 class _RecordingExecutor:
     """EpisodeRunner 执行组件替换：记录 execute 指令。"""
@@ -208,6 +230,8 @@ class _RecordingExecutor:
     def __init__(self, arm_state: np.ndarray) -> None:
         self._arm_state = arm_state
         self.executed: list[np.ndarray] = []
+        # 供 runner 由步号换算球查询物理时刻（镜像生产 SimComponent 的 _env.dt）
+        self._env = types.SimpleNamespace(dt=0.005)
 
     def get_arm_state(self) -> np.ndarray:
         """返回固定臂状态。"""

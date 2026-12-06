@@ -56,6 +56,7 @@ from src.ilqt.plan_timing import PlanTiming, TimingExperimentSpec
 from src.ilqt.run_control import CancelToken
 from src.ilqt.strategies.replan_mode import DelayedReplanMode
 from src.ilqt.tube_types import ReplanState
+from src.perception.types import BallEstimate
 from src.sim.episode import assembly as assembly_module
 from src.sim.episode.assembly import (
     InitialResponse,
@@ -302,6 +303,27 @@ class _FakePerception:
     def get_ball_state(self, step: int = 0) -> tuple[np.ndarray, np.ndarray]:
         del step
         return np.array([0.0, 1.0, 0.0]), np.array([0.0, -3.0, 0.0])
+
+    def observe(self, step: int = 0, *, now: float = 0.0) -> None:
+        """接纳本步观测（测试替身：无滤波，只记录步/时刻）。"""
+        del step, now
+
+    def get_ball_estimate(
+        self, step: int = 0, *, state_at: float = 0.0
+    ) -> BallEstimate | None:
+        """返回纯读估计（测试替身：把固定球态映射为 BallEstimate）。"""
+        state = self.get_ball_state(step=step)
+        if state is None:
+            return None
+        position, velocity = state
+        return BallEstimate(
+            sample_id=(0, int(step)),
+            observed_at=float(state_at),
+            state_at=float(state_at),
+            position=np.asarray(position, dtype=np.float64).copy(),
+            velocity=np.asarray(velocity, dtype=np.float64).copy(),
+            source="truth",
+        )
 
 
 class _FakeSafety:
@@ -2789,6 +2811,13 @@ class _R201NoBallPerception(_FakePerception):
     def get_ball_state(self, step: int = 0) -> None:  # type: ignore[override]
         """初始观测无球：runner 必须在准备链之后走 no_ball 早退。"""
         del step
+
+    def get_ball_estimate(
+        self, step: int = 0, *, state_at: float = 0.0
+    ) -> BallEstimate | None:
+        """无球语义：查询始终返回 None（保持 runner 的 no_ball 早退）。"""
+        del step, state_at
+        return None
 
 
 @pytest.mark.parametrize(

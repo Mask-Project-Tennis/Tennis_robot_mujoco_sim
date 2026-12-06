@@ -17,6 +17,10 @@
     - 安全检查失败立即缓停并标记 done
     - 球不可达时优雅退出（done=True）
     - buffer 耗尽时 hold q（保持当前角度），等待新规划
+    - 球感知按「采样边界接纳一次 + 查询只读」使用：每步显式
+      ``observe(now=...)`` 后再 ``estimate_at(...)``；当前估计不可用时，历史
+      后验只作诊断证据，不得用来生成/提交新的重规划请求（已有计划继续执行，
+      buffer 耗尽按既有语义 hold q）
 """
 
 from __future__ import annotations
@@ -32,6 +36,7 @@ if TYPE_CHECKING:
     from src.ilqt.mpc_controller import MPCConfig
     from src.ilqt.robot_limits import RobotLimits
     from src.ilqt.solver import ILQTSolver
+    from src.perception.types import BallEstimate
 
 from src.ilqt.async_replanner import AsyncReplanner, PlanRequest
 from src.ilqt.replan_core import do_replan
@@ -42,6 +47,35 @@ from src.real.rm65.safety_monitor import SafetyMonitor
 from src.real.robot_arm_protocol import RobotArmInterface
 
 logger = logging.getLogger(__name__)
+
+
+def _ball_request_provenance(
+    estimate: BallEstimate | None,
+) -> dict[str, Any]:
+    """把球估计快照投影为 PlanRequest 的最小溯源标量（R2-03b）。
+
+    只复制样本身份与三个时刻/来源标量，不复制 p/v 镜像、不构造新日志框架；
+    ``estimate`` 为 ``None`` 时四字段全部为 ``None``（保持既有请求形状）。
+
+    Args:
+        estimate: 本次请求使用的球估计快照；``None`` 表示无快照。
+
+    Returns:
+        可直接展开进 ``PlanRequest`` 的四字段字典。
+    """
+    if estimate is None:
+        return {
+            "ball_sample_id": None,
+            "ball_observed_at": None,
+            "ball_state_at": None,
+            "ball_source": None,
+        }
+    return {
+        "ball_sample_id": tuple(int(value) for value in estimate.sample_id),
+        "ball_observed_at": float(estimate.observed_at),
+        "ball_state_at": float(estimate.state_at),
+        "ball_source": str(estimate.source),
+    }
 
 
 class RealRunner:
@@ -141,16 +175,21 @@ class RealRunner:
         logger.info("RealRunner: 异步重规划线程已启动")
 
         # 4. 读取初始球状态 + 臂状态
-        self._perceiver.update()
-        filtered = self._perceiver.get_latest_filtered()
-        if filtered is None:
-            logger.error("RealRunner: 初始球状态不可用（传感器无数据）")
+        #    采样边界显式驱动一次观测，再只读查询估计；未初始化/时钟未知时
+        #    保持既有「球不可达」语义，不伪造缓存或旧后验为新样本。
+        now = time.monotonic()
+        self._perceiver.observe(now=now)
+        estimate = self._perceiver.estimate_at(now)
+        if estimate is None:
+            logger.error(
+                "RealRunner: 初始球状态不可用（原因=%s）",
+                self._perceiver.unavailable_reason,
+            )
             self._ball_unreachable = True
             self._done = True
             return
-        ball_pos, ball_vel = filtered
-        ball_pos = np.asarray(ball_pos, dtype=np.float64).copy()
-        ball_vel = np.asarray(ball_vel, dtype=np.float64).copy()
+        ball_pos = np.asarray(estimate.position, dtype=np.float64).copy()
+        ball_vel = np.asarray(estimate.velocity, dtype=np.float64).copy()
         self._last_ball_pos = ball_pos
         self._last_ball_vel = ball_vel
 
@@ -187,6 +226,7 @@ class RealRunner:
             n_des_current=d_hat.copy(),
             d_hat=d_hat.copy(),
             is_first_plan=True,
+            **_ball_request_provenance(estimate),
         )
         first_result = do_replan(
             first_request,
@@ -228,9 +268,9 @@ class RealRunner:
     def step(self) -> dict[str, Any]:
         """执行一个控制 tick：
 
-        1. 读球 (perceiver.update + get_latest_filtered)
+        1. 采样边界观测 (perceiver.observe(now)) + 只读查询 (perceiver.estimate_at)
         2. 读臂 (robot.get_arm_state)
-        3. 重规划检查 (周期性 / buffer 耗尽)
+        3. 重规划检查 (周期性 / buffer 耗尽；仅当前估计可用时提交)
         4. 提取控制 (U_buffer[idx] 或 hold q)
         5. 安全检查 (safety.is_safe)
         6. 发送指令 (robot.send_joint_command)
@@ -251,12 +291,20 @@ class RealRunner:
         # 0. 节奏控制：记录 tick 起始时间
         self._timer.tick_start()
 
-        # 1. 读球
-        self._perceiver.update()
-        filtered = self._perceiver.get_latest_filtered()
-        if filtered is not None:
-            self._last_ball_pos = np.asarray(filtered[0], dtype=np.float64)
-            self._last_ball_vel = np.asarray(filtered[1], dtype=np.float64)
+        # 1. 球观测：采样边界显式驱动一次观测，再只读查询本步时刻的估计。
+        #    估计不可用（传感器停止/时钟映射未知/无后验）时保留历史后验只作
+        #    诊断证据：不把旧缓存当作新观测、不伪造零速度，也不据此提交新的
+        #    重规划请求。
+        now = time.monotonic()
+        self._perceiver.observe(now=now)
+        estimate = self._perceiver.estimate_at(now)
+        if estimate is not None:
+            self._last_ball_pos = np.asarray(
+                estimate.position, dtype=np.float64
+            )
+            self._last_ball_vel = np.asarray(
+                estimate.velocity, dtype=np.float64
+            )
 
         # 2. 读臂
         self._x_current = np.asarray(
@@ -285,16 +333,24 @@ class RealRunner:
                 self._replan_state.p_hit_new = result.p_hit_new.copy()
                 self._replan_state.U_prev = result.U_prev.copy()
 
-        # 周期性提交异步重规划请求
-        need_submit = (
-            self._step_count > 0
-            and (
-                self._step_count % self._replan_interval == 0
-                or self._buffer_idx >= len(self._U_buffer)
-            )
+        # 周期性提交异步重规划请求：当前估计不可用时不得用历史缓存生成请求，
+        # 已有有效计划继续执行，buffer 耗尽按既有语义 hold q。
+        need_submit = self._step_count > 0 and (
+            self._step_count % self._replan_interval == 0
+            or self._buffer_idx >= len(self._U_buffer)
         )
-        if need_submit and not self._replanner.is_planning():
-            self._submit_replan()
+        if need_submit and estimate is None:
+            logger.debug(
+                "RealRunner 步 %d: 当前球估计不可用（%s），跳过重规划提交",
+                self._step_count,
+                self._perceiver.unavailable_reason,
+            )
+        elif (
+            need_submit
+            and estimate is not None
+            and not self._replanner.is_planning()
+        ):
+            self._submit_replan(estimate)
 
         # 4. 提取控制
         if self._buffer_idx < len(self._U_buffer):
@@ -372,14 +428,19 @@ class RealRunner:
             "buffer_remaining": max(0, len(self._U_buffer) - self._buffer_idx),
         }
 
-    def _submit_replan(self) -> None:
-        """提交异步重规划请求（非阻塞）。"""
-        if self._last_ball_pos is None or self._last_ball_vel is None:
-            return
+    def _submit_replan(self, estimate: BallEstimate) -> None:
+        """提交异步重规划请求（非阻塞）。
+
+        只使用调用方传入的当前可用估计构造请求；``_last_ball_pos`` /
+        ``_last_ball_vel`` 历史缓存仅作诊断证据，不参与请求生成。
+
+        Args:
+            estimate: 当前时刻可用的球估计（调用方保证非 ``None``）。
+        """
         request = PlanRequest(
             x_current=self._x_current.copy(),
-            ball_pos=self._last_ball_pos.copy(),
-            ball_vel=self._last_ball_vel.copy(),
+            ball_pos=np.asarray(estimate.position, dtype=np.float64).copy(),
+            ball_vel=np.asarray(estimate.velocity, dtype=np.float64).copy(),
             step=self._step_count,
             k_hit_current=self._replan_state.k_hit_new,
             U_prev=self._replan_state.U_prev.copy(),
@@ -388,6 +449,7 @@ class RealRunner:
             n_des_current=self._replan_state.current_n_des.copy(),
             d_hat=self._d_hat.copy(),
             is_first_plan=False,
+            **_ball_request_provenance(estimate),
         )
         self._replanner.submit(request)
 
@@ -452,12 +514,14 @@ class RealRunner:
 
         与 start/step/stop 分步接口等价，但通过 EpisodeRunner 组合
         MPCController + PerceptionAdapter + SafetyAdapter + RobotExecutor，
-        统一仿真/真机编排路径。
+        统一仿真/真机编排路径。PerceptionAdapter 实现感知 Protocol：
+        ``observe(step, now=...)`` 接纳采样，``get_ball_estimate(step,
+        state_at=...)`` 只读查询。
 
         流程：
             1. 组装 4 个组件（mpc/perception/safety/executor）
             2. 连接机器人 + 启动球传感器
-            3. EpisodeRunner.run(max_steps)
+            3. EpisodeRunner.run(max_steps, now_provider=真实单调钟)
             4. 清理（停止传感器 + 断开机器人）
 
         Args:
@@ -496,7 +560,23 @@ class RealRunner:
             executor=executor,
         )
         try:
-            metrics = runner.run(max_steps=max_steps)
+            # R2-06：活动入口先建立同一显式时域（host monotonic）首快照。
+            # 预热后能交付完整 p/v 时直接交付 EpisodeRunner，不再二次 reset；
+            # 冷启动不可用时由 EpisodeRunner 在一次 reset 后按显式查询判 no_ball。
+            # R3-03：首快照与随后每个物理边界的 observe/查询必须来自同一真实
+            # 单调钟——显式绑定函数后作为 now_provider 交给编排器，禁止再用
+            # ``offset + n·dt`` 伪造本次读取时刻（首规划期间新样本到达时，
+            # 伪匀步时钟会以旧时刻查询而误判 no_ball）。
+            monotonic_now = time.monotonic
+            snapshot_now = monotonic_now()
+            self._perceiver.observe(now=snapshot_now)
+            initial_ball_estimate = self._perceiver.estimate_at(snapshot_now)
+            metrics = runner.run(
+                max_steps=max_steps,
+                initial_ball_estimate=initial_ball_estimate,
+                ball_state_at_offset=snapshot_now,
+                now_provider=monotonic_now,
+            )
         finally:
             # 4. 清理（异常安全）
             try:

@@ -21,6 +21,7 @@ from src.ilqt.components.sim_component import SimComponent
 from src.ilqt.episode_runner import EpisodeRunner
 from src.ilqt.mpc_controller import MPCConfig, MPCController, MPCStepResult
 from src.ilqt.planning_env import PlanningEnv
+from src.perception.types import BallEstimate
 from src.real.config import RealRobotConfig
 from src.real.runner_factory import (
     DT,
@@ -832,10 +833,10 @@ class _S4FakeSim:
     NQ = _S4_NQ
     NU = _S4_NU
 
-    def __init__(
-        self, fail_at: int | None = None, error: BaseException | None = None
-    ) -> None:
+    def __init__(self, fail_at: int | None = None, error: BaseException | None = None) -> None:
         self.executed: list[np.ndarray] = []
+        # 供 runner 由步号换算球查询物理时刻（镜像生产 SimComponent 的 _env.dt）
+        self._env = SimpleNamespace(dt=0.005)
         self.arm_state = np.zeros(_S4_STATE_DIM, dtype=np.float64)
         self.fail_at = fail_at
         self.error = error
@@ -870,6 +871,27 @@ class _S4FakePerception:
     ) -> tuple[np.ndarray, np.ndarray]:
         """返回固定球位置/速度。"""
         return np.array([0.0, 0.0, 1.0]), np.array([0.0, 0.0, -1.0])
+
+    def observe(self, step: int = 0, *, now: float = 0.0) -> None:
+        """接纳本步观测（测试替身：无滤波，只记录步/时刻）。"""
+        del step, now
+
+    def get_ball_estimate(
+        self, step: int = 0, *, state_at: float = 0.0
+    ) -> BallEstimate | None:
+        """返回纯读估计（测试替身：把固定球态映射为 BallEstimate）。"""
+        state = self.get_ball_state(step=step)
+        if state is None:
+            return None
+        position, velocity = state
+        return BallEstimate(
+            sample_id=(0, int(step)),
+            observed_at=float(state_at),
+            state_at=float(state_at),
+            position=np.asarray(position, dtype=np.float64).copy(),
+            velocity=np.asarray(velocity, dtype=np.float64).copy(),
+            source="truth",
+        )
 
 
 class _S4StepResult:
@@ -1005,6 +1027,8 @@ class _S4AuditedExecution:
 
     def __init__(self) -> None:
         self.step_index = 0
+        # 供 runner 由步号换算球查询物理时刻（镜像生产 SimComponent 的 _env.dt）
+        self._env = SimpleNamespace(dt=0.005)
         self.X = _S4_AUDITED_X_BASE.copy()
         # 历史含初态：随后每次 execute 追加一个推进后的新状态，5 次后共 6 行。
         self.x_history: list[np.ndarray] = [

@@ -1049,6 +1049,7 @@ def _unreachable_result(
     safety_evidence: Mapping[str, Any] | None = None,
     early_stop_cause: str | None = None,
     ball_unreachable: bool = True,
+    unavailable_failure_reason: str | None = None,
     evaluation_skipped_reason: str | None = None,
     objective_inputs: Any = None,
     objective_evidence: Mapping[str, Any] | None = None,
@@ -1068,6 +1069,9 @@ def _unreachable_result(
         ball_unreachable: 是否保留 ``unreachable=True`` 事实；正常不可达为
             ``True``，prepare 已找到击球点但随后到期/取消（未进入执行）为
             ``False``。
+        unavailable_failure_reason: 球状态未就绪时的显式失败原因
+            （R1-02，如 ``ball_state_unavailable``）；``None`` 时沿用旧
+            ``ball_unreachable`` 文案。
         evaluation_skipped_reason: 评价协议存在但因早退跳过时写入 metrics
             顶层的原因（``wall_timeout``/``cancelled``）；``None`` 不写键。
         objective_inputs: 准备阶段冻结的目标输入（B2/T6/T7）；非 None 时
@@ -1087,8 +1091,14 @@ def _unreachable_result(
     if early_stop_cause is None:
         # MC-13：本函数后续会用 ``_resolve_failure_reason``（返回 str | None）
         # 按统一规则重算，故这里显式标注可空类型，避免 mypy 把变量收窄成 str。
-        failure_reason: str | None = "ball_unreachable"
-        post_hit_skipped_reason = "ball_unreachable"
+        # R1-02：球状态未就绪用独立可归类原因，不冒充“球不可达”。
+        unavailable_reason = (
+            str(unavailable_failure_reason)
+            if unavailable_failure_reason is not None
+            else "ball_unreachable"
+        )
+        failure_reason: str | None = unavailable_reason
+        post_hit_skipped_reason = unavailable_reason
     else:
         failure_reason = _EARLY_STOP_FAILURE_REASONS[early_stop_cause]
         post_hit_skipped_reason = _EARLY_STOP_LEGACY_STOP_REASONS[early_stop_cause]
@@ -1402,6 +1412,54 @@ def build_unreachable_result(
         # B2/T7：早退路径同样把准备阶段冻结的目标输入投影进结果。
         objective_inputs=getattr(prep, "objective_inputs", None),
         objective_evidence=objective_evidence,
+        run_metrics=run_metrics,
+    )
+
+
+def build_ball_state_unavailable_result(
+    prep: EpisodePreparation,
+    *,
+    safety_evidence: Mapping[str, Any] | None = None,
+    run_metrics: Mapping[str, Any] | None = None,
+) -> V12EpisodeResult:
+    """球状态未就绪（位置-only/首帧不可用）时的零执行结果（R1-02）。
+
+    与 :func:`build_unreachable_result` 共用同一 metrics 字面量，但保留真实
+    World 初态（``p0_real``/``v0_real``/``x0``）与已知安全事实，把
+    ``unreachable`` 置 ``False``、``failure_reason`` 置
+    ``ball_state_unavailable``：球状态还没就绪不等于规划判定球不可达。
+
+    R3-04：安全证据由编排（execution）在调用本打包函数前显式产生并传入，
+    本函数只消费快照、不触发观察器挂接/live 数据绑定/初态检查，也不反向
+    import execution——结果打包保持无环境副作用。
+
+    Args:
+        prep: :func:`prepare_ball_state_unavailable` 产出的半可用准备。
+        safety_evidence: 编排显式产生的零执行安全证据快照；``None`` 表示
+            没有真实安全事实来源（如 RM65 或测试替身），按缺省如实保留，
+            不伪造安全通过。
+        run_metrics: 真实零执行事实（``stop_reason="no_ball"`` 等）；按
+            白名单合并，不伪造轨迹/规划事实。
+
+    Returns:
+        :class:`V12EpisodeResult`（零步、无轨迹、保留真实初始球/臂状态）。
+    """
+    return _unreachable_result(
+        config=prep.config,
+        bundle=prep.bundle,
+        execution=prep.execution,
+        backend=prep.backend,
+        p0=prep.p0_real,
+        v0=prep.v0_real,
+        rng=prep.rng,
+        target_center=prep.target_center,
+        workspace_radius=prep.workspace_radius,
+        workspace_center=getattr(prep, "workspace_center", None),
+        physics_snapshot=prep.physics_snapshot,
+        safety_evidence=safety_evidence,
+        ball_unreachable=False,
+        unavailable_failure_reason="ball_state_unavailable",
+        objective_inputs=getattr(prep, "objective_inputs", None),
         run_metrics=run_metrics,
     )
 
@@ -1948,6 +2006,18 @@ def build_result(
                 f"observed={observed_frames} expected={expected_frames}"
             )
         recorder.save(Path(dump_trajectory), hit_step=int(hit_step))
+
+    # S4/S5：感知模式首输入溯源沿既有 metrics 输出（sample_id/observed_at/
+    # state_at/source 与就绪时刻）。真值路径不写这两个键，返回键集合与旧
+    # 产物保持逐字兼容；旧产物读取方不需要猜测来源。
+    if "initial_ball_estimate" in run_metrics:
+        metrics["initial_ball_estimate"] = dict(
+            run_metrics["initial_ball_estimate"]
+        )
+    if "timing_initial_estimate" in run_metrics:
+        metrics["timing_initial_estimate"] = dict(
+            run_metrics["timing_initial_estimate"]
+        )
 
     return V12EpisodeResult(
         config=config,

@@ -72,6 +72,7 @@ from src.ilqt.robot_limits import RobotLimits
 from src.ilqt.robot_limits import strict_braking_check as _REAL_STRICT
 from src.ilqt.tube_types import TubeConfig
 from src.ilqt.utils import apply_control_beta
+from src.perception.types import BallEstimate
 from src.robot.robot_profile import load_robot_profile
 from src.robot.runtime_parameters import load_runtime_parameters
 from src.sim.env_factory import build_r1d_environments
@@ -1271,6 +1272,27 @@ class _TimedFakePerception:
 
     def get_ball_state(self, *, step: int = 0):
         return FAR_BALL_POS.copy(), FAR_BALL_VEL.copy()
+
+    def observe(self, step: int = 0, *, now: float = 0.0) -> None:
+        """接纳本步观测（测试替身：无滤波，只记录步/时刻）。"""
+        del step, now
+
+    def get_ball_estimate(
+        self, step: int = 0, *, state_at: float = 0.0
+    ) -> BallEstimate | None:
+        """返回纯读估计（测试替身：把固定球态映射为 BallEstimate）。"""
+        state = self.get_ball_state(step=step)
+        if state is None:
+            return None
+        position, velocity = state
+        return BallEstimate(
+            sample_id=(0, int(step)),
+            observed_at=float(state_at),
+            state_at=float(state_at),
+            position=np.asarray(position, dtype=np.float64).copy(),
+            velocity=np.asarray(velocity, dtype=np.float64).copy(),
+            source="truth",
+        )
 
 
 class _TimedFakeMpc:

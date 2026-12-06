@@ -45,17 +45,31 @@
 
 ## RealRunner 生命周期
 
-- `start()`：连接机器人 → 启动球传感器 → 启动 `AsyncReplanner` 线程 → 读初始球/臂
-  状态 → 计算期望击打速度 → 同步首帧规划。
-- `step()`：`AdaptiveTimer` 节奏 → 读球/臂状态 → 应用异步规划结果 →
-  `SafetyMonitor.is_safe()`（含 TCP 速度）→ 不安全则 `slow_stop` 并结束 →
-  否则 `send_joint_command(q_desired)`。
+- `start()`：连接机器人 → 启动球传感器 → 启动 `AsyncReplanner` 线程 → 经
+  `PerceptionAdapter.observe(now=单调钟)` 接纳设备样本并 `get_ball_estimate` 读初始球/
+  臂状态（不可用即按原语义 `ball_unreachable=True` 结束，不伪造缓存/零速度）→ 计算
+  期望击打速度 → 同步首帧规划。
+- `step()`：`AdaptiveTimer` 节奏 → 每步先 `observe` 再读球/臂估计（当前估计不可用时
+  不生成新规划请求；历史后验仅作诊断，不伪造新样本/缓存提交）→ 应用异步规划结果 →
+  `SafetyMonitor.is_safe()`
+  （含 TCP 速度）→ 不安全则 `slow_stop` 并结束 → 否则
+  `send_joint_command(q_desired)`。设备时间戳是感知时间的唯一来源，未知时钟/外参
+  不默认有效；该层仅 fake/离线验证，未接真实传感器。
 - `stop()`：停 replan 线程 → 停球传感器 → 断连；返回 metrics：
   `total_steps` / `safe_steps` / `ball_unreachable` / `safety_failed` / `done` /
   `replan_submit_count` / `replan_complete_count`（不含 `stop_reason`）。
-- `run_episode()`：程序化整回合；metrics 含 `stop_reason ∈
-  {mpc_done, max_steps, no_ball, unsafe}`。当前产品调用者只有
-  `tests/test_real_runner.py`，不是主 CLI 路径。
+- `run_episode()`：程序化整回合；先以显式单调钟 `snapshot_now` 接纳样本并查询
+  首估计，把 `initial_ball_estimate` 与 `ball_state_at_offset=snapshot_now` 交给
+  `EpisodeRunner`；预热可交付时本回合不再 reset，否则由 runner 唯一 reset 后按
+  显式时刻判定合法 `no_ball`。R3 起同一次 `time.monotonic` 作为 `now_provider`
+  交给 `EpisodeRunner`，首快照与随后每个物理边界的 `observe`/查询同源（不再用
+  `offset + n·dt` 伪造读取时刻）；`PerceptionAdapter` 只读转发
+  `unavailable_reason`，`sensor_not_running`/`time_mapping_unknown` 等真实原因
+  原样进入 metrics。metrics 含 `stop_reason ∈
+  {mpc_done, max_steps, no_ball, unsafe}` 与首估计四溯源
+  （`ball_sample_id`/`observed_at`/`state_at`/`source`）。当前产品调用者只有
+  `tests/test_real_runner.py`（R3 用例断言逐边界真实时刻与真实原因转发），不是
+  主 CLI 路径。
 
 真机路径统一为**位置控制**（角度指令）；规划仍用 `src/ilqt/planning_env.py` 的纯计算
 MuJoCo 环境。两条执行路径（主 CLI / 程序化整回合）共用 `PlanningEnv`、`RobotLimits`、

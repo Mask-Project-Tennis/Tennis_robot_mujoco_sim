@@ -23,7 +23,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, fields
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 
@@ -39,6 +39,10 @@ from src.ilqt.episode_runner import EpisodeRunner
 from src.ilqt.mpc_controller import MPCConfig, MPCController
 from src.ilqt.plan_timing import PlanTiming, validate_runtime_s
 from src.ilqt.tube_types import TubeConfig
+from src.perception.types import BallEstimate
+
+if TYPE_CHECKING:
+    from src.perception.ball_obs_gate import BallObservationGate
 from src.sim.collision_checks import ForbiddenContactChecker
 from src.sim.configuration.types import ResolvedV12Config
 from src.sim.contact_observation import build_contact_observer
@@ -236,7 +240,7 @@ def _construct_mpc(
 
 def _build_obs_gate(
     config: ResolvedV12Config, dt: float, rng: np.random.Generator
-) -> object | None:
+) -> BallObservationGate | None:
     """按感知配置重建观测门控（旧脚本 L923-937 语义）。"""
     perception = config.perception_config
     freq = float(perception.get("obs_freq_effective", 0.0) or 0.0)
@@ -737,6 +741,24 @@ def _default_controller_factory(
 # ---------------------------------------------------------------------------
 
 
+def build_episode_perception(world: Any) -> SimPerception:
+    """按 World 事实构造本回合唯一的感知组件。
+
+    感知模式需要在目标准备之前先完成一次采样（首次输入与目标同快照），
+    宿主用本函数构造组件后交给 :func:`assemble_episode` /
+    :func:`assemble_timed_world` 复用，避免同一 World 的 RNG 被第二次消费，
+    也避免同一回合出现两份门控状态。
+
+    Args:
+        world: 世界阶段事实（需 ``config``/``dt``/``rng``/``execution``）。
+
+    Returns:
+        :class:`~src.ilqt.components.sim_perception.SimPerception` 实例。
+    """
+    obs_gate = _build_obs_gate(world.config, world.dt, world.rng)
+    return SimPerception(world.execution, obs_gate=obs_gate)
+
+
 @dataclass(frozen=True)
 class _RuntimeParts:
     """准备阶段事实 → 运行期对象（不依赖 Target，MPC 绑定前即可构造）。"""
@@ -752,7 +774,9 @@ class _RuntimeParts:
     obs_gate: Any
 
 
-def _build_runtime_parts(prep: Any) -> _RuntimeParts:
+def _build_runtime_parts(
+    prep: Any, *, perception: Any | None = None
+) -> _RuntimeParts:
     """装配感知/安全组件与执行安全事实（旧路径与显式 timing 共用）。
 
     本函数只依赖 World 阶段事实（配置、模型、limits、机器人身份），不读取
@@ -761,18 +785,21 @@ def _build_runtime_parts(prep: Any) -> _RuntimeParts:
 
     Args:
         prep: :class:`EpisodePreparation` 或 :class:`EpisodeWorld`。
+        perception: 已由 :func:`build_episode_perception` 构造的感知组件；
+            ``None`` 时按本函数事实新建（保持旧路径兼容）。
 
     Returns:
         :class:`_RuntimeParts`。
     """
-    config = prep.config
     bundle = prep.bundle
     execution = prep.execution
     robot_id = prep.robot_id
     limits = prep.limits
 
-    obs_gate = _build_obs_gate(config, prep.dt, prep.rng)
-    perception = SimPerception(execution, obs_gate=obs_gate)
+    if perception is None:
+        perception = build_episode_perception(prep)
+    # 门控引用只用于诊断/测试（与旧 EpisodeAssembly.obs_gate 语义一致）。
+    obs_gate = getattr(perception, "_obs_gate", None)
 
     hard_x_body_ids: list[int] = []
     # C-003/C-008：执行层 X 墙参数只对 RM65 注入（R1D 不传 → 缺省无墙，
@@ -1062,6 +1089,7 @@ def assemble_timed_world(
     world: Any,
     *,
     sim_component_cls: Callable[..., Any] = SimComponent,
+    perception: Any | None = None,
 ) -> TimedRuntimeAssembly:
     """显式 timing 的 World 阶段装配：先有执行器/观察器/安全器（S5）。
 
@@ -1073,11 +1101,12 @@ def assemble_timed_world(
     Args:
         world: :class:`EpisodeWorld` 或同字段替身。
         sim_component_cls: 执行组件类（支持 monkeypatch 注入）。
+        perception: 已构造的唯一感知组件；``None``（默认）时按旧路径新建。
 
     Returns:
         :class:`TimedRuntimeAssembly`。
     """
-    parts = _build_runtime_parts(world)
+    parts = _build_runtime_parts(world, perception=perception)
     sim_component, geometry = _build_sim_component(
         world,
         None,
@@ -1120,6 +1149,8 @@ def prepare_initial_response(
     ball_pos: np.ndarray | None = None,
     ball_vel: np.ndarray | None = None,
     arm_state: np.ndarray | None = None,
+    ball_estimate: BallEstimate | None = None,
+    origin_step: int = 0,
     delay_s: float | None = None,
     start_runtime_s: float = 0.0,
 ) -> InitialResponse:
@@ -1130,6 +1161,11 @@ def prepare_initial_response(
     ``start_runtime_s + delay_s`` 才可见；目标不可达/准备异常收敛为有来源的
     终态包，不抛出（不伪造有效轨迹）。
 
+    S3 输入合同：``ball_estimate`` 给出时，目标、首请求球态、控制器求解
+    使用**同一快照**；``origin_step=n`` 进入首请求 ``step``/剩余期限与
+    ``PlanTiming.origin_step``。真值路径（``None``/0）保持旧 ``p0_real/
+    v0_real`` 与 ``step=0`` 行为逐位不变。
+
     Args:
         world: :class:`~src.sim.episode.preparation.EpisodeWorld`（或同字段替身）。
         target_preparer: 目标准备函数；默认
@@ -1138,8 +1174,11 @@ def prepare_initial_response(
             默认用与旧装配相同的配置构造知识创建未绑定控制器。
         ball_pos: 首请求球位置；默认 ``world.p0_real``（R1-01：与执行器
             live 球初态和 history 首帧同源，而不是名义 ``world.p0``）。
-        ball_vel: 首请求球速度；默认 ``world.v0_real``。
+            传入 ``ball_estimate`` 时默认取快照位置。
+        ball_vel: 首请求球速度；默认 ``world.v0_real``（感知路径取快照速度）。
         arm_state: 首请求臂状态 [q, qdot]；默认 ``world.x0``。
+        ball_estimate: 感知快照；``None`` = 真值/旧路径。
+        origin_step: 快照相对发球时刻的绝对物理步 ``n``（真值路径必须 0）。
         delay_s: 首响应延迟 D0（秒）；``None`` 表示永不自动可见。
         start_runtime_s: 首响应计时起点（发球释放的虚拟运行时间）。
 
@@ -1148,6 +1187,16 @@ def prepare_initial_response(
     """
     import time as _time
 
+    origin_step = int(origin_step)
+    if origin_step < 0:
+        raise ValueError(
+            f"prepare_initial_response: origin_step 不得为负，得到 {origin_step}"
+        )
+    if ball_estimate is None and origin_step != 0:
+        raise ValueError(
+            "prepare_initial_response: 真值路径的 origin_step 必须为 0，"
+            f"得到 {origin_step}"
+        )
     t_start = _time.perf_counter()
     start = validate_runtime_s(start_runtime_s, name="start_runtime_s")
     release_runtime_s: float | None
@@ -1158,15 +1207,23 @@ def prepare_initial_response(
             delay_s, name="first_response_delay_s",
         )
 
-    # R1-01：默认使用 World 阶段真实安装到执行器的 p0_real/v0_real；
-    # 名义 p0/v0 在球速扰动时与 live 球态不同源，会造成规划/物理分叉。
-    # 兼容缺少 p0_real 字段的测试替身（回退名义 p0/v0）。
-    default_pos = getattr(world, "p0_real", None)
-    if default_pos is None:
-        default_pos = world.p0
-    default_vel = getattr(world, "v0_real", None)
-    if default_vel is None:
-        default_vel = world.v0
+    # S3：感知路径以同一估计快照作为目标/首请求的唯一球输入，不与
+    # world.p0_real/v0_real 混用（否则目标/求解两套来源）。
+    default_pos: Any
+    default_vel: Any
+    if ball_estimate is not None:
+        default_pos = ball_estimate.position
+        default_vel = ball_estimate.velocity
+    else:
+        # R1-01：默认使用 World 阶段真实安装到执行器的 p0_real/v0_real；
+        # 名义 p0/v0 在球速扰动时与 live 球态不同源，会造成规划/物理分叉。
+        # 兼容缺少 p0_real 字段的测试替身（回退名义 p0/v0）。
+        default_pos = getattr(world, "p0_real", None)
+        if default_pos is None:
+            default_pos = world.p0
+        default_vel = getattr(world, "v0_real", None)
+        if default_vel is None:
+            default_vel = world.v0
     pos = np.asarray(
         default_pos if ball_pos is None else ball_pos, dtype=np.float64,
     ).copy()
@@ -1228,8 +1285,32 @@ def prepare_initial_response(
             "error": error,
             "submitted_runtime_s": start,
             "ready_runtime_s": release_runtime_s,
-            "origin_step": 0,
+            "origin_step": int(origin_step),
             "request_step": request_step,
+            # S3：命中绝对步 = 局部命中步 + origin_step，只在此换算一次。
+            "hit_step_absolute": (
+                None
+                if getattr(target, "hit_info", None) is None
+                else int(getattr(target, "origin_step", origin_step))
+                + int(getattr(target, "k_hit_total", 0))
+            ),
+            "ball_sample_id": (
+                None
+                if ball_estimate is None
+                else (
+                    int(ball_estimate.sample_id[0]),
+                    int(ball_estimate.sample_id[1]),
+                )
+            ),
+            "ball_observed_at": (
+                None if ball_estimate is None else float(ball_estimate.observed_at)
+            ),
+            "ball_state_at": (
+                None if ball_estimate is None else float(ball_estimate.state_at)
+            ),
+            "ball_source": (
+                None if ball_estimate is None else str(ball_estimate.source)
+            ),
             "generation": generation,
             "controller_created": mpc is not None,
             "request_built": request is not None,
@@ -1262,14 +1343,23 @@ def prepare_initial_response(
         )
 
     try:
-        target = _run_phase(
-            "target_preparation",
-            lambda: (
-                _default_target_preparer(world)
-                if target_preparer is None
-                else target_preparer(world)
-            ),
-        )
+        if target_preparer is not None:
+            target = _run_phase(
+                "target_preparation", lambda: target_preparer(world),
+            )
+        elif ball_estimate is None and origin_step == 0:
+            target = _run_phase(
+                "target_preparation", lambda: _default_target_preparer(world),
+            )
+        else:
+            target = _run_phase(
+                "target_preparation",
+                lambda: prepare_episode_target(
+                    world,
+                    ball_estimate=ball_estimate,
+                    origin_step=origin_step,
+                ),
+            )
         if getattr(target, "hit_info", None) is None:
             # 目标不可达是真实首响应终态：请求/求解阶段未进入，保持
             # ``not_started``，不伪造 solver 已执行。
@@ -1288,10 +1378,22 @@ def prepare_initial_response(
         )
         # 代际来自控制器只读公开属性（无 controller 时保持 None）。
         generation = int(getattr(mpc, "timed_generation", 0))
-        request = _run_phase(
-            "first_request",
-            lambda: mpc.begin_deferred_start(pos, vel, arm),
-        )
+        if ball_estimate is None and origin_step == 0:
+            request = _run_phase(
+                "first_request",
+                lambda: mpc.begin_deferred_start(pos, vel, arm),
+            )
+        else:
+            request = _run_phase(
+                "first_request",
+                lambda: mpc.begin_deferred_start(
+                    pos,
+                    vel,
+                    arm,
+                    ball_estimate=ball_estimate,
+                    origin_step=origin_step,
+                ),
+            )
         request_step = int(getattr(request, "step", 0))
 
         def _solve_first_plan() -> Any:
@@ -1306,7 +1408,7 @@ def prepare_initial_response(
                 request_id=0,
                 submitted_runtime_s=start,
                 ready_runtime_s=release_runtime_s,
-                origin_step=0,
+                origin_step=int(origin_step),
             )
 
         _run_phase("result_preparation", _prepare_result)
@@ -1317,6 +1419,30 @@ def prepare_initial_response(
             outcome="error",
             error=f"{type(exc).__name__}: {exc}",
         )
+    except BaseException:
+        # R3-01：准备链在首响应交付前抛出 BaseException（如 KeyboardInterrupt、
+        # SystemExit）时，候选控制器可能已创建但调用者拿不到引用；必须在本
+        # 构造边界内停止一次，再用裸 raise 原样传播异常对象与 traceback。
+        # 清理自身异常只记录，不覆盖原异常；Exception 仍走上面的 error 响应终态。
+        _stop_unborne_initial_candidate(mpc)
+        raise
+
+
+def _stop_unborne_initial_candidate(mpc: Any | None) -> None:
+    """停止尚未交付的首响应候选控制器（R3-01 构造边界所有权）。
+
+    Args:
+        mpc: 已创建但准备链未完成交付的候选控制器；``None`` 表示未创建。
+    """
+    if mpc is None:
+        return
+    stop = getattr(mpc, "stop", None)
+    if not callable(stop):
+        return
+    try:
+        stop()
+    except BaseException:
+        logger.exception("prepare_initial_response: 候选控制器清理失败")
 
 
 def assemble_episode(
@@ -1327,6 +1453,7 @@ def assemble_episode(
     dump_trajectory: Path | None = None,
     post_exec_hooks: tuple[Callable[[object], None], ...] = (),
     objective_evidence: Any | None = None,
+    perception: Any | None = None,
 ) -> EpisodeAssembly:
     """把准备阶段事实组装成可运行的 ``EpisodeRunner``。
 
@@ -1346,6 +1473,8 @@ def assemble_episode(
         objective_evidence: 可选目标/执行证据记录器（同一实例同时交给
             MPC 与 runner：控制器侧记录目标生效点/消费证据，runner 侧记录
             执行调用 started/completed/raised）。``None``（默认）时保持旧行为。
+        perception: 已构造的唯一感知组件；感知模式传入以便与准备阶段共享
+            同一份采样/门控状态，``None``（默认）时按旧路径新建。
 
     Returns:
         :class:`EpisodeAssembly`。
@@ -1366,7 +1495,7 @@ def assemble_episode(
     backend = _effective_backend(prep.planning, bundle, mpc)
 
     # ── 8. 组件组装（旧 L919-982；与显式 timing 的 World 阶段共用）──
-    parts = _build_runtime_parts(prep)
+    parts = _build_runtime_parts(prep, perception=perception)
     perception = parts.perception
     safety = parts.safety
     execution_safety = parts.execution_safety

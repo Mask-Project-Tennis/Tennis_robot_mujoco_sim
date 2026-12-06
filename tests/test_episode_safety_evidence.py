@@ -33,6 +33,7 @@ import numpy as np
 import pytest
 
 from src.ilqt.episode_runner import EpisodeRunner
+from src.perception.types import BallEstimate
 from src.sim.artifacts.serialization import build_episode_payload
 from src.sim.configuration.resolution import resolve_v12_config
 from src.sim.episode.assessment.records import (
@@ -414,6 +415,27 @@ class _FakePerception:
             return None
         return np.zeros(3), np.zeros(3)
 
+    def observe(self, step: int = 0, *, now: float = 0.0) -> None:
+        """接纳本步观测（测试替身：无滤波，只记录步/时刻）。"""
+        del step, now
+
+    def get_ball_estimate(
+        self, step: int = 0, *, state_at: float = 0.0
+    ) -> BallEstimate | None:
+        """返回纯读估计（测试替身：把固定球态映射为 BallEstimate）。"""
+        state = self.get_ball_state(step=step)
+        if state is None:
+            return None
+        position, velocity = state
+        return BallEstimate(
+            sample_id=(0, int(step)),
+            observed_at=float(state_at),
+            state_at=float(state_at),
+            position=np.asarray(position, dtype=np.float64).copy(),
+            velocity=np.asarray(velocity, dtype=np.float64).copy(),
+            source="truth",
+        )
+
     def reset(self) -> None:
         self._step = 0
 
@@ -437,6 +459,8 @@ class _StopExecutor:
     ) -> None:
         self.executed: list[np.ndarray] = []
         self.advance_calls: list[float] = []
+        # 供 runner 由步号换算球查询物理时刻（镜像生产 SimComponent 的 _env.dt）
+        self._env = SimpleNamespace(dt=0.005)
         self._reason = initial_reason
         self._stop_after = stop_after_executes
         self._stop_reason = stop_reason
@@ -556,6 +580,8 @@ def test_runner_legacy_executor_without_stop_property() -> None:
     class _LegacyExecutor:
         def __init__(self) -> None:
             self.executed = 0
+            # 供 runner 由步号换算球查询物理时刻（镜像生产 SimComponent 的 _env.dt）
+            self._env = SimpleNamespace(dt=0.005)
 
         def get_arm_state(self) -> np.ndarray:
             return np.zeros(14)

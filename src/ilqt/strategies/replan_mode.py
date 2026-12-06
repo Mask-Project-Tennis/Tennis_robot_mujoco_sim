@@ -22,7 +22,11 @@ from typing import Any, Protocol, runtime_checkable
 
 import numpy as np
 
-from src.ilqt.async_replanner import PlanRequest, PlanResult
+from src.ilqt.async_replanner import (
+    PlanRequest,
+    PlanResult,
+    carry_ball_provenance,
+)
 from src.ilqt.plan_timing import (
     PlanTiming,
     normalize_delay_cycle_s,
@@ -32,6 +36,26 @@ from src.ilqt.plan_timing import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _provenance_log_fields(request: PlanRequest) -> dict[str, object]:
+    """提取球输入溯源四标量（R2-03c，只沿既有 request_log 出口记录）。
+
+    Args:
+        request: 规划请求。
+
+    Returns:
+        四字段字典：sample_id 为元组、时刻为 float、来源为 str；缺失为 None。
+    """
+    sample_id = getattr(request, "ball_sample_id", None)
+    return {
+        "ball_sample_id": (
+            None if sample_id is None else tuple(int(v) for v in sample_id)
+        ),
+        "ball_observed_at": getattr(request, "ball_observed_at", None),
+        "ball_state_at": getattr(request, "ball_state_at", None),
+        "ball_source": getattr(request, "ball_source", None),
+    }
 
 
 def _request_identity_sha256(request: PlanRequest) -> str:
@@ -261,6 +285,8 @@ class DelayedReplanMode:
         # S5：显式 timing 请求事实日志（submit/consumed；只追加不可变事件，
         # 供 timing_report 追溯，不参与控制决策）。
         self.request_log: list[dict[str, object]] = []
+        # R2-03c：在途请求的溯源四标量，供 consumed 事件沿同一事实记录。
+        self._pending_provenance: dict[str, object] | None = None
 
     @property
     def clock(self) -> float:
@@ -354,11 +380,15 @@ class DelayedReplanMode:
                 request_step=int(staged.step),
                 generation=int(staged.generation),
             )
+            # R3-02：异常结果同样携带暂存请求的球输入溯源事实。
+            carry_ball_provenance(staged, result)
         solve_wall_s = max(0.0, time.perf_counter() - solve_start)
         result.timing = timing
         result.solve_wall_s = solve_wall_s
         result.request_delay_s = float(delay_s)
         self._pending = result
+        # R2-03c：先保存同一快照的溯源标量，供 consumed 事件复用（不改控制）。
+        self._pending_provenance = _provenance_log_fields(staged)
         self.request_log.append(
             {
                 "event": "submit",
@@ -373,6 +403,7 @@ class DelayedReplanMode:
                 "request_delay_s": float(delay_s),
                 "solve_wall_s": float(solve_wall_s),
                 "wall_time_s": float(solve_wall_s),
+                **(self._pending_provenance or {}),
             }
         )
 
@@ -386,6 +417,8 @@ class DelayedReplanMode:
         if result is None:
             return None
         self._pending = None
+        provenance = self._pending_provenance or {}
+        self._pending_provenance = None
         timing = result.timing
         if timing is not None:
             request_step = int(getattr(result, "request_step", -1))
@@ -424,6 +457,7 @@ class DelayedReplanMode:
                         result, "request_delay_s", None
                     ),
                     "wall_time_s": getattr(result, "solve_wall_s", None),
+                    **provenance,
                 }
             )
         return result

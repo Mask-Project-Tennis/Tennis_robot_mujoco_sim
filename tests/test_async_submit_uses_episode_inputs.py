@@ -523,3 +523,108 @@ def test_mpc_controller_records_attempt_accept_and_step_control_source() -> None
             assert second.accepted_buffer_index == 1
     finally:
         controller.stop()
+
+
+# ---------- R3-02 后半：async 结果/记录携带球输入四溯源标量 ----------
+
+
+class _RaisingReplan:
+    """worker 规划替身：进入即抛异常（驱动 AsyncReplanner 收敛 error 结果）。"""
+
+    def __call__(
+        self, request: PlanRequest, *args: object, **kwargs: object
+    ) -> PlanResult:
+        del request, args, kwargs
+        raise RuntimeError("controlled worker planner failure")
+
+
+def _tag_provenance(target: object) -> None:
+    """给请求/结果对象写入 R3-02 四溯源标量（固定不可变事实）。"""
+    target.ball_sample_id = (4, 19)  # type: ignore[attr-defined]
+    target.ball_observed_at = 0.1  # type: ignore[attr-defined]
+    target.ball_state_at = 0.2  # type: ignore[attr-defined]
+    target.ball_source = "extrapolated"  # type: ignore[attr-defined]
+
+
+def test_async_worker_error_result_carries_ball_provenance() -> None:
+    """R3-02：worker 异常自建的 error PlanResult 携带请求四溯源标量。"""
+    env = _build_env()
+    planner = _make_planner(env, _RaisingReplan())
+    planner.start()
+    try:
+        request = _build_request(env, step=7)
+        _tag_provenance(request)
+        assert planner.submit(request) is True
+        assert _wait_for(planner.has_new_plan), "worker 异常结果未发布"
+        result = planner.apply_new_plan()
+    finally:
+        planner.stop()
+
+    assert result is not None
+    assert result.outcome == "error"
+    assert result.ball_sample_id == (4, 19)
+    assert result.ball_observed_at == pytest.approx(0.1)
+    assert result.ball_state_at == pytest.approx(0.2)
+    assert result.ball_source == "extrapolated"
+
+
+def test_controller_records_ball_provenance_for_async_results() -> None:
+    """R3-02：async 结果经 controller 记录时 attempt/accepted 均带四溯源标量。"""
+    from src.ilqt.objectives.reporting import ObjectiveEvidenceRecorder
+
+    env = _build_env()
+    planner = _make_planner(env, _RaisingReplan())
+    planner.start()
+    try:
+        request = _build_request(env, step=7)
+        _tag_provenance(request)
+        assert planner.submit(request) is True
+        assert _wait_for(planner.has_new_plan), "worker 异常结果未发布"
+        error_result = planner.apply_new_plan()
+    finally:
+        planner.stop()
+    assert error_result is not None
+
+    recorder = ObjectiveEvidenceRecorder()
+    # 测试替身不经 __init__：只注入记录所需状态（_record_plan_attempt/
+    # _accept_plan 均对未初始化字段做惰性兜底）。
+    controller = MPCController.__new__(MPCController)
+    controller._objective_evidence = recorder
+    attempt_plan_id = controller._record_plan_attempt(error_result, 7)
+
+    success = PlanResult(
+        nu=int(env.NU),
+        k_hit_new=50,
+        U_buffer=np.zeros((3, int(env.NU))),
+        request_step=8,
+    )
+    _tag_provenance(success)
+    controller._U_buffer = success.U_buffer.copy()
+    accepted_plan_id = controller._record_plan_attempt(success, 8)
+    controller._accept_plan(
+        success,
+        8,
+        plan_id=accepted_plan_id,
+        accepted_prefix_len=len(controller._U_buffer),
+        source_offset=0,
+    )
+
+    snapshot = recorder.snapshot()
+    attempts = snapshot["plan_attempts"]
+    assert [record["plan_id"] for record in attempts] == [
+        attempt_plan_id,
+        accepted_plan_id,
+    ]
+    for record in attempts:
+        assert tuple(record["ball_sample_id"]) == (4, 19)
+        assert record["ball_observed_at"] == pytest.approx(0.1)
+        assert record["ball_state_at"] == pytest.approx(0.2)
+        assert record["ball_source"] == "extrapolated"
+
+    accepted = snapshot["accepted_plans"]
+    assert len(accepted) == 1
+    assert accepted[0]["plan_id"] == accepted_plan_id
+    assert tuple(accepted[0]["ball_sample_id"]) == (4, 19)
+    assert accepted[0]["ball_observed_at"] == pytest.approx(0.1)
+    assert accepted[0]["ball_state_at"] == pytest.approx(0.2)
+    assert accepted[0]["ball_source"] == "extrapolated"

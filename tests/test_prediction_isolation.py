@@ -320,12 +320,9 @@ class TestPhaseExplicitAndExceptions:
 
         env = rm65_env
         clone = clone_prediction_environment(env)
-        assert clone._preprocessor is None
-        assert clone._estimator is None
         assert getattr(clone, "_contact_observer", None) is None
-        # 物理步进不触发 live 观测管线；clone 直接调用 env.step。
+        # S2 责任退出后执行环境不持有观测管线；物理步进只推进物理。
         clone.step(np.zeros(env.NU))
-        assert clone._preprocessor is None
 
 
 def test_workspace_fact_exception_is_fail_closed(rm65_env, monkeypatch):

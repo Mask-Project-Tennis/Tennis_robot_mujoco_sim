@@ -111,7 +111,8 @@ flowchart TD
 ### §0.3 单步数据流（5 ms）
 
 ```
-SimPerception.get_ball_state(step)         # 球位置/速度（可经 BallObservationGate/KF）
+SimPerception.observe(step, now=n·dt)      # 接纳一次观测（门控去重/加噪）
+SimPerception.get_ball_estimate(step, state_at=n·dt)  # 纯读 BallEstimate（不推进后验）
 SimComponent.get_arm_state()               # 关节状态
 pre_plan_hooks                             # 注入扰动/诊断
 MPCController.step(ball_pos, ball_vel, arm_state)  # 重规划 + 控制指令

@@ -13,26 +13,45 @@ import numpy as np
 from numpy.typing import NDArray
 
 if TYPE_CHECKING:
-    # 仅类型检查期导入，避免 protocols ↔ cost 运行期循环依赖。
+    # 仅类型检查期导入，避免运行期循环依赖。
     from src.ilqt.cost import FKContext, RunningDerivatives, TerminalDerivatives
+    from src.perception.types import BallEstimate
 
 
 @runtime_checkable
 class PerceptionComponent(Protocol):
-    """感知组件接口 — 提供球状态。"""
+    """感知组件接口 — 采样接纳与只读查询分离。
 
-    def get_ball_state(
-        self, step: int = 0
-    ) -> tuple[NDArray[np.floating], NDArray[np.floating]] | None:
-        """获取最新球状态。
+    ``observe`` 只在物理步边界调用一次，负责把当前样本交给感知链（是否
+    接纳由实现按观测频率/样本身份决定）；``get_ball_estimate`` 是纯查询，
+    把已有后验投影到目标时刻，不重复融合、不改写采样基准。
+    """
+
+    def observe(self, step: int, *, now: float) -> None:
+        """在物理步边界接纳一次球观测。
 
         Args:
-            step: 当前物理步数（``BallObservationGate`` 观测间隔判定使用；
-                不使用该参数的实现可以忽略）。
+            step: 当前物理步数。
+            now: 当前物理时刻（s），作为该样本的观测时刻。
+        """
+        ...
+
+    def get_ball_estimate(
+        self, step: int, *, state_at: float
+    ) -> BallEstimate | None:
+        """只读查询目标物理时刻的球估计。
+
+        Args:
+            step: 当前物理步数。
+            state_at: 目标物理时刻（s）。
 
         Returns:
-            (pos(3,), vel(3,)) 或 None（无数据时）。
+            球估计快照；未就绪时返回 ``None``（原因见实现的 ``unavailable_reason``）。
         """
+        ...
+
+    def reset(self) -> None:
+        """重置感知链状态（新 episode 时调用）。"""
         ...
 
 

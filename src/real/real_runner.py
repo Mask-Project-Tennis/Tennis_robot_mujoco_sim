@@ -35,6 +35,9 @@ from src.real.rm65.real_runner import (
     SafetyMonitor as SafetyMonitor,  # noqa: PLC0414
 )
 from src.real.rm65.real_runner import (
+    _ball_request_provenance as _ball_request_provenance,  # noqa: PLC0414
+)
+from src.real.rm65.real_runner import (
     do_replan as do_replan,  # noqa: PLC0414
 )
 from src.real.rm65.real_runner import (

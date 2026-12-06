@@ -8,7 +8,7 @@ L703-1480）。B2 把它拆成下列阶段模块；旧路径只保留 facade：
 | 模块 | 职责 | 稳定入口 |
 |------|------|----------|
 | `preparation.py` | 运行时覆盖解析、`build_v12_robot`、限位应用、机器人/场景事实、发球（RNG 唯一创建/消费）、击打点 + IK 余量过滤、候选窗口/Tube、球速扰动、环境重置与球初态 | `prepare_episode(config, *, 9 个覆盖参数, robot_builder=...)` → `EpisodePreparation` |
-| `assembly.py` | MPCConfig/MPCController、感知/安全/执行组件、`EpisodeRunner`、轨迹记录 hook 组装；RM65/R1D 分支差异 | `assemble_episode(prep, *, mpc_controller_cls, sim_component_cls, dump_trajectory, post_exec_hooks)` → `EpisodeAssembly` |
+| `assembly.py` | MPCConfig/MPCController、感知/安全/执行组件、`EpisodeRunner`、轨迹记录 hook 组装；RM65/R1D 分支差异；感知模式先构造唯一 `build_episode_perception(world)` 再复用 | `assemble_episode(prep, *, mpc_controller_cls, sim_component_cls, dump_trajectory, post_exec_hooks, perception=None)` → `EpisodeAssembly` |
 | `hooks.py` | `TrajectoryRecorder` 构造、`on_executed_hooks`（记录类）与 `post_exec_hooks`（诊断类）分槽、球初态 history 播种 | `build_execution_hooks(prep, *, dump_trajectory, post_exec_hooks)` → `(recorder_or_none, on_executed_hooks, post_exec_hooks)` **3 元组**（仅 `dump_trajectory` 非 None 时构造 recorder）；`_seed_ball_history(...)` |
 | `post_hit.py` | 击打后 20 步保持（stop_reason 门控 + 逐帧 append；每步先经 `assembly.safety.filter`） | `run_post_hit(prep=, assembly=, run_metrics=)`、`post_hit_hold_control(...)`、`_apply_post_hit_phase`、`_run_post_hit_hold` |
 | `execution_safety.py` | 规划候选的执行安全事实（I1/B3）：克隆执行环境只读视图，对完整 `(X, U)` 逐步检查关节/控制盒、制动速度、TCP、X 墙与保护对；由 `assemble_episode` 注入 `MPCController.set_execution_candidate_validator`；同名模块的 `repair_initial_sequence` 用原制动律修复被执行准入拒绝的初值（C） | `ExecutionSafetyFacts(env, robot_limits, ...)`、`validate_trajectory(X, U)`、`repair_initial_sequence(arm_state, U_init)` |
@@ -65,6 +65,76 @@ L703-1480）。B2 把它拆成下列阶段模块；旧路径只保留 facade：
 - 范围：本层不扩展旧 RM65 CLI（`scripts/rm65_mpc_v12.py` 的
   `write_episode_artifacts` 冻结入口）与其他实验 runner 的参考输入能力；
   它们保持既有产物语义，未覆盖项见 B2 报告。
+
+## 球输入与时序合同（S1–S4）
+
+- **输入快照**：感知模式下 episode 层只接纳一次首帧：`prepare_episode_world`
+  之后 `build_episode_perception(world)` 构造唯一感知组件并 `reset()` 一次，
+  `observe(0, now=0.0)` 加噪/接纳，`get_ball_estimate(0, state_at=0.0)` 取得
+  `BallEstimate`；目标
+  （`prepare_episode_target(..., ball_estimate=..., origin_step=0)`）、首请求
+  （`begin_deferred_start(..., ball_estimate=...)`）与 `EpisodeRunner.run` 的初始
+  球态共用同一快照，`assemble_episode(..., perception=...)` 复用同一门控/RNG，
+  不再第二次构造或 reset。真值路径保持旧 `prepare_episode` 顺序逐位不变。
+- **位置-only 未就绪**：首帧只有位置时目标与求解不启动，沿既有
+  `no_ball`/`ball_state_unavailable` 零执行口径返回（不伪造
+  `ball_unreachable`/安全证据，不调用 `evaluate_unreachable`/
+  `build_early_stop_result`）。
+- **溯源**：`EpisodeRunner.run` 把首估计的 `sample_id`/`observed_at`/`state_at`/
+  `source` 写入 `metrics["initial_ball_estimate"]`；timed 模式写入
+  `metrics["timing_initial_estimate"]`（含首估计可用性、物理步与就绪虚拟时刻
+  及不可用原因）。结果层只透传这两个键，真值路径不写、旧产物字节不变。
+- **timed 首响应用工厂**：`EpisodeRunner.run_timed(response=None,
+  first_response_factory=...)` 在感知模式下等首个合法完整估计再一次性构造
+  `InitialResponse`（`origin_step=n`、`start_runtime_s=L+n·dt`，`n>=H` 不再启动
+  新准备）；发球沿用原 `W`/`D0` 虚拟时钟合同，规划截止 `L+H·dt`、主段截止
+  `L+(H+F)·dt`、观察截止 `L+T·dt` 不因晚就绪改变；`W=None` 且速度只能发球后
+  获得时不自等，返回 `no_usable_initial_plan` 并以
+  `initial_estimate_requires_serving` 说明。
+- **感知时域（R1-01）**：显式 timing 的虚拟运行时刻 `r = W + n·dt` 只用于
+  可见性/D0/截止调度；感知 `observe/query` 统一使用物理执行时域（发球前 0、
+  发球后 `n·dt`）。首响应工厂仍在可见的 `start_runtime_s = L + n·dt` 上构造，
+  但首估计的 `observed_at/state_at` 是物理时刻，不发球前用虚拟时间外推球。
+- **观测调度（R1-08）**：沿原配置参考周期确定采样截止（`obs_interval =
+  round(1/(f·dt))`，即原 5 ms 门控时刻），只在实际执行边界接纳；非整比物理
+  `dt` 按"到达的采样截止"处理、不回放不存在的样本、记录实际观测时刻。
+- **更新与去重**：同一回合感知 reset 只在准备阶段发生一次；后续每步
+  `observe(step, now=n·dt)` 由门控按来源身份与当前代次去重，查询只投影不推进
+  后验；已有有效计划时无新样本可继续消费，不新增失联超时或外推门槛，
+  JT/耗尽/停止物理推进逻辑不变。
+
+- **首次就绪事件（R2-01）**：timed 感知的首个完整估计一旦被观察即记录实际
+  `ready_runtime_s`/物理步，不按 `serve_at` 反推；即使首响应工厂在可见窗口内
+  被取消，已发生的就绪事实仍保留，取消的 `release_physical_step` 保持 `None`。
+  `W=None` 时不可用原因沿提供者真实来源（如 `sensor_stopped`/
+  `time_mapping_unknown`）记录，仅计划限定的确定位置-only 组合使用
+  `initial_estimate_requires_serving`。
+- **未就绪安全证据（R2-02 / R3-04 职责归属）**：真实 R1D 位置-only 未就绪的零执行
+  回合，初态安全证据由 execution 编排在准备未就绪分支显式产生
+  （`_finalize_unreachable_safety_evidence`：观察器挂接、live 数据绑定与初始位形
+  检查都发生在编排侧），并以 `safety_evidence=` 显式传入
+  `results.build_ball_state_unavailable_result`；结果层只消费该快照，不再反向
+  import `execution`，结果打包不产生 live 环境副作用。证据内容仍为
+  `applicability=applicable`、`sampling_complete=True`、0 执行步、
+  `initial_forbidden_contact=False`，保持实际球初态、`ball_unreachable=False`
+  与 `failure_reason=ball_state_unavailable`；`safety_evidence=None` 表示没有
+  真实安全事实来源（RM65/测试替身），如实保留、不伪造。
+- **实际快照与溯源（R2-03）**：`EpisodeRunner.run` 的估计模式由实际读取到的
+  非 `None` 快照决定；真值提供者经只读 `estimates_from_observations=False`
+  声明其估计不属于观测来源。首估计、timed 首估计与后续请求统一携带
+  `ball_sample_id`/`ball_observed_at`/`ball_state_at`/`ball_source`；异步提交与
+  过期重提的记录使用同一份四标量，仅记录溯源、不镜像 p/v、不改控制决策。
+- **首响应候选所有权（R2-04）**：timed 工厂返回的候选控制器只在新接点内管理：
+  安装到 `runner._mpc` 后由 runner 负责恰一次清理；取消/超时/异常在 `finally`
+  清理一次且不吞 `BaseException`，主循环前的 prologue 工厂同样覆盖。
+- **显式时域入口（R2-06）**：真实 `RealRunner.run_episode` 以
+  `initial_ball_estimate` 与 `ball_state_at_offset=snapshot_now` 把唯一 reset 后的
+  真实快照接入 runner；预热可交付时本回合不再 reset，不可用则按既有 `no_ball`
+  零执行返回，不新增等待或伪造速度。R3 起同一次 `time.monotonic` 绑定为
+  `now_provider` 交给 `EpisodeRunner.run`：首快照与每个物理边界的
+  `observe`/查询同源（不再用 `offset + n·dt` 伪造），普通回合首个物理边界只
+  `observe`/查询一次并以同一读取结果兼作估计能力判定与首快照；完整读取时刻
+  合同见 [src/ilqt/README.md §感知与噪声](../../ilqt/README.md#感知与噪声规划层上游输入)。
 
 ## T1 评价协议（`assessment/` / `evaluation.py` facade / `physics.py`）
 

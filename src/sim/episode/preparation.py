@@ -46,6 +46,7 @@ import numpy as np
 
 from src.ilqt.tube_builder import build_hitting_tube, search_hit_window
 from src.ilqt.tube_types import HittingTube, HitWindow, TubeConfig
+from src.perception.types import BallEstimate, validate_ball_estimate
 from src.robot.constants import INIT_Q_LEFT
 from src.sim.configuration.types import ResolvedV12Config
 from src.sim.episode.objective_wiring import prepare_episode_objective
@@ -541,6 +542,9 @@ class EpisodePreparation:
     # 不跨回合缓存。默认 None 仅用于兼容旧的准备替身/旧构造点。
     objective_factory: Any = None
     objective_inputs: Any = None
+    # S3：目标计算使用的估计快照与绝对起点（真值路径 None/0）。
+    ball_estimate: BallEstimate | None = None
+    origin_step: int = 0
 
 
 # ---------------------------------------------------------------------------
@@ -698,6 +702,14 @@ class EpisodeTargetPreparation:
     initial_hitting_tube: HittingTube | None = None
     hit_window: HitWindow | None = None
     query_env_isolated: bool = False
+    # S3：本次目标计算的同一估计快照与起点（真值路径 None/0，输入不变）。
+    ball_estimate: BallEstimate | None = None
+    origin_step: int = 0
+
+    @property
+    def k_hit_absolute(self) -> int:
+        """命中绝对物理步 ``origin_step + k_hit_total``（换算只发生一次）。"""
+        return int(self.origin_step) + int(self.k_hit_total)
 
 
 def prepare_episode_world(
@@ -991,6 +1003,8 @@ def prepare_episode_target(
     world: EpisodeWorld,
     *,
     query_env: Any | None = None,
+    ball_estimate: BallEstimate | None = None,
+    origin_step: int = 0,
 ) -> EpisodeTargetPreparation:
     """在隔离查询环境上计算击打窗口/IK/Tube/方向（不改写 World）。
 
@@ -1000,16 +1014,32 @@ def prepare_episode_target(
     数组。显式传入的 ``query_env`` 必须是隔离副本；传入 World 的 live
     ``execution`` 会被拒绝（fail-closed，不静默污染执行环境）。
 
+    S3 输入合同：``ball_estimate`` 给出感知快照时，目标以该快照的
+    ``position``/``velocity`` 为局部起点，可用期限为 ``total_horizon -
+    origin_step``（绝对步 ``n=origin_step``）；候选窗口扩窗裁剪到剩余期限。
+    真值路径（``None`` 且 ``origin_step=0``）保持原 ``world.p0/v0`` 与全期限，
+    逐位不变。命中步在结果里保持**局部** ``k_hit_total``；绝对步只在
+    :attr:`EpisodeTargetPreparation.k_hit_absolute` 换算一次。
+
     Args:
         world: 准备阶段 World 事实。
         query_env: 隔离查询环境；缺省自动克隆一次。
+        ball_estimate: 感知快照（``None`` = 真值路径，使用 World 名义球初态）。
+        origin_step: 快照相对发球时刻的绝对物理步 ``n``（真值路径必须 0）。
 
     Returns:
         :class:`EpisodeTargetPreparation`；``hit_info is None`` 表示不可达。
 
     Raises:
-        ValueError: ``query_env`` 就是 World 的 live 执行环境。
+        ValueError: ``query_env`` 就是 World 的 live 执行环境；快照参数与
+            真值路径混用或 ``origin_step`` 越界。
     """
+    # R1-11：快照数据边界只在这里校验一次（维度/有限值/时间合法性）；
+    # 校验抛 ValueError，不悄悄修正调用方提供的非法快照。
+    if ball_estimate is not None:
+        # 校验器返回 None（纯边界校验）；不重新赋值快照对象。
+        validate_ball_estimate(ball_estimate)
+
     if query_env is None:
         from src.ilqt.components.predictive_safety import (
             clone_prediction_environment,
@@ -1040,9 +1070,32 @@ def prepare_episode_target(
     limits = world.limits
     init_q = world.init_q
 
+    # S3：单次估计快照（同一 p/v 同时供目标与首请求），真值路径逐位不变。
+    origin_step = int(origin_step)
+    if origin_step < 0:
+        raise ValueError(
+            f"prepare_episode_target: origin_step 不得为负，得到 {origin_step}"
+        )
+    if ball_estimate is None:
+        if origin_step != 0:
+            raise ValueError(
+                "prepare_episode_target: 真值路径的 origin_step 必须为 0，"
+                f"得到 {origin_step}"
+            )
+        remaining_horizon = int(total_horizon)
+    else:
+        if origin_step >= int(total_horizon):
+            raise ValueError(
+                "prepare_episode_target: 快照起点越界，origin_step="
+                f"{origin_step}，total_horizon={int(total_horizon)}"
+            )
+        p0 = np.asarray(ball_estimate.position, dtype=np.float64).copy()
+        v0 = np.asarray(ball_estimate.velocity, dtype=np.float64).copy()
+        remaining_horizon = max(1, int(total_horizon) - origin_step)
+
     # ── 3. 击打点 + IK 可达性后过滤（旧 L716-758）───────────────────────
     hit_info = find_hitting_point_physics(
-        execution, p0, v0, shoulder_pos, workspace_radius, total_horizon,
+        execution, p0, v0, shoulder_pos, workspace_radius, remaining_horizon,
     )
     if hit_info is None:
         # 不可达：不伪造击打窗口/Tube；到期发球仍由 World 事实决定。
@@ -1053,7 +1106,7 @@ def prepare_episode_target(
     v_ball_hit = np.asarray(hit_info["v_ball_hit"], dtype=np.float64).copy()
 
     ball_positions_all, ball_velocities_all = execution.predict_ball_trajectory(
-        p0, v0, total_horizon,
+        p0, v0, remaining_horizon,
     )
     q_ik_init = np.asarray(
         execution.solve_ik(p_hit, q_init=init_q, max_iter=50, eps=1e-2),
@@ -1130,13 +1183,18 @@ def prepare_episode_target(
     initial_hitting_tube: HittingTube | None = None
     hit_window: HitWindow | None = None
     if need_candidates:
+        # 真值路径保留原“命中步 + 30”扩窗；感知路径扩窗不得越过剩余期限
+        # （局部候选只在本快照坐标内，绝对步由 origin_step 事后加一次）。
+        window_horizon = int(k_hit_total) + 30
+        if ball_estimate is not None:
+            window_horizon = min(window_horizon, remaining_horizon)
         hit_window = search_hit_window(
             execution,
             p0,
             v0,
             shoulder_pos,
             workspace_radius,
-            k_hit_total + 30,
+            window_horizon,
             tube_cfg,
             ball_direction="y",
             current_step=0,
@@ -1166,6 +1224,8 @@ def prepare_episode_target(
         initial_hitting_tube=initial_hitting_tube,
         hit_window=hit_window,
         query_env_isolated=isolated,
+        ball_estimate=ball_estimate,
+        origin_step=origin_step,
     )
 
 
@@ -1187,6 +1247,29 @@ def _legacy_unreachable_preparation(world: EpisodeWorld) -> EpisodePreparation:
         for item in fields(world)
         if item.name not in _LEGACY_UNREACHABLE_EXCLUDED
     }
+    return EpisodePreparation(**kwargs)
+
+
+def prepare_ball_state_unavailable(world: EpisodeWorld) -> EpisodePreparation:
+    """构造球状态未就绪时的“半可用”准备（R1-02）。
+
+    与旧 ``ball_unreachable`` 早退复现不同：World 的真实 ``p0_real``/
+    ``v0_real``/``x0``/``follow_through_steps`` 全部保留，``hit_info`` 保持
+    缺省 ``None``。结果层据此输出 ``ball_state_unavailable`` 零执行事实，
+    不把“球状态还没就绪”误判为“球不可达”，也不写零初态/假安全值。
+
+    Args:
+        world: 准备阶段 World 事实。
+
+    Returns:
+        保留真实初态的 :class:`EpisodePreparation`（``hit_info is None``）。
+    """
+    kwargs: dict[str, Any] = {
+        item.name: getattr(world, item.name) for item in fields(world)
+    }
+    kwargs["total_steps"] = int(world.total_horizon) + int(
+        world.follow_through_steps
+    )
     return EpisodePreparation(**kwargs)
 
 

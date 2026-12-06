@@ -142,6 +142,8 @@ class _SilentExecutor:
         self.execution_stop_reason: str | None = None
         self.executed: list[np.ndarray] = []
         self.get_metrics_calls = 0
+        # 供 runner 由步号换算球查询物理时刻（镜像生产 SimComponent 的 _env.dt）
+        self._env = SimpleNamespace(dt=0.005)
 
     def get_arm_state(self) -> np.ndarray:
         return np.zeros(_NU, dtype=np.float64)

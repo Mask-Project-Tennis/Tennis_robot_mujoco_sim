@@ -54,6 +54,7 @@ from scripts.exp.r1d_tuning_schema import (
     sha256_file,
 )
 from src.ilqt.episode_runner import EpisodeRunner
+from src.perception.types import BallEstimate
 from src.sim.episode.assessment.evidence import capture_evaluation_evidence
 from src.sim.episode.assessment.scoring import evaluate_evidence
 from src.sim.episode.evaluation import RecoveryOutcome, run_recovery_hold
@@ -175,6 +176,27 @@ class _NoBallPerception:
     def get_ball_state(self, step: int = 0) -> None:
         """始终返回 None，等价于仿真开始即无球。"""
 
+    def observe(self, step: int = 0, *, now: float = 0.0) -> None:
+        """接纳本步观测（测试替身：无滤波，只记录步/时刻）。"""
+        del step, now
+
+    def get_ball_estimate(
+        self, step: int = 0, *, state_at: float = 0.0
+    ) -> BallEstimate | None:
+        """返回纯读估计（测试替身：把固定球态映射为 BallEstimate）。"""
+        state = self.get_ball_state(step=step)
+        if state is None:
+            return None
+        position, velocity = state
+        return BallEstimate(
+            sample_id=(0, int(step)),
+            observed_at=float(state_at),
+            state_at=float(state_at),
+            position=np.asarray(position, dtype=np.float64).copy(),
+            velocity=np.asarray(velocity, dtype=np.float64).copy(),
+            source="truth",
+        )
+
 
 class _NoBallExecutor:
     """no_ball 早退时只允许读取初始臂状态的执行器替身。"""
@@ -182,6 +204,8 @@ class _NoBallExecutor:
     def __init__(self) -> None:
         self.arm_state_calls = 0
         self.execute_calls = 0
+        # 供 runner 由步号换算球查询物理时刻（镜像生产 SimComponent 的 _env.dt）
+        self._env = SimpleNamespace(dt=0.005)
 
     def get_arm_state(self) -> np.ndarray:
         """返回真实维数的零位形（7 关节位置 + 速度）。"""
@@ -248,6 +272,27 @@ class _BallPerception:
             np.array([0.0, 6.5, 1.4], dtype=np.float64),
         )
 
+    def observe(self, step: int = 0, *, now: float = 0.0) -> None:
+        """接纳本步观测（测试替身：无滤波，只记录步/时刻）。"""
+        del step, now
+
+    def get_ball_estimate(
+        self, step: int = 0, *, state_at: float = 0.0
+    ) -> BallEstimate | None:
+        """返回纯读估计（测试替身：把固定球态映射为 BallEstimate）。"""
+        state = self.get_ball_state(step=step)
+        if state is None:
+            return None
+        position, velocity = state
+        return BallEstimate(
+            sample_id=(0, int(step)),
+            observed_at=float(state_at),
+            state_at=float(state_at),
+            position=np.asarray(position, dtype=np.float64).copy(),
+            velocity=np.asarray(velocity, dtype=np.float64).copy(),
+            source="truth",
+        )
+
 
 class _UnsafeExecutor:
     """首步被拒绝时只允许读取臂状态的执行器替身。"""
@@ -255,6 +300,8 @@ class _UnsafeExecutor:
     def __init__(self) -> None:
         self.arm_state_calls = 0
         self.execute_calls = 0
+        # 供 runner 由步号换算球查询物理时刻（镜像生产 SimComponent 的 _env.dt）
+        self._env = SimpleNamespace(dt=0.005)
 
     def get_arm_state(self) -> np.ndarray:
         """返回真实维数的零位形。"""

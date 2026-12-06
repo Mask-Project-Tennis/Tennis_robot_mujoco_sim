@@ -150,9 +150,11 @@ MPC 外循环（每 `replan_interval` 步重规划，far/mid/near 三阶段）+ 
   **不做 PD 推回、不补步**（C-003/C-008）。R1D 两参数缺省、不触发 X 墙，由禁止接触检查承担。
   TCP 速度硬限制：仿真默认 1.8 m/s，真机部署用 1.0 m/s（`--limits-config configs/real_robot.yaml`），
   终段豁免步数与 beta 细节见 [docs/rm65_mpc_ilqr_core.md](docs/rm65_mpc_ilqr_core.md) 第六节。
-- **感知与噪声**：观测噪声注入、KF 估计与 `RM65Env.estimator_config` 的键名以源码为准
-  （[src/ilqt/README.md §感知与噪声](src/ilqt/README.md#感知与噪声规划层上游输入)、[src/perception/](src/perception/)），
-  不得照抄旧文档的失效示例。
+- **感知与噪声**：观测采样/噪声、显式时间 KF 与观测门控的合同以源码与
+  [src/ilqt/README.md §感知与噪声](src/ilqt/README.md#感知与噪声规划层上游输入)、[src/perception/](src/perception/)
+  为准：观测/查询必须显式携带时刻（`BallObservation.observed_at` / `state_at`），
+  `RM65Env` 不内置估计器（旧 `estimator_config`/`preprocessor` 注入与 `observe()` 已退出，
+  `get_ball_state()` 为纯真值）。不得照抄旧文档的失效示例。
 - **历史勘误**：旧文档描述的“不确定性管道 σ(t)”“Tube 三项走廊代价”在当前代码中未实现，
   引用旧材料必读 [docs/architecture_and_algorithm.md §13](docs/architecture_and_algorithm.md#13-历史描述勘误未实现项)；
   旧的 `paper/discussion/2026-09-11` 链接不随仓库保留。

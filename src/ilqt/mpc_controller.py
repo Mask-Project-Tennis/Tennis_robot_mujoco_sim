@@ -52,6 +52,7 @@ if TYPE_CHECKING:
     # 仅类型标注：绑定环境（R1D 规划副本）作为 MPCController 的 env
     from src.ilqt.objectives.types import ObjectiveSpec
     from src.ilqt.robot_env_protocol import RobotEnv
+    from src.perception.types import BallEstimate
     from src.sim.bound_robot_env import BoundRobotEnv
 
 logger = logging.getLogger(__name__)
@@ -607,6 +608,15 @@ class MPCController:
     # 公有接口
     # ──────────────────────────────────────────────────────────────────
 
+    @property
+    def config_dt(self) -> float:
+        """回合冻结配置的控制时间步长（秒，R1-14 窄只读视图）。
+
+        不暴露可写 ``MPCConfig`` 对象；调用方只能读取回合时间步，
+        修改本属性会抛 ``AttributeError``（不提供隔离快照出口）。
+        """
+        return float(self._config.dt)
+
     def _make_replan_mode(self) -> ReplanMode:
         """按 timing 配置/``MPCConfig.async_mode`` 构建重规划模式对象。
 
@@ -782,7 +792,8 @@ class MPCController:
         }
 
     def start(self, ball_pos: np.ndarray, ball_vel: np.ndarray,
-              arm_state: np.ndarray) -> None:
+              arm_state: np.ndarray, *,
+              ball_estimate: BallEstimate | None = None) -> None:
         """首次同步规划。
 
         计算击球方向 → 首次 do_replan（直接消费 MPCConfig）→ 初始化 buffer。
@@ -791,6 +802,8 @@ class MPCController:
             ball_pos: 球当前位置 (3,)。
             ball_vel: 球当前速度 (3,)。
             arm_state: 臂状态 [q(NQ), qdot(NV)]，形状 (NQ+NV,)；NQ/NV 由环境决定（R1D 7、RM65 6）。
+            ball_estimate: 生成 ``ball_pos``/``ball_vel`` 的同一估计快照；
+                仅写入请求的最小溯源标量（真值路径保持 ``None``）。
 
         Raises:
             RuntimeError: 上一代后台规划线程仍在运行（重复 start 被拒，
@@ -801,7 +814,9 @@ class MPCController:
         # 且拒绝发生在任何回合级状态被改写之前——不得破坏正在运行的回合。
         self._raise_if_start_blocked()
         self._begin_episode_init(ball_pos, ball_vel, arm_state)
-        first_request = self._build_first_request(ball_pos, ball_vel, arm_state)
+        first_request = self._build_first_request(
+            ball_pos, ball_vel, arm_state, ball_estimate=ball_estimate,
+        )
         result = self._solve_first_plan(first_request)
         outcome = self._install_first_plan(
             result, ball_pos=ball_pos, ball_vel=ball_vel, accepted_step=0,
@@ -815,7 +830,9 @@ class MPCController:
         self._start_async_worker_if_needed()
 
         # 10. 异步模式首次提交 → ReplanMode.submit（V11 行 1394-1409）
-        self._submit_async_first_request_if_needed(ball_pos, ball_vel, arm_state)
+        self._submit_async_first_request_if_needed(
+            ball_pos, ball_vel, arm_state, ball_estimate=ball_estimate,
+        )
 
         logger.info(
             "MPCController.start 完成: k_hit=%d, p_hit=%s, buffer=%d",
@@ -898,11 +915,80 @@ class MPCController:
                 # 完成后再启动后台线程（避免线程在首 plan 期间争用/空转）。
                 self._replanner._ensure_env_plan()
 
+    def _build_initial_plan_request(
+        self,
+        ball_pos: np.ndarray,
+        ball_vel: np.ndarray,
+        arm_state: np.ndarray,
+        *,
+        step: int = 0,
+        timed_generation: bool = False,
+        ball_estimate: BallEstimate | None = None,
+        is_first_plan: bool = True,
+    ) -> PlanRequest:
+        """构造首计划/延迟重提请求的公共装配（S3 单一来源）。
+
+        请求的 ``step`` 是发球后绝对物理步 ``n``，``k_hit_current`` 取剩余
+        期限 ``max(1, total_horizon - n)``：绝对步与剩余量只在这里换算一次，
+        下游不再叠加偏移。真值路径 ``n=0`` 时字段与旧实现逐字一致。
+
+        Args:
+            ball_pos: 本请求起点的球位置 (3,)。
+            ball_vel: 本请求起点的球速度 (3,)。
+            arm_state: 臂状态 [q(NQ), qdot(NV)]。
+            step: 发球后已完成的绝对物理步 ``n``。
+            timed_generation: 是否写显式 timing 规划代际（旧首请求保持 0）。
+            ball_estimate: 生成该请求的同一估计快照；仅写最小溯源标量。
+            is_first_plan: 是否为首次规划（重规划请求置 ``False``）。
+
+        Returns:
+            首计划 :class:`PlanRequest`。
+        """
+        assert self._replan_state is not None
+        n = max(0, int(step))
+        remaining = max(1, int(self._config.total_horizon) - n)
+        sample_id: tuple[int, int] | None = None
+        observed_at: float | None = None
+        state_at: float | None = None
+        source: str | None = None
+        if ball_estimate is not None:
+            sample_id = (
+                int(ball_estimate.sample_id[0]),
+                int(ball_estimate.sample_id[1]),
+            )
+            observed_at = float(ball_estimate.observed_at)
+            state_at = float(ball_estimate.state_at)
+            source = str(ball_estimate.source)
+        return PlanRequest(
+            x_current=arm_state.copy(),
+            ball_pos=ball_pos.copy(),
+            ball_vel=ball_vel.copy(),
+            step=n,
+            k_hit_current=remaining,
+            U_prev=np.zeros((0, self._NU)),
+            p_hit_current=ball_pos.copy(),
+            v_hit_desired=self._v_hit_desired.copy(),
+            n_des_current=self._d_hat.copy(),
+            d_hat=self._d_hat.copy(),
+            is_first_plan=bool(is_first_plan),
+            generation=(
+                int(getattr(self, "_timed_generation", 0))
+                if timed_generation
+                else 0
+            ),
+            ball_sample_id=sample_id,
+            ball_observed_at=observed_at,
+            ball_state_at=state_at,
+            ball_source=source,
+        )
+
     def _build_first_request(
         self,
         ball_pos: np.ndarray,
         ball_vel: np.ndarray,
         arm_state: np.ndarray,
+        *,
+        ball_estimate: BallEstimate | None = None,
     ) -> PlanRequest:
         """构造首计划请求（step=0、is_first_plan=True）。
 
@@ -910,23 +996,13 @@ class MPCController:
             ball_pos: 球位置 (3,)。
             ball_vel: 球速度 (3,)。
             arm_state: 臂状态 [q(NQ), qdot(NV)]。
+            ball_estimate: 生成球的同一估计快照（仅写最小溯源标量）。
 
         Returns:
             首计划 :class:`PlanRequest`（字段与旧 start 逐字一致）。
         """
-        assert self._replan_state is not None
-        return PlanRequest(
-            x_current=arm_state.copy(),
-            ball_pos=ball_pos.copy(),
-            ball_vel=ball_vel.copy(),
-            step=0,
-            k_hit_current=self._config.total_horizon,
-            U_prev=np.zeros((0, self._NU)),
-            p_hit_current=ball_pos.copy(),
-            v_hit_desired=self._v_hit_desired.copy(),
-            n_des_current=self._d_hat.copy(),
-            d_hat=self._d_hat.copy(),
-            is_first_plan=True,
+        return self._build_initial_plan_request(
+            ball_pos, ball_vel, arm_state, ball_estimate=ball_estimate,
         )
 
     def _solve_first_plan(
@@ -1091,12 +1167,15 @@ class MPCController:
         ball_pos: np.ndarray,
         ball_vel: np.ndarray,
         arm_state: np.ndarray,
+        *,
+        ball_estimate: BallEstimate | None = None,
     ) -> None:
         """真实异步模式：首计划安装后提交第一次重规划请求。"""
         if self._config.async_mode:
             self._replan_mode.submit(
                 self._build_replan_request(
                     ball_pos, ball_vel, arm_state, step=0,
+                    ball_estimate=ball_estimate,
                 )
             )
 
@@ -1105,16 +1184,24 @@ class MPCController:
         ball_pos: np.ndarray,
         ball_vel: np.ndarray,
         arm_state: np.ndarray,
+        *,
+        ball_estimate: BallEstimate | None = None,
+        origin_step: int = 0,
     ) -> PlanRequest:
         """显式 timing 延迟首响应的起点：只初始化并交付首请求。
 
         与 ``start`` 共用初始化/请求构造事实，但**不求解、不安装**；候选
         求解与可见性由 ``assembly.InitialResponse`` 在虚拟延迟后驱动。
+        S3 起支持感知快照路径：``origin_step=n`` 表示请求从发球后绝对物理
+        步 ``n`` 开始，``k_hit_current`` 取剩余期限 ``H-n``；真值路径
+        （``ball_estimate is None`` 且 ``origin_step == 0``）与旧实现逐字一致。
 
         Args:
             ball_pos: 球当前位置 (3,)。
             ball_vel: 球当前速度 (3,)。
             arm_state: 臂状态 [q(NQ), qdot(NV)]。
+            ball_estimate: 生成该请求的同一估计快照（仅写最小溯源标量）。
+            origin_step: 发球后已完成的绝对物理步 ``n``（真值路径恒 0）。
 
         Returns:
             首计划 :class:`PlanRequest`；调用方应把 ``deepcopy(_replan_state)``
@@ -1128,10 +1215,20 @@ class MPCController:
             raise RuntimeError(
                 "显式 timing 延迟首响应不支持真实异步模式（async_mode=True）"
             )
+        origin = max(0, int(origin_step))
         self._begin_episode_init(ball_pos, ball_vel, arm_state)
         # 冻结首请求的球速，供后续 accept_timed_result 的 refine 建议使用。
         self._deferred_ball_vel = ball_vel.copy()
-        return self._build_first_request(ball_pos, ball_vel, arm_state)
+        if ball_estimate is None and origin == 0:
+            return self._build_first_request(ball_pos, ball_vel, arm_state)
+        return self._build_initial_plan_request(
+            ball_pos,
+            ball_vel,
+            arm_state,
+            step=origin,
+            timed_generation=True,
+            ball_estimate=ball_estimate,
+        )
 
     def solve_deferred_start(
         self,
@@ -1547,6 +1644,7 @@ class MPCController:
         arm_state: np.ndarray,
         *,
         physical_step: int = 0,
+        ball_estimate: BallEstimate | None = None,
     ) -> bool:
         """发球前首包普通拒绝后的重提（从当前观测、原预算剩余量）。
 
@@ -1559,6 +1657,7 @@ class MPCController:
             ball_vel: 当前球速度 (3,)。
             arm_state: 当前臂状态 [q(NQ), qdot(NV)]。
             physical_step: 发球后已完成物理步数；发球前固定 0。
+            ball_estimate: 生成球的同一估计快照（仅写最小溯源标量）。
 
         Returns:
             ``True`` 表示已提交；``False`` 表示已有已接受计划/模式 busy。
@@ -1574,7 +1673,7 @@ class MPCController:
             return False
         step = int(physical_step)
         request = self._build_timed_first_request(
-            ball_pos, ball_vel, arm_state, step,
+            ball_pos, ball_vel, arm_state, step, ball_estimate=ball_estimate,
         )
         self._replan_mode.submit(request)
         self._timed_last_submit_step = step
@@ -1786,6 +1885,8 @@ class MPCController:
         ball_vel: np.ndarray,
         arm_state: np.ndarray,
         step: int,
+        *,
+        ball_estimate: BallEstimate | None = None,
     ) -> PlanRequest:
         """构造 timed 模式重提的首计划请求（从当前观测、原预算剩余量）。
 
@@ -1794,25 +1895,18 @@ class MPCController:
             ball_vel: 当前球速度。
             arm_state: 当前臂状态。
             step: 当前绝对物理步 n（发球后已完成步数）。
+            ball_estimate: 生成该请求的同一估计快照（仅写最小溯源标量）。
 
         Returns:
             仍标记 ``is_first_plan=True`` 的首计划请求（真正接纳前一直如此）。
         """
-        n = max(0, int(step))
-        remaining = max(1, int(self._config.total_horizon) - n)
-        return PlanRequest(
-            x_current=arm_state.copy(),
-            ball_pos=ball_pos.copy(),
-            ball_vel=ball_vel.copy(),
-            step=n,
-            k_hit_current=remaining,
-            U_prev=np.zeros((0, self._NU)),
-            p_hit_current=ball_pos.copy(),
-            v_hit_desired=self._v_hit_desired.copy(),
-            n_des_current=self._d_hat.copy(),
-            d_hat=self._d_hat.copy(),
-            is_first_plan=True,
-            generation=int(getattr(self, "_timed_generation", 0)),
+        return self._build_initial_plan_request(
+            ball_pos,
+            ball_vel,
+            arm_state,
+            step=step,
+            timed_generation=True,
+            ball_estimate=ball_estimate,
         )
 
     def _timed_public_step(
@@ -1821,6 +1915,8 @@ class MPCController:
         ball_vel: np.ndarray,
         arm_state: np.ndarray,
         physical_step: int | None,
+        *,
+        ball_estimate: BallEstimate | None = None,
     ) -> MPCStepResult:
         """timed 模式公共单步入口：显式绝对物理步驱动。
 
@@ -1834,6 +1930,7 @@ class MPCController:
             arm_state: 臂状态 [q, qdot]。
             physical_step: 本控制边界对应的发球后绝对物理步；None 时退化为
                 当前 ``_step_count``（兼容测试替身）。
+            ball_estimate: 本边界观测球的同一估计快照（来源随请求记录）。
 
         Returns:
             :class:`MPCStepResult`（timed 阶段/来源标记）。
@@ -1859,7 +1956,9 @@ class MPCController:
             )
         self._step_count = n
         self._x_current = arm_state.copy()
-        result = self._timed_step(ball_pos, ball_vel, arm_state, n)
+        result = self._timed_step(
+            ball_pos, ball_vel, arm_state, n, ball_estimate=ball_estimate,
+        )
         # R1-03：timed 单步完成后绝对物理步前进一步（n → n+1）；
         # 接纳结果不得再回拨计数，下一控制边界由宿主显式传入 n+1。
         self._step_count = n + 1
@@ -1943,6 +2042,8 @@ class MPCController:
         ball_vel: np.ndarray,
         arm_state: np.ndarray,
         sc: int,
+        *,
+        ball_estimate: BallEstimate | None = None,
     ) -> MPCStepResult:
         """timed 模式的一步切换：可见性轮询 → 提交 → 控制选择 → 停止决定。
 
@@ -2011,6 +2112,7 @@ class MPCController:
             ):
                 request = self._build_timed_first_request(
                     ball_pos, ball_vel, arm_state, sc,
+                    ball_estimate=ball_estimate,
                 )
                 self._replan_mode.submit(request)
                 self._timed_last_submit_step = sc
@@ -2073,6 +2175,7 @@ class MPCController:
         ):
             request = self._build_replan_request(
                 ball_pos, ball_vel, arm_state, sc,
+                ball_estimate=ball_estimate,
             )
             request.generation = int(getattr(self, "_timed_generation", 0))
             self._replan_mode.submit(request)
@@ -2241,7 +2344,8 @@ class MPCController:
 
     def step(self, ball_pos: np.ndarray, ball_vel: np.ndarray,
              arm_state: np.ndarray, *,
-             physical_step: int | None = None) -> MPCStepResult:
+             physical_step: int | None = None,
+             ball_estimate: BallEstimate | None = None) -> MPCStepResult:
         """一步 MPC 循环。
 
         1. 检查随挥触发（step_count >= mpc_horizon 或 k_hit <= 1）
@@ -2255,6 +2359,7 @@ class MPCController:
             arm_state: 臂状态 [q(NQ), qdot(NV)]，形状 (NQ+NV,)；NQ/NV 由环境决定（R1D 7、RM65 6）。
             physical_step: 显式 timing 模式下本控制边界对应的发球后绝对物理步
                 n；仅 timed 模式生效，None 时由内部步计数推断。
+            ball_estimate: 本边界观测球的同一估计快照；请求携带最小溯源标量。
 
         Returns:
             MPCStepResult（含 u_cmd, phase, k_hit 等）。
@@ -2265,6 +2370,7 @@ class MPCController:
         if self._timing_spec is not None:
             return self._timed_public_step(
                 ball_pos, ball_vel, arm_state, physical_step,
+                ball_estimate=ball_estimate,
             )
 
         sc = self._step_count
@@ -2354,7 +2460,10 @@ class MPCController:
         if self._config.async_mode:
             can_submit = can_submit and sc > 0  # async: start() 已首次提交
         if can_submit:
-            request = self._build_replan_request(ball_pos, ball_vel, arm_state, sc)
+            request = self._build_replan_request(
+                ball_pos, ball_vel, arm_state, sc,
+                ball_estimate=ball_estimate,
+            )
             t_replan_start = time.perf_counter()
             self._replan_mode.submit(request)
             t_replan_ms = (time.perf_counter() - t_replan_start) * 1000
@@ -2729,6 +2838,12 @@ class MPCController:
             "far_plan_policy": str(getattr(result, "far_plan_policy", "")),
             "solver_step_policy": str(getattr(result, "solver_step_policy", "")),
             "objective_report": self._objective_report_mapping(result),
+            # R3-02：球输入快照四溯源标量沿既有 plan_attempt 记录链保留；
+            # 旧/缺省路径为 None（unknown），不改变其他键语义。
+            "ball_sample_id": getattr(result, "ball_sample_id", None),
+            "ball_observed_at": getattr(result, "ball_observed_at", None),
+            "ball_state_at": getattr(result, "ball_state_at", None),
+            "ball_source": getattr(result, "ball_source", None),
         }
         evidence.record_plan_attempt(record)
         return plan_id
@@ -2774,6 +2889,11 @@ class MPCController:
             ),
             "installed_prefix_len": len(getattr(self, "_U_buffer", ())),
             "objective_report": self._objective_report_mapping(result),
+            # R3-02：接受记录同样携带球输入四溯源标量（与 attempt 同源）。
+            "ball_sample_id": getattr(result, "ball_sample_id", None),
+            "ball_observed_at": getattr(result, "ball_observed_at", None),
+            "ball_state_at": getattr(result, "ball_state_at", None),
+            "ball_source": getattr(result, "ball_source", None),
         }
         evidence.accept_plan(record)
 
@@ -3069,6 +3189,8 @@ class MPCController:
         self, ball_pos: np.ndarray, ball_vel: np.ndarray,
         arm_state: np.ndarray, step: int,
         is_first_plan: bool = False,
+        *,
+        ball_estimate: BallEstimate | None = None,
     ) -> PlanRequest:
         """构建重规划请求（消除 start/sync/async 三处重复）。
 
@@ -3076,8 +3198,10 @@ class MPCController:
             ball_pos: 球当前位置 (3,)。
             ball_vel: 球当前速度 (3,)。
             arm_state: 臂状态 [q(NQ), qdot(NV)]，形状 (NQ+NV,)。
-            step: 当前步索引。
+            step: 当前步索引（timed 模式为发球后绝对物理步 n）。
             is_first_plan: 是否首次规划。
+            ball_estimate: 生成球的同一估计快照；只写最小溯源标量
+                （R1-03：同步/异步首请求与后续重规划统一携带）。
 
         Returns:
             PlanRequest（可直接传给 do_replan 或 ReplanMode.submit）。
@@ -3096,6 +3220,22 @@ class MPCController:
             n_des_current=self._n_des.copy(),
             d_hat=self._d_hat.copy(),
             is_first_plan=is_first_plan,
+            ball_sample_id=(
+                None if ball_estimate is None
+                else (
+                    int(ball_estimate.sample_id[0]),
+                    int(ball_estimate.sample_id[1]),
+                )
+            ),
+            ball_observed_at=(
+                None if ball_estimate is None else float(ball_estimate.observed_at)
+            ),
+            ball_state_at=(
+                None if ball_estimate is None else float(ball_estimate.state_at)
+            ),
+            ball_source=(
+                None if ball_estimate is None else str(ball_estimate.source)
+            ),
         )
 
     def _apply_plan_fields(self, result: Any) -> None:

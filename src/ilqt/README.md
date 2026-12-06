@@ -220,6 +220,14 @@ B4 把这条边界固化为下列可观测契约（由 `tests/test_async_plan_ge
   （`info.plan_outcome` 带原因）；`SimComponent.get_metrics()` **仅**在失败时追加
   `planning_failed` / `planner_error` 键（正常路径键集逐字不变），失败经
   `execution_outcome`/`failure_reason` 进入产物，不被当成正常完成。
+- **球输入溯源随结果与计划台账保留（R3-02）**：`PlanResult` 新增
+  `ball_sample_id` / `ball_observed_at` / `ball_state_at` / `ball_source`
+  四个溯源标量；`carry_ball_provenance(source, result)` 是唯一复制点，在
+  `do_replan` 创建结果时、异步 worker 异常结果、`DelayedReplanMode` 异常结果
+  三处从 `PlanRequest`/暂存请求复制同一份事实（只搬运不可变标量，不做数值
+  换算、不镜像 p/v、不新增 `request_log`）。`MPCController._record_plan_attempt`
+  与 `_accept_plan` 把同名字段写入既有 `ObjectiveEvidenceRecorder` 的
+  attempt/accept 记录；缺省/真值路径保持 `None`（unknown），其他记录键语义不变。
 - **refine 建议仅遥测**：`refiner` 输出的击球点/时刻只写入
   `MPCController.refine_suggestion` 属性与 `REFINE_SUGGEST` 日志；**不得**覆写
   `_p_hit/_k_hit/_v_ball_hit/_n_des` 等控制事实或控制缓冲。下一次
@@ -250,36 +258,57 @@ B4 把这条边界固化为下列可观测契约（由 `tests/test_async_plan_ge
    - `add_torque_noise(...)`、`randomize_init_q(...)`。
    - 未建模的二阶效应（位置/速度相关、距离相关 std、速度裁剪）经评估暂不修复。
    - `tests/test_noise.py` 当前收集 17 项（2026-11-21 实测），覆盖上述纯函数。
-3. **滤波层**：`src/perception/ball_estimator.py` 的 6D 线性卡尔曼滤波
-   （状态 `[px, py, pz, vx, vy, vz]`，匀速 + 重力过程模型，`H = I₆`，per-axis R 矩阵），
-   与观测门控 `src/perception/ball_obs_gate.py` 配合。
-4. **消费层**：V12 在 `src/sim/episode/assembly.py` 中按配置组装
-   `BallObservationGate(freq, dt, noise_pos=..., noise_vel=..., kf=..., rng=...)`；
-   `now` 默认 `obs_freq=0.0`、`obs_noise_pos=0.0`、`obs_noise_vel=0.0`、`obs_use_kf=False`，
-   有噪声时观测频率自动取 `1/dt`。CLI 暴露 `--obs-freq`、`--obs-noise-pos`、
-   `--obs-noise-vel`、`--obs-use-kf` 四个参数（`scripts/rm65_mpc_v12.py:232-235`），
-   同时也可由 V12 任务配置覆盖。
+3. **估计层（显式时间 KF）**：`src/perception/ball_estimator.py` 的 6D 线性卡尔曼滤波
+   （状态 `[px, py, pz, vx, vy, vz]`，匀速 + 重力过程模型，`H = I₆`，per-axis R 矩阵）。
+   时间由调用方显式给出：`update(z_pos, z_vel, *, observed_at)` 接纳观测，首次完整估计
+   固定参考原点 `origin_time`；离散过程噪声 `Q0` 按参考间隔 `dt` 只在
+   `origin + k·dt` 格点上累积（区间 `(t0, t1]` 的 Q 为该格点集合的和，不规则间隔同样
+   成立）。`estimate_at(state_at)` 只读投影，不推进后验、不改噪声格点；接纳与查询共用
+   同一个传播函数。不存在墙钟差 `perf_counter()`、私有 `_last_update_time`、隐式查询
+   更新或持久 `predict_only` 状态。
+4. **观测门控**：`src/perception/ball_obs_gate.py::BallObservationGate` 负责一次加噪/接纳
+   与纯查询：`observe(BallObservation)`（同一来源同一身份重复样本去重，不重复消耗噪声、
+   不二次融合）与 `estimate_at(state_at) -> BallEstimate | None`；
+   `src/perception/types.py` 定义冻结数据 `BallObservation`（`sample_id`/`observed_at`/
+   `position`/可选 `velocity`/`velocity_source`）与 `BallEstimate`（`sample_id`/
+   `observed_at`/`state_at`/`position`/`velocity`/`source`），由 `src.perception`
+   同对象导出。
+5. **消费层**：仿真侧 `src/ilqt/components/sim_perception.py::SimPerception` 实现
+   `PerceptionComponent.observe(step, *, now)` 与 `get_ball_estimate(step, *, state_at)`
+   （仿真传感器为"真值 + 观测噪声"的等效测量：每个物理边界采样位置与速度并标记
+   `velocity_source="measured"`；真实 `BallPerceiver` 只有位置，速度由门控按实测 Δt
+   差分并标记 `difference`；查询纯读）；V12 在
+   `src/sim/episode/assembly.py` 按配置组装 `BallObservationGate`（噪声/`obs_use_kf`/RNG
+   沿 `world.rng`），感知模式在 `prepare_episode_world` 后只 reset 一次并接纳首帧，目标、
+   首请求与执行初态共用同一 `BallEstimate` 快照；真机侧 `src/real/ball_perceiver.py`
+   必须由调用方显式声明 `device_time_offset` 与 `position_frame`（模拟/在线入口分别声明），
+   未知时间或坐标映射时不初始化估计器、不送规划（`estimate_at` 返回 None 并带原因），
+   `PerceptionComponent` 可声明只读属性 `estimates_from_observations`（缺省 True，
+  真值提供者 `SimPerception` 返回 False），供 `EpisodeRunner.run` 按实际读取到的
+  非 None 快照判定估计模式；`run(..., initial_ball_estimate=..., ball_state_at_offset=...)`
+  以显式时域接入首快照，请求/首估计的四溯源标量与 timed 就绪事实见
+  [src/sim/episode/README.md 球输入与时序合同](../sim/episode/README.md#球输入与时序合同s1s4)。
+  `RM65Env` 不再内置估计器/预处理器：
+   `estimator_config`/`estimator`/`preprocessor` 注入与 `observe()` 已退出，
+   `get_ball_state()` 为纯真值（历史 `dt` 时序陷阱由显式时刻合同消灭，不再有调用方
+   强制写 `_last_update_time`；旧 exp8 结论仍以带日期报告为准）。
+6. **读取时刻与首读一次（R3 修订）**：`EpisodeRunner.run(..., now_provider=...)`
+   可传入"本次球读取的真实当前时刻"提供者；真实入口绑定一次 `time.monotonic`，
+   使首快照与随后每个物理边界的 `observe`/查询都使用同一真实时钟读数，仿真/真值
+   缺省仍按发球基准 + 物理步号的时域换算（provider 返回非有限时刻时显式拒绝查询）。
+   普通回合首个物理边界只 `observe`/查询一次：同一读取结果既用于估计能力判定，
+   也直接作为初始球状态/首快照，探测失败不再二次采样。`W=None` 未发球终态的
+   `timing_initial_estimate.unavailable_reason`：位置-only 预热/无后验
+   （`velocity_warming_up`/`no_observation`/无原因）仍归
+   `initial_estimate_requires_serving`，传感器未运行、时间映射未知等真实原因沿
+   适配边界原样透传，不伪装成可由发球解决。
 
-`RM65Env` 的旧式零侵入入口仍然存在：`RM65Env(estimator_config={...})` 会把 dict 直接传给
-`BallEstimator(self.dt, **estimator_config)`，键必须是 `pos_noise_std` / `vel_noise_std` /
-`pos_noise_xyz` / `vel_noise_xyz` / `process_noise_*` 等；`{"enabled": True, "obs_pos_std": ...}`
-**不是**该 API 的有效参数（历史文档中的示例有误），且 V12 管线不使用这条入口，而是使用上述
-`BallObservationGate`。
-
-**dt 时序陷阱（历史教训，已修正）**：`BallEstimator.update()` 默认用 `time.perf_counter()`
-墙钟差作为预测 dt；exp8 期间发现仿真物理步长 5 ms 而墙钟约 20 ms 会引入约 66 mm 系统偏差。
-当前规避方式按调用方区分：V12 仿真侧由 `BallObservationGate` 显式按固定 `dt` 调用；
-真机 `src/real/ball_perceiver.py` 在每次 `update` 前强制
-`_last_update_time = perf_counter() - dt_obs`。修复后 exp8 复测的偏差与结论必须引用带日期报告：
-`docs/experiments/reports/2026-06-07_exp8_estimator_recovery.md`（v1）与
-`docs/experiments/reports/2026-06-10_exp8_estimator_recovery_v2.md`（v2，10,000 runs：
-off 模式 KF 与无 KF 逐位一致，low 噪声下 KF 相对恢复为 -4.6~-5.0 pp，Tube 无交互效应）。
-旧 AGENTS 中「off+kf 52.2-52.6%、lo+kf +12~14pp」是 v1 数据，不能作为当前结论引用。
-
-**三层感知架构**：仿真真值 → 噪声注入（`add_observation_noise` / `BallObservationGate`）
-→ 感知滤波（`BallEstimator`）→ 规划消费（`MPCController` 的球状态输入）。
-感知链路测试：`tests/test_ball_estimator.py`、`tests/test_estimator_pipeline.py`
-（2026-11-21 `--collect-only` 各 22 项；旧 AGENTS 的「16 + 7」已过时）。
+**感知数据流**：仿真真值 → 观测采样与噪声（`BallObservationGate`）→ 显式时间 KF
+（`BallEstimator`）→ `BallEstimate` → 规划消费（`MPCController` 的球状态输入与
+`PlanRequest` 的 `ball_sample_id`/`ball_observed_at`/`ball_state_at`/`ball_source` 溯源）。
+感知链路测试：`tests/test_ball_estimator.py`、`tests/test_ball_obs_gate.py`、
+`tests/test_estimator_pipeline.py`、`tests/test_sim_components.py`、
+`tests/test_ball_sensor.py`、`tests/test_perception_timed_start.py`。
 
 ## 球轨迹预测与击打点
 
@@ -292,6 +321,13 @@ off 模式 KF 与无 KF 逐位一致，low 噪声下 KF 相对恢复为 -4.6~-5.
   `build_hitting_tube` 生成。
 - `--serve-box` 发球随机范围：X 全长 8.0 m、Y 全长 0.2 m、Z 全长 0.3 m（Y 方向距离 8.0 m，
   见 `scripts/rm65_mpc_v12.py` 的 `--serve-*` 参数），即历史文档所述「8 m×0.2 m×0.3 m」。
+- 预测结果网格：`predict_from(p0, v0, n_steps)` 保留原签名，结果时刻为调用方给定的
+  `state_at + (1..N)·prediction_dt`（预测模型本身无墙钟，基准时刻由调用方给出）。
+- 击打步约定（S3）：`find_hitting_point_physics` 返回 1-based 局部步 `k_hit`；感知模式下
+  目标以 `BallEstimate.position/velocity` 为局部原点、期限为 `total_horizon − origin_step`，
+  候选窗口 `search_hit_window(..., current_step=0)` 仍在局部坐标内，绝对步只在
+  `EpisodeTargetPreparation.k_hit_absolute = origin_step + k_hit_total` 换算一次；
+  真值路径保持原全期限与 `origin_step=0`，逐位不变。
 
 ## PlanningEnv（真机规划计算环境）
 
@@ -439,7 +475,9 @@ off 模式 KF 与无 KF 逐位一致，low 噪声下 KF 相对恢复为 -4.6~-5.
   `tests/test_episode_artifacts.py`、`tests/test_artifact_generation_binding.py`、
   `tests/test_artifact_dependency_direction.py`。
 - 感知/噪声：`tests/test_noise.py`、`tests/test_ball_estimator.py`、
-  `tests/test_estimator_pipeline.py`。
+  `tests/test_ball_obs_gate.py`、`tests/test_estimator_pipeline.py`、
+  `tests/test_sim_components.py`、`tests/test_ball_sensor.py`、
+  `tests/test_perception_timed_start.py`。
 
 只读收集示例（先确认无 conftest 副作用）：本仓库 `tests/` 无 `conftest.py`，可在 conda
 环境 `mujoco_tennis` 下执行

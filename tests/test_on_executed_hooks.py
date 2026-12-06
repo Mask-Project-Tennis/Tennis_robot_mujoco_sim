@@ -28,6 +28,7 @@ from src.ilqt import episode_runner as episode_runner_module
 from src.ilqt.episode_runner import EpisodeRunner
 from src.ilqt.mpc_controller import MPCStepResult
 from src.ilqt.run_control import CancelToken
+from src.perception.types import BallEstimate
 from src.real.trajectory_recorder import TrajectoryRecorder
 
 _NU = 6
@@ -66,6 +67,27 @@ class _Perception:
         return (
             np.array([0.30, 0.0, 1.00], dtype=np.float64),
             np.zeros(3, dtype=np.float64),
+        )
+
+    def observe(self, step: int = 0, *, now: float = 0.0) -> None:
+        """接纳本步观测（测试替身：无滤波，只记录步/时刻）。"""
+        del step, now
+
+    def get_ball_estimate(
+        self, step: int = 0, *, state_at: float = 0.0
+    ) -> BallEstimate | None:
+        """返回纯读估计（测试替身：把固定球态映射为 BallEstimate）。"""
+        state = self.get_ball_state(step=step)
+        if state is None:
+            return None
+        position, velocity = state
+        return BallEstimate(
+            sample_id=(0, int(step)),
+            observed_at=float(state_at),
+            state_at=float(state_at),
+            position=np.asarray(position, dtype=np.float64).copy(),
+            velocity=np.asarray(velocity, dtype=np.float64).copy(),
+            source="truth",
         )
 
     def reset(self) -> None:
@@ -147,6 +169,9 @@ class _RecordingExecutor:
 
 class _ScriptedMPC:
     """脚本化 MPC 替身：第 ``done_after`` 次 step 后置 ``done=True``。"""
+
+    # 供 runner 由步号换算球查询物理时刻（fake MPC 无执行世界，显式给出物理步长）
+    config = SimpleNamespace(dt=0.005)
 
     def __init__(self, done_after: int) -> None:
         self._done_after = done_after

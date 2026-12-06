@@ -1,12 +1,16 @@
 """仿真管线组件测试 — SimPerception/PredictiveSafety/BasicSafety。
 
 覆盖组件的核心行为与 Protocol 契约：
-  - SimPerception: 从环境读球状态（含 obs_gate 回调路径）
+  - SimPerception: 无 gate 时读真值快照（source="truth"）；有 gate 时按
+    ``observe(step, *, now)`` 交样本，并在显式时刻 ``get_ball_estimate``
+    只读查询；重复 step 不二次融合，reset 换代次
   - PredictiveSafetyFilter: beta 递降 + X 平面墙 + 紧急制动 fallback
   - BasicSafetyFilter: 无预测的纯限位检查
 """
 
 from __future__ import annotations
+
+import copy
 
 import numpy as np
 import pytest
@@ -22,6 +26,8 @@ from src.ilqt.components.sim_component import SimComponent
 from src.ilqt.components.sim_perception import SimPerception
 from src.ilqt.planning_env import PlanningEnv
 from src.ilqt.tube_types import TubeConfig
+from src.perception.ball_estimator import BallEstimator
+from src.perception.ball_obs_gate import BallObservationGate
 from src.real.config import RealRobotConfig
 from src.real.runner_factory import (
     DT,
@@ -46,37 +52,160 @@ def _build_planning_env() -> PlanningEnv:
     return env
 
 
+class _FakeBallEnv:
+    """最小球环境：只提供真值读取与采样接口，不依赖 RM65Env 估计链。"""
+
+    def __init__(self) -> None:
+        self.pos = np.array([1.0, 2.0, 3.0])
+        self.vel = np.array([0.0, -1.0, 0.0])
+
+    def set_ball_state(self, pos: np.ndarray, vel: np.ndarray) -> None:
+        """设置真值球状态。"""
+        self.pos = np.asarray(pos, dtype=float).copy()
+        self.vel = np.asarray(vel, dtype=float).copy()
+
+    def get_ball_state(self) -> tuple[np.ndarray, np.ndarray]:
+        """返回真值球状态 (pos, vel)。"""
+        return self.pos.copy(), self.vel.copy()
+
+    def get_ball_truth_state(self) -> tuple[np.ndarray, np.ndarray]:
+        """与 get_ball_state 等价的真值入口。"""
+        return self.get_ball_state()
+
+    def get_ball_pos(self) -> np.ndarray:
+        """返回真值球位置。"""
+        return self.pos.copy()
+
+    def get_ball_vel(self) -> np.ndarray:
+        """返回真值球速度。"""
+        return self.vel.copy()
+
+
+def _rng_snapshot(rng: np.random.Generator) -> dict:
+    """深拷贝随机数状态（断言噪声是否被消耗）。"""
+    return copy.deepcopy(rng.bit_generator.state)
+
+
 # ── Test 1: SimPerception ──────────────────────────────────────────────────
 
 
 def test_sim_perception_reads_ball() -> None:
-    """SimPerception 无 obs_gate 时直接从环境读球状态真值。"""
-    env = PlanningEnv(dt=DT)
+    """无 gate：get_ball_estimate 读真值快照，标注 source="truth"。"""
+    env = _FakeBallEnv()
     pos = np.array([1.0, 2.0, 3.0])
     vel = np.array([0.0, 0.0, -1.0])
     env.set_ball_state(pos, vel)
     perc = SimPerception(env)
-    ball = perc.get_ball_state()
-    assert ball is not None
-    got_pos, got_vel = ball
-    np.testing.assert_array_almost_equal(got_pos, pos)
-    np.testing.assert_array_almost_equal(got_vel, vel)
+
+    estimate = perc.get_ball_estimate(step=3, state_at=0.015)
+    assert estimate is not None
+    assert estimate.source == "truth"
+    assert estimate.sample_id == (0, 3)
+    assert estimate.observed_at == 0.015
+    assert estimate.state_at == 0.015
+    np.testing.assert_array_equal(estimate.position, pos)
+    np.testing.assert_array_equal(estimate.velocity, vel)
+    assert perc.unavailable_reason is None
 
 
-def test_sim_perception_obs_gate() -> None:
-    """obs_gate 回调对原始 (pos, vel) 做变换后再返回。"""
-    env = PlanningEnv(dt=DT)
-    env.set_ball_state(np.zeros(3), np.array([1.0, -1.0, 0.0]))
+def test_sim_perception_truth_estimate_is_read_only_copy() -> None:
+    """真值路径每次重新读取环境，查询时刻不推进任何内部状态。"""
+    env = _FakeBallEnv()
+    env.set_ball_state(np.array([1.0, 2.0, 3.0]), np.zeros(3))
+    perc = SimPerception(env)
 
-    def gate(pos: np.ndarray, vel: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        return pos + 1.0, vel * 2.0
+    early = perc.get_ball_estimate(step=0, state_at=0.0)
+    later = perc.get_ball_estimate(step=1, state_at=0.5)
+    assert early is not None and later is not None
+    np.testing.assert_array_equal(later.position, early.position)
+    assert later.observed_at == 0.5
+    # 返回副本：改写估计不污染环境真值。
+    early.position[0] = 99.0
+    np.testing.assert_array_equal(env.get_ball_pos(), np.array([1.0, 2.0, 3.0]))
 
-    perc = SimPerception(env, obs_gate=gate)
-    ball = perc.get_ball_state()
-    assert ball is not None
-    got_pos, got_vel = ball
-    np.testing.assert_array_almost_equal(got_pos, np.ones(3))
-    np.testing.assert_array_almost_equal(got_vel, np.array([2.0, -2.0, 0.0]))
+
+def test_sim_perception_obs_gate_reports_truth_sample() -> None:
+    """有 gate：observe 采样环境真值并交门控，查询返回 filtered/observed。"""
+    env = _FakeBallEnv()
+    env.set_ball_state(np.array([1.0, 2.0, 3.0]), np.array([0.5, -1.0, 0.0]))
+    gate = BallObservationGate(200, DT)
+    perc = SimPerception(env, gate)
+
+    perc.observe(step=0, now=0.0)
+    assert gate.last_sample_id == (0, 0)
+    assert gate.last_observation_time == 0.0
+    estimate = perc.get_ball_estimate(step=0, state_at=0.0)
+    assert estimate is not None
+    assert estimate.source == "observed"
+    np.testing.assert_array_equal(estimate.position, env.get_ball_pos())
+    np.testing.assert_array_equal(estimate.velocity, env.get_ball_vel())
+
+
+def test_sim_perception_duplicate_step_not_refiltered() -> None:
+    """同一 step 重复 observe（同 sample_id）：不消耗噪声、不二次融合。"""
+    env = _FakeBallEnv()
+    rng = np.random.default_rng(0)
+    kf = BallEstimator(dt=DT, pos_noise_std=0.01, vel_noise_std=0.1)
+    gate = BallObservationGate(
+        200, DT, noise_pos=0.01, noise_vel=0.1, kf=kf, rng=rng
+    )
+    perc = SimPerception(env, gate)
+
+    perc.observe(step=0, now=0.0)
+    rng_before = _rng_snapshot(rng)
+    pos_before, vel_before = kf.state
+    first = perc.get_ball_estimate(step=0, state_at=0.0)
+
+    # 同一步重复采样：sample_id 相同 → 必须被门控忽略。
+    env.set_ball_state(np.array([9.0, 9.0, 9.0]), np.zeros(3))
+    perc.observe(step=0, now=0.0)
+
+    assert rng.bit_generator.state == rng_before
+    pos_after, vel_after = kf.state
+    np.testing.assert_array_equal(pos_after, pos_before)
+    np.testing.assert_array_equal(vel_after, vel_before)
+    second = perc.get_ball_estimate(step=0, state_at=0.0)
+    assert first is not None and second is not None
+    np.testing.assert_array_equal(second.position, first.position)
+    np.testing.assert_array_equal(second.velocity, first.velocity)
+
+
+def test_sim_perception_reset_bumps_generation() -> None:
+    """reset 换代次：同样的 step=0 样本不再被视为重复。"""
+    env = _FakeBallEnv()
+    gate = BallObservationGate(200, DT)
+    perc = SimPerception(env, gate)
+
+    perc.observe(step=0, now=0.0)
+    first = perc.get_ball_estimate(step=0, state_at=0.0)
+    assert first is not None
+    assert first.sample_id == (0, 0)
+
+    perc.reset()
+    assert gate.last_observation_time is None
+    assert gate.last_sample_id is None
+    perc.observe(step=0, now=0.0)
+    second = perc.get_ball_estimate(step=0, state_at=0.0)
+    assert second is not None
+    assert second.sample_id == (1, 0)
+    assert gate.last_sample_id == (1, 0)
+
+
+def test_sim_perception_forwards_unavailable_reason() -> None:
+    """门控拒绝样本的原因通过 SimPerception 转发；无 gate 时为 None。"""
+    env = _FakeBallEnv()
+    gate = BallObservationGate(200, DT)
+    perc = SimPerception(env, gate)
+
+    # 首帧（step=0）带仿真已知初态速度，门控接纳后可查询。
+    perc.observe(step=0, now=0.01)
+    assert perc.unavailable_reason is None
+    # 乱序样本：时刻早于最后接纳时刻。
+    perc.observe(step=2, now=0.0)
+    assert perc.unavailable_reason == "out_of_order_observation"
+
+    truth_only = SimPerception(env)
+    assert truth_only.unavailable_reason is None
 
 
 # ── Test 2: PredictiveSafetyFilter ─────────────────────────────────────────

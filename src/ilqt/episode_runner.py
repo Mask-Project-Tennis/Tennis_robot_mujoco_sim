@@ -44,6 +44,7 @@ if TYPE_CHECKING:
     )
     from src.ilqt.mpc_controller import MPCController
     from src.ilqt.run_control import CancellationToken
+    from src.perception.types import BallEstimate
 
 logger = logging.getLogger(__name__)
 
@@ -157,7 +158,9 @@ class EpisodeRunner:
     """通用管线编排器 — 组合 4 个组件 + 6 个可选 hook。
 
     管线流程（每步）:
-        1. perception.get_ball_state() → (ball_pos, ball_vel)
+        1. perception.observe(step, now=时间) → 本边界唯一一次采样接纳；
+           perception.get_ball_estimate(step, state_at=时间) → (pos, vel)
+           （查询纯只读，重复查询不推进/不改写估计器后验）
         2. executor.get_arm_state() → arm_state
         → [pre_plan_hooks]         ← 可插入在线估计/自适应参数
         3. mpc.step(ball_pos, ball_vel, arm_state) → MPCStepResult
@@ -238,6 +241,9 @@ class EpisodeRunner:
         # 与“不可达”（ball_unreachable）区分：后者不是规划失败。
         self._planning_failed = False
         self._planner_error: str | None = None
+        # R3-03：真实调用边界的“本次读取时刻”提供者；None 时按物理步时域
+        # （``offset + step·dt``）换算，仿真/真值路径保持原语义。
+        self._ball_now_provider: Callable[[], float] | None = None
 
     @property
     def timed_out(self) -> bool:
@@ -518,6 +524,101 @@ class EpisodeRunner:
         bind(mpc, initial_hitting_tube=tube)
         self._mpc = mpc
 
+    def _first_candidate_controller(self, response: object | None) -> Any | None:
+        """返回首响应携带的候选控制器（新感知工厂路径；旧路径 None）。"""
+        if response is None:
+            return None
+        controller = getattr(response, "_mpc", None)
+        if controller is None:
+            controller = getattr(response, "mpc", None)
+        if controller is None:
+            # 兼容整包尚未 release 的响应（候选挂在包内 ``mpc`` 字段）。
+            package = getattr(response, "_package", None)
+            controller = getattr(package, "mpc", None)
+        return controller
+
+    def _stop_uninstalled_candidate(self, response: object | None) -> None:
+        """清理未安装到 runner 的首响应候选控制器（R2-04，恰一次）。
+
+        候选只在 InitialResponse 内、尚未绑定 ``self._mpc`` 时由本方法清理；
+        已安装候选由既有 ``self._mpc.stop()`` 负责，不重复停止。按对象身份
+        记账，取消/超时/异常/重复调用都只停止一次；清理异常只记日志，不覆盖
+        原始异常。
+        """
+        candidate = self._first_candidate_controller(response)
+        if candidate is None or candidate is self._mpc:
+            return
+        stopped = getattr(self, "_timed_uninstalled_stopped", None)
+        if stopped is None:
+            stopped = set()
+            self._timed_uninstalled_stopped = stopped
+        identity = id(candidate)
+        if identity in stopped:
+            return
+        stopped.add(identity)
+        stop = getattr(candidate, "stop", None)
+        if not callable(stop):
+            return
+        try:
+            stop()
+        except BaseException:
+            logger.exception("EpisodeRunner: 清理首响应候选控制器异常")
+
+    def _initial_estimate_unavailable_reason(self) -> str | None:
+        """返回首估计不可用的真实原因（R2-01：沿源记录，不统一改写）。
+
+        provider 未声明原因时返回 ``None``，由各调用点按自身语义给出兜底
+        （位置-only W=None 合同用 ``initial_estimate_requires_serving``，
+        其余路径用 ``initial_estimate_not_ready``）。
+        """
+        reason = getattr(self._perception, "unavailable_reason", None)
+        if reason:
+            return str(reason)
+        return None
+
+    def _serving_unavailable_reason(self) -> str:
+        """W=None 未发球终态的首估计不可用原因（R3-03）。
+
+        本计划限定的位置-only 组合（无后验/速度预热中）仍归为
+        ``initial_estimate_requires_serving``；已知的传感器未运行、时间映射
+        未知等真实原因沿适配边界原样透传，不伪装成可由发球解决。
+
+        Returns:
+            供 ``timing_initial_estimate.unavailable_reason`` 记录的原因。
+        """
+        reason = self._initial_estimate_unavailable_reason()
+        if reason in (None, "no_observation", "velocity_warming_up"):
+            return "initial_estimate_requires_serving"
+        return reason
+
+    def _accepts_ball_estimate(self, method: Any) -> bool:
+        """判断控制器方法是否接受 ``ball_estimate`` 关键字（fake 兼容）。"""
+        try:
+            parameters = inspect.signature(method).parameters
+        except (TypeError, ValueError):
+            return False
+        return any(
+            name == "ball_estimate"
+            or parameter.kind is inspect.Parameter.VAR_KEYWORD
+            for name, parameter in parameters.items()
+        )
+
+    def _provider_estimates_from_observations(self) -> bool:
+        """判断 provider 是否由观测派生球估计（R2-03a）。
+
+        真值 provider（如无门控的 ``SimPerception``）显式声明
+        ``estimates_from_observations=False``，其快照按既有真值读值路径处理；
+        其余 provider（门控仿真、真机适配、直接显式构造）默认按快照进入估计
+        模式，保证直接构造路径也不丢同一快照。
+
+        Returns:
+            True 表示按观测估计快照贯穿 start/step 与记录。
+        """
+        marker = getattr(self._perception, "estimates_from_observations", None)
+        if marker is None:
+            return True
+        return bool(marker)
+
     def _timed_release(
         self, response: Any, *, physical_step: int, runtime_s: float
     ) -> str:
@@ -669,6 +770,8 @@ class EpisodeRunner:
             package: 可选首响应整包（提供 target 的初始 Tube）。
         """
         self._mpc = mpc
+        # R2-04：候选已安装到 runner，后续由 self._mpc.stop() 统一负责。
+        self._timed_uninstalled_candidate = None
         if getattr(self, "_timed_executor_bound", False):
             return
         tube = None
@@ -904,6 +1007,137 @@ class EpisodeRunner:
             return True, "execution_stop"
         return True, None
 
+    def _ball_query_dt(self) -> float:
+        """读取物理步长，用于把步号换算成显式球查询时刻。
+
+        Returns:
+            执行世界（或 MPC 配置）的物理步长秒数。
+
+        Raises:
+            RuntimeError: 无法从执行器环境/MPC 配置确定步长时抛出，
+                避免用猜测的时间语义查询感知。
+        """
+        env = getattr(self._executor, "_env", None)
+        dt = getattr(env, "dt", None)
+        if dt is None:
+            # R1-14：真实 MPC 只暴露窄只读时间步 config_dt；测试替身仍可
+            # 提供 config 快照（fake MPC 的 dt 来源）。
+            dt = getattr(self._mpc, "config_dt", None)
+        if dt is None:
+            config = getattr(self._mpc, "config", None)
+            dt = getattr(config, "dt", None)
+        if dt is None:
+            raise RuntimeError(
+                "EpisodeRunner 无法确定物理步长 dt，不能构造球查询时刻"
+            )
+        return float(dt)
+
+    def _ball_read_time(self, step_count: int) -> float:
+        """返回本次球读取应使用的显式时刻（秒，物理/单调时域）。
+
+        R3-03：真实调用边界由 ``now_provider`` 提供“本次读取”的实际时刻，
+        每个物理边界的 observe/query 都使用同一次读数；仿真/真值路径
+        ``now_provider`` 为 ``None``，沿用发球基准 + 物理步号的时域换算。
+
+        Args:
+            step_count: 当前物理步号。
+
+        Returns:
+            本次读取时刻（秒）。
+
+        Raises:
+            ValueError: provider 返回非有限时刻，拒绝用脏时间查询感知。
+        """
+        provider = self._ball_now_provider
+        if provider is not None:
+            value = float(provider())
+            if not bool(np.isfinite(value)):
+                raise ValueError(
+                    f"EpisodeRunner: now_provider 返回非有限时刻 {value!r}"
+                )
+            return value
+        # 首边界等价于发球基准时刻本身，不需要物理步长；这样伪执行器/取消
+        # 早退用例（无 dt 来源）仍能先完成首读再走既有终态，不因时域换算
+        # 报错改变既有异常/取消语义（R3-03 兼容）。
+        if int(step_count) == 0:
+            return float(self._ball_state_at_offset)
+        return float(self._ball_state_at_offset) + (
+            int(step_count) * self._ball_query_dt()
+        )
+
+    def _perception_state_at(self, runtime_s: float) -> float:
+        """把回合虚拟运行时刻换算为感知/物理执行的明确时域（R1-01）。
+
+        显式 timing 模式的 ``runtime_s`` 是回合虚拟运行时间（发球前不推进
+        物理，发球后 ``r = W + n·dt``）；感知 observe/query 只能使用物理执行
+        时域（发球前 0、发球后 ``n·dt``）。可见性、D0/截止等调度事实仍用
+        ``runtime_s``，两种时间语义不混用。
+
+        Args:
+            runtime_s: 回合虚拟运行时间（秒）。
+
+        Returns:
+            感知物理时域时刻（秒）。
+        """
+        serve_runtime = getattr(self, "_serve_runtime", None)
+        if serve_runtime is None:
+            return 0.0
+        return max(0.0, float(runtime_s) - float(serve_runtime))
+
+    def _read_ball_state(
+        self, step_count: int, state_at: float
+    ) -> tuple[np.ndarray, np.ndarray] | None:
+        """在显式物理时刻接纳一次球样本，并只读查询该时刻估计。
+
+        同一物理边界内 ``observe`` 只调用一次：重复查询不重复加噪/滤波，
+        也不推进估计器后验。
+
+        Args:
+            step_count: 当前物理步号（供感知组件判定观测/采样身份）。
+            state_at: 查询目标时刻（秒），与场景时间语义一致。
+
+        Returns:
+            ``(position, velocity)`` 元组；无可用球状态时为 None。
+        """
+        self._perception.observe(int(step_count), now=float(state_at))
+        estimate = self._perception.get_ball_estimate(
+            int(step_count), state_at=float(state_at)
+        )
+        if estimate is None:
+            return None
+        return (
+            np.asarray(estimate.position, dtype=float),
+            np.asarray(estimate.velocity, dtype=float),
+        )
+
+    def _read_ball_estimate(
+        self, step_count: int, state_at: float
+    ) -> tuple[BallEstimate | None, tuple[np.ndarray, np.ndarray] | None]:
+        """在显式时刻接纳一次样本，返回带溯源信息的只读估计与兼容读值。
+
+        同一物理边界内 ``observe`` 只调用一次：重复的样本身份由门控去重，
+        查询不推进后验、不重复加噪。感知模式用本方法拿到首输入快照，交给
+        一次性首响应工厂；真值/旧路径用 :meth:`_read_ball_state` 读值。
+
+        Args:
+            step_count: 当前物理步号（供感知组件判定采样身份）。
+            state_at: 查询目标时刻（秒）。
+
+        Returns:
+            ``(estimate, (position, velocity))``；无估计时两者都为 ``None``。
+        """
+        self._perception.observe(int(step_count), now=float(state_at))
+        estimate = self._perception.get_ball_estimate(
+            int(step_count), state_at=float(state_at)
+        )
+        if estimate is None:
+            return None, None
+        ball = (
+            np.asarray(estimate.position, dtype=float),
+            np.asarray(estimate.velocity, dtype=float),
+        )
+        return estimate, ball
+
     def _timed_braking_observation(
         self,
         *,
@@ -961,7 +1195,10 @@ class EpisodeRunner:
                 execution_stop_reason = safety_reason
                 break
             arm_state = self._executor.get_arm_state()
-            ball = self._perception.get_ball_state(step=step_count)
+            runtime_now = float(serve_runtime_s) + step_count * float(dt)
+            ball = self._read_ball_state(
+                step_count, self._perception_state_at(runtime_now)
+            )
             ball_pos = ball[0] if ball is not None else None
             ball_vel = ball[1] if ball is not None else None
             control = self._timed_executor().stop_braking_control(arm_state)
@@ -1035,7 +1272,7 @@ class EpisodeRunner:
     def run_timed(
         self,
         *,
-        response: Any,
+        response: Any | None = None,
         timing: Any,
         serve_runtime_s: float | None,
         observation_steps: int,
@@ -1045,6 +1282,9 @@ class EpisodeRunner:
         plan_deadline_step: int | None = None,
         deadline_monotonic: float | None = None,
         cancellation: CancellationToken | None = None,
+        first_response_factory: (
+            Callable[[BallEstimate, np.ndarray, int, float], Any] | None
+        ) = None,
     ) -> dict[str, Any]:
         """显式 timing 回合主驱动（虚拟延迟、有限发送、停止策略）。
 
@@ -1058,7 +1298,12 @@ class EpisodeRunner:
 
         Args:
             response: 首响应对象（含 ``release_runtime_s``/``release``/
-                ``preparation_wall_s``/``timing_snapshot``）。
+                ``preparation_wall_s``/``timing_snapshot``）；感知模式传
+                ``None`` 并用 ``first_response_factory`` 晚构造。
+            first_response_factory: 一次性首响应工厂
+                ``(estimate, arm_state, physical_step, runtime_s) -> response``。
+                仅在拿到合法完整球估计、且尚未发球/发球后观测边界调用一次；
+                与 ``response`` 互斥。
             timing: :class:`TimingExperimentSpec`。
             serve_runtime_s: 发球虚拟时刻 ``W``；``None`` 表示等首结果就绪。
             observation_steps: 原评价协议总观察步数 ``T``。
@@ -1086,13 +1331,19 @@ class EpisodeRunner:
             raise ValueError(f"dt 必须是有限正数，收到 {dt!r}")
         if serve_runtime_s is not None:
             serve_runtime_s = validate_runtime_s(serve_runtime_s)
-        release_runtime = getattr(response, "release_runtime_s", None)
-        if release_runtime is not None:
-            release_runtime = validate_runtime_s(
-                release_runtime, name="release_runtime_s"
-            )
-        if serve_runtime_s is None and release_runtime is None:
-            raise ValueError("W=None 时 D0 必须有限（规范 §2.2）")
+        if response is None and first_response_factory is None:
+            raise ValueError("run_timed 需要首响应或首响应工厂")
+        if response is not None and first_response_factory is not None:
+            raise ValueError("run_timed 首响应与首响应工厂不能同时提供")
+        release_runtime = None
+        if response is not None:
+            release_runtime = getattr(response, "release_runtime_s", None)
+            if release_runtime is not None:
+                release_runtime = validate_runtime_s(
+                    release_runtime, name="release_runtime_s"
+                )
+            if serve_runtime_s is None and release_runtime is None:
+                raise ValueError("W=None 时 D0 必须有限（规范 §2.2）")
         if int(main_cutoff_step) <= 0:
             raise ValueError(
                 f"main_cutoff_step 必须为正，收到 {main_cutoff_step!r}"
@@ -1123,10 +1374,17 @@ class EpisodeRunner:
         if hasattr(self._perception, "reset"):
             self._perception.reset()
 
+        perception_mode = first_response_factory is not None
         t_start = time.perf_counter()
         arm_state = self._executor.get_arm_state()
-        ball = self._perception.get_ball_state(step=0)
-        if ball is None:
+        initial_estimate: BallEstimate | None = None
+        if perception_mode:
+            # 感知模式：首帧只接纳一次；位置-only 首帧不构成 no_ball 终态，
+            # 交给有限 W / 规划截止分支按原等待安全路径处理。
+            initial_estimate, ball = self._read_ball_estimate(0, 0.0)
+        else:
+            ball = self._read_ball_state(0, 0.0)
+        if ball is None and not perception_mode:
             logger.error("EpisodeRunner: 初始球状态不可用")
             # R1-04：no_ball 早退发生在首响应准备链已开始之后，必须仍保留
             # 0 号来源与“未交付”disposition（不伪造 visible/apply/plan_id）。
@@ -1206,12 +1464,64 @@ class EpisodeRunner:
                 self._latch_stop(pre_stop)
                 stop_reason = pre_stop
 
+        no_usable_initial_reason: str | None = None
+        pending_factory = first_response_factory
+        self._timed_first_estimate = None
+        self._timed_first_estimate_step = None
+        # R2-01：首次估计的实际就绪边界（虚拟 runtime 与物理步）——由
+        # 工厂调用点直接记录，不从 serve_at 反推。
+        self._timed_first_estimate_ready_runtime_s: float | None = None
+        self._timed_first_estimate_ready_physical_step: int | None = None
+        # R2-01：首估计不可用事件（物理步、真实原因）。
+        self._timed_initial_unavailable_events: list[tuple[int, str, int]] = []
+        # R1-01：发球前感知时域为 0；发球后由 serve_runtime 换算 n·dt。
+        self._serve_runtime: float | None = None
+        if (
+            stop_reason is None
+            and pending_factory is not None
+            and initial_estimate is not None
+        ):
+            # 首帧即完整估计：与真值路径同刻构造首响应，D0 从 0 计。
+            try:
+                response = pending_factory(initial_estimate, arm_state, 0, 0.0)
+            except BaseException:
+                # R2-04：首工厂位于主 try 之前，异常边界必须覆盖并原样重抛。
+                logger.exception("EpisodeRunner: 首响应工厂（首帧）抛出异常")
+                raise
+            pending_factory = None
+            self._timed_first_estimate = initial_estimate
+            self._timed_first_estimate_step = 0
+            # R2-01：首帧就绪事件发生在 0 号物理步 / runtime=0.0。
+            self._timed_first_estimate_ready_runtime_s = 0.0
+            self._timed_first_estimate_ready_physical_step = 0
+            self._timed_uninstalled_candidate = response
+            release_runtime = getattr(response, "release_runtime_s", None)
+            if release_runtime is not None:
+                release_runtime = validate_runtime_s(
+                    release_runtime, name="release_runtime_s"
+                )
+            if serve_runtime_s is None and release_runtime is None:
+                raise ValueError("W=None 时 D0 必须有限（规范 §2.2）")
+            factory_stop = self._stop_requested(
+                deadline_monotonic, cancellation
+            )
+            if factory_stop is not None:
+                # R1-04：工厂返回后先复查协作边界；命中取消/绝对截止只
+                # 锁存事实，不新增 release/apply 规划或执行事件。
+                self._latch_stop(factory_stop)
+                stop_reason = factory_stop
+                self._stop_uninstalled_candidate(
+                    self._timed_uninstalled_candidate
+                )
+                self._timed_uninstalled_candidate = None
         first_terminal: str | None = None
         if stop_reason is None:
             if serve_runtime_s is not None:
                 serve_at = float(serve_runtime_s)
-                if release_runtime is not None and (
-                    release_runtime <= serve_at
+                if (
+                    response is not None
+                    and release_runtime is not None
+                    and release_runtime <= serve_at
                 ):
                     # C2：D0 是虚拟可见事件，不按准备墙钟 sleep；准备墙钟
                     # 只作为证据保留。真实 deadline/cancel 已在进入本分支
@@ -1232,11 +1542,9 @@ class EpisodeRunner:
                             if release_outcome == "error"
                             else "unreachable"
                         )
-            else:
-                if release_runtime is None:  # pragma: no cover - 校验已排除
-                    raise RuntimeError(
-                        "W=None 的 timed 模式必须先有有限 D0（规范 §2.2）"
-                    )
+            elif response is not None:
+                if release_runtime is None:
+                    raise ValueError("首响应缺少 release_runtime_s，无法释放")
                 release_value = float(release_runtime)
                 # C2：W=None 的释放同样是虚拟事件，不等待准备墙钟。
                 release_outcome = self._timed_release(
@@ -1259,6 +1567,15 @@ class EpisodeRunner:
                     # 仅普通拒绝时没有物理步可重提，也不能借用隐藏
                     # 目标继续规划；未发球结束并记录 no_usable_initial_plan。
                     stop_reason = "no_usable_initial_plan"
+            else:
+                # W=None 且首输入尚未就绪：发球前不推进物理，样本不会更新，
+                # 无法在不伪造速度/不隐藏预演的前提下得到可发球首计划。
+                stop_reason = "no_usable_initial_plan"
+                # R2-01：只对计划限定的位置-only 组合保留 requires_serving；
+                # 其余停止/未知/映射缺失沿 provider 真实原因记录。
+                # R3-03：门控预热/no_observation 属位置-only 组合，归为
+                # requires_serving；传感器未运行/映射未知等真实原因透传。
+                no_usable_initial_reason = self._serving_unavailable_reason()
 
         # R1-04：release/accept 已完成但尚未 serve/activate 之间，协作
         # 取消或真实截止仍必须生效；已发生的交付事实（released/visible/
@@ -1300,6 +1617,11 @@ class EpisodeRunner:
         serve_runtime_value: float = (
             float(serve_at) if serve_at is not None else 0.0
         )
+        # R1-01：感知/查询统一使用物理执行时域（发球后 n·dt）；runtime 仅
+        # 用于可见性/D0/截止调度。发球时刻即物理 0。
+        self._serve_runtime = (
+            float(serve_runtime_value) if served else None
+        )
 
         try:
             while (
@@ -1322,6 +1644,79 @@ class EpisodeRunner:
                         deadline_monotonic, cancellation
                     )
                     break
+                if (
+                    response is None
+                    and pending_factory is not None
+                    and (
+                        plan_deadline_step is None
+                        or step_count < int(plan_deadline_step)
+                    )
+                ):
+                    # n >= H 时不再启动新的首准备（固定时间合同：首计划
+                    # 只有在规划截止前就绪才有意义）。
+                    estimate_runtime = (
+                        serve_runtime_value + step_count * dt_value
+                    )
+                    estimate_now, _ = self._read_ball_estimate(
+                        step_count,
+                        self._perception_state_at(estimate_runtime),
+                    )
+                    if estimate_now is None:
+                        # R2-01：逐步记录首估计不可用的真实原因（终态兜底）。
+                        self._timed_initial_unavailable_events.append(
+                            (
+                                int(step_count),
+                                self._initial_estimate_unavailable_reason()
+                                or "initial_estimate_not_ready",
+                                int(step_count),
+                            )
+                        )
+                    if estimate_now is not None:
+                        try:
+                            response = pending_factory(
+                                estimate_now,
+                                self._executor.get_arm_state(),
+                                int(step_count),
+                                float(estimate_runtime),
+                            )
+                        except BaseException:
+                            logger.exception(
+                                "EpisodeRunner: 首响应工厂（晚就绪）抛出异常"
+                            )
+                            raise
+                        pending_factory = None
+                        self._timed_first_estimate = estimate_now
+                        self._timed_first_estimate_step = int(step_count)
+                        # R2-01：记录真实就绪（factory 返回）运行时与物理步，
+                        # 不用发球时刻反推。
+                        self._timed_first_estimate_ready_runtime_s = float(
+                            estimate_runtime
+                        )
+                        self._timed_first_estimate_ready_physical_step = int(
+                            step_count
+                        )
+                        # R2-04：未安装候选在取消/超时/异常路径恰好清理一次。
+                        self._timed_uninstalled_candidate = response
+                        release_runtime = getattr(
+                            response, "release_runtime_s", None
+                        )
+                        if release_runtime is not None:
+                            release_runtime = validate_runtime_s(
+                                release_runtime, name="release_runtime_s"
+                            )
+                        factory_stop = self._stop_requested(
+                            deadline_monotonic, cancellation
+                        )
+                        if factory_stop is not None:
+                            # R1-04：工厂返回后先复查协作边界；命中时不
+                            # 进入本迭代的 release/apply 分支（R2-04 清理候选）。
+                            self._latch_stop(factory_stop)
+                            stop_reason = factory_stop
+                            self._stop_uninstalled_candidate(
+                                self._timed_uninstalled_candidate
+                            )
+                            self._timed_uninstalled_candidate = None
+                            break
                 if (
                     not release_done
                     and release_runtime is not None
@@ -1372,6 +1767,10 @@ class EpisodeRunner:
                     # 规划截止结束尝试（等待不重置期限），随后受检停止观察。
                     if step_count >= plan_deadline:
                         stop_reason = "no_usable_initial_plan"
+                        no_usable_initial_reason = (
+                            self._initial_estimate_unavailable_reason()
+                            or "initial_estimate_not_ready"
+                        )
                         break
                     # 已交付但仅普通拒绝：保留未绑定规划服务，在真实控制
                     # 边界（宿主按 r = L + n·dt 推进）从当前观测重提；每个
@@ -1379,17 +1778,41 @@ class EpisodeRunner:
                     # ready（R2-01），也不在发球前阻塞等待。
                     service_mpc = self._mpc
                     if release_done and service_mpc is not None:
-                        ball_service = self._perception.get_ball_state(
-                            step=step_count
+                        runtime_service = (
+                            serve_runtime_value + step_count * dt_value
                         )
+                        service_estimate: BallEstimate | None = None
+                        if perception_mode:
+                            service_estimate, ball_service = (
+                                self._read_ball_estimate(
+                                    step_count,
+                                    self._perception_state_at(
+                                        runtime_service
+                                    ),
+                                )
+                            )
+                        else:
+                            ball_service = self._read_ball_state(
+                                step_count,
+                                self._perception_state_at(runtime_service),
+                            )
                         arm_service = self._executor.get_arm_state()
                         if ball_service is not None:
-                            service_result = service_mpc.step(
-                                ball_service[0],
-                                ball_service[1],
-                                arm_service,
-                                physical_step=int(step_count),
-                            )
+                            if service_estimate is not None:
+                                service_result = service_mpc.step(
+                                    ball_service[0],
+                                    ball_service[1],
+                                    arm_service,
+                                    physical_step=int(step_count),
+                                    ball_estimate=service_estimate,
+                                )
+                            else:
+                                service_result = service_mpc.step(
+                                    ball_service[0],
+                                    ball_service[1],
+                                    arm_service,
+                                    physical_step=int(step_count),
+                                )
                             self._latch_planning_failure(service_mpc)
                             if self._planning_failed:
                                 stop_reason = "planner_error"
@@ -1421,8 +1844,11 @@ class EpisodeRunner:
                                 )
                 if not controller_ready:
                     arm_state = self._executor.get_arm_state()
-                    ball_now = self._perception.get_ball_state(
-                        step=step_count
+                    runtime_wait = (
+                        serve_runtime_value + step_count * dt_value
+                    )
+                    ball_now = self._read_ball_state(
+                        step_count, self._perception_state_at(runtime_wait)
                     )
                     wait_control = self._timed_executor().wait_hold_control(
                         arm_state, q_hold=q_hold
@@ -1476,7 +1902,17 @@ class EpisodeRunner:
                             stop_reason = step_stop
                         break
                     continue
-                ball = self._perception.get_ball_state(step=step_count)
+                runtime_step = (
+                    serve_runtime_value + step_count * dt_value
+                )
+                step_state_at = self._perception_state_at(runtime_step)
+                step_estimate: BallEstimate | None = None
+                if perception_mode:
+                    step_estimate, ball = self._read_ball_estimate(
+                        step_count, step_state_at
+                    )
+                else:
+                    ball = self._read_ball_state(step_count, step_state_at)
                 arm_state = self._executor.get_arm_state()
                 if ball is None:
                     stop_reason = "no_ball"
@@ -1485,6 +1921,12 @@ class EpisodeRunner:
                     # R2-01：等待期服务步在同一真实边界接纳后，当边界
                     # 直接使用其控制（不再重复 step/重提）。
                     result = service_result
+                elif step_estimate is not None:
+                    result = self._mpc.step(
+                        ball[0], ball[1], arm_state,
+                        physical_step=step_count,
+                        ball_estimate=step_estimate,
+                    )
                 else:
                     result = self._mpc.step(
                         ball[0], ball[1], arm_state,
@@ -1647,6 +2089,10 @@ class EpisodeRunner:
                 "次数=%d），清理控制器后原样重抛",
                 self._timed_completed_execute_calls,
             )
+            self._stop_uninstalled_candidate(
+                getattr(self, "_timed_uninstalled_candidate", None)
+            )
+            self._timed_uninstalled_candidate = None
             if self._mpc is not None:
                 try:
                     self._mpc.stop()
@@ -1656,6 +2102,15 @@ class EpisodeRunner:
         else:
             if self._mpc is not None:
                 self._mpc.stop()
+            else:
+                # R3-01：首响应携带的错误/超期候选若从未 attach，正常终态
+                # 也必须闭合所有权；未安装候选与已绑定控制器互斥，不重复 stop。
+                uninstalled_candidate = getattr(
+                    self, "_timed_uninstalled_candidate", None
+                )
+                if uninstalled_candidate is not None:
+                    self._stop_uninstalled_candidate(uninstalled_candidate)
+                    self._timed_uninstalled_candidate = None
             for hook in self._on_done_hooks:
                 hook(
                     _TimedStepView(
@@ -1709,6 +2164,51 @@ class EpisodeRunner:
         }
         if self._planner_error is not None:
             metrics["planner_error"] = str(self._planner_error)
+        if perception_mode:
+            first_estimate = getattr(self, "_timed_first_estimate", None)
+            first_estimate_step = getattr(
+                self, "_timed_first_estimate_step", None
+            )
+            estimate_facts: dict[str, object] = {
+                "perception_mode": True,
+                "first_estimate_available": first_estimate is not None,
+                "first_estimate_physical_step": first_estimate_step,
+                # R2-01：记录首估计真正就绪（工厂返回）的运行时/物理步；
+                # W=None 时就绪可能早于发球，不能用发球时刻反推。
+                "first_estimate_ready_runtime_s": getattr(
+                    self, "_timed_first_estimate_ready_runtime_s", None
+                ),
+                "first_estimate_ready_physical_step": getattr(
+                    self, "_timed_first_estimate_ready_physical_step", None
+                ),
+                "initial_unavailable_steps": [
+                    {"physical_step": int(step), "reason": str(reason)}
+                    for step, reason, _physical_step in getattr(
+                        self, "_timed_initial_unavailable_events", []
+                    )
+                ],
+            }
+            if first_estimate is not None:
+                estimate_facts.update(
+                    {
+                        "sample_id": tuple(
+                            int(value) for value in first_estimate.sample_id
+                        ),
+                        "observed_at": float(first_estimate.observed_at),
+                        "state_at": float(first_estimate.state_at),
+                        "source": str(first_estimate.source),
+                    }
+                )
+            if no_usable_initial_reason is not None:
+                estimate_facts["unavailable_reason"] = (
+                    no_usable_initial_reason
+                )
+            elif not estimate_facts["first_estimate_available"]:
+                estimate_facts["unavailable_reason"] = (
+                    self._initial_estimate_unavailable_reason()
+                    or "initial_estimate_not_ready"
+                )
+            metrics["timing_initial_estimate"] = estimate_facts
         if execution_stop_reason is not None:
             metrics["execution_stop_reason"] = str(execution_stop_reason)
         observer = getattr(
@@ -1848,6 +2348,9 @@ class EpisodeRunner:
         *,
         deadline_monotonic: float | None = None,
         cancellation: CancellationToken | None = None,
+        initial_ball_estimate: BallEstimate | None = None,
+        ball_state_at_offset: float = 0.0,
+        now_provider: Callable[[], float] | None = None,
     ) -> dict:
         """运行完整 episode。
 
@@ -1866,6 +2369,15 @@ class EpisodeRunner:
                 到期/取消时只锁存取消事实；该令牌同样透传给签名支持
                 ``cancellation`` 的 ``advance_ball``（R3-03），使首飞推进的
                 内部物理步循环可在取消后立即停止。
+            initial_ball_estimate: 感知模式由准备阶段提供的首输入快照。
+                非 ``None`` 时本方法不再重置感知、不再重复首次采样/读默认
+                球态，并把同一快照交给 ``mpc.start``（同回合 reset 只发生
+                一次于准备阶段）；``None``（默认）保持原真值读取路径。
+            now_provider: 可选“本次球读取的真实当前时刻”提供者（秒，单调
+                时域）。真实入口传入 ``time.monotonic``，使每个物理边界的
+                ``observe``/查询使用调用边界实际时刻，避免用
+                ``offset + step·dt`` 伪匀步时钟代替真实读数；``None``
+                （默认）保持仿真物理步时域。
 
         协作检查点（每处先查取消、再查绝对 deadline；命中即锁存并立即停止新增
         普通步，不依赖下一轮循环顶）：
@@ -1944,7 +2456,7 @@ class EpisodeRunner:
             3. 不调用 on_done hooks、不汇总/返回 metrics、不进入恢复或评分。
 
             该边界之外（``perception.reset``、初始 ``get_arm_state``/
-            ``get_ball_state``、初始球不可用的 ``no_ball`` 早退）不新增 stop，
+            ``get_ball_estimate``、初始球不可用的 ``no_ball`` 早退）不新增 stop，
             行为保持原样；``no_ball`` 返回字典逐字不变。取消/超时只改变正常
             协作收敛路径，不改变异常清理合同（stop 仍只尝试一次）。
 
@@ -1975,13 +2487,57 @@ class EpisodeRunner:
         self._planning_failed = False
         self._planner_error = None
 
-        # 0. 重置门控状态（BallObservationGate 的 last_obs 等跨 episode 残留）
-        if hasattr(self._perception, "reset"):
-            self._perception.reset()
-
-        # 1. 读取初始状态
+        # R1-01：普通 run 没有 timed 虚拟发球，感知时刻即物理步时域；
+        # 显式清空发球基准，避免同一 runner 复用上一回合的虚拟时钟。
+        self._serve_runtime = None
+        self._ball_state_at_offset = float(ball_state_at_offset)
+        initial_estimate: BallEstimate | None = initial_ball_estimate
+        # R2-03a：估计模式由实际 provider 能力与真实快照决定，不能只凭参数；
+        # 直接 provider 也要把同一快照贯穿 start/step 与记录，真值路径不变。
+        estimate_mode = initial_ball_estimate is not None and (
+            self._accepts_ball_estimate(self._mpc.start)
+        )
+        self._ball_now_provider = now_provider
+        # 1. 读取初始状态（显式时刻；同一时刻只接纳一次）。
+        #    R3-02：普通回合的首个物理边界只 observe/query 一次——同一结果
+        #    既用于估计能力判定，也直接作为初始球状态/首快照；探测失败不再
+        #    触发第二次采样，避免同一回合出现两次 step0 读取。
         arm_state = self._executor.get_arm_state()
-        ball = self._perception.get_ball_state(step=0)
+        ball: tuple[np.ndarray, np.ndarray] | None
+        if initial_ball_estimate is not None:
+            ball = (
+                np.asarray(initial_ball_estimate.position, dtype=float),
+                np.asarray(initial_ball_estimate.velocity, dtype=float),
+            )
+        else:
+            # 0. 感知初始化：普通真值路径由 runner 复位；感知模式沿用准备阶段
+            #    已完成的一次 reset/首采样，不再重置（同一回合只 reset 一次）。
+            if hasattr(self._perception, "reset"):
+                self._perception.reset()
+            read_time = self._ball_read_time(0)
+            ball = None
+            if self._accepts_ball_estimate(self._mpc.start):
+                probe_estimate: BallEstimate | None = None
+                probe_ball: tuple[np.ndarray, np.ndarray] | None = None
+                try:
+                    probe_estimate, probe_ball = self._read_ball_estimate(
+                        0, read_time
+                    )
+                except (AttributeError, TypeError):
+                    probe_estimate, probe_ball = None, None
+                # R2-03a：真值 provider 显式声明不由观测派生估计；其余能返回
+                # 快照的 provider（直接构造/适配层）一律按同一快照进入估计模式，
+                # 不以 source 文本猜测能力。
+                if probe_estimate is not None and (
+                    self._provider_estimates_from_observations()
+                ):
+                    estimate_mode = True
+                    initial_estimate = probe_estimate
+                # 同一次读取的读值直接复用；provider 无可用估计时保持 None，
+                # 由下方 no_ball 早退，不进行二次探测采样。
+                ball = probe_ball
+            else:
+                ball = self._read_ball_state(0, read_time)
         if ball is None:
             logger.error("EpisodeRunner: 初始球状态不可用")
             return {
@@ -2017,7 +2573,13 @@ class EpisodeRunner:
             else:
                 # 2. 启动 MPC（首次同步规划；计时供不冻结模式折算球飞行步数）
                 t_first_plan = time.perf_counter()
-                self._mpc.start(ball[0], ball[1], arm_state)
+                if estimate_mode:
+                    self._mpc.start(
+                        ball[0], ball[1], arm_state,
+                        ball_estimate=initial_estimate,
+                    )
+                else:
+                    self._mpc.start(ball[0], ball[1], arm_state)
                 first_plan_s = time.perf_counter() - t_first_plan
 
             # 2.1 协作检查点 1：首规划返回后。取消优先于超时；命中时锁存并
@@ -2102,7 +2664,16 @@ class EpisodeRunner:
                     break
 
                 # 感知（step 透传给观测门控做观测间隔判定）
-                ball = self._perception.get_ball_state(step=step_count)
+                # R2-06：活动入口已声明同一回合时域的首状态时刻，可加偏移；
+                # 默认 0（旧路径逐字节不变）。
+                step_time = self._ball_read_time(step_count)
+                step_estimate: BallEstimate | None = None
+                if estimate_mode:
+                    step_estimate, ball = self._read_ball_estimate(
+                        step_count, step_time
+                    )
+                else:
+                    ball = self._read_ball_state(step_count, step_time)
                 arm_state = self._executor.get_arm_state()
 
                 if ball is None:
@@ -2138,7 +2709,13 @@ class EpisodeRunner:
                     break
 
                 # 规划（ball 已确认非 None，arm_state 可被 hook 修改）
-                result = self._mpc.step(ball[0], ball[1], ctx.arm_state)
+                if step_estimate is None:
+                    result = self._mpc.step(ball[0], ball[1], ctx.arm_state)
+                else:
+                    result = self._mpc.step(
+                        ball[0], ball[1], ctx.arm_state,
+                        ball_estimate=step_estimate,
+                    )
                 ctx.mpc_result = result
 
                 # 检查点 6：``mpc.step`` 返回后、任何 post_plan hook/安全滤波/
@@ -2468,6 +3045,15 @@ class EpisodeRunner:
                 metrics["planning_failed"] = True
                 metrics["planner_error"] = self._planner_error or "planner_error"
 
+            if estimate_mode and initial_estimate is not None:
+                metrics["initial_ball_estimate"] = {
+                    "sample_id": tuple(
+                        int(value) for value in initial_estimate.sample_id
+                    ),
+                    "observed_at": float(initial_estimate.observed_at),
+                    "state_at": float(initial_estimate.state_at),
+                    "source": str(initial_estimate.source),
+                }
             logger.info(
                 "EpisodeRunner 完成: total_steps=%s safe_steps=%s mpc_done=%s stop_reason=%s",
                 metrics.get("total_steps"),
