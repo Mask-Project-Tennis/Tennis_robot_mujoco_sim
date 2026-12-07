@@ -30,6 +30,7 @@ from src.ilqt.mpc_controller import MPCController
 from src.perception.types import BallEstimate
 from src.sim.episode import preparation as preparation_module
 from src.sim.episode.assembly import (
+    InitialResponse,
     _construct_mpc,
     prepare_initial_response,
 )
@@ -211,6 +212,119 @@ def test_first_delay_includes_target_preparation(monkeypatch: pytest.MonkeyPatch
     assert response.has_result() is False
     response.advance_to(0.5)
     assert response.has_result() is True
+
+
+class _CountingCandidate:
+    """首响应候选清理替身：只记录 stop 次数，可按需让清理自身抛错。"""
+
+    def __init__(self, *, fail_stop: bool = False) -> None:
+        self.stop_calls = 0
+        self.fail_stop = fail_stop
+
+    def stop(self) -> None:
+        self.stop_calls += 1
+        if self.fail_stop:
+            raise RuntimeError("cleanup boom")
+
+
+def _make_initial_response(
+    *,
+    mpc: Any | None,
+    release_runtime_s: float | None = 0.2,
+    outcome: str = "ok",
+    request: Any | None = None,
+    result: Any | None = None,
+) -> InitialResponse:
+    """构造真实 InitialResponse（测试只注入最小事实，不实现第二份协议）。"""
+    return InitialResponse(
+        target=SimpleNamespace(initial_hitting_tube=None),
+        mpc=mpc,
+        request=request if request is not None else SimpleNamespace(step=0),
+        result=result if result is not None else SimpleNamespace(),
+        outcome=outcome,
+        release_runtime_s=release_runtime_s,
+        error=None if outcome == "ok" else "fake_error",
+        preparation_wall_s=0.0,
+    )
+
+
+def test_initial_response_close_before_visibility_stops_once() -> None:
+    """S1：未可见即关闭时只尝试一次 stop，且关闭不产生交付/接纳事实。"""
+    candidate = _CountingCandidate()
+    response = _make_initial_response(mpc=candidate)
+
+    assert response.has_result() is False
+    response.close()
+    response.close()
+
+    assert candidate.stop_calls == 1
+    # 关闭不是交付：到期后仍拿不到整包，也不能再接管。
+    response.advance_to(0.2)
+    assert response.has_result() is False
+    assert response.release() is None
+    with pytest.raises(RuntimeError):
+        response.take_controller()
+    assert candidate.stop_calls == 1
+
+    # 关闭不改写历史准备事实：controller_created / ready 仍是既有值。
+    snapshot = response.timing_snapshot()
+    assert snapshot["controller_created"] is True
+    assert snapshot["ready_runtime_s"] == pytest.approx(0.2)
+
+
+def test_initial_response_take_transfers_cleanup_without_rewriting_facts() -> None:
+    """S1：接管返回同一候选并转移清理责任；take/close 不改写时序事实。"""
+    candidate = _CountingCandidate()
+    response = _make_initial_response(mpc=candidate)
+
+    # 未交付/未可见时不能提前接管。
+    with pytest.raises(RuntimeError):
+        response.take_controller()
+    response.advance_to(0.19)
+    assert response.has_result() is False
+    with pytest.raises(RuntimeError):
+        response.take_controller()
+
+    response.advance_to(0.2)
+    snapshot_before = response.timing_snapshot()
+    package = response.release()
+    assert package is not None
+    assert package.mpc is candidate
+    taken = response.take_controller()
+    assert taken is candidate
+    # 重复接管非法；已移交后 close 不得再次 stop。
+    with pytest.raises(RuntimeError):
+        response.take_controller()
+    response.close()
+    assert candidate.stop_calls == 0
+    # 调用方接管后自行停止一次。
+    taken.stop()
+    assert candidate.stop_calls == 1
+    # take/close 不改写历史事实，快照前后一致。
+    assert response.timing_snapshot() == snapshot_before
+
+    # 无候选可接管同样是非法的。
+    empty = _make_initial_response(mpc=None, release_runtime_s=0.0)
+    empty.advance_to(0.0)
+    assert empty.release() is not None
+    with pytest.raises(RuntimeError):
+        empty.take_controller()
+    empty.close()
+
+
+def test_initial_response_cleanup_failure_is_not_retried() -> None:
+    """S1：候选 stop 抛错时只尝试一次、不重试、不再可交付。"""
+    candidate = _CountingCandidate(fail_stop=True)
+    response = _make_initial_response(mpc=candidate)
+
+    response.close()
+    response.close()
+
+    assert candidate.stop_calls == 1
+    response.advance_to(0.2)
+    assert response.release() is None
+    with pytest.raises(RuntimeError):
+        response.take_controller()
 
 
 def test_deferred_first_result_does_not_install_early(
@@ -677,6 +791,7 @@ class _TimedFakeMpc:
         self.accepted_steps: list[int] = []
         self.step_calls = 0
         self.stopped = False
+        self.stop_calls = 0
         self.timed_stop_reason: str | None = None
         self._stop_at = stop_at
         self._stop_reason = stop_reason
@@ -738,12 +853,19 @@ class _TimedFakeMpc:
 
     def stop(self) -> None:
         self.stopped = True
+        self.stop_calls += 1
 
     def diagnostic_snapshot(self) -> dict[str, object]:
         return {"step_calls": self.step_calls}
 
 
-class _TimedResponse:
+class _TimedResponse(InitialResponse):
+    """真实 InitialResponse 子类：只记录 release 调用（测试观测用）。
+
+    S2：响应替身以真实 ``InitialResponse`` 承载轻量事实，不在 tests 重复
+    实现资源交接协议；``released`` 仅保留给既有断言观测。
+    """
+
     def __init__(
         self,
         *,
@@ -752,25 +874,23 @@ class _TimedResponse:
         mpc: object | None = None,
         preparation_wall_s: float = 0.01,
     ) -> None:
-        self.release_runtime_s = release_runtime_s
-        self.preparation_wall_s = preparation_wall_s
         self.released = False
-        self._package = SimpleNamespace(
-            outcome=outcome,
-            mpc=mpc,
-            request=SimpleNamespace(),
-            result=SimpleNamespace(),
+        super().__init__(
             target=SimpleNamespace(initial_hitting_tube=None),
+            mpc=mpc,
+            request=None if mpc is None else SimpleNamespace(),
+            result=None if mpc is None else SimpleNamespace(outcome=outcome),
+            outcome=outcome,
+            release_runtime_s=release_runtime_s,
+            error=None if outcome == "ok" else f"timed_first_response_{outcome}",
+            preparation_wall_s=preparation_wall_s,
         )
 
-    @property
-    def has_result(self) -> bool:
-        return not self.released
-
     def release(self) -> Any:
-        assert not self.released
-        self.released = True
-        return self._package
+        package = super().release()
+        if package is not None:
+            self.released = True
+        return package
 
 
 class _TimedCancellation:
@@ -781,18 +901,587 @@ class _TimedCancellation:
         return self._cancelled
 
 
-def _make_timed_runner(*, executor=None, safety=None, timing=None):
+def _make_timed_runner(
+    *,
+    executor=None,
+    safety=None,
+    timing=None,
+    perception=None,
+    on_done_hooks=None,
+):
     from src.ilqt.episode_runner import EpisodeRunner
 
     executor = executor if executor is not None else _TimedFakeExecutor()
     safety = safety if safety is not None else _TimedFakeSafety()
     runner = EpisodeRunner(
         mpc=None,
-        perception=_TimedFakePerception(),
+        perception=(
+            perception if perception is not None else _TimedFakePerception()
+        ),
         safety=safety,
         executor=executor,
+        on_done_hooks=on_done_hooks,
     )
     return runner, executor, safety
+
+
+class _RaisingBindExecutor(_TimedFakeExecutor):
+    """bind_controller 抛错：验证接管后绑定失败保留原异常并只 stop 一次。"""
+
+    def __init__(self, error: BaseException) -> None:
+        super().__init__()
+        self._bind_error = error
+
+    def bind_controller(
+        self, mpc: object, *, initial_hitting_tube: object = None
+    ) -> None:
+        del mpc, initial_hitting_tube
+        raise self._bind_error
+
+
+class _RaisingActivateMpc(_TimedFakeMpc):
+    """activate_timed_serving 抛错：验证发球激活失败保留原异常并只 stop 一次。"""
+
+    def __init__(self, error: BaseException) -> None:
+        super().__init__()
+        self._activate_error = error
+
+    def activate_timed_serving(self, *args: object, **kwargs: object) -> None:
+        del args, kwargs
+        raise self._activate_error
+
+
+def test_timed_parameter_validation_failure_leaves_response_to_caller() -> None:
+    """S2：纯参数校验失败不取得响应资源，响应仍归调用方可交付。"""
+    from src.ilqt.plan_timing import TimingExperimentSpec
+
+    candidate = _CountingCandidate()
+    response = _make_initial_response(mpc=candidate, release_runtime_s=0.0)
+    runner, _executor, _safety = _make_timed_runner()
+
+    with pytest.raises(ValueError):
+        runner.run_timed(
+            response=response,
+            timing=TimingExperimentSpec(None, 0.0, (0.0,), "jt"),
+            serve_runtime_s=0.0,
+            observation_steps=0,
+            main_cutoff_step=40,
+            dt=0.1,
+        )
+
+    assert candidate.stop_calls == 0
+    response.advance_to(0.0)
+    package = response.release()
+    assert package is not None
+    assert package.mpc is candidate
+    assert response.take_controller() is candidate
+
+
+@pytest.mark.parametrize("failure", ("bind", "activate"))
+def test_timed_handoff_failure_preserves_original_error_and_stops_once(
+    failure: str,
+) -> None:
+    """S2：接管后 bind/activate 抛错只 stop 一次，原异常对象原样保留。"""
+    from src.ilqt.plan_timing import TimingExperimentSpec
+
+    error = RuntimeError(f"{failure} boom")
+    mpc = _RaisingActivateMpc(error) if failure == "activate" else _TimedFakeMpc()
+    executor = (
+        _RaisingBindExecutor(error) if failure == "bind" else _TimedFakeExecutor()
+    )
+    runner, _executor, _safety = _make_timed_runner(executor=executor)
+    response = _TimedResponse(release_runtime_s=0.0, mpc=mpc)
+
+    with pytest.raises(RuntimeError) as caught:
+        runner.run_timed(
+            response=response,
+            timing=TimingExperimentSpec(None, 0.0, (0.0,), "jt"),
+            serve_runtime_s=0.0,
+            observation_steps=4,
+            main_cutoff_step=40,
+            dt=0.1,
+        )
+
+    assert caught.value is error
+    # 接管后 clean-up 只属于 Runner：恰好一次 stop，响应 close 不再重复。
+    assert mpc.stop_calls == 1
+
+
+# ── R1-fix R1-01：run_timed 已取得资源后的异常/清理覆盖 ──
+
+
+def _timed_spec() -> Any:
+    """R1-fix 紧凑 spec：W 由调用方传入，首响应延迟由响应 D0 决定。"""
+    from src.ilqt.plan_timing import TimingExperimentSpec
+
+    return TimingExperimentSpec(None, 0.0, (0.0,), "jt")
+
+
+class _RaisingResetPerception(_TimedFakePerception):
+    """感知 reset 抛错：主 try 内、预建响应尚未交付时的清理边界。"""
+
+    def __init__(self, error: BaseException) -> None:
+        super().__init__()
+        self._error = error
+
+    def reset(self) -> None:
+        raise self._error
+
+
+class _RaisingEstimatePerception(_TimedFakePerception):
+    """初始估计读取抛错：非工厂路径的主 try 内读取边界。"""
+
+    def __init__(self, error: BaseException) -> None:
+        super().__init__()
+        self._error = error
+
+    def get_ball_estimate(
+        self, step: int = 0, *, state_at: float = 0.0
+    ) -> BallEstimate | None:
+        del step, state_at
+        raise self._error
+
+
+class _DelayedEstimatePerception(_TimedFakePerception):
+    """前 ``none_calls`` 次估计读取返回 None，随后返回固定估计（晚到工厂分支）。"""
+
+    def __init__(self, *, none_calls: int = 1) -> None:
+        super().__init__()
+        self._none_calls = int(none_calls)
+        self.estimate_calls = 0
+
+    def get_ball_estimate(
+        self, step: int = 0, *, state_at: float = 0.0
+    ) -> BallEstimate | None:
+        self.estimate_calls += 1
+        if self.estimate_calls <= self._none_calls:
+            return None
+        return super().get_ball_estimate(step=step, state_at=state_at)
+
+
+class _NoBallPerception(_TimedFakePerception):
+    """初始观测无球：验证 no_ball 早退不把未交付响应当正常收尾。"""
+
+    def get_ball_estimate(
+        self, step: int = 0, *, state_at: float = 0.0
+    ) -> BallEstimate | None:
+        del step, state_at
+        return None
+
+
+class _RaisingArmStateExecutor(_TimedFakeExecutor):
+    """执行器初态读取抛错：主 try 内、预建响应尚未交付。"""
+
+    def __init__(self, error: BaseException) -> None:
+        super().__init__()
+        self._error = error
+
+    def get_arm_state(self) -> np.ndarray:
+        raise self._error
+
+
+class _RaisingReleaseResponse(_TimedResponse):
+    """release 抛错：交付未完成，响应仍持有候选。"""
+
+    def __init__(
+        self,
+        *,
+        release_runtime_s: float | None,
+        mpc: object,
+        error: BaseException,
+    ) -> None:
+        super().__init__(release_runtime_s=release_runtime_s, mpc=mpc)
+        self._error = error
+
+    def release(self) -> Any:
+        raise self._error
+
+
+class _RaisingCloseResponse(_TimedResponse):
+    """close 在正常关闭候选后再抛错：验证主异常不被清理失败覆盖。"""
+
+    def __init__(
+        self,
+        *,
+        release_runtime_s: float | None,
+        mpc: object,
+        error: BaseException,
+    ) -> None:
+        super().__init__(release_runtime_s=release_runtime_s, mpc=mpc)
+        self._error = error
+
+    def close(self) -> None:
+        super().close()
+        raise self._error
+
+
+class _RaisingAcceptMpc(_TimedFakeMpc):
+    """accept_timed_result 抛错：保留原异常且不接管候选。"""
+
+    def __init__(self, error: BaseException) -> None:
+        super().__init__()
+        self._error = error
+        self.accept_calls = 0
+
+    def accept_timed_result(
+        self,
+        result: object,
+        *,
+        physical_step: int,
+        host_runtime_s: float | None = None,
+    ) -> str:
+        del result, physical_step, host_runtime_s
+        self.accept_calls += 1
+        raise self._error
+
+
+class _RaisingAcceptStopMpc(_TimedFakeMpc):
+    """accept 抛主异常，stop 记录一次并可再抛清理异常（同时失败场景）。"""
+
+    def __init__(
+        self,
+        accept_error: BaseException,
+        stop_error: BaseException | None = None,
+    ) -> None:
+        super().__init__()
+        self._accept_error = accept_error
+        self._stop_error = stop_error
+
+    def accept_timed_result(
+        self,
+        result: object,
+        *,
+        physical_step: int,
+        host_runtime_s: float | None = None,
+    ) -> str:
+        del result, physical_step, host_runtime_s
+        raise self._accept_error
+
+    def stop(self) -> None:
+        self.stop_calls += 1
+        if self._stop_error is not None:
+            raise self._stop_error
+
+
+class _RecordingStopMpc(_TimedFakeMpc):
+    """stop 记录共享事件序列；可让 stop 自身抛错（正常收尾失败）。"""
+
+    def __init__(
+        self,
+        events: list[str],
+        error: BaseException | None = None,
+    ) -> None:
+        super().__init__()
+        self._events = events
+        self._error = error
+
+    def stop(self) -> None:
+        self.stop_calls += 1
+        self._events.append("stop")
+        if self._error is not None:
+            raise self._error
+
+
+class _RecordingMetricsExecutor(_TimedFakeExecutor):
+    """get_metrics 记录共享事件序列；可抛 BaseException（metrics 汇总失败）。"""
+
+    def __init__(
+        self,
+        events: list[str],
+        error: BaseException | None = None,
+    ) -> None:
+        super().__init__()
+        self._events = events
+        self._error = error
+        self.get_metrics_calls = 0
+
+    def get_metrics(self) -> dict[str, object]:
+        self.get_metrics_calls += 1
+        self._events.append("metrics")
+        if self._error is not None:
+            raise self._error
+        return super().get_metrics()
+
+
+@pytest.mark.parametrize("site", ("reset", "arm_state", "initial_read"))
+def test_timed_prologue_exception_closes_prebuilt_response_once(
+    site: str,
+) -> None:
+    """R1-01：预建响应在 reset/初态读取/初始读取故障时恰一次关闭。"""
+    error = KeyboardInterrupt(f"{site} boom")
+    candidate = _CountingCandidate()
+    response = _TimedResponse(release_runtime_s=0.0, mpc=candidate)
+    done: list[str] = []
+    perception: Any = _TimedFakePerception()
+    executor: _TimedFakeExecutor = _TimedFakeExecutor()
+    if site == "reset":
+        perception = _RaisingResetPerception(error)
+    elif site == "arm_state":
+        executor = _RaisingArmStateExecutor(error)
+    else:
+        perception = _RaisingEstimatePerception(error)
+    runner, executor, _safety = _make_timed_runner(
+        executor=executor,
+        perception=perception,
+        on_done_hooks=[lambda _view: done.append("done")],
+    )
+
+    with pytest.raises(KeyboardInterrupt) as caught:
+        runner.run_timed(
+            response=response,
+            timing=_timed_spec(),
+            serve_runtime_s=0.0,
+            observation_steps=2,
+            main_cutoff_step=40,
+            dt=0.1,
+        )
+
+    assert caught.value is error
+    assert candidate.stop_calls == 1
+    # 未交付、未绑定、未执行、未进入正常 on_done 收尾。
+    assert response.released is False
+    assert executor.bound is None
+    assert executor.calls == []
+    assert done == []
+    assert runner._mpc is None
+
+
+def test_timed_no_ball_early_exit_does_not_run_done_hooks() -> None:
+    """R1-01：no_ball 早退只关闭未交付响应，不调用 on_done。"""
+    candidate = _CountingCandidate()
+    response = _TimedResponse(release_runtime_s=0.2, mpc=candidate)
+    done: list[str] = []
+    runner, executor, _safety = _make_timed_runner(
+        perception=_NoBallPerception(),
+        on_done_hooks=[lambda _view: done.append("done")],
+    )
+
+    metrics = runner.run_timed(
+        response=response,
+        timing=_timed_spec(),
+        serve_runtime_s=0.0,
+        observation_steps=2,
+        main_cutoff_step=40,
+        dt=0.1,
+    )
+
+    assert metrics["stop_reason"] == "no_ball"
+    assert metrics["error"] == "no_ball"
+    assert metrics["total_steps"] == 0
+    assert candidate.stop_calls == 1
+    assert response.released is False
+    assert executor.bound is None
+    assert executor.calls == []
+    assert done == []
+
+
+@pytest.mark.parametrize(
+    ("branch", "invalid_release", "expected_message"),
+    (
+        pytest.param("first_frame", None, "W=None", id="first_frame"),
+        pytest.param("late", -1.0, "release_runtime_s", id="late"),
+    ),
+)
+def test_timed_factory_return_validation_fault_closes_response_once(
+    branch: str,
+    invalid_release: float | None,
+    expected_message: str,
+) -> None:
+    """R1-01：工厂返回后的校验故障覆盖首帧/晚到两分支，候选恰一次关闭。"""
+    created: list[_TimedResponse] = []
+    candidate = _CountingCandidate()
+    perception: Any = (
+        _TimedFakePerception()
+        if branch == "first_frame"
+        else _DelayedEstimatePerception()
+    )
+    done: list[str] = []
+
+    def _factory(*_args: object) -> _TimedResponse:
+        response = _TimedResponse(
+            release_runtime_s=invalid_release, mpc=candidate
+        )
+        created.append(response)
+        return response
+
+    runner, executor, _safety = _make_timed_runner(
+        perception=perception,
+        on_done_hooks=[lambda _view: done.append("done")],
+    )
+    with pytest.raises(ValueError) as caught:
+        runner.run_timed(
+            first_response_factory=_factory,
+            timing=_timed_spec(),
+            serve_runtime_s=(None if branch == "first_frame" else 0.0),
+            observation_steps=2,
+            main_cutoff_step=40,
+            dt=0.1,
+        )
+
+    assert expected_message in str(caught.value)
+    assert len(created) == 1
+    assert candidate.stop_calls == 1
+    assert created[0].released is False
+    assert executor.bound is None
+    assert executor.calls == []
+    assert done == []
+    assert runner._mpc is None
+
+
+@pytest.mark.parametrize("site", ("release", "accept"))
+def test_timed_release_or_accept_fault_preserves_original_and_stops_once(
+    site: str,
+) -> None:
+    """R1-01：release/accept 抛 BaseException 保留原对象，候选恰一次关闭。"""
+    error = KeyboardInterrupt(f"{site} boom")
+    done: list[str] = []
+    if site == "release":
+        mpc: _TimedFakeMpc = _TimedFakeMpc()
+        response: _TimedResponse = _RaisingReleaseResponse(
+            release_runtime_s=0.0, mpc=mpc, error=error
+        )
+    else:
+        mpc = _RaisingAcceptMpc(error)
+        response = _TimedResponse(release_runtime_s=0.0, mpc=mpc)
+    runner, executor, _safety = _make_timed_runner(
+        on_done_hooks=[lambda _view: done.append("done")],
+    )
+
+    with pytest.raises(KeyboardInterrupt) as caught:
+        runner.run_timed(
+            response=response,
+            timing=_timed_spec(),
+            serve_runtime_s=0.0,
+            observation_steps=2,
+            main_cutoff_step=40,
+            dt=0.1,
+        )
+
+    assert caught.value is error
+    assert mpc.stop_calls == 1
+    assert executor.bound is None
+    assert executor.calls == []
+    assert done == []
+    if site == "release":
+        # 交付未完成；未进入 accept/activate。
+        assert response.released is False
+        assert mpc.activations == []
+        assert mpc.accepted_steps == []
+    else:
+        # 交付已完成（release 事实保留），但未接纳、未绑定、未激活。
+        assert response.released is True
+        assert mpc.activations == []
+        assert mpc.accepted_steps == []
+
+
+@pytest.mark.parametrize(
+    ("site", "cleanup"),
+    (
+        pytest.param("reset", "stop_fails", id="reset-stop-fails"),
+        pytest.param("reset", "close_fails", id="reset-close-fails"),
+        pytest.param("accept", "stop_fails", id="accept-stop-fails"),
+        pytest.param("accept", "close_fails", id="accept-close-fails"),
+    ),
+)
+def test_timed_primary_exception_survives_cleanup_failure(
+    site: str, cleanup: str
+) -> None:
+    """R1-01：主异常为 BaseException 且清理同时失败时仍保留原异常/一次清理。"""
+    primary = KeyboardInterrupt(f"{site} primary")
+    cleanup_error = RuntimeError(f"{cleanup} boom")
+    done: list[str] = []
+    stop_error = cleanup_error if cleanup == "stop_fails" else None
+    if site == "reset":
+        candidate = _CountingCandidate(
+            fail_stop=(cleanup == "stop_fails")
+        )
+        response: _TimedResponse
+        if cleanup == "close_fails":
+            response = _RaisingCloseResponse(
+                release_runtime_s=0.0, mpc=candidate, error=cleanup_error
+            )
+        else:
+            response = _TimedResponse(release_runtime_s=0.0, mpc=candidate)
+        perception: Any = _RaisingResetPerception(primary)
+    else:
+        candidate = _RaisingAcceptStopMpc(primary, stop_error)
+        if cleanup == "close_fails":
+            response = _RaisingCloseResponse(
+                release_runtime_s=0.0, mpc=candidate, error=cleanup_error
+            )
+        else:
+            response = _TimedResponse(release_runtime_s=0.0, mpc=candidate)
+        perception = _TimedFakePerception()
+    runner, executor, _safety = _make_timed_runner(
+        perception=perception,
+        on_done_hooks=[lambda _view: done.append("done")],
+    )
+
+    with pytest.raises(KeyboardInterrupt) as caught:
+        runner.run_timed(
+            response=response,
+            timing=_timed_spec(),
+            serve_runtime_s=0.0,
+            observation_steps=2,
+            main_cutoff_step=40,
+            dt=0.1,
+        )
+
+    assert caught.value is primary
+    assert candidate.stop_calls == 1
+    assert executor.bound is None
+    assert executor.calls == []
+    assert done == []
+
+
+@pytest.mark.parametrize("failure", ("stop", "done_hook", "metrics"))
+def test_timed_normal_cleanup_order_and_no_double_stop(failure: str) -> None:
+    """R1-01：正常 stop→on_done→metrics 次序保留，任一失败不二次 stop。"""
+    events: list[str] = []
+    errors: dict[str, BaseException] = {
+        "stop": RuntimeError("stop boom"),
+        "done_hook": RuntimeError("done boom"),
+        "metrics": KeyboardInterrupt("metrics boom"),
+    }
+    error = errors[failure]
+    mpc = _RecordingStopMpc(
+        events, error if failure == "stop" else None
+    )
+    executor = _RecordingMetricsExecutor(
+        events, error if failure == "metrics" else None
+    )
+
+    def _done_hook(_view: object) -> None:
+        events.append("done")
+        if failure == "done_hook":
+            raise error
+
+    runner, executor, _safety = _make_timed_runner(
+        executor=executor, on_done_hooks=[_done_hook]
+    )
+    response = _TimedResponse(release_runtime_s=0.0, mpc=mpc)
+
+    with pytest.raises(type(error)) as caught:
+        runner.run_timed(
+            response=response,
+            timing=_timed_spec(),
+            serve_runtime_s=0.0,
+            observation_steps=2,
+            main_cutoff_step=40,
+            dt=0.1,
+        )
+
+    assert caught.value is error
+    assert mpc.stop_calls == 1
+    assert len(executor.calls) == 2
+    if failure == "stop":
+        assert events == ["stop"]
+    elif failure == "done_hook":
+        assert events == ["stop", "done"]
+        assert executor.get_metrics_calls == 0
+    else:
+        assert events == ["stop", "done", "metrics"]
+        assert executor.get_metrics_calls == 1
 
 
 def test_finite_release_happens_while_first_plan_busy():
@@ -832,6 +1521,8 @@ def test_finite_release_happens_while_first_plan_busy():
     # 延迟激活使用发球后的绝对物理步，而不是把时间轴重置为 0。
     assert mpc.activations[-1]["physical_step"] == 2
     assert mpc.accepted_steps == [2]
+    # S2：applied 接管后由 Runner 唯一负责停止，正常收尾恰一次。
+    assert mpc.stop_calls == 1
 
 
 @pytest.mark.parametrize(

@@ -120,6 +120,8 @@ class _FakeMPC:
         ball_pos: np.ndarray,
         ball_vel: np.ndarray,
         arm_state: np.ndarray,
+        *,
+        ball_estimate: object | None = None,
     ) -> None:
         self.start_calls += 1
 
@@ -128,6 +130,8 @@ class _FakeMPC:
         ball_pos: np.ndarray,
         ball_vel: np.ndarray,
         arm_state: np.ndarray,
+        *,
+        ball_estimate: object | None = None,
     ) -> MPCStepResult:
         self._steps += 1
         if self._done_after is not None and self._steps >= self._done_after:
@@ -279,6 +283,8 @@ class _CancellingMPC(_FakeMPC):
         ball_pos: np.ndarray,
         ball_vel: np.ndarray,
         arm_state: np.ndarray,
+        *,
+        ball_estimate: object | None = None,
     ) -> MPCStepResult:
         self.step_calls += 1
         result = super().step(ball_pos, ball_vel, arm_state)
@@ -294,6 +300,8 @@ class _PlanningFailureMPC(_FakeMPC):
         ball_pos: np.ndarray,
         ball_vel: np.ndarray,
         arm_state: np.ndarray,
+        *,
+        ball_estimate: object | None = None,
     ) -> MPCStepResult:
         result = super().step(ball_pos, ball_vel, arm_state)
         self.planning_failed = True

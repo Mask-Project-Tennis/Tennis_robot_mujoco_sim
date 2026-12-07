@@ -296,10 +296,10 @@ class _RunnerMPC:
         self._done = False
         self.step_calls = 0
 
-    def start(self, ball_pos: Any, ball_vel: Any, arm_state: Any) -> None:
+    def start(self, ball_pos: Any, ball_vel: Any, arm_state: Any, *, ball_estimate: object | None = None) -> None:
         return None
 
-    def step(self, ball_pos: Any, ball_vel: Any, arm_state: Any) -> MPCStepResult:
+    def step(self, ball_pos: Any, ball_vel: Any, arm_state: Any, *, ball_estimate: object | None = None) -> MPCStepResult:
         self.step_calls += 1
         return MPCStepResult(
             u_cmd=np.zeros(_NU, dtype=np.float64), phase="far", k_hit=50,

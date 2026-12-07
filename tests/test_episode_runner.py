@@ -6,6 +6,7 @@ from typing import Any
 
 import numpy as np
 import pytest
+
 from src.ilqt.episode_runner import EpisodeRunner
 from src.ilqt.mpc_controller import MPCStepResult
 from src.ilqt.step_context import StepContext
@@ -188,9 +189,8 @@ def test_post_exec_hook_can_add_metrics():
 
 def test_mpc_controller_accepts_custom_strategy():
     """MPCController 应接受注入的自定义策略。"""
-    from src.ilqt.mpc_controller import MPCController, MPCConfig
-    from src.ilqt.strategy_config import StrategyConfig
     from src.ilqt.strategies.direction import ReflectDirection
+    from src.ilqt.strategy_config import StrategyConfig
 
     custom_direction = ReflectDirection(target_speed=3.0)
     # StrategyConfig 允许注入自定义策略，None 字段使用默认
@@ -232,7 +232,12 @@ class _RecordingMPC:
         self._done = False
 
     def start(
-        self, ball_pos: np.ndarray, ball_vel: np.ndarray, arm_state: np.ndarray
+        self,
+        ball_pos: np.ndarray,
+        ball_vel: np.ndarray,
+        arm_state: np.ndarray,
+        *,
+        ball_estimate: object | None = None,
     ) -> None:
         """记录启动；``fail_at="start"`` 时抛哨兵。"""
         self.start_calls += 1
@@ -240,7 +245,12 @@ class _RecordingMPC:
             raise self._sentinel
 
     def step(
-        self, ball_pos: np.ndarray, ball_vel: np.ndarray, arm_state: np.ndarray
+        self,
+        ball_pos: np.ndarray,
+        ball_vel: np.ndarray,
+        arm_state: np.ndarray,
+        *,
+        ball_estimate: object | None = None,
     ) -> MPCStepResult:
         """记录规划；``fail_at="step"`` 时抛哨兵；第 done_after 步后 done。"""
         self.step_calls += 1
@@ -285,7 +295,7 @@ class _RecordingExecutor:
         self.get_arm_state_calls += 1
         return np.zeros(12)
 
-    def advance_ball(self, dt: float) -> None:
+    def advance_ball(self, dt: float, *, deadline_monotonic: float | None = None, cancellation: object | None = None) -> None:
         """记录首次规划期间的球推进；``fail_at="advance_ball"`` 时抛哨兵。"""
         self.advance_ball_calls += 1
         if self._fail_at == "advance_ball":

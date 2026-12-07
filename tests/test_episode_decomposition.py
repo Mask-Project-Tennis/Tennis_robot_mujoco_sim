@@ -916,6 +916,8 @@ class _S4FakeMpc:
         ball_pos: np.ndarray,
         ball_vel: np.ndarray,
         arm_state: np.ndarray,
+        *,
+        ball_estimate: object | None = None,
     ) -> None:
         """记录启动次数（不与真实规划交互）。"""
         self.start_calls += 1
@@ -925,6 +927,8 @@ class _S4FakeMpc:
         ball_pos: np.ndarray,
         ball_vel: np.ndarray,
         arm_state: np.ndarray,
+        *,
+        ball_estimate: object | None = None,
     ) -> _S4StepResult:
         """返回随步数递增的确定性控制；fail_step 命中时抛错。"""
         index = self.step_calls

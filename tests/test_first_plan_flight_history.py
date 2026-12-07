@@ -299,10 +299,10 @@ class _ConstantMPC:
         self._done = False
         self.step_calls = 0
 
-    def start(self, ball_pos: Any, ball_vel: Any, arm_state: Any) -> None:
+    def start(self, ball_pos: Any, ball_vel: Any, arm_state: Any, *, ball_estimate: object | None = None) -> None:
         return None
 
-    def step(self, ball_pos: Any, ball_vel: Any, arm_state: Any) -> MPCStepResult:
+    def step(self, ball_pos: Any, ball_vel: Any, arm_state: Any, *, ball_estimate: object | None = None) -> MPCStepResult:
         self.step_calls += 1
         return MPCStepResult(
             u_cmd=np.zeros(_NU, dtype=np.float64), phase="far", k_hit=50,
@@ -360,7 +360,7 @@ class _AllowAllSafety:
 class _FixedElapsedComponent(SimComponent):
     """把首次规划墙钟固定折算为 0.02 s（4 步），避免墙钟抖动影响断言。"""
 
-    def advance_ball(self, elapsed_s: float) -> int:
+    def advance_ball(self, elapsed_s: float, *, deadline_monotonic: float | None = None, cancellation: object | None = None) -> int:
         """忽略传入墙钟，固定按 0.02 s 推进（dt=0.005 → 4 步）。"""
         return super().advance_ball(0.02)
 
@@ -418,7 +418,7 @@ class _FailingFirstPlanMPC(_ConstantMPC):
         self._planning_failed = False
         self._planner_error: str | None = None
 
-    def start(self, ball_pos: Any, ball_vel: Any, arm_state: Any) -> None:
+    def start(self, ball_pos: Any, ball_vel: Any, arm_state: Any, *, ball_estimate: object | None = None) -> None:
         """模拟控制器首规划 outcome=error 的终态。"""
         self._done = True
         self._planning_failed = True

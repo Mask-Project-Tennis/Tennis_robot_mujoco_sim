@@ -76,7 +76,7 @@ class _CancellingAdvanceExecutor(_Executor):
         super().__init__(clock)
         self._token = token
 
-    def advance_ball(self, elapsed_s: float) -> int:
+    def advance_ball(self, elapsed_s: float, *, deadline_monotonic: float | None = None, cancellation: object | None = None) -> int:
         self.advance_calls.append(float(elapsed_s))
         self._token.cancel()
         return 0

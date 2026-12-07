@@ -687,3 +687,5 @@ def test_factory_cancellation_cleans_candidate_once() -> None:
     assert getattr(executor, "calls", []) == []
     assert candidate.accepted_steps == []
     assert candidate.stopped is True
+    # S2：工厂返回的响应被同一清理区间收口，候选恰停止一次。
+    assert candidate.stop_calls == 1

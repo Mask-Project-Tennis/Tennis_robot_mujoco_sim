@@ -8,7 +8,6 @@
 """
 from __future__ import annotations
 
-import inspect
 import logging
 import time
 from collections.abc import Callable, Mapping
@@ -47,52 +46,6 @@ if TYPE_CHECKING:
     from src.perception.types import BallEstimate
 
 logger = logging.getLogger(__name__)
-
-
-def _advance_ball_with_deadline(
-    advance: Callable[..., int],
-    elapsed_s: float,
-    deadline_monotonic: float | None,
-    cancellation: CancellationToken | None = None,
-) -> int:
-    """调用执行器 ``advance_ball``；实现支持时透传绝对 deadline 与取消令牌。
-
-    首飞推进是执行链内部的多步循环（``SimComponent.advance_ball`` 会逐物理步
-    推进），必须让该内部循环共享调用方折算一次的绝对截止时刻，并接收同一
-    协作取消令牌，否则只能在整段推进返回后才观测超时/取消。旧执行器/测试
-    替身只接受 ``elapsed_s`` 一个位置参数，因此仅在签名支持对应关键字
-    （或 ``**kwargs``）时以关键字透传，保持既有调用面逐字兼容；未提供
-    deadline/取消令牌时与原调用完全一致。
-
-    Args:
-        advance: 执行器 ``advance_ball`` 可调用对象。
-        elapsed_s: 需要推进的墙钟时长（秒）。
-        deadline_monotonic: 绝对 ``time.monotonic()`` 截止时刻；``None``
-            表示不设期限。
-        cancellation: 协作取消令牌；``None`` 表示不接收取消信号。
-
-    Returns:
-        ``advance_ball`` 返回的实际完成物理步数。
-    """
-    parameters: Mapping[str, inspect.Parameter]
-    try:
-        parameters = inspect.signature(advance).parameters
-    except (TypeError, ValueError):  # pragma: no cover - 防御式兜底
-        parameters = {}
-    accepts_var_keyword = any(
-        parameter.kind is inspect.Parameter.VAR_KEYWORD
-        for parameter in parameters.values()
-    )
-    accepts_deadline = "deadline_monotonic" in parameters or accepts_var_keyword
-    accepts_cancellation = "cancellation" in parameters or accepts_var_keyword
-    kwargs: dict[str, object] = {}
-    if accepts_deadline and deadline_monotonic is not None:
-        kwargs["deadline_monotonic"] = deadline_monotonic
-    if accepts_cancellation and cancellation is not None:
-        kwargs["cancellation"] = cancellation
-    if kwargs:
-        return advance(elapsed_s, **kwargs)
-    return advance(elapsed_s)
 
 
 def _build_control_record(
@@ -496,73 +449,25 @@ class EpisodeRunner:
 
     # ── S5：显式 timing 回合驱动（虚拟延迟、有限发送、停止策略）──
 
-    def _bind_timed_controller(self, package: Any) -> None:
-        """在首响应可见后把候选控制器绑定到执行器（同回合仅一次）。
+    def _close_initial_response(self, response: Any | None) -> None:
+        """关闭仍由首响应保管的候选控制器（不在 Runner 侧猜私有字段）。
+
+        S2：候选与 Runner 互斥拥有控制器；已由 ``take_controller`` 接管的
+        控制器由 ``self._mpc.stop()`` 负责，本方法只收口尚未接管的响应。
+
+        R1-fix R1-02：非空响应直接履行 ``close()`` 合同，不再保留“缺少
+        close 能力时降级告警”的分支——当前所有响应实现（真实
+        ``InitialResponse``/迁移后的测试替身）都提供该方法，没有现行调用者
+        需要降级。``None`` 仅表示本回合没有需要关闭的响应，是真实的业务
+        分支。响应自身的清理异常由 ``close`` 按合同记录，此处不吞调用点
+        异常；已有主异常的清理出口另由调用点捕获并保留原异常。
 
         Args:
-            package: ``InitialResponse.release`` 返回的首响应整包。
-
-        Raises:
-            RuntimeError: 整包缺少控制器、执行器不支持绑定，或重复绑定不同
-                控制器。
+            response: 首响应对象；``None`` 表示本回合没有可关闭的响应。
         """
-        mpc = getattr(package, "mpc", None)
-        if mpc is None:
-            raise RuntimeError("首响应包缺少候选控制器，无法绑定执行器")
-        current = getattr(self, "_mpc", None)
-        if current is not None:
-            if current is not mpc:
-                raise RuntimeError("timed 回合只允许绑定同一候选控制器")
-            return
-        target = getattr(package, "target", None)
-        tube = getattr(target, "initial_hitting_tube", None)
-        bind = getattr(self._executor, "bind_controller", None)
-        if not callable(bind):
-            raise RuntimeError(  # noqa: TRY004 - 缺少能力属于装配错误
-                "执行器缺少 bind_controller，无法接入候选控制器"
-            )
-        bind(mpc, initial_hitting_tube=tube)
-        self._mpc = mpc
-
-    def _first_candidate_controller(self, response: object | None) -> Any | None:
-        """返回首响应携带的候选控制器（新感知工厂路径；旧路径 None）。"""
         if response is None:
-            return None
-        controller = getattr(response, "_mpc", None)
-        if controller is None:
-            controller = getattr(response, "mpc", None)
-        if controller is None:
-            # 兼容整包尚未 release 的响应（候选挂在包内 ``mpc`` 字段）。
-            package = getattr(response, "_package", None)
-            controller = getattr(package, "mpc", None)
-        return controller
-
-    def _stop_uninstalled_candidate(self, response: object | None) -> None:
-        """清理未安装到 runner 的首响应候选控制器（R2-04，恰一次）。
-
-        候选只在 InitialResponse 内、尚未绑定 ``self._mpc`` 时由本方法清理；
-        已安装候选由既有 ``self._mpc.stop()`` 负责，不重复停止。按对象身份
-        记账，取消/超时/异常/重复调用都只停止一次；清理异常只记日志，不覆盖
-        原始异常。
-        """
-        candidate = self._first_candidate_controller(response)
-        if candidate is None or candidate is self._mpc:
             return
-        stopped = getattr(self, "_timed_uninstalled_stopped", None)
-        if stopped is None:
-            stopped = set()
-            self._timed_uninstalled_stopped = stopped
-        identity = id(candidate)
-        if identity in stopped:
-            return
-        stopped.add(identity)
-        stop = getattr(candidate, "stop", None)
-        if not callable(stop):
-            return
-        try:
-            stop()
-        except BaseException:
-            logger.exception("EpisodeRunner: 清理首响应候选控制器异常")
+        response.close()
 
     def _initial_estimate_unavailable_reason(self) -> str | None:
         """返回首估计不可用的真实原因（R2-01：沿源记录，不统一改写）。
@@ -590,18 +495,6 @@ class EpisodeRunner:
         if reason in (None, "no_observation", "velocity_warming_up"):
             return "initial_estimate_requires_serving"
         return reason
-
-    def _accepts_ball_estimate(self, method: Any) -> bool:
-        """判断控制器方法是否接受 ``ball_estimate`` 关键字（fake 兼容）。"""
-        try:
-            parameters = inspect.signature(method).parameters
-        except (TypeError, ValueError):
-            return False
-        return any(
-            name == "ball_estimate"
-            or parameter.kind is inspect.Parameter.VAR_KEYWORD
-            for name, parameter in parameters.items()
-        )
 
     def _provider_estimates_from_observations(self) -> bool:
         """判断 provider 是否由观测派生球估计（R2-03a）。
@@ -676,14 +569,19 @@ class EpisodeRunner:
             )
         )
         if status == "applied":
-            self._timed_attach_controller(mpc, package)
+            # S2：applied/ignored 都在结果被接纳后接管候选（清理责任归
+            # Runner，响应 close 不再停止该对象）；只有 applied 才继续绑定
+            # 执行器。
+            self._timed_attach_controller(response.take_controller(), package)
             return "applied"
         if status in ("error", "unreachable"):
-            # R2-08：此处尚未绑定 self._mpc，必须显式传入来源控制器，
+            # R2-08：此处尚未接管 self._mpc，必须显式传入来源控制器，
             # 否则首求解错误只会终止而不留下 planning_failed/planner_error。
+            # 资源仍在响应内，由本方法收尾边界 close。
             self._latch_planning_failure(mpc)
             return status
-        self._mpc = mpc
+        # 普通拒绝：接管作规划服务（不绑定执行端），清理责任转 Runner。
+        self._mpc = response.take_controller()
         return "ignored"
 
     def _sync_completed_execute_calls(self) -> None:
@@ -770,8 +668,6 @@ class EpisodeRunner:
             package: 可选首响应整包（提供 target 的初始 Tube）。
         """
         self._mpc = mpc
-        # R2-04：候选已安装到 runner，后续由 self._mpc.stop() 统一负责。
-        self._timed_uninstalled_candidate = None
         if getattr(self, "_timed_executor_bound", False):
             return
         tube = None
@@ -1296,6 +1192,12 @@ class EpisodeRunner:
         取消/超时，违规帧计 total 不计 safe（R1-07）；策略停止/规划失败后
         用原 ``braking_control`` 受检观察到 ``T``（R1-08/09）。
 
+        资源所有权：纯参数校验失败时传入响应仍归调用方；校验通过后本方法
+        承担传入响应的关闭责任（工厂返回的响应立即纳入同一 ``response``）。
+        只有 ``accept_timed_result`` 返回 ``applied``/``ignored`` 才通过
+        ``take_controller`` 接管候选；其余路径由响应 ``close`` 收口，已接管
+        控制器由 ``self._mpc.stop()`` 停止，二者互斥、不重复 stop。
+
         Args:
             response: 首响应对象（含 ``release_runtime_s``/``release``/
                 ``preparation_wall_s``/``timing_snapshot``）；感知模式传
@@ -1358,272 +1260,270 @@ class EpisodeRunner:
                 f"plan_deadline_step 必须为正，收到 {plan_deadline_step!r}"
             )
 
-        self._timed_out = False
-        self._cancelled = False
-        self._planning_failed = False
-        self._planner_error = None
-        self._timed_released_package = None
-        self._timed_record_errors: list[dict[str, object]] = []
-        self._timed_hook_errors: list[dict[str, object]] = []
-        self._timed_executor_bound = False
-        # R3-03：完整返回的 execute 次数在 hook 之前固定。
-        self._timed_completed_execute_calls = 0
-        # R3-04.3：首响应可能未绑定执行控制器（error/未交付），其权威账本
-        # 仍要从已可见整包/规划服务导出，不能因未绑定而丢失 request0。
-        self._planning_ledger_mpc = None
-        if hasattr(self._perception, "reset"):
-            self._perception.reset()
+        try:
+            self._timed_out = False
+            self._cancelled = False
+            self._planning_failed = False
+            self._planner_error = None
+            self._timed_released_package = None
+            self._timed_record_errors: list[dict[str, object]] = []
+            self._timed_hook_errors: list[dict[str, object]] = []
+            self._timed_executor_bound = False
+            # R3-03：完整返回的 execute 次数在 hook 之前固定。
+            self._timed_completed_execute_calls = 0
+            # R3-04.3：首响应可能未绑定执行控制器（error/未交付），其权威账本
+            # 仍要从已可见整包/规划服务导出，不能因未绑定而丢失 request0。
+            self._planning_ledger_mpc = None
+            if hasattr(self._perception, "reset"):
+                self._perception.reset()
 
-        perception_mode = first_response_factory is not None
-        t_start = time.perf_counter()
-        arm_state = self._executor.get_arm_state()
-        initial_estimate: BallEstimate | None = None
-        if perception_mode:
-            # 感知模式：首帧只接纳一次；位置-only 首帧不构成 no_ball 终态，
-            # 交给有限 W / 规划截止分支按原等待安全路径处理。
-            initial_estimate, ball = self._read_ball_estimate(0, 0.0)
-        else:
-            ball = self._read_ball_state(0, 0.0)
-        if ball is None and not perception_mode:
-            logger.error("EpisodeRunner: 初始球状态不可用")
-            # R1-04：no_ball 早退发生在首响应准备链已开始之后，必须仍保留
-            # 0 号来源与“未交付”disposition（不伪造 visible/apply/plan_id）。
-            metrics_no_ball: dict[str, Any] = {
-                "total_steps": 0,
-                "safe_steps": 0,
-                "error": "no_ball",
-                "stop_reason": "no_ball",
-                "unsafe": False,
-                "timing_first_response_delivery": {
-                    "released": False,
-                    "release_runtime_s": None,
-                    "release_physical_step": None,
-                    "release_outcome": None,
-                    "served": False,
-                    "serve_runtime_s": None,
-                    "visible_runtime_s": None,
-                    "visible_physical_step": None,
-                    # R2-02：有限 D0 但提前结束属于“可见前结束”；
-                    # 只有 D0=None（永不交付）才是 never_visible。
-                    "disposition": (
-                        "ended_before_visible"
-                        if getattr(response, "release_runtime_s", None)
-                        is not None
-                        else "never_visible"
-                    ),
-                },
-            }
-            snapshot_fn = getattr(response, "timing_snapshot", None)
-            if callable(snapshot_fn):
+            perception_mode = first_response_factory is not None
+            t_start = time.perf_counter()
+            arm_state = self._executor.get_arm_state()
+            initial_estimate: BallEstimate | None = None
+            if perception_mode:
+                # 感知模式：首帧只接纳一次；位置-only 首帧不构成 no_ball 终态，
+                # 交给有限 W / 规划截止分支按原等待安全路径处理。
+                initial_estimate, ball = self._read_ball_estimate(0, 0.0)
+            else:
+                ball = self._read_ball_state(0, 0.0)
+            if ball is None and not perception_mode:
+                logger.error("EpisodeRunner: 初始球状态不可用")
+                # R1-04：no_ball 早退发生在首响应准备链已开始之后，必须仍保留
+                # 0 号来源与“未交付”disposition（不伪造 visible/apply/plan_id）。
+                metrics_no_ball: dict[str, Any] = {
+                    "total_steps": 0,
+                    "safe_steps": 0,
+                    "error": "no_ball",
+                    "stop_reason": "no_ball",
+                    "unsafe": False,
+                    "timing_first_response_delivery": {
+                        "released": False,
+                        "release_runtime_s": None,
+                        "release_physical_step": None,
+                        "release_outcome": None,
+                        "served": False,
+                        "serve_runtime_s": None,
+                        "visible_runtime_s": None,
+                        "visible_physical_step": None,
+                        # R2-02：有限 D0 但提前结束属于“可见前结束”；
+                        # 只有 D0=None（永不交付）才是 never_visible。
+                        "disposition": (
+                            "ended_before_visible"
+                            if getattr(response, "release_runtime_s", None)
+                            is not None
+                            else "never_visible"
+                        ),
+                    },
+                }
+                snapshot_fn = getattr(response, "timing_snapshot", None)
+                if callable(snapshot_fn):
+                    try:
+                        metrics_no_ball["timing_initial_response"] = (
+                            snapshot_fn()
+                        )
+                    except Exception:
+                        logger.exception(
+                            "EpisodeRunner: 首响应 0 号时序快照失败"
+                        )
+                # S2：no_ball 早退属于本方法承接的清理区间。
+                self._close_initial_response(response)
+                return metrics_no_ball
+
+            hook_metrics: dict[str, object] = {}
+            trace: list[dict[str, object]] = []
+            served = False
+            serve_at: float | None = None
+            step_count = 0
+            safe_steps = 0
+            unsafe = False
+            execution_stop_reason: str | None = None
+            stop_reason: str | None = None
+            release_done = False
+            release_outcome: str | None = None
+            release_physical_step: int | None = None
+            first_plan_applied = False
+            first_plan_s = 0.0
+            observation_complete = False
+            controller_terminal = False
+            completed_execute_calls = 0
+            timed_activated = False
+            hold_target = getattr(self._executor, "hold_target", None)
+            q_hold = (
+                np.asarray(hold_target(arm_state), dtype=float).copy()
+                if callable(hold_target)
+                else np.array(arm_state[: len(arm_state) // 2], copy=True)
+            )
+
+            initial_stop = self._timed_safety_stop()
+            if initial_stop is not None:
+                execution_stop_reason = initial_stop
+                stop_reason = "execution_stop"
+                self._timed_record_cooperative_fact(
+                    deadline_monotonic, cancellation
+                )
+
+            if stop_reason is None:
+                pre_stop = self._stop_requested(deadline_monotonic, cancellation)
+                if pre_stop is not None:
+                    self._latch_stop(pre_stop)
+                    stop_reason = pre_stop
+
+            no_usable_initial_reason: str | None = None
+            pending_factory = first_response_factory
+            self._timed_first_estimate = None
+            self._timed_first_estimate_step = None
+            # R2-01：首次估计的实际就绪边界（虚拟 runtime 与物理步）——由
+            # 工厂调用点直接记录，不从 serve_at 反推。
+            self._timed_first_estimate_ready_runtime_s: float | None = None
+            self._timed_first_estimate_ready_physical_step: int | None = None
+            # R2-01：首估计不可用事件（物理步、真实原因）。
+            self._timed_initial_unavailable_events: list[tuple[int, str, int]] = []
+            # R1-01：发球前感知时域为 0；发球后由 serve_runtime 换算 n·dt。
+            self._serve_runtime: float | None = None
+            if (
+                stop_reason is None
+                and pending_factory is not None
+                and initial_estimate is not None
+            ):
+                # 首帧即完整估计：与真值路径同刻构造首响应，D0 从 0 计。
                 try:
-                    metrics_no_ball["timing_initial_response"] = (
-                        snapshot_fn()
+                    response = pending_factory(initial_estimate, arm_state, 0, 0.0)
+                except BaseException:
+                    # R2-04：首帧工厂同样位于主 try 内，异常边界必须覆盖
+                    # 并原样重抛。
+                    logger.exception("EpisodeRunner: 首响应工厂（首帧）抛出异常")
+                    raise
+                pending_factory = None
+                self._timed_first_estimate = initial_estimate
+                self._timed_first_estimate_step = 0
+                # R2-01：首帧就绪事件发生在 0 号物理步 / runtime=0.0。
+                self._timed_first_estimate_ready_runtime_s = 0.0
+                self._timed_first_estimate_ready_physical_step = 0
+                release_runtime = getattr(response, "release_runtime_s", None)
+                if release_runtime is not None:
+                    release_runtime = validate_runtime_s(
+                        release_runtime, name="release_runtime_s"
                     )
-                except Exception:
-                    logger.exception(
-                        "EpisodeRunner: 首响应 0 号时序快照失败"
-                    )
-            return metrics_no_ball
-
-        hook_metrics: dict[str, object] = {}
-        trace: list[dict[str, object]] = []
-        served = False
-        serve_at: float | None = None
-        step_count = 0
-        safe_steps = 0
-        unsafe = False
-        execution_stop_reason: str | None = None
-        stop_reason: str | None = None
-        release_done = False
-        release_outcome: str | None = None
-        release_physical_step: int | None = None
-        first_plan_applied = False
-        first_plan_s = 0.0
-        observation_complete = False
-        controller_terminal = False
-        completed_execute_calls = 0
-        timed_activated = False
-        hold_target = getattr(self._executor, "hold_target", None)
-        q_hold = (
-            np.asarray(hold_target(arm_state), dtype=float).copy()
-            if callable(hold_target)
-            else np.array(arm_state[: len(arm_state) // 2], copy=True)
-        )
-
-        initial_stop = self._timed_safety_stop()
-        if initial_stop is not None:
-            execution_stop_reason = initial_stop
-            stop_reason = "execution_stop"
-            self._timed_record_cooperative_fact(
-                deadline_monotonic, cancellation
-            )
-
-        if stop_reason is None:
-            pre_stop = self._stop_requested(deadline_monotonic, cancellation)
-            if pre_stop is not None:
-                self._latch_stop(pre_stop)
-                stop_reason = pre_stop
-
-        no_usable_initial_reason: str | None = None
-        pending_factory = first_response_factory
-        self._timed_first_estimate = None
-        self._timed_first_estimate_step = None
-        # R2-01：首次估计的实际就绪边界（虚拟 runtime 与物理步）——由
-        # 工厂调用点直接记录，不从 serve_at 反推。
-        self._timed_first_estimate_ready_runtime_s: float | None = None
-        self._timed_first_estimate_ready_physical_step: int | None = None
-        # R2-01：首估计不可用事件（物理步、真实原因）。
-        self._timed_initial_unavailable_events: list[tuple[int, str, int]] = []
-        # R1-01：发球前感知时域为 0；发球后由 serve_runtime 换算 n·dt。
-        self._serve_runtime: float | None = None
-        if (
-            stop_reason is None
-            and pending_factory is not None
-            and initial_estimate is not None
-        ):
-            # 首帧即完整估计：与真值路径同刻构造首响应，D0 从 0 计。
-            try:
-                response = pending_factory(initial_estimate, arm_state, 0, 0.0)
-            except BaseException:
-                # R2-04：首工厂位于主 try 之前，异常边界必须覆盖并原样重抛。
-                logger.exception("EpisodeRunner: 首响应工厂（首帧）抛出异常")
-                raise
-            pending_factory = None
-            self._timed_first_estimate = initial_estimate
-            self._timed_first_estimate_step = 0
-            # R2-01：首帧就绪事件发生在 0 号物理步 / runtime=0.0。
-            self._timed_first_estimate_ready_runtime_s = 0.0
-            self._timed_first_estimate_ready_physical_step = 0
-            self._timed_uninstalled_candidate = response
-            release_runtime = getattr(response, "release_runtime_s", None)
-            if release_runtime is not None:
-                release_runtime = validate_runtime_s(
-                    release_runtime, name="release_runtime_s"
+                if serve_runtime_s is None and release_runtime is None:
+                    raise ValueError("W=None 时 D0 必须有限（规范 §2.2）")
+                factory_stop = self._stop_requested(
+                    deadline_monotonic, cancellation
                 )
-            if serve_runtime_s is None and release_runtime is None:
-                raise ValueError("W=None 时 D0 必须有限（规范 §2.2）")
-            factory_stop = self._stop_requested(
-                deadline_monotonic, cancellation
-            )
-            if factory_stop is not None:
-                # R1-04：工厂返回后先复查协作边界；命中取消/绝对截止只
-                # 锁存事实，不新增 release/apply 规划或执行事件。
-                self._latch_stop(factory_stop)
-                stop_reason = factory_stop
-                self._stop_uninstalled_candidate(
-                    self._timed_uninstalled_candidate
-                )
-                self._timed_uninstalled_candidate = None
-        first_terminal: str | None = None
-        if stop_reason is None:
-            if serve_runtime_s is not None:
-                serve_at = float(serve_runtime_s)
-                if (
-                    response is not None
-                    and release_runtime is not None
-                    and release_runtime <= serve_at
-                ):
-                    # C2：D0 是虚拟可见事件，不按准备墙钟 sleep；准备墙钟
-                    # 只作为证据保留。真实 deadline/cancel 已在进入本分支
-                    # 前检查，释放后仍由主循环逐步检查。
+                if factory_stop is not None:
+                    # R1-04：工厂返回后先复查协作边界；命中取消/绝对截止只
+                    # 锁存事实，不新增 release/apply 规划或执行事件。
+                    self._latch_stop(factory_stop)
+                    stop_reason = factory_stop
+            first_terminal: str | None = None
+            if stop_reason is None:
+                if serve_runtime_s is not None:
+                    serve_at = float(serve_runtime_s)
+                    if (
+                        response is not None
+                        and release_runtime is not None
+                        and release_runtime <= serve_at
+                    ):
+                        # C2：D0 是虚拟可见事件，不按准备墙钟 sleep；准备墙钟
+                        # 只作为证据保留。真实 deadline/cancel 已在进入本分支
+                        # 前检查，释放后仍由主循环逐步检查。
+                        release_outcome = self._timed_release(
+                            response,
+                            physical_step=0,
+                            runtime_s=float(release_runtime),
+                        )
+                        release_done = True
+                        release_physical_step = 0
+                        first_plan_s = time.perf_counter() - t_start
+                        if release_outcome == "applied":
+                            first_plan_applied = True
+                        elif release_outcome in ("error", "unreachable"):
+                            first_terminal = (
+                                "planner_error"
+                                if release_outcome == "error"
+                                else "unreachable"
+                            )
+                elif response is not None:
+                    if release_runtime is None:
+                        raise ValueError("首响应缺少 release_runtime_s，无法释放")
+                    release_value = float(release_runtime)
+                    # C2：W=None 的释放同样是虚拟事件，不等待准备墙钟。
                     release_outcome = self._timed_release(
                         response,
                         physical_step=0,
-                        runtime_s=float(release_runtime),
+                        runtime_s=release_value,
                     )
                     release_done = True
                     release_physical_step = 0
                     first_plan_s = time.perf_counter() - t_start
                     if release_outcome == "applied":
+                        serve_at = release_value
                         first_plan_applied = True
-                    elif release_outcome in ("error", "unreachable"):
-                        first_terminal = (
-                            "planner_error"
-                            if release_outcome == "error"
-                            else "unreachable"
-                        )
-            elif response is not None:
-                if release_runtime is None:
-                    raise ValueError("首响应缺少 release_runtime_s，无法释放")
-                release_value = float(release_runtime)
-                # C2：W=None 的释放同样是虚拟事件，不等待准备墙钟。
-                release_outcome = self._timed_release(
-                    response,
-                    physical_step=0,
-                    runtime_s=release_value,
-                )
-                release_done = True
-                release_physical_step = 0
-                first_plan_s = time.perf_counter() - t_start
-                if release_outcome == "applied":
-                    serve_at = release_value
-                    first_plan_applied = True
-                elif release_outcome == "error":
-                    stop_reason = "planner_error"
-                elif release_outcome == "unreachable":
-                    stop_reason = "unreachable"
+                    elif release_outcome == "error":
+                        stop_reason = "planner_error"
+                    elif release_outcome == "unreachable":
+                        stop_reason = "unreachable"
+                    else:
+                        # R1-02（plan.md §3.2 情况②/④）：W=None 且首响应
+                        # 仅普通拒绝时没有物理步可重提，也不能借用隐藏
+                        # 目标继续规划；未发球结束并记录 no_usable_initial_plan。
+                        stop_reason = "no_usable_initial_plan"
                 else:
-                    # R1-02（plan.md §3.2 情况②/④）：W=None 且首响应
-                    # 仅普通拒绝时没有物理步可重提，也不能借用隐藏
-                    # 目标继续规划；未发球结束并记录 no_usable_initial_plan。
+                    # W=None 且首输入尚未就绪：发球前不推进物理，样本不会更新，
+                    # 无法在不伪造速度/不隐藏预演的前提下得到可发球首计划。
                     stop_reason = "no_usable_initial_plan"
-            else:
-                # W=None 且首输入尚未就绪：发球前不推进物理，样本不会更新，
-                # 无法在不伪造速度/不隐藏预演的前提下得到可发球首计划。
-                stop_reason = "no_usable_initial_plan"
-                # R2-01：只对计划限定的位置-only 组合保留 requires_serving；
-                # 其余停止/未知/映射缺失沿 provider 真实原因记录。
-                # R3-03：门控预热/no_observation 属位置-only 组合，归为
-                # requires_serving；传感器未运行/映射未知等真实原因透传。
-                no_usable_initial_reason = self._serving_unavailable_reason()
+                    # R2-01：只对计划限定的位置-only 组合保留 requires_serving；
+                    # 其余停止/未知/映射缺失沿 provider 真实原因记录。
+                    # R3-03：门控预热/no_observation 属位置-only 组合，归为
+                    # requires_serving；传感器未运行/映射未知等真实原因透传。
+                    no_usable_initial_reason = self._serving_unavailable_reason()
 
-        # R1-04：release/accept 已完成但尚未 serve/activate 之间，协作
-        # 取消或真实截止仍必须生效；已发生的交付事实（released/visible/
-        # release_outcome）保留，served 保持 False，不启动未真实发球的
-        # timed 激活与主段执行。
-        if stop_reason is None:
-            post_release_stop = self._stop_requested(
-                deadline_monotonic, cancellation
-            )
-            if post_release_stop is not None:
-                self._latch_stop(post_release_stop)
-                stop_reason = post_release_stop
-
-        if stop_reason is None and serve_at is not None:
-            served = True
-            self._timed_begin_observation_phases()
-            if timed_activated is False and self._mpc is not None:
-                activate = getattr(self._mpc, "activate_timed_serving", None)
-                if not callable(activate):
-                    raise RuntimeError(
-                        "控制器缺少 activate_timed_serving，无法进入 timed 模式"
-                    )
-                if first_plan_applied:
-                    self._timed_attach_controller(
-                        self._mpc,
-                        getattr(self, "_timed_released_package", None),
-                    )
-                activate(
-                    float(serve_at),
-                    physical_step=0,
-                    main_cutoff_step=int(main_cutoff_step),
-                    # R2-01：首响应已交付（applied 或普通拒绝）即结束等待；
-                    # 只有尚未交付（W>D0 发球时）才等待首个整包。
-                    first_response_pending=not release_done,
+            # R1-04：release/accept 已完成但尚未 serve/activate 之间，协作
+            # 取消或真实截止仍必须生效；已发生的交付事实（released/visible/
+            # release_outcome）保留，served 保持 False，不启动未真实发球的
+            # timed 激活与主段执行。
+            if stop_reason is None:
+                post_release_stop = self._stop_requested(
+                    deadline_monotonic, cancellation
                 )
-                timed_activated = True
-            if first_terminal is not None:
-                stop_reason = first_terminal
-        serve_runtime_value: float = (
-            float(serve_at) if serve_at is not None else 0.0
-        )
-        # R1-01：感知/查询统一使用物理执行时域（发球后 n·dt）；runtime 仅
-        # 用于可见性/D0/截止调度。发球时刻即物理 0。
-        self._serve_runtime = (
-            float(serve_runtime_value) if served else None
-        )
+                if post_release_stop is not None:
+                    self._latch_stop(post_release_stop)
+                    stop_reason = post_release_stop
 
-        try:
+            if stop_reason is None and serve_at is not None:
+                served = True
+                self._timed_begin_observation_phases()
+                if timed_activated is False and self._mpc is not None:
+                    activate = getattr(self._mpc, "activate_timed_serving", None)
+                    if not callable(activate):
+                        raise RuntimeError(
+                            "控制器缺少 activate_timed_serving，无法进入 timed 模式"
+                        )
+                    if first_plan_applied:
+                        self._timed_attach_controller(
+                            self._mpc,
+                            getattr(self, "_timed_released_package", None),
+                        )
+                    activate(
+                        float(serve_at),
+                        physical_step=0,
+                        main_cutoff_step=int(main_cutoff_step),
+                        # R2-01：首响应已交付（applied 或普通拒绝）即结束等待；
+                        # 只有尚未交付（W>D0 发球时）才等待首个整包。
+                        first_response_pending=not release_done,
+                    )
+                    timed_activated = True
+                if first_terminal is not None:
+                    stop_reason = first_terminal
+            serve_runtime_value: float = (
+                float(serve_at) if serve_at is not None else 0.0
+            )
+            # R1-01：感知/查询统一使用物理执行时域（发球后 n·dt）；runtime 仅
+            # 用于可见性/D0/截止调度。发球时刻即物理 0。
+            self._serve_runtime = (
+                float(serve_runtime_value) if served else None
+            )
+
             while (
                 served
                 and step_count < total_steps
@@ -1695,8 +1595,8 @@ class EpisodeRunner:
                         self._timed_first_estimate_ready_physical_step = int(
                             step_count
                         )
-                        # R2-04：未安装候选在取消/超时/异常路径恰好清理一次。
-                        self._timed_uninstalled_candidate = response
+                        # R2-04：工厂返回的候选已纳入 response 清理区间，
+                        # 取消/超时/异常路径由 close 恰好关闭一次。
                         release_runtime = getattr(
                             response, "release_runtime_s", None
                         )
@@ -1712,10 +1612,6 @@ class EpisodeRunner:
                             # 进入本迭代的 release/apply 分支（R2-04 清理候选）。
                             self._latch_stop(factory_stop)
                             stop_reason = factory_stop
-                            self._stop_uninstalled_candidate(
-                                self._timed_uninstalled_candidate
-                            )
-                            self._timed_uninstalled_candidate = None
                             break
                 if (
                     not release_done
@@ -2086,31 +1982,29 @@ class EpisodeRunner:
         except BaseException:
             logger.exception(
                 "EpisodeRunner.run_timed: 回合执行异常（确认完整返回的 execute "
-                "次数=%d），清理控制器后原样重抛",
-                self._timed_completed_execute_calls,
+                "次数=%d），按唯一所有权清理控制器后原样重抛",
+                getattr(self, "_timed_completed_execute_calls", 0),
             )
-            self._stop_uninstalled_candidate(
-                getattr(self, "_timed_uninstalled_candidate", None)
-            )
-            self._timed_uninstalled_candidate = None
-            if self._mpc is not None:
-                try:
+            # S2：候选与 Runner 互斥拥有控制器；清理失败只记录日志，
+            # 保留原异常对象/traceback，不重试、不二次 stop。
+            try:
+                if self._mpc is not None:
                     self._mpc.stop()
-                except BaseException:
-                    logger.exception("EpisodeRunner: 异常清理时 mpc.stop 失败")
+                else:
+                    self._close_initial_response(response)
+            except BaseException:
+                logger.exception(
+                    "EpisodeRunner: 异常清理失败（保留原异常，不重试）"
+                )
             raise
         else:
+            # S2：正常收尾保持既有顺序“清理 → on_done → 指标汇总”；
+            # 已接管 MPC 的 stop 抛错仍传播且不再 stop、不执行 on_done。
+            # 未接管候选由响应 close 唯一负责，不做对象 ID 记账。
             if self._mpc is not None:
                 self._mpc.stop()
             else:
-                # R3-01：首响应携带的错误/超期候选若从未 attach，正常终态
-                # 也必须闭合所有权；未安装候选与已绑定控制器互斥，不重复 stop。
-                uninstalled_candidate = getattr(
-                    self, "_timed_uninstalled_candidate", None
-                )
-                if uninstalled_candidate is not None:
-                    self._stop_uninstalled_candidate(uninstalled_candidate)
-                    self._timed_uninstalled_candidate = None
+                self._close_initial_response(response)
             for hook in self._on_done_hooks:
                 hook(
                     _TimedStepView(
@@ -2492,11 +2386,9 @@ class EpisodeRunner:
         self._serve_runtime = None
         self._ball_state_at_offset = float(ball_state_at_offset)
         initial_estimate: BallEstimate | None = initial_ball_estimate
-        # R2-03a：估计模式由实际 provider 能力与真实快照决定，不能只凭参数；
-        # 直接 provider 也要把同一快照贯穿 start/step 与记录，真值路径不变。
-        estimate_mode = initial_ball_estimate is not None and (
-            self._accepts_ball_estimate(self._mpc.start)
-        )
+        # R2-03a/S3：估计模式由真实快照与 provider 来源标记决定（真实
+        # MPCController.start/step 已支持 ``ball_estimate``），不再探测签名。
+        estimate_mode = initial_ball_estimate is not None
         self._ball_now_provider = now_provider
         # 1. 读取初始状态（显式时刻；同一时刻只接纳一次）。
         #    R3-02：普通回合的首个物理边界只 observe/query 一次——同一结果
@@ -2515,29 +2407,25 @@ class EpisodeRunner:
             if hasattr(self._perception, "reset"):
                 self._perception.reset()
             read_time = self._ball_read_time(0)
-            ball = None
-            if self._accepts_ball_estimate(self._mpc.start):
-                probe_estimate: BallEstimate | None = None
-                probe_ball: tuple[np.ndarray, np.ndarray] | None = None
-                try:
-                    probe_estimate, probe_ball = self._read_ball_estimate(
-                        0, read_time
-                    )
-                except (AttributeError, TypeError):
-                    probe_estimate, probe_ball = None, None
-                # R2-03a：真值 provider 显式声明不由观测派生估计；其余能返回
-                # 快照的 provider（直接构造/适配层）一律按同一快照进入估计模式，
-                # 不以 source 文本猜测能力。
-                if probe_estimate is not None and (
-                    self._provider_estimates_from_observations()
-                ):
-                    estimate_mode = True
-                    initial_estimate = probe_estimate
-                # 同一次读取的读值直接复用；provider 无可用估计时保持 None，
-                # 由下方 no_ball 早退，不进行二次探测采样。
-                ball = probe_ball
-            else:
-                ball = self._read_ball_state(0, read_time)
+            probe_estimate: BallEstimate | None = None
+            probe_ball: tuple[np.ndarray, np.ndarray] | None = None
+            try:
+                probe_estimate, probe_ball = self._read_ball_estimate(
+                    0, read_time
+                )
+            except (AttributeError, TypeError):
+                probe_estimate, probe_ball = None, None
+            # R2-03a：真值 provider 显式声明不由观测派生估计；其余能返回
+            # 快照的 provider（直接构造/适配层）一律按同一快照进入估计模式，
+            # 不以 source 文本猜测能力。
+            if probe_estimate is not None and (
+                self._provider_estimates_from_observations()
+            ):
+                estimate_mode = True
+                initial_estimate = probe_estimate
+            # 同一次读取的读值直接复用；provider 无可用估计时保持 None，
+            # 由下方 no_ball 早退，不进行二次探测采样。
+            ball = probe_ball
         if ball is None:
             logger.error("EpisodeRunner: 初始球状态不可用")
             return {
@@ -2622,10 +2510,12 @@ class EpisodeRunner:
                     if stop_request is not None:
                         self._latch_stop(stop_request)
                     else:
-                        # 同一绝对 deadline 与取消令牌透传给支持它的实现：内部
-                        # 多步循环逐物理步协作退出，保留已完成步、不重置预算。
-                        _advance_ball_with_deadline(
-                            advance, first_plan_s, deadline_monotonic, cancellation
+                        # 同一绝对 deadline 与取消令牌直接交给执行器：内部多步
+                        # 循环逐物理步协作退出，保留已完成步、不重置预算。
+                        advance(
+                            first_plan_s,
+                            deadline_monotonic=deadline_monotonic,
+                            cancellation=cancellation,
                         )
                         # 推进返回后立即复查（内部可能已越过绝对截止时刻或
                         # 期间收到取消），命中不再执行控制步。

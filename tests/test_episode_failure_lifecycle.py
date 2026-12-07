@@ -62,10 +62,10 @@ class _FakeMPC:
         self.stop_calls = 0
         self.started = 0
 
-    def start(self, ball_pos: np.ndarray, ball_vel: np.ndarray, arm_state: np.ndarray) -> None:
+    def start(self, ball_pos: np.ndarray, ball_vel: np.ndarray, arm_state: np.ndarray, *, ball_estimate: object | None = None) -> None:
         self.started += 1
 
-    def step(self, ball_pos: np.ndarray, ball_vel: np.ndarray, arm_state: np.ndarray) -> MPCStepResult:
+    def step(self, ball_pos: np.ndarray, ball_vel: np.ndarray, arm_state: np.ndarray, *, ball_estimate: object | None = None) -> MPCStepResult:
         self.step_calls += 1
         if self.step_calls >= self._done_after:
             self._done = True
@@ -87,7 +87,7 @@ class _RaisingStepMPC(_FakeMPC):
         self._exc = exc
         self._stop_exc = stop_exc
 
-    def step(self, ball_pos: np.ndarray, ball_vel: np.ndarray, arm_state: np.ndarray) -> MPCStepResult:
+    def step(self, ball_pos: np.ndarray, ball_vel: np.ndarray, arm_state: np.ndarray, *, ball_estimate: object | None = None) -> MPCStepResult:
         raise self._exc
 
     def stop(self) -> None:
@@ -256,7 +256,12 @@ class TestRunnerDeadlineCheckpoints:
         assert "safety_stop_count" not in metrics
 
     def test_no_deadline_never_calls_clock(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """无 deadline 时不调用 monotonic，正常路径 metrics 键集逐字不变。"""
+        """无 deadline 时不调用 monotonic，正常路径 metrics 键集不变（S3）。
+
+        S3 删除控制器签名探测后，估计模式由真实快照/ provider 来源决定；
+        本用例的 fake provider 提供观测快照，既有 ``initial_ball_estimate``
+        证据键按原语义出现，其余键与顺序断言保持。
+        """
         calls = _install_clock(monkeypatch, [])
         runner, mpc, executor = _make_runner(mpc=_FakeMPC(done_after_steps=3))
 
@@ -271,6 +276,7 @@ class TestRunnerDeadlineCheckpoints:
             "first_plan_ms",
             "stop_reason",
             "unsafe",
+            "initial_ball_estimate",
         }
         assert metrics["stop_reason"] == "mpc_done"
         assert metrics["total_steps"] == 3

@@ -148,7 +148,7 @@ class _Executor:
     def execute(self, u_cmd: np.ndarray) -> None:
         self.executed.append(np.array(u_cmd, dtype=np.float64, copy=True))
 
-    def advance_ball(self, elapsed_s: float) -> int:
+    def advance_ball(self, elapsed_s: float, *, deadline_monotonic: float | None = None, cancellation: object | None = None) -> int:
         self.advance_calls.append(float(elapsed_s))
         if self._advance_clock_to is not None:
             self._clock.value = float(self._advance_clock_to)
@@ -174,12 +174,12 @@ class _ScriptedMPC:
         self.step_calls = 0
         self.stop_calls = 0
 
-    def start(self, ball_pos, ball_vel, arm_state) -> None:
+    def start(self, ball_pos, ball_vel, arm_state, *, ball_estimate: object | None = None) -> None:
         self.start_calls += 1
         if self._on_start is not None:
             self._on_start(self)
 
-    def step(self, ball_pos, ball_vel, arm_state) -> MPCStepResult:
+    def step(self, ball_pos, ball_vel, arm_state, *, ball_estimate: object | None = None) -> MPCStepResult:
         self.step_calls += 1
         if self._on_step is not None:
             self._on_step(self)
@@ -216,10 +216,10 @@ class _LegacyPlannerErrorMPC:
         self.stop_calls = 0
         self.step_calls = 0
 
-    def start(self, ball_pos, ball_vel, arm_state) -> None:
+    def start(self, ball_pos, ball_vel, arm_state, *, ball_estimate: object | None = None) -> None:
         return None
 
-    def step(self, ball_pos, ball_vel, arm_state) -> MPCStepResult:
+    def step(self, ball_pos, ball_vel, arm_state, *, ball_estimate: object | None = None) -> MPCStepResult:
         self.step_calls += 1
         self._done = True
         return MPCStepResult(
@@ -593,10 +593,14 @@ class _DeadlineAwareExecutor(_Executor):
         elapsed_s: float,
         *,
         deadline_monotonic: float | None = None,
+        cancellation: object | None = None,
     ) -> int:
         """记录透传的绝对 deadline 后按父类推进假时钟。"""
+        del cancellation
         self.advance_deadlines.append(deadline_monotonic)
-        return super().advance_ball(elapsed_s)
+        return super().advance_ball(
+            elapsed_s, deadline_monotonic=deadline_monotonic
+        )
 
 
 def test_perception_after_deadline_skips_planning(clock: _Clock) -> None:

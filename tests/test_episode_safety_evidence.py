@@ -383,10 +383,18 @@ class _FakeMPC:
         self.start_calls = 0
         self.stop_calls = 0
 
-    def start(self, ball_pos, ball_vel, arm_state) -> None:
+    def start(self, ball_pos, ball_vel, arm_state, *, ball_estimate: object | None = None) -> None:
         self.start_calls += 1
 
-    def step(self, ball_pos, ball_vel, arm_state):
+    def step(
+        self,
+        ball_pos,
+        ball_vel,
+        arm_state,
+        *,
+        ball_estimate: object | None = None,
+    ):
+        del ball_estimate
         from src.ilqt.mpc_controller import MPCStepResult
 
         self._step += 1
@@ -478,7 +486,7 @@ class _StopExecutor:
             # 该步真实执行完成后再锁存停止原因（模拟观察器在本步采样到违例）。
             self._reason = self._stop_reason
 
-    def advance_ball(self, elapsed_s: float) -> int:
+    def advance_ball(self, elapsed_s: float, *, deadline_monotonic: float | None = None, cancellation: object | None = None) -> int:
         self.advance_calls.append(float(elapsed_s))
         return 0
 
@@ -539,7 +547,12 @@ def test_runner_initial_stop_skips_first_step() -> None:
 
 
 def test_runner_normal_path_metrics_keys_unchanged() -> None:
-    """正常路径（无观测停止）返回键集合与旧版逐字一致，不新增安全键。"""
+    """正常路径（无观测停止）不新增安全键；估计证据键按既有语义保留（S3）。
+
+    S3 删除控制器签名探测后，估计模式由真实快照/provider 来源决定，既有
+    ``initial_ball_estimate`` 证据键在正常路径按原语义出现；其余键集合与
+    旧版一致，不新增安全/停止键。
+    """
     executor = _StopExecutor()
     metrics, _ = _run_with_executor(executor)
     assert set(metrics) == {
@@ -549,6 +562,7 @@ def test_runner_normal_path_metrics_keys_unchanged() -> None:
         "first_plan_ms",
         "stop_reason",
         "unsafe",
+        "initial_ball_estimate",
     }
     assert metrics["stop_reason"] == "mpc_done"
     assert "execution_stop_reason" not in metrics

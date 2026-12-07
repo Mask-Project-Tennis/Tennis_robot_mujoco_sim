@@ -163,7 +163,7 @@ class _RecordingExecutor:
         if self._advance_clock_to is not None and self._clock is not None:
             self._clock.value = float(self._advance_clock_to)
 
-    def advance_ball(self, elapsed_s: float) -> int:
+    def advance_ball(self, elapsed_s: float, *, deadline_monotonic: float | None = None, cancellation: object | None = None) -> int:
         return 0
 
 
@@ -184,6 +184,8 @@ class _ScriptedMPC:
         ball_pos: np.ndarray,
         ball_vel: np.ndarray,
         arm_state: np.ndarray,
+        *,
+        ball_estimate: object | None = None,
     ) -> None:
         return None
 
@@ -192,6 +194,8 @@ class _ScriptedMPC:
         ball_pos: np.ndarray,
         ball_vel: np.ndarray,
         arm_state: np.ndarray,
+        *,
+        ball_estimate: object | None = None,
     ) -> MPCStepResult:
         self.step_calls += 1
         if self.step_calls >= self._done_after:

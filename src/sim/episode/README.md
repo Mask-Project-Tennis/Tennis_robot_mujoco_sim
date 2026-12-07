@@ -124,9 +124,22 @@ L703-1480）。B2 把它拆成下列阶段模块；旧路径只保留 facade：
   声明其估计不属于观测来源。首估计、timed 首估计与后续请求统一携带
   `ball_sample_id`/`ball_observed_at`/`ball_state_at`/`ball_source`；异步提交与
   过期重提的记录使用同一份四标量，仅记录溯源、不镜像 p/v、不改控制决策。
-- **首响应候选所有权（R2-04）**：timed 工厂返回的候选控制器只在新接点内管理：
-  安装到 `runner._mpc` 后由 runner 负责恰一次清理；取消/超时/异常在 `finally`
-  清理一次且不吞 `BaseException`，主循环前的 prologue 工厂同样覆盖。
+- **签名探测退出（S3）**：`EpisodeRunner` 不再用 `inspect.signature` 探测控制器/
+  执行器能力。估计模式只由实际读取到的非 `None` 快照与提供者来源声明决定，随后按
+  `MPCController.start/step` 的既有关键字合同直接传 `ball_estimate`；首次飞行的
+  `advance_ball` 直接接收 `deadline_monotonic`/`cancellation`（实现不支持时由 Python
+  抛 `TypeError` 暴露接线错误，而不是静默降级为单参数调用）。测试替身按同一现行合同
+  接收这些关键字。
+- **首响应候选所有权（R2-04 / S1–S3 修订）**：`InitialResponse` 在交付前是候选
+  控制器的唯一所有者：`release()` 只交付准备事实，`applied`/`ignored` 之后由调用方
+  经 `take_controller()` 一次性接管（只有 `applied` 才绑定/激活），`error`/
+  `unreachable` 不接管、仍由响应负责；`close()` 幂等关闭未接管候选，`take`/`close`
+  不改写已记录的准备/交付事实，也不产生 applied/visible/执行事实。`run_timed` 在纯
+  参数校验结束后承担传入响应的关闭责任：`no_ball` 早退、prologue/工厂取消、异常与
+  正常结束都会对未接管的响应恰一次 `close()`；接管后的控制器由 runner 恰一次
+  `stop()`，两者互斥。已有主异常时清理失败只记录日志并保留原异常对象；正常收尾的
+  `stop()` 抛错照旧直接传播且不二次 stop、不执行 `on_done`。不再保留独立的
+  `_timed_uninstalled_candidate` 记账或 `_first_candidate_controller` 猜测。
 - **显式时域入口（R2-06）**：真实 `RealRunner.run_episode` 以
   `initial_ball_estimate` 与 `ball_state_at_offset=snapshot_now` 把唯一 reset 后的
   真实快照接入 runner；预热可交付时本回合不再 reset，不可用则按既有 `no_ball`
@@ -516,12 +529,14 @@ B5/S12 起 R1D 评价分支的默认评分合同是 `r1d_protocol_scoring_v3`；
 | RNG（`np.random.default_rng`） | `EpisodePreparation` | **只创建一次**；准备阶段消费次数/顺序与旧实现一致，后续阶段不得新增采样 |
 | `x0` / `p0_real` / `v0_real` | `EpisodePreparation` | 组装阶段写入 SimComponent histories 时使用副本 |
 | `mpc` / `perception` / `safety` / `sim_component` / `runner` | `EpisodeAssembly` | `runner.run` 由编排层调用，阶段内不重复创建 |
+| timed 候选控制器 | `InitialResponse` → `EpisodeRunner` | 交付前由 `InitialResponse` 独占（`close()` 幂等清理）；`applied`/`ignored` 经 `take_controller()` 一次性移交后由 runner 恰一次 `stop()`，`error`/`unreachable` 不接管 |
 | `TrajectoryRecorder` | `EpisodeAssembly.recorder` | 由 `hooks.build_execution_hooks` 创建，hook 放 `on_executed_hooks` 槽 |
 | `SimComponent.X_history` / `ball_*_history` | `post_hit` 阶段追加 | `assembly` 只做初始播种；`build_result` 只读并拷贝成数组 |
 | 指标 dict 与最终结果 | `results.build_result` | 其余阶段不构造 `V12EpisodeResult` |
 
-**释放/退出**：没有需要显式 `close()` 的资源；MuJoCo 环境随 `bundle`
-生命周期回收，函数返回即结束。`run_v12_episode_impl` 不是“唯一退出点”，而是三条
+**释放/退出**：普通准备/装配/运行路径没有需要显式 `close()` 的资源；MuJoCo
+环境随 `bundle` 生命周期回收，函数返回即结束。timed 路径的 `InitialResponse`
+例外：未接管的候选由响应 `close()` 恰一次清理，见上文 R2-04 条目。`run_v12_episode_impl` 不是“唯一退出点”，而是三条
 返回路径：①`prepare_episode` 返回边界上的**协作式早退**（绝对 deadline 已到期或取消
 令牌已置位）经 `build_early_stop_result` 返回 `timed_out`/`cancelled` 终态，不构造
 assembly/MPC/runner、不进入首次规划与不可达判定；②评价模式下解析后生效的

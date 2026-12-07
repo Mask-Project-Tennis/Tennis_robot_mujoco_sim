@@ -86,7 +86,7 @@ class _CountingMPC(_RunnerMPC):
         self.start_calls = 0
         self.stop_calls = 0
 
-    def start(self, ball_pos: Any, ball_vel: Any, arm_state: Any) -> None:
+    def start(self, ball_pos: Any, ball_vel: Any, arm_state: Any, *, ball_estimate: object | None = None) -> None:
         self.start_calls += 1
 
     def stop(self) -> None:

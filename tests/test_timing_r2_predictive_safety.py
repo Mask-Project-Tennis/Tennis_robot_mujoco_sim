@@ -76,6 +76,7 @@ from src.perception.types import BallEstimate
 from src.robot.robot_profile import load_robot_profile
 from src.robot.runtime_parameters import load_runtime_parameters
 from src.sim.env_factory import build_r1d_environments
+from src.sim.episode.assembly import InitialResponse
 from src.sim.episode.assessment.recovery import _hold_control
 from src.sim.episode.post_hit import post_hit_hold_control
 from src.sim.sim_config import load_sim_task_config
@@ -1330,23 +1331,17 @@ class _TimedFakeMpc:
         return None
 
 
-class _TimedFakeResponse:
-    """首响应替身：release 返回已接纳计划包。"""
-
-    def __init__(self, mpc: _TimedFakeMpc) -> None:
-        self.release_runtime_s = 0.0
-        self.preparation_wall_s = 0.0
-        self._mpc = mpc
-        self.released = False
-
-    def release(self):
-        self.released = True
-        return SimpleNamespace(
-            outcome="ok",
-            mpc=self._mpc,
-            result=SimpleNamespace(),
-            target=SimpleNamespace(initial_hitting_tube=None),
-        )
+def _make_timed_response(mpc: _TimedFakeMpc) -> InitialResponse:
+    """真实 InitialResponse 承载轻量首响应事实（S2：不再自建协议替身）。"""
+    return InitialResponse(
+        target=SimpleNamespace(initial_hitting_tube=None),
+        mpc=mpc,
+        request=SimpleNamespace(),
+        result=SimpleNamespace(),
+        outcome="ok",
+        release_runtime_s=0.0,
+        preparation_wall_s=0.0,
+    )
 
 
 class _RecordingComponent(SimComponent):
@@ -1392,7 +1387,8 @@ def test_run_timed_prepares_active_with_real_k_hit(real_r1d: SimpleNamespace) ->
     filt = _make_filter(real_r1d, limits, mode)
     _bind_filter(component, filt)
     perception = _TimedFakePerception()
-    runner = EpisodeRunner(mpc=mpc, perception=perception, safety=filt, executor=component)
+    # S2：timed 生产装配以 Runner(mpc=None) 开始，候选只由首响应保管。
+    runner = EpisodeRunner(mpc=None, perception=perception, safety=filt, executor=component)
 
     timing = TimingExperimentSpec(
         prepare_wait_s=None,
@@ -1401,7 +1397,7 @@ def test_run_timed_prepares_active_with_real_k_hit(real_r1d: SimpleNamespace) ->
         exhaustion_policy="stop",
     )
     metrics = runner.run_timed(
-        response=_TimedFakeResponse(mpc),
+        response=_make_timed_response(mpc),
         timing=timing,
         serve_runtime_s=0.0,
         observation_steps=4,

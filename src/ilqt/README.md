@@ -277,7 +277,9 @@ B4 把这条边界固化为下列可观测契约（由 `tests/test_async_plan_ge
    未知时间或坐标映射时不初始化估计器、不送规划（`estimate_at` 返回 None 并带原因），
    `PerceptionComponent` 可声明只读属性 `estimates_from_observations`（缺省 True，
   真值提供者 `SimPerception` 返回 False），供 `EpisodeRunner.run` 按实际读取到的
-  非 None 快照判定估计模式；`run(..., initial_ball_estimate=..., ball_state_at_offset=...)`
+  非 None 快照判定估计模式；判定不再探测控制器方法签名，`MPCController.start/step`
+  的现行关键字合同（`ball_estimate=`）由调用方直接传递。
+  `run(..., initial_ball_estimate=..., ball_state_at_offset=...)`
   以显式时域接入首快照，请求/首估计的四溯源标量与 timed 就绪事实见
   [src/sim/episode/README.md 球输入与时序合同](../sim/episode/README.md#球输入与时序合同s1s4)。
   `RM65Env` 不再内置估计器/预处理器：
@@ -433,7 +435,9 @@ B4 把这条边界固化为下列可观测契约（由 `tests/test_async_plan_ge
   `tests/test_planning_contact_contract.py` 覆盖这些路径；结果契约（代际标记、1..N 有效前缀、
   终止可见性、refine 仅遥测）见「异步重规划结果契约（B4/S10）」。
 - 软 deadline 与失败生命周期在回合层（`EpisodeRunner.run(deadline_monotonic=...)`），
-  不在规划线程内硬停求解器；见 [src/sim/episode/README.md §B4](../sim/episode/README.md#b4-失败生命周期与软-deadlines11c-002e-101)。
+  不在规划线程内硬停求解器；首次飞行的 `advance_ball` 直接接收
+  `deadline_monotonic`/`cancellation` 关键字，不再按签名探测能力。见
+  [src/sim/episode/README.md §B4](../sim/episode/README.md#b4-失败生命周期与软-deadlines11c-002e-101)。
 - RM65 专属策略：`fix_joint5`、后摆 warm-start、关节 1 额外 R 退火；在绑定/R1D 环境上会被
   显式拒绝或走均匀退火。
 - 姿态/力矩相关量以 `src/robot/rm65_model.xml` 与运行参数 YAML 为准；未知硬件值保持 null，

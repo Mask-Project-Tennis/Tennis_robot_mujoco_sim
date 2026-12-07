@@ -1964,6 +1964,31 @@ def test_r2_first_plan_rejection_retries_on_real_boundaries() -> None:
     )
     executor = _FakeExecutor()
     runner, _ = _make_runner(executor)
+    # R1-fix R1-01：ignored 只接管作规划服务、不绑定；最终恰一次 stop，
+    # 执行绑定只发生在重提结果 applied 之后（绑定时刻已接纳计划）。
+    stop_calls: list[int] = []
+    original_stop = controller.stop
+
+    def _counting_stop() -> None:
+        stop_calls.append(1)
+        original_stop()
+
+    controller.stop = _counting_stop  # type: ignore[method-assign]
+    bind_events: list[tuple[bool, bool]] = []
+    original_bind = executor.bind_controller
+
+    def _recording_bind(
+        mpc: Any, *, initial_hitting_tube: Any = None
+    ) -> None:
+        bind_events.append(
+            (
+                mpc is controller,
+                bool(getattr(controller, "timed_has_accepted_plan", False)),
+            )
+        )
+        original_bind(mpc, initial_hitting_tube=initial_hitting_tube)
+
+    executor.bind_controller = _recording_bind  # type: ignore[method-assign]
     metrics = runner.run_timed(
         response=response,
         timing=_timing(
@@ -1985,6 +2010,11 @@ def test_r2_first_plan_rejection_retries_on_real_boundaries() -> None:
     assert submit_steps == [0, 5], submit_steps
     assert controller._replan_mode.clock == pytest.approx(0.025)
     assert controller._timed_has_accepted_plan is True
+    # ignored 后仅接管作规划服务：最终恰好一次 stop；绑定恰好一次且发生在
+    # 接纳之后（重提 applied），不是 ignored 阶段提前绑定。
+    assert stop_calls == [1]
+    assert bind_events == [(True, True)]
+    assert runner._mpc is controller
 
 
 def test_r2_first_solver_error_preserves_planning_failure() -> None:
@@ -2353,6 +2383,7 @@ class _R201OkController:
         self.begin_calls = 0
         self.solve_calls = 0
         self.solved_requests: list[Any] = []
+        self.stop_calls = 0
 
     def begin_deferred_start(
         self, pos: np.ndarray, vel: np.ndarray, arm_state: np.ndarray
@@ -2367,6 +2398,10 @@ class _R201OkController:
         self.solve_calls += 1
         self.solved_requests.append(request)
         return SimpleNamespace(timing=None)
+
+    def stop(self) -> None:
+        """timed 清理边界使用的真实 stop 入口（只计数）。"""
+        self.stop_calls += 1
 
 
 class _R201RaiseSolverController(_R201OkController):
@@ -2910,6 +2945,8 @@ def test_r2_01_no_ball_early_exit_uses_real_preparation_snapshot(
     assert metrics["error"] == "no_ball"
     assert metrics["total_steps"] == 0
     assert metrics["safe_steps"] == 0
+    # S2：no_ball 早退同样闭合响应候选所有权（恰一次 stop）。
+    assert live_controller.stop_calls == 1
     stored_snapshot = metrics.get("timing_initial_response")
     assert stored_snapshot is not None, (
         "no_ball 早退仍必须保留真实首响应准备快照"

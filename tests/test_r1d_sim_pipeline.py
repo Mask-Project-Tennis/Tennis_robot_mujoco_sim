@@ -42,11 +42,11 @@ from src.ilqt.episode_runner import EpisodeRunner
 from src.ilqt.mpc_controller import MPCStepResult
 from src.ilqt.robot_limits import RobotLimits
 from src.ilqt.tube_types import TubeConfig
+from src.robot.robot_profile import load_robot_profile
+from src.robot.runtime_parameters import load_runtime_parameters
 from src.sim.collision_checks import ForbiddenContactChecker
 from src.sim.env_factory import RobotEnvironments, build_r1d_environments
 from src.sim.hit_detection import classify_hit_result, determine_hit_from_type
-from src.robot.robot_profile import load_robot_profile
-from src.robot.runtime_parameters import load_runtime_parameters
 from src.sim.sim_config import load_sim_task_config
 
 # 仓库根目录（tests/ 的父目录）
@@ -117,10 +117,10 @@ class FakeSevenDimMPC:
         self._done_after = done_after
         self._done = False
 
-    def start(self, ball_pos: Any, ball_vel: Any, arm_state: Any) -> None:
+    def start(self, ball_pos: Any, ball_vel: Any, arm_state: Any, *, ball_estimate: object | None = None) -> None:
         """记录启动（Mock，无规划）。"""
 
-    def step(self, ball_pos: Any, ball_vel: Any, arm_state: Any) -> MPCStepResult:
+    def step(self, ball_pos: Any, ball_vel: Any, arm_state: Any, *, ball_estimate: object | None = None) -> MPCStepResult:
         """返回零控制 (n,)，第 done_after 步 done。"""
         self._count += 1
         if self._count >= self._done_after:

@@ -12,8 +12,10 @@
   均由本阶段创建，并交给 :class:`EpisodeAssembly` 唯一持有；
 * ``recorder`` 由 ``hooks.build_execution_hooks`` 创建后放入 assembly，
   由执行编排层在击打后阶段与落盘阶段使用；
-* 本模块不调用 ``runner.run``，也不释放任何对象（环境生命周期由调用方
-  的 bundle 持有）。
+* 本模块不调用 ``runner.run``；装配流程不释放执行环境/执行器对象
+  （环境生命周期由调用方的 bundle 持有）。首响应候选的局部清理由
+  :meth:`InitialResponse.close` 承担，宿主在未接管候选时负责调用；
+  已接管的候选由接管方停止。
 """
 
 from __future__ import annotations
@@ -558,8 +560,14 @@ class InitialResponse:
     构造时按固定内部顺序完成：目标准备 → 候选 MPCConfig/controller →
     首请求 → 同一 ``do_replan`` 求解 → 结果准备。整包只在虚拟时刻
     ``release_runtime_s = start_runtime_s + first_response_delay_s`` 之后
-    可见；宿主在可见且门禁通过后才绑定 controller 并接纳结果
-    （``MPCController.accept_timed_result``），本类不安装任何计划状态。
+    可见；宿主可见后先 ``release()`` 取整包，门禁通过并
+    ``MPCController.accept_timed_result`` 返回 ``"applied"``/``"ignored"``
+    后才调用 ``take_controller()`` 一次性接管候选；只有 ``"applied"`` 再
+    绑定执行器，``"ignored"`` 仅作未绑定的规划服务。``"error"``/
+    ``"unreachable"`` 不接管，候选仍归本类所有，由宿主在清理边界调用
+    ``close()`` 释放（只尝试一次 stop）；已接管的候选由接管方负责。
+    ``take_controller()``/``close()`` 不改写已记录的准备/交付事实，也不
+    产生 accept/bind/execute 事件。
 
     本类只持有事实，不推进物理、不读取未就绪控制器。
     """
@@ -608,6 +616,10 @@ class InitialResponse:
         )
         self._clock = 0.0
         self._released = False
+        # 关闭后不再交付/接管；候选的清理责任只在 ``_owns_controller``
+        # 为真时仍归本类，``take_controller`` 成功后立即转移给接管方。
+        self._closed = False
+        self._owns_controller = mpc is not None
 
     @property
     def outcome(self) -> str:
@@ -694,13 +706,13 @@ class InitialResponse:
         self._clock = value
 
     def has_result(self) -> bool:
-        """当前虚拟时钟下整包是否可见且未交付。"""
-        if self._released or self._release_runtime_s is None:
+        """当前虚拟时钟下整包是否可见且未交付（关闭后恒为 False）。"""
+        if self._released or self._closed or self._release_runtime_s is None:
             return False
         return self._clock >= self._release_runtime_s
 
     def release(self) -> InitialResponsePackage | None:
-        """交付整包（一次性；未到可见时刻或已交付时返回 None）。
+        """交付整包（一次性；未到可见时刻、已交付或已关闭时返回 None）。
 
         Returns:
             :class:`InitialResponsePackage`；未到可见时刻返回 ``None``。
@@ -718,6 +730,42 @@ class InitialResponse:
             error=self._error,
         )
         return package
+
+    def take_controller(self) -> MPCController:
+        """一次性移交候选控制器及其清理责任（仅交付后允许）。
+
+        Returns:
+            交付包中的同一候选控制器对象（不创建替代对象）。
+
+        Raises:
+            RuntimeError: 尚未交付、已关闭、已移交或候选不存在。
+        """
+        if self._closed:
+            raise RuntimeError("首响应已关闭，不能接管候选控制器")
+        if not self._released:
+            raise RuntimeError("首响应尚未交付，不能接管候选控制器")
+        if not self._owns_controller or self._mpc is None:
+            raise RuntimeError("首响应没有可接管的候选控制器")
+        self._owns_controller = False
+        return cast(MPCController, self._mpc)
+
+    def close(self) -> None:
+        """关闭尚由本响应保管的候选（重复调用不再次尝试停止）。
+
+        只解除本类对候选的清理责任并尝试一次 ``stop``，不改写已交付/
+        可见/接纳等历史事实，也不产生 release/apply/execute 事件。清理
+        异常只记录日志：不重试、不向外抛出、不覆盖调用方的原异常。
+        """
+        if self._closed:
+            return
+        self._closed = True
+        if not self._owns_controller:
+            return
+        candidate = self._mpc
+        # 先解除清理责任再调用 stop：即便 stop 抛错，重复 close 也不会
+        # 第二次尝试。
+        self._owns_controller = False
+        _stop_initial_response_candidate(candidate)
 
 
 def _default_target_preparer(world: Any) -> Any:
@@ -1424,15 +1472,15 @@ def prepare_initial_response(
         # SystemExit）时，候选控制器可能已创建但调用者拿不到引用；必须在本
         # 构造边界内停止一次，再用裸 raise 原样传播异常对象与 traceback。
         # 清理自身异常只记录，不覆盖原异常；Exception 仍走上面的 error 响应终态。
-        _stop_unborne_initial_candidate(mpc)
+        _stop_initial_response_candidate(mpc)
         raise
 
 
-def _stop_unborne_initial_candidate(mpc: Any | None) -> None:
-    """停止尚未交付的首响应候选控制器（R3-01 构造边界所有权）。
+def _stop_initial_response_candidate(mpc: Any | None) -> None:
+    """停止仍归首响应保管的候选控制器（构造边界与 ``close`` 共用）。
 
     Args:
-        mpc: 已创建但准备链未完成交付的候选控制器；``None`` 表示未创建。
+        mpc: 已创建但尚未被接管/未被交付的候选控制器；``None`` 表示未创建。
     """
     if mpc is None:
         return
@@ -1442,7 +1490,7 @@ def _stop_unborne_initial_candidate(mpc: Any | None) -> None:
     try:
         stop()
     except BaseException:
-        logger.exception("prepare_initial_response: 候选控制器清理失败")
+        logger.exception("首响应候选控制器清理失败（不重试、不覆盖原异常）")
 
 
 def assemble_episode(

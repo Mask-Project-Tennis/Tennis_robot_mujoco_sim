@@ -239,11 +239,11 @@ class _UnsafeMpc:
         self.step_calls = 0
         self.stop_calls = 0
 
-    def start(self, ball_pos: Any, ball_vel: Any, arm_state: Any) -> None:
+    def start(self, ball_pos: Any, ball_vel: Any, arm_state: Any, *, ball_estimate: object | None = None) -> None:
         """记录启动，不推进内部状态。"""
         self.start_calls += 1
 
-    def step(self, ball_pos: Any, ball_vel: Any, arm_state: Any) -> Any:
+    def step(self, ball_pos: Any, ball_vel: Any, arm_state: Any, *, ball_estimate: object | None = None) -> Any:
         """返回零控制，供安全滤波拒绝。"""
         self.step_calls += 1
         return SimpleNamespace(u_cmd=np.zeros(_NU, dtype=np.float64))

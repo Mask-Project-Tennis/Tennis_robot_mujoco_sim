@@ -108,10 +108,10 @@ class _MPCStub:
     def done(self) -> bool:
         return self._done
 
-    def start(self, ball_pos: Any, ball_vel: Any, arm_state: Any) -> None:
+    def start(self, ball_pos: Any, ball_vel: Any, arm_state: Any, *, ball_estimate: object | None = None) -> None:
         pass
 
-    def step(self, ball_pos: Any, ball_vel: Any, arm_state: Any) -> Any:
+    def step(self, ball_pos: Any, ball_vel: Any, arm_state: Any, *, ball_estimate: object | None = None) -> Any:
         self.steps += 1
         if self.done_after is not None and self.steps >= self.done_after:
             self._done = True
