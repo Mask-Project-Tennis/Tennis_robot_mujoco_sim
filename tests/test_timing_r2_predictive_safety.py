@@ -70,6 +70,7 @@ from src.ilqt.episode_runner import EpisodeRunner
 from src.ilqt.plan_timing import TimingExperimentSpec
 from src.ilqt.robot_limits import RobotLimits
 from src.ilqt.robot_limits import strict_braking_check as _REAL_STRICT
+from src.ilqt.step_context import ExecutionTarget
 from src.ilqt.tube_types import TubeConfig
 from src.ilqt.utils import apply_control_beta
 from src.perception.types import BallEstimate
@@ -212,20 +213,13 @@ def _make_component(
     limits: RobotLimits,
     mode: str,
     *,
-    k_hit: int = REAL_K_HIT,
     physical_step: int = N_STEPS,
     env: Any = None,
 ) -> SimComponent:
-    """真实 SimComponent（mpc 只提供接受计划的 k_hit/p_hit/n_des 事实）。"""
+    """真实 SimComponent（执行目标由各用例经 prepare_execution_step 交付）。"""
     execution = real.env if env is None else env
-    mpc = SimpleNamespace(
-        _k_hit=int(k_hit),
-        _p_hit=np.array([0.3, 0.0, 1.0], dtype=np.float64),
-        _n_des=np.array([1.0, 0.0, 0.0], dtype=np.float64),
-    )
     component = SimComponent(
         env=execution,
-        mpc=mpc,
         robot_limits=limits,
         init_q=np.asarray(real.scene.robot.parameters.init_q, dtype=np.float64).copy(),
         is_position_mode=(mode == "position"),
@@ -241,6 +235,33 @@ def _make_component(
     component._physical_step = int(physical_step)
     component.enable_timed_phase_contract()
     return component
+
+
+def _execution_target(k_hit: int = REAL_K_HIT) -> ExecutionTarget:
+    """构造 accepted plan 的执行目标（数值与旧假 MPC 事实逐字一致）。"""
+    return ExecutionTarget(
+        k_hit=int(k_hit),
+        p_hit=np.array([0.3, 0.0, 1.0], dtype=np.float64),
+        n_des=np.array([1.0, 0.0, 0.0], dtype=np.float64),
+    )
+
+
+def _prepare_phase(
+    component: SimComponent,
+    phase: str,
+    *,
+    physical_step: int,
+    k_hit: int = REAL_K_HIT,
+) -> None:
+    """在安全滤波前交付本步相位与执行目标（S2 唯一准备入口）。
+
+    ACTIVE 携带真实 k_hit 的执行目标；等待/策略停止/规划失败/恢复相位
+    显式交付 ``None``（执行端不回退到旧控制器窗口猜测）。
+    """
+    target = _execution_target(k_hit) if phase == "active" else None
+    component.prepare_execution_step(
+        target, phase=phase, physical_step=int(physical_step)
+    )
 
 
 def _tail_control_factory(real: SimpleNamespace, mode: str):
@@ -486,6 +507,7 @@ class _CloneOracle:
         self._component._physical_step = self._start_physical_step
         self._component._prepared_step_phase = None
         self._component._prepared_physical_step = None
+        self._component._prepared_target = None
         refresh_kinematic_queries(self._env)
         return np.asarray(self._env.get_arm_state(), dtype=np.float64).copy()
 
@@ -566,7 +588,12 @@ class _CloneOracle:
         physical_step = int(self._component._physical_step)
         u = np.asarray(u_cmd, dtype=np.float64).copy()
         if planned:
-            self._component.prepare_execution_phase(phase, physical_step=physical_step)
+            target = (
+                _execution_target(int(k_hit)) if phase == "active" else None
+            )
+            self._component.prepare_execution_step(
+                target, phase=phase, physical_step=physical_step
+            )
             self._component.execute(u)
         else:
             self._component.execute_unplanned(
@@ -780,7 +807,7 @@ def test_real_filter_phase_candidate_and_braking_continuation_clone_oracle(
     plan_row = _accepted_plan_rows(mode, q_hold)[0]
 
     component = _make_component(real_r1d, limits, mode, physical_step=N_STEPS)
-    component.prepare_execution_phase(phase, physical_step=N_STEPS)
+    _prepare_phase(component, phase, physical_step=N_STEPS)
     arm_state = component.get_arm_state()
     u_cmd = _phase_candidate_control(component, real_r1d, mode, phase, q_hold, plan_row)
 
@@ -870,7 +897,7 @@ def test_braking_continuation_first_contact_clone_oracle(
 
     limits = _make_limits(real_r1d)
     component = _make_component(real_r1d, limits, mode, physical_step=N_STEPS)
-    component.prepare_execution_phase("waiting", physical_step=N_STEPS)
+    _prepare_phase(component, "waiting", physical_step=N_STEPS)
     arm_state = component.get_arm_state()
     u_cmd = np.asarray(component.wait_hold_control(arm_state, q_hold=q_hold), dtype=np.float64)
 
@@ -924,7 +951,7 @@ def test_zero_tail_window_single_continuation(
     q_hold = _prepare_case(real_r1d, mode)
     limits = _make_limits(real_r1d)
     component = _make_component(real_r1d, limits, mode, physical_step=N_STEPS)
-    component.prepare_execution_phase("waiting", physical_step=N_STEPS)
+    _prepare_phase(component, "waiting", physical_step=N_STEPS)
     arm_state = component.get_arm_state()
     u_cmd = np.asarray(component.wait_hold_control(arm_state, q_hold=q_hold), dtype=np.float64)
 
@@ -993,7 +1020,7 @@ def test_safety_boundary_pass_and_reject_adjacent(
         env.update_kinematics()
         phase = "policy_stop"
         component = _make_component(real_r1d, limits, mode, physical_step=N_STEPS)
-        component.prepare_execution_phase(phase, physical_step=N_STEPS)
+        _prepare_phase(component, phase, physical_step=N_STEPS)
         arm_state = component.get_arm_state()
         u_cmd = np.asarray(component.stop_braking_control(arm_state), dtype=np.float64)
         filt = _make_filter(real_r1d, limits, mode)
@@ -1080,7 +1107,7 @@ def test_real_phase_switch_and_stale_window_fail_closed(
     consumed_plan_indices: list[int] = []
     expected_facts: list[Any] = []
     for phase, plan_row, physical_step, plan_index in schedule:
-        component.prepare_execution_phase(phase, physical_step=physical_step)
+        _prepare_phase(component, phase, physical_step=physical_step)
         arm_state = component.get_arm_state()
         u_cmd = _phase_candidate_control(component, real_r1d, mode, phase, q_hold, plan_row)
         if plan_index is not None:
@@ -1126,7 +1153,7 @@ def test_real_phase_switch_and_stale_window_fail_closed(
     )
     assert filt._invalid_recovery_window_reason is not None
     assert "stale" in str(filt._invalid_recovery_window_reason)
-    component.prepare_execution_phase("waiting", physical_step=3)
+    _prepare_phase(component, "waiting", physical_step=3)
     _, safe = filt.filter(
         np.asarray(component.wait_hold_control(component.get_arm_state(), q_hold=q_hold)),
         component.get_arm_state(),
@@ -1177,7 +1204,7 @@ def test_negative_mutation_braking_control_detected_by_clone_oracle(
 
     def run(real, filter_cls) -> tuple[_RecordingFilter, RecoveryWindow]:
         component = _make_component(real, limits, mode, physical_step=N_STEPS)
-        component.prepare_execution_phase(phase, physical_step=N_STEPS)
+        _prepare_phase(component, phase, physical_step=N_STEPS)
         arm_state = component.get_arm_state()
         u_cmd = _phase_candidate_control(
             component, real, mode, phase, q_hold, plan_row=None
@@ -1315,6 +1342,10 @@ class _TimedFakeMpc:
     def accept_timed_result(self, result: Any, **kwargs: Any) -> str:
         return "applied"
 
+    def execution_target_snapshot(self) -> ExecutionTarget:
+        """公开只读目标快照（与 step 返回目标同一事实）。"""
+        return _execution_target(self._k_hit)
+
     def step(self, ball_pos, ball_vel, arm_state, *, physical_step: int):
         self.step_calls.append(int(physical_step))
         self._k_hit = REAL_K_HIT
@@ -1325,6 +1356,8 @@ class _TimedFakeMpc:
             accepted_buffer_index=0,
             # position 模式：目标角=当前角，安全保持。
             u_cmd=np.asarray(arm_state[:NQ], dtype=np.float64).copy(),
+            # S2：timed ACTIVE 只消费本步结果携带的正式执行目标。
+            execution_target=self.execution_target_snapshot(),
         )
 
     def stop(self) -> None:
@@ -1345,19 +1378,29 @@ def _make_timed_response(mpc: _TimedFakeMpc) -> InitialResponse:
 
 
 class _RecordingComponent(SimComponent):
-    """只读 spy：记录真实 prepare_execution_phase 的相位与准备时 prediction_facts。"""
+    """只读 spy：记录真实 prepare_execution_step 的相位与准备时 prediction_facts。"""
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self.prepare_log: list[dict[str, Any]] = []
 
-    def prepare_execution_phase(self, phase: str, *, physical_step: int) -> None:
-        super().prepare_execution_phase(phase, physical_step=physical_step)
+    def prepare_execution_step(
+        self,
+        target: ExecutionTarget | None,
+        *,
+        phase: str | None = None,
+        physical_step: int | None = None,
+    ) -> None:
+        super().prepare_execution_step(
+            target, phase=phase, physical_step=physical_step
+        )
         facts = self.prediction_facts()
         self.prepare_log.append(
             {
                 "phase": str(phase),
-                "physical_step": int(physical_step),
+                "physical_step": (
+                    None if physical_step is None else int(physical_step)
+                ),
                 "k_hit": facts.k_hit,
                 "facts_step": int(facts.step),
             }
@@ -1372,7 +1415,6 @@ def test_run_timed_prepares_active_with_real_k_hit(real_r1d: SimpleNamespace) ->
     mpc = _TimedFakeMpc()
     component = _RecordingComponent(
         env=real_r1d.env,
-        mpc=None,
         robot_limits=limits,
         init_q=np.asarray(real_r1d.scene.robot.parameters.init_q, dtype=np.float64).copy(),
         is_position_mode=True,

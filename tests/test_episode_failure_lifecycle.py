@@ -29,6 +29,7 @@ import pytest
 from src.ilqt import episode_runner as episode_runner_module
 from src.ilqt.episode_runner import EpisodeRunner
 from src.ilqt.mpc_controller import MPCStepResult
+from src.ilqt.step_context import ExecutionTarget
 from src.perception.types import BallEstimate
 from src.sim.configuration.types import ResolvedV12Config
 from src.sim.episode import execution as execution_module
@@ -69,7 +70,16 @@ class _FakeMPC:
         self.step_calls += 1
         if self.step_calls >= self._done_after:
             self._done = True
-        return MPCStepResult(u_cmd=np.zeros(_NU), phase="far", k_hit=10)
+        return MPCStepResult(
+            u_cmd=np.zeros(_NU),
+            phase="far",
+            k_hit=10,
+            execution_target=ExecutionTarget(
+                k_hit=10,
+                p_hit=np.array([0.40, 0.20, 0.80], dtype=np.float64),
+                n_des=np.array([0.0, 1.0, 0.0], dtype=np.float64),
+            ),
+        )
 
     def stop(self) -> None:
         self.stop_calls += 1

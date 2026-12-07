@@ -41,6 +41,7 @@ from src.ilqt.components.sim_perception import SimPerception
 from src.ilqt.episode_runner import EpisodeRunner
 from src.ilqt.mpc_controller import MPCStepResult
 from src.ilqt.robot_limits import RobotLimits
+from src.ilqt.step_context import ExecutionTarget
 from src.ilqt.tube_types import TubeConfig
 from src.robot.robot_profile import load_robot_profile
 from src.robot.runtime_parameters import load_runtime_parameters
@@ -96,9 +97,10 @@ def _reset_env(side: str) -> Any:
 
 
 class FakeSevenDimMPC:
-    """七维 Mock MPC —— 提供 SimComponent / EpisodeRunner 消费的最小接口。
+    """七维 Mock MPC —— 提供 EpisodeRunner 消费的最小接口。
 
-    SimComponent 只读 ``_k_hit`` / ``_p_hit`` / ``_n_des`` 三个规划属性；
+    S2 后执行端不再读取规划器私有字段：``step`` 结果携带正式
+    ``ExecutionTarget``，``execution_target_snapshot`` 供首计划交付使用；
     EpisodeRunner 消费 start/step/done/stop。``done_after`` 步后 done。
     """
 
@@ -117,16 +119,31 @@ class FakeSevenDimMPC:
         self._done_after = done_after
         self._done = False
 
+    def execution_target(self) -> ExecutionTarget:
+        """构造当前执行窗口的正式目标（数值照抄原私读字段）。"""
+        return ExecutionTarget(
+            k_hit=int(self._k_hit),
+            p_hit=self._p_hit,
+            n_des=self._n_des,
+        )
+
+    def execution_target_snapshot(self) -> ExecutionTarget:
+        """首计划成功后交付的公开目标快照（Mock 恒返回当前窗口）。"""
+        return self.execution_target()
+
     def start(self, ball_pos: Any, ball_vel: Any, arm_state: Any, *, ball_estimate: object | None = None) -> None:
         """记录启动（Mock，无规划）。"""
 
     def step(self, ball_pos: Any, ball_vel: Any, arm_state: Any, *, ball_estimate: object | None = None) -> MPCStepResult:
-        """返回零控制 (n,)，第 done_after 步 done。"""
+        """返回零控制 (n,)，第 done_after 步 done；结果携带执行目标。"""
         self._count += 1
         if self._count >= self._done_after:
             self._done = True
         return MPCStepResult(
-            u_cmd=np.zeros(self._n), phase="near", k_hit=self._k_hit,
+            u_cmd=np.zeros(self._n),
+            phase="near",
+            k_hit=self._k_hit,
+            execution_target=self.execution_target(),
         )
 
     def stop(self) -> None:
@@ -146,18 +163,26 @@ class UnsafeSafety:
         return np.asarray(u_cmd), False
 
 
+def _prepare(component: SimComponent, mpc: FakeSevenDimMPC) -> None:
+    """把替身当前执行窗口作为本步目标交付（原直接 execute 的迁移入口）。"""
+    component.prepare_execution_step(mpc.execution_target())
+
+
 def _make_component(
     side: str,
     mpc: FakeSevenDimMPC,
     always_collision: bool = False,
     contact_ids: bool = True,
 ) -> SimComponent:
-    """构造 R1D 配置的 SimComponent（力矩模式，无 X 墙 body）。"""
+    """构造 R1D 配置的 SimComponent（力矩模式，无 X 墙 body）。
+
+    S2 后执行端不再持有规划器对象；``mpc`` 仅用于调用方经 ``_prepare``
+    交付本步执行窗口（Runner 路径由 Runner 自行交付）。
+    """
     env = _envs(side).execution
     scene = env.scene
     return SimComponent(
         env,
-        mpc,
         _limits(side),
         init_q=np.asarray(scene.robot.parameters.init_q, dtype=np.float64),
         is_position_mode=False,
@@ -342,6 +367,7 @@ class TestContactByID:
         mpc = FakeSevenDimMPC(k_hit=0)
         comp = _make_component(side, mpc)
         env.set_ball_state(env.get_ee_pos().copy(), np.zeros(3))
+        _prepare(comp, mpc)
         comp.execute(np.zeros(7))
         assert comp.ball_was_hit
         assert comp.passive_contact
@@ -363,6 +389,7 @@ class TestContactByID:
         env.set_ball_state(env.get_ee_pos().copy(), np.zeros(3))
         # 前提：该构型拍面线速度确实 > 0.3 m/s
         assert env.get_racket_face_speed() > 0.3
+        _prepare(comp, mpc)
         comp.execute(np.zeros(7))
         assert comp.ball_was_hit
         assert comp.active_contact
@@ -377,6 +404,7 @@ class TestContactByID:
         comp = _make_component("left", mpc)
         ball = int(env.scene.ball_geom_id)
         env.set_ball_state(np.array([1.0, 0.0, 0.01]), np.zeros(3))
+        _prepare(comp, mpc)
         comp.execute(np.zeros(7))
         # 前提：本步确有球—地面接触（负例不是"没碰到"）
         assert (min(ball, 0), max(ball, 0)) in _contact_pairs(env)
@@ -396,6 +424,7 @@ class TestContactByID:
         torso_pos = np.array(env.data.geom_xpos[torso_geom])
         # 球心放到机身 geom 中心（必然重叠接触）
         env.set_ball_state(torso_pos, np.zeros(3))
+        _prepare(comp, mpc)
         comp.execute(np.zeros(7))
         # 前提：球—机身接触存在（掩码未被窗口关闭破坏）
         pair_key = (min(ball, torso_geom), max(ball, torso_geom))
@@ -416,6 +445,7 @@ class TestContactByID:
         env.set_ball_state(
             np.array(env.data.geom_xpos[arm_geom]), np.zeros(3)
         )
+        _prepare(comp, mpc)
         comp.execute(np.zeros(7))
         assert not comp.ball_was_hit
         assert not comp.active_contact
@@ -441,6 +471,7 @@ class TestContactByID:
         # 沿世界 +Z 把球放到距拍 ~0.5 m（实测该位形在 margin=-1 下会留下
         # dist>0 的幽灵接触点 —— 但窗口关 → 不扫描 → 不判命中）
         env.set_ball_state(racket_pos + np.array([0.0, 0.0, 0.5]), np.zeros(3))
+        _prepare(comp, mpc)
         comp.execute(np.zeros(7))
         assert not comp.ball_was_hit
         assert not comp.active_contact
@@ -488,6 +519,7 @@ class TestContactByID:
         mpc = FakeSevenDimMPC(k_hit=0, p_hit=ee_pos)
         comp = _make_component("left", mpc)
         env.set_ball_state(ee_pos + np.array([0.0, 0.0, 0.15]), np.zeros(3))
+        _prepare(comp, mpc)
         comp.execute(np.zeros(7))
         assert not comp.ball_was_hit
         assert not comp.active_contact
@@ -515,6 +547,7 @@ class TestCollisionWindow:
         mpc = FakeSevenDimMPC(k_hit=999)
         comp = _make_component("left", mpc)
         env.set_ball_state(env.get_ee_pos().copy(), np.array([0.0, 0.0, -5.0]))
+        _prepare(comp, mpc)
         comp.execute(np.zeros(7))
         assert not comp.ball_was_hit
         assert not comp.active_contact
@@ -528,7 +561,9 @@ class TestCollisionWindow:
         comp = _make_component("left", mpc)
         ct_before = env.model.geom_contype.copy()
         ca_before = env.model.geom_conaffinity.copy()
+        _prepare(comp, mpc)
         comp.execute(np.zeros(7))
+        _prepare(comp, mpc)
         comp.execute(np.zeros(7))
         np.testing.assert_array_equal(env.model.geom_contype, ct_before)
         np.testing.assert_array_equal(env.model.geom_conaffinity, ca_before)
@@ -558,10 +593,9 @@ class TestProtocolAndLegacy:
         """接触 ID 只给一半（ball 无 racket / 反之）必须 ValueError。"""
         env = _reset_env("left")
         scene = env.scene
-        mpc = FakeSevenDimMPC()
         with pytest.raises(ValueError, match="同时"):
             SimComponent(
-                env, mpc, _limits("left"),
+                env, _limits("left"),
                 init_q=np.asarray(scene.robot.parameters.init_q, dtype=np.float64),
                 is_position_mode=False, hard_x_body_ids=[],
                 initial_hitting_tube=None, tube_cfg=TubeConfig(),
@@ -570,7 +604,7 @@ class TestProtocolAndLegacy:
             )
         with pytest.raises(ValueError, match="同时"):
             SimComponent(
-                env, mpc, _limits("left"),
+                env, _limits("left"),
                 init_q=np.asarray(scene.robot.parameters.init_q, dtype=np.float64),
                 is_position_mode=False, hard_x_body_ids=[],
                 initial_hitting_tube=None, tube_cfg=TubeConfig(),
@@ -585,6 +619,7 @@ class TestProtocolAndLegacy:
         comp = _make_component("left", mpc, contact_ids=False)
         assert comp._contact_geom_ids is None  # 旧路径标志
         env.set_ball_state(env.get_ee_pos().copy(), np.zeros(3))
+        _prepare(comp, mpc)
         comp.execute(np.zeros(7))
         # R1D 模型 geom 名 "ball"/"racket_face" 含子串 → 旧路径同样命中
         assert comp.ball_was_hit

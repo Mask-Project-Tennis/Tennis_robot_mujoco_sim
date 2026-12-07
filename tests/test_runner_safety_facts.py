@@ -29,6 +29,7 @@ import pytest
 from test_execution_x_wall_stop import (
     _NU,
     _component,
+    _execute,
     _RunnerMPC,
     _RunnerPerception,
     _RunnerSafety,
@@ -420,7 +421,7 @@ def test_post_hit_entry_latched_x_wall_writes_execution_stop() -> None:
     """打后阶段入口已锁存 X 墙：写入 run_metrics、0 步、不得 completed。"""
     env = _WallEnv(x_body_x=0.0)
     component = _component(env, x_wall_limit=-0.05, x_wall_enabled=True)
-    component.execute(np.zeros(_NU, dtype=np.float64))
+    _execute(component, np.zeros(_NU, dtype=np.float64))
     assert component.execution_stop_reason == "x_wall_violation"
     prep, assembly = _post_hit_fixtures(component, env)
     run_metrics: dict[str, Any] = {"stop_reason": "mpc_done"}

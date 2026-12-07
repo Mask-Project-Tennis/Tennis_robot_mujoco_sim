@@ -185,7 +185,7 @@ def run_r1d_episode(
         ball_vel_history.append(execution.get_ball_vel().copy())
 
     sim_component = SimComponent(
-        execution, mpc, limits, init_q, is_position_mode,
+        execution, limits, init_q, is_position_mode,
         hard_x_body_ids=[],              # R1D：跳过 X 墙（避免一逻辑步两次 step_full）
         initial_hitting_tube=None,       # 候选窗口由 do_replan 内部构建
         tube_cfg=mpc_config.tube_cfg,

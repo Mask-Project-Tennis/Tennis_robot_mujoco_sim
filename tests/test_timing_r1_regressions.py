@@ -54,6 +54,7 @@ from src.ilqt.episode_runner import EpisodeRunner
 from src.ilqt.mpc_controller import MPCController
 from src.ilqt.plan_timing import PlanTiming, TimingExperimentSpec
 from src.ilqt.run_control import CancelToken
+from src.ilqt.step_context import ExecutionTarget
 from src.ilqt.strategies.replan_mode import DelayedReplanMode
 from src.ilqt.tube_types import ReplanState
 from src.perception.types import BallEstimate
@@ -364,7 +365,10 @@ class _FakeExecutor:
         self._stop_reason = initial_stop_reason
         self._latch_on_execute = latch_on_execute
         self._cancel_on_latch = cancel_on_latch
-        self.bound: tuple[Any, Any] | None = None
+        # S2：首输入只经 install_initial_hitting_tube 交付、本步目标经
+        # prepare_execution_step 显式准备；替身仅记录，不改变执行/停止断言。
+        self.installed: list[Any] = []
+        self.prepared: list[tuple[Any, str | None, int | None]] = []
         self.contact_summary: dict[str, Any] = {
             "events": [],
             "physical_hit_type": None,
@@ -391,8 +395,19 @@ class _FakeExecutor:
         del arm
         return np.full(_NU, -0.1)
 
-    def bind_controller(self, mpc: Any, *, initial_hitting_tube: Any = None) -> None:
-        self.bound = (mpc, initial_hitting_tube)
+    def install_initial_hitting_tube(self, tube: Any) -> None:
+        """记录 timed 首输入交付（显式 None 也计一次真实交付）。"""
+        self.installed.append(tube)
+
+    def prepare_execution_step(
+        self,
+        target: Any,
+        *,
+        phase: str | None = None,
+        physical_step: int | None = None,
+    ) -> None:
+        """记录本步执行目标与相位事实；不改变执行/停止行为。"""
+        self.prepared.append((target, phase, physical_step))
 
     def execute(self, u: np.ndarray) -> None:
         del u
@@ -531,6 +546,18 @@ class _FakeMpc:
         elif self._done_at is not None and n >= self._done_at:
             phase = "done"
             source = "hold"
+        # S2：已接纳/计划步必须交付正式只读执行目标（结果字段严格访问，
+        # 不再允许 Runner 用 getattr 默认值把缺字段当 None）；无计划来源
+        # （policy_stop 等）显式交付 None。
+        execution_target = (
+            None
+            if source in {"startup_hold", "policy_stop", "planner_failure"}
+            else ExecutionTarget(
+                k_hit=7,
+                p_hit=np.array([0.40, 0.20, 0.80], dtype=np.float64),
+                n_des=np.array([0.0, 1.0, 0.0], dtype=np.float64),
+            )
+        )
         return SimpleNamespace(
             phase=phase,
             control_source=source,
@@ -538,6 +565,7 @@ class _FakeMpc:
             accepted_buffer_index=0,
             u_cmd=np.full(_NU, 0.01),
             info={},
+            execution_target=execution_target,
         )
 
     def stop(self) -> None:
@@ -553,7 +581,7 @@ def _make_runner(
     safety: _FakeSafety | None = None,
     perception: _FakePerception | None = None,
 ) -> tuple[EpisodeRunner, _FakeSafety]:
-    """构造真实 ``EpisodeRunner``（mpc=None，由 run_timed 绑定）与安全替身。"""
+    """构造真实 ``EpisodeRunner``（mpc=None，由 run_timed 接管/安装首输入）与安全替身。"""
     safety_view = safety or _FakeSafety()
     runner = EpisodeRunner(
         mpc=None,
@@ -1963,9 +1991,23 @@ def test_r2_first_plan_rejection_retries_on_real_boundaries() -> None:
         release_runtime_s=0.0,
     )
     executor = _FakeExecutor()
+    # R1-fix R1-01 / S2：ignored 只接管作规划服务、不安装首输入；最终恰一次
+    # stop，首输入只在重提结果 applied 后安装一次（安装时已接纳计划）。
+    # 注意：Runner 构造时捕获执行器安装入口，记录替身必须先于构造挂上。
+    install_events: list[tuple[bool, bool]] = []
+    original_install = executor.install_initial_hitting_tube
+
+    def _recording_install(tube: Any) -> None:
+        install_events.append(
+            (
+                bool(getattr(controller, "timed_has_accepted_plan", False)),
+                tube is None,
+            )
+        )
+        original_install(tube)
+
+    executor.install_initial_hitting_tube = _recording_install  # type: ignore[method-assign]
     runner, _ = _make_runner(executor)
-    # R1-fix R1-01：ignored 只接管作规划服务、不绑定；最终恰一次 stop，
-    # 执行绑定只发生在重提结果 applied 之后（绑定时刻已接纳计划）。
     stop_calls: list[int] = []
     original_stop = controller.stop
 
@@ -1974,21 +2016,6 @@ def test_r2_first_plan_rejection_retries_on_real_boundaries() -> None:
         original_stop()
 
     controller.stop = _counting_stop  # type: ignore[method-assign]
-    bind_events: list[tuple[bool, bool]] = []
-    original_bind = executor.bind_controller
-
-    def _recording_bind(
-        mpc: Any, *, initial_hitting_tube: Any = None
-    ) -> None:
-        bind_events.append(
-            (
-                mpc is controller,
-                bool(getattr(controller, "timed_has_accepted_plan", False)),
-            )
-        )
-        original_bind(mpc, initial_hitting_tube=initial_hitting_tube)
-
-    executor.bind_controller = _recording_bind  # type: ignore[method-assign]
     metrics = runner.run_timed(
         response=response,
         timing=_timing(
@@ -2010,15 +2037,15 @@ def test_r2_first_plan_rejection_retries_on_real_boundaries() -> None:
     assert submit_steps == [0, 5], submit_steps
     assert controller._replan_mode.clock == pytest.approx(0.025)
     assert controller._timed_has_accepted_plan is True
-    # ignored 后仅接管作规划服务：最终恰好一次 stop；绑定恰好一次且发生在
-    # 接纳之后（重提 applied），不是 ignored 阶段提前绑定。
+    # ignored 后仅接管作规划服务：最终恰好一次 stop；首输入恰好安装一次且
+    # 发生在接纳之后（重提 applied）并携带显式 None，不是 ignored 阶段提前安装。
     assert stop_calls == [1]
-    assert bind_events == [(True, True)]
+    assert install_events == [(True, True)]
     assert runner._mpc is controller
 
 
 def test_r2_first_solver_error_preserves_planning_failure() -> None:
-    """R2-08：首求解 error 在未绑定控制器时也必须保留规划失败事实。"""
+    """R2-08：首求解 error 在未接管控制器时也必须保留规划失败事实。"""
     controller = _make_timed_controller(total_horizon=100)
     response = _initial_response(
         controller=controller,
@@ -2269,7 +2296,7 @@ def test_unserved_and_served_first_response_keep_real_preparation_facts(
                 int(item["request_id"]) for item in report["requests"]
             ]
             assert request_ids == [0], (
-                f"W=0 未绑定 controller 时 0 号来源必须唯一；实际 {request_ids!r}"
+                f"W=0 未接管 controller 时 0 号来源必须唯一；实际 {request_ids!r}"
             )
         preparation = source0["preparation"]
         assert preparation is not None, "0 号来源必须携带真实准备链快照"

@@ -337,12 +337,14 @@ def test_effort_excludes_ball_and_inactive_dofs() -> None:
         _NU,
         _FakeR1DExecutionEnv,
         _fill_effort,
+        _prepare_step,
         _sim,
     )
 
     env = _FakeR1DExecutionEnv()
     actuator, applied = _fill_effort(env)
     component = _sim(env)
+    _prepare_step(component)
     component.execute(np.zeros(_NU, dtype=np.float64))
 
     expected = (
@@ -404,13 +406,6 @@ def _hold_component(
     nq = int(env.NQ)
     return SimComponent(
         env=env,
-        mpc=type(
-            "Mpc", (), {
-                "_k_hit": 10,
-                "_p_hit": np.array([0.3, 0.0, 1.0], dtype=np.float64),
-                "_n_des": np.array([0.0, -1.0, 0.0], dtype=np.float64),
-            },
-        )(),
         robot_limits=type(
             "Limits", (), {"qdot_max": np.full(nq, 10.0, dtype=np.float64)},
         )(),

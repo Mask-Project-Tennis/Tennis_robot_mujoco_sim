@@ -5,8 +5,9 @@
   在隔离查询环境上计算、不改写 live World"；
 - ``prepare_initial_response`` 的整包延迟可见（D0 覆盖目标准备+首求解+
   结果准备），以及"交付前不得安装任何计划状态"；
-- 执行端在 World 阶段以 ``mpc=None`` 构造时不得读取候选 MPC 事实，且
-  ``bind_controller`` 只允许首绑一次；
+- 执行端以无 MPC 对象构造时不得读取候选 MPC 事实；timed 首输入只经
+  ``install_initial_hitting_tube`` 交付一次（显式 ``None`` 也计一次），
+  重复安装被拒绝；
 - 旧 ``prepare_episode``（timing=None）仍只准备一次目标工厂/冻结输入。
 
 测试用真实 R1D 世界模型构建 World（模型只读加载），但首计划求解与目标准备
@@ -27,6 +28,7 @@ import pytest
 
 from src.ilqt.async_replanner import PlanResult
 from src.ilqt.mpc_controller import MPCController
+from src.ilqt.step_context import ExecutionTarget
 from src.perception.types import BallEstimate
 from src.sim.episode import preparation as preparation_module
 from src.sim.episode.assembly import (
@@ -426,7 +428,13 @@ def test_legacy_start_uses_same_objective_inputs_once(
 def test_unbound_world_never_reads_candidate_mpc(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """World 阶段执行端以 mpc=None 构造：只读安全诊断，不触碰候选 MPC。"""
+    """执行端以无 MPC 对象构造：只读安全诊断，不触碰候选规划器事实。
+
+    S2 契约：执行端不再绑定/反查规划器。首输入 Tube 只经
+    ``install_initial_hitting_tube`` 交付一次（首次显式 ``None`` 也计一次、
+    重复安装报错）；执行窗口只来自 ``prepare_execution_step`` 显式交付的
+    只读目标，普通执行在无准备时严格拒绝。
+    """
     from src.ilqt.components.sim_component import SimComponent
     from tests.test_active_dof_addressing import (
         _NU as _FAKE_NU,
@@ -435,31 +443,44 @@ def test_unbound_world_never_reads_candidate_mpc(
         _FakeR1DExecutionEnv,
     )
 
-    env = _FakeR1DExecutionEnv()
-    sim = SimComponent(
-        env=env,
-        mpc=None,
-        robot_limits=SimpleNamespace(
-            qdot_max=np.full(_FAKE_NU, 10.0),
-        ),
-        init_q=np.zeros(env.NQ),
-        is_position_mode=False,
-        hard_x_body_ids=[],
-        initial_hitting_tube=None,
-        tube_cfg=SimpleNamespace(),  # prediction_facts 不读 tube 配置
-        dt=env.dt,
-    )
+    def _build_sim(initial_hitting_tube: object | None) -> Any:
+        env = _FakeR1DExecutionEnv()
+        return SimComponent(
+            env=env,
+            robot_limits=SimpleNamespace(
+                qdot_max=np.full(_FAKE_NU, 10.0),
+            ),
+            init_q=np.zeros(env.NQ),
+            is_position_mode=False,
+            hard_x_body_ids=[],
+            initial_hitting_tube=initial_hitting_tube,
+            tube_cfg=SimpleNamespace(),  # prediction_facts 不读 tube 配置
+            dt=env.dt,
+        )
+
+    sim = _build_sim(None)
     facts = sim.prediction_facts()
-    # S4：无候选 MPC（无已接受击球窗口）时 k_hit=None，不得以 0/99 伪装窗口。
+    # S4：无已交付执行目标时 k_hit=None，不得以 0/99 伪装窗口。
     assert facts.k_hit is None
     with pytest.raises(RuntimeError):
         sim.execute(np.zeros(_FAKE_NU))
-    # 首次绑定成功；重复绑定必须拒绝。
-    mpc = SimpleNamespace(_k_hit=12, _p_hit=np.zeros(3), _n_des=np.zeros(3))
-    sim.bind_controller(mpc, initial_hitting_tube=None)
-    assert sim.prediction_facts().k_hit == 12
+    # 首输入恰好一次交付；首次显式 None 也计一次真实交付。
+    sim.install_initial_hitting_tube(None)
     with pytest.raises(RuntimeError):
-        sim.bind_controller(mpc, initial_hitting_tube=None)
+        sim.install_initial_hitting_tube(None)
+    # 执行窗口只来自显式准备的目标（与规划器对象无关）。
+    sim.prepare_execution_step(
+        ExecutionTarget(
+            k_hit=12,
+            p_hit=np.array([0.2, -0.1, 1.0]),
+            n_des=np.array([0.0, 1.0, 0.0]),
+        )
+    )
+    assert sim.prediction_facts().k_hit == 12
+    # 构造阶段已提供非空 Tube 的路径不得被 timed 首输入入口覆盖。
+    prefilled = _build_sim(SimpleNamespace())
+    with pytest.raises(RuntimeError):
+        prefilled.install_initial_hitting_tube(None)
 
 
 # ── S4：无计划物理步进、等待/停止相位与有限恢复 None 语义 ─────────────
@@ -575,32 +596,34 @@ def test_zero_tail_does_not_skip_finite_recovery(monkeypatch):
 
 
 def test_unplanned_step_shares_physics_with_planned_execute():
-    """无计划步进与普通 execute 共用同一物理步/接触/记录原语（不读 MPC 目标）。"""
+    """无计划步进与普通 execute 共用同一物理步/接触/记录原语（不读规划器）。"""
     from src.ilqt.components.sim_component import SimComponent
     from src.ilqt.tube_types import TubeConfig
     from tests.test_active_dof_addressing import _FakeR1DExecutionEnv
 
-    def build(mpc: Any) -> Any:
+    def build() -> Any:
+        env = _FakeR1DExecutionEnv()
         return SimComponent(
-            env=_FakeR1DExecutionEnv(),
-            mpc=mpc,
+            env=env,
             robot_limits=SimpleNamespace(qdot_max=np.full(_NU, 10.0)),
             init_q=np.zeros(_NU),
             is_position_mode=True,
             hard_x_body_ids=[],
             initial_hitting_tube=None,
             tube_cfg=TubeConfig(),
-            dt=_FakeR1DExecutionEnv().dt,
+            dt=env.dt,
         )
 
-    planned = build(
-        SimpleNamespace(
-            _k_hit=2,
-            _p_hit=np.array([0.25, 0.0, 1.0]),
-            _n_des=np.array([0.0, -1.0, 0.0]),
+    planned = build()
+    # 普通 execute 只消费本步显式准备的目标（真实窗口数值）。
+    planned.prepare_execution_step(
+        ExecutionTarget(
+            k_hit=2,
+            p_hit=np.array([0.25, 0.0, 1.0]),
+            n_des=np.array([0.0, -1.0, 0.0]),
         )
     )
-    unplanned = build(None)
+    unplanned = build()
     u_cmd = np.linspace(0.1, 0.7, _NU)
 
     planned.execute(u_cmd)
@@ -621,7 +644,8 @@ def test_unplanned_step_shares_physics_with_planned_execute():
     )
     np.testing.assert_array_equal(planned.tau_history[0], unplanned.tau_history[0])
     assert len(planned.distances_history) == len(unplanned.distances_history) == 1
-    # 无计划相位不得从 MPC 读取目标/窗口事实。
+    # 已准备目标给出真实窗口；无计划相位不得读取任何目标/窗口事实。
+    assert planned.prediction_facts().k_hit == 2
     assert unplanned.prediction_facts().k_hit is None
     assert unplanned.prediction_facts().step == 1
     # 物理步计数推进、逻辑控制步计数不推进（等待/停止相位由物理步驱动）。
@@ -638,7 +662,6 @@ def test_unplanned_requires_known_control_source():
     env = _FakeR1DExecutionEnv()
     comp = SimComponent(
         env=env,
-        mpc=None,
         robot_limits=SimpleNamespace(qdot_max=np.full(_NU, 10.0)),
         init_q=np.zeros(_NU),
         is_position_mode=True,
@@ -667,11 +690,28 @@ class _TimedFakeExecutor:
         self._physical_step = 0
         self.cancel_after = cancel_after
         self.cancellation = None
-        self.bound: tuple[object, object] | None = None
+        # S2：首输入只经 install_initial_hitting_tube 交付；本步执行目标只经
+        # prepare_execution_step 显式准备，替身只记录、不改变控制/停止断言。
+        self.installed: list[object] = []
+        self.prepared: list[tuple[object, str | None, int | None]] = []
         self.contact_summary: dict[str, object] = {
             "events": [],
             "physical_hit_type": None,
         }
+
+    def install_initial_hitting_tube(self, tube: object) -> None:
+        """记录 timed 首输入交付（显式 None 也计一次真实交付）。"""
+        self.installed.append(tube)
+
+    def prepare_execution_step(
+        self,
+        target: object,
+        *,
+        phase: str | None = None,
+        physical_step: int | None = None,
+    ) -> None:
+        """记录本步执行目标与相位事实；不改变执行/停止行为。"""
+        self.prepared.append((target, phase, physical_step))
 
     def get_arm_state(self) -> np.ndarray:
         return np.concatenate([np.full(_NU, 0.5), np.zeros(_NU)])
@@ -686,9 +726,6 @@ class _TimedFakeExecutor:
 
     def stop_braking_control(self, arm_state: np.ndarray) -> np.ndarray:
         return np.full(_NU, -0.1)
-
-    def bind_controller(self, mpc: object, *, initial_hitting_tube: object = None) -> None:
-        self.bound = (mpc, initial_hitting_tube)
 
     @property
     def execution_stop_reason(self) -> str | None:
@@ -843,13 +880,30 @@ class _TimedFakeMpc:
         elif self._done_at is not None and n >= self._done_at:
             phase = "done"
             control_source = "hold"
+        # active 计划步交付真实窗口数值的执行目标；停止/收尾相位允许 None。
+        execution_target = (
+            ExecutionTarget(
+                k_hit=7,
+                p_hit=np.array([0.0, -0.5, 1.2]),
+                n_des=np.array([0.0, 1.0, 0.0]),
+            )
+            if control_source == "accepted_plan"
+            else None
+        )
+        if execution_target is not None:
+            self._last_execution_target = execution_target
         return SimpleNamespace(
             phase=phase,
             control_source=control_source,
             plan_id=n + 1,
             accepted_buffer_index=0,
             u_cmd=np.full(_NU, 0.01),
+            execution_target=execution_target,
         )
+
+    def execution_target_snapshot(self) -> object | None:
+        """返回最近一次 active 计划步交付的只读执行目标快照。"""
+        return getattr(self, "_last_execution_target", None)
 
     def stop(self) -> None:
         self.stopped = True
@@ -925,18 +979,16 @@ def _make_timed_runner(
     return runner, executor, safety
 
 
-class _RaisingBindExecutor(_TimedFakeExecutor):
-    """bind_controller 抛错：验证接管后绑定失败保留原异常并只 stop 一次。"""
+class _RaisingInstallExecutor(_TimedFakeExecutor):
+    """首输入安装抛错：验证接管后安装失败保留原异常并只 stop 一次。"""
 
     def __init__(self, error: BaseException) -> None:
         super().__init__()
-        self._bind_error = error
+        self._install_error = error
 
-    def bind_controller(
-        self, mpc: object, *, initial_hitting_tube: object = None
-    ) -> None:
-        del mpc, initial_hitting_tube
-        raise self._bind_error
+    def install_initial_hitting_tube(self, tube: object) -> None:
+        del tube
+        raise self._install_error
 
 
 class _RaisingActivateMpc(_TimedFakeMpc):
@@ -977,17 +1029,17 @@ def test_timed_parameter_validation_failure_leaves_response_to_caller() -> None:
     assert response.take_controller() is candidate
 
 
-@pytest.mark.parametrize("failure", ("bind", "activate"))
+@pytest.mark.parametrize("failure", ("install", "activate"))
 def test_timed_handoff_failure_preserves_original_error_and_stops_once(
     failure: str,
 ) -> None:
-    """S2：接管后 bind/activate 抛错只 stop 一次，原异常对象原样保留。"""
+    """S2：接管后 install/activate 抛错只 stop 一次，原异常对象原样保留。"""
     from src.ilqt.plan_timing import TimingExperimentSpec
 
     error = RuntimeError(f"{failure} boom")
     mpc = _RaisingActivateMpc(error) if failure == "activate" else _TimedFakeMpc()
     executor = (
-        _RaisingBindExecutor(error) if failure == "bind" else _TimedFakeExecutor()
+        _RaisingInstallExecutor(error) if failure == "install" else _TimedFakeExecutor()
     )
     runner, _executor, _safety = _make_timed_runner(executor=executor)
     response = _TimedResponse(release_runtime_s=0.0, mpc=mpc)
@@ -1238,9 +1290,9 @@ def test_timed_prologue_exception_closes_prebuilt_response_once(
 
     assert caught.value is error
     assert candidate.stop_calls == 1
-    # 未交付、未绑定、未执行、未进入正常 on_done 收尾。
+    # 未交付、未安装首输入、未执行、未进入正常 on_done 收尾。
     assert response.released is False
-    assert executor.bound is None
+    assert executor.installed == []
     assert executor.calls == []
     assert done == []
     assert runner._mpc is None
@@ -1270,7 +1322,7 @@ def test_timed_no_ball_early_exit_does_not_run_done_hooks() -> None:
     assert metrics["total_steps"] == 0
     assert candidate.stop_calls == 1
     assert response.released is False
-    assert executor.bound is None
+    assert executor.installed == []
     assert executor.calls == []
     assert done == []
 
@@ -1322,7 +1374,7 @@ def test_timed_factory_return_validation_fault_closes_response_once(
     assert len(created) == 1
     assert candidate.stop_calls == 1
     assert created[0].released is False
-    assert executor.bound is None
+    assert executor.installed == []
     assert executor.calls == []
     assert done == []
     assert runner._mpc is None
@@ -1359,7 +1411,7 @@ def test_timed_release_or_accept_fault_preserves_original_and_stops_once(
 
     assert caught.value is error
     assert mpc.stop_calls == 1
-    assert executor.bound is None
+    assert executor.installed == []
     assert executor.calls == []
     assert done == []
     if site == "release":
@@ -1368,7 +1420,7 @@ def test_timed_release_or_accept_fault_preserves_original_and_stops_once(
         assert mpc.activations == []
         assert mpc.accepted_steps == []
     else:
-        # 交付已完成（release 事实保留），但未接纳、未绑定、未激活。
+        # 交付已完成（release 事实保留），但未接纳、未安装首输入、未激活。
         assert response.released is True
         assert mpc.activations == []
         assert mpc.accepted_steps == []
@@ -1429,7 +1481,7 @@ def test_timed_primary_exception_survives_cleanup_failure(
 
     assert caught.value is primary
     assert candidate.stop_calls == 1
-    assert executor.bound is None
+    assert executor.installed == []
     assert executor.calls == []
     assert done == []
 
@@ -1485,7 +1537,7 @@ def test_timed_normal_cleanup_order_and_no_double_stop(failure: str) -> None:
 
 
 def test_finite_release_happens_while_first_plan_busy():
-    """有限等待到期发球；D0 未到时只做无计划 WAIT，D0 到期才绑定/接纳。"""
+    """有限等待到期发球；D0 未到时只做无计划 WAIT，D0 到期才安装首输入/接纳。"""
     from src.ilqt.plan_timing import TimingExperimentSpec
 
     timing = TimingExperimentSpec(
@@ -1843,7 +1895,7 @@ def test_initial_response_not_visible_before_release_runtime():
         dt=0.1,
     )
     assert metrics["served"] is True
-    # 发球后 r = 0 + n*0.1；n=1 时 r=0.1 达到 D0，绑定/接纳发生。
+    # 发球后 r = 0 + n*0.1；n=1 时 r=0.1 达到 D0，安装首输入/接纳发生。
     assert metrics["release_physical_step"] == 1
     assert executor.calls[0]["source"] == "startup_hold"
     assert all(call["source"] == "planned" for call in executor.calls[1:])
@@ -2135,6 +2187,9 @@ class _R201TimedPlanController:
                 accepted_buffer_index=None,
                 u_cmd=np.zeros(_NU, dtype=np.float64),
                 info={"plan_outcome": ""},
+                # S2：done 结果同样显式携带正式执行目标字段（本相位无
+                # 击球窗口，交付 None），Runner 不得用旧字段补齐。
+                execution_target=None,
             )
         return SimpleNamespace(
             phase="active",
@@ -2143,6 +2198,23 @@ class _R201TimedPlanController:
             accepted_buffer_index=0,
             u_cmd=np.zeros(_NU, dtype=np.float64),
             info={},
+            # S2：active 计划步必须交付只读执行目标；真实 SimComponent.execute
+            # 会严格校验本步准备，缺目标即拒绝执行。
+            execution_target=ExecutionTarget(
+                k_hit=int(self._k_hit),
+                p_hit=self._p_hit,
+                n_des=self._n_des,
+            ),
+        )
+
+    def execution_target_snapshot(self) -> ExecutionTarget | None:
+        """返回已接纳计划的执行目标快照（timed 恢复段 legacy 路径契约）。"""
+        if not self.timed_has_accepted_plan:
+            return None
+        return ExecutionTarget(
+            k_hit=int(self._k_hit),
+            p_hit=self._p_hit.view(),
+            n_des=self._n_des.view(),
         )
 
     def stop(self) -> None:

@@ -31,6 +31,7 @@ import pytest
 from src.ilqt.components.sim_component import SimComponent
 from src.ilqt.episode_runner import EpisodeRunner
 from src.ilqt.mpc_controller import MPCStepResult
+from src.ilqt.step_context import ExecutionTarget
 from src.ilqt.tube_types import TubeConfig
 from src.perception.types import BallEstimate
 from tests.test_active_dof_addressing import (
@@ -71,6 +72,21 @@ class _WallEnv(_FakeR1DExecutionEnv):
         return state, ball_pos, ball_vel
 
 
+def _target() -> ExecutionTarget:
+    """构造 accepted plan 的执行目标（数值与旧假 MPC 事实逐字一致）。"""
+    return ExecutionTarget(
+        k_hit=50,
+        p_hit=np.array([0.30, 0.0, 1.00], dtype=np.float64),
+        n_des=np.array([0.0, -1.0, 0.0], dtype=np.float64),
+    )
+
+
+def _execute(component: SimComponent, u_cmd: np.ndarray) -> None:
+    """交付本步执行目标后推进一个物理步（S2：execute 前必须有本步 prepare）。"""
+    component.prepare_execution_step(_target())
+    component.execute(u_cmd)
+
+
 def _component(
     env: _WallEnv,
     *,
@@ -82,11 +98,6 @@ def _component(
     """构造被测 SimComponent（X 墙参数走新增 keyword-only 接口）。"""
     return SimComponent(
         env=env,
-        mpc=SimpleNamespace(
-            _k_hit=50,
-            _p_hit=np.array([0.30, 0.0, 1.00], dtype=np.float64),
-            _n_des=np.array([0.0, -1.0, 0.0], dtype=np.float64),
-        ),
         robot_limits=SimpleNamespace(qdot_max=np.full(_NU, 10.0)),
         init_q=np.zeros(_NQ, dtype=np.float64),
         is_position_mode=is_position_mode,
@@ -126,7 +137,7 @@ def test_rm65_x_wall_violation_latches_without_extra_step() -> None:
     )
     u_cmd = np.full(_NU, 0.1, dtype=np.float64)
 
-    component.execute(u_cmd)
+    _execute(component, u_cmd)
 
     # C-003：删除隐藏 PD 推回后，一次 execute 只推进一个 dt。
     assert env.step_full_calls == 1
@@ -148,12 +159,12 @@ def test_rm65_x_wall_violation_latch_is_not_overwritten() -> None:
     component = _component(
         env, x_wall_limit=_DEFAULT_X_LIMIT, x_wall_enabled=True,
     )
-    component.execute(np.zeros(_NU, dtype=np.float64))
+    _execute(component, np.zeros(_NU, dtype=np.float64))
     assert component.execution_stop_reason == "x_wall_violation"
 
     # 第二次 execute 不越界：历史继续累积，但锁存原因不变。
     env.x_body_x = -0.5
-    component.execute(np.zeros(_NU, dtype=np.float64))
+    _execute(component, np.zeros(_NU, dtype=np.float64))
     assert env.step_full_calls == 2
     assert component.execution_stop_reason == "x_wall_violation"
     assert len(component.X_history) == 2
@@ -171,7 +182,7 @@ def test_x_wall_disabled_keeps_old_single_step_behavior() -> None:
         env, x_wall_limit=_DEFAULT_X_LIMIT, x_wall_enabled=False,
     )
 
-    component.execute(np.zeros(_NU, dtype=np.float64))
+    _execute(component, np.zeros(_NU, dtype=np.float64))
 
     assert env.step_full_calls == 1
     assert component.execution_stop_reason is None
@@ -185,7 +196,7 @@ def test_x_wall_not_violated_continues() -> None:
         env, x_wall_limit=_DEFAULT_X_LIMIT, x_wall_enabled=True,
     )
 
-    component.execute(np.zeros(_NU, dtype=np.float64))
+    _execute(component, np.zeros(_NU, dtype=np.float64))
 
     assert env.step_full_calls == 1
     assert component.execution_stop_reason is None
@@ -202,7 +213,7 @@ def test_r1d_empty_hard_x_body_ids_skips_check() -> None:
         hard_x_body_ids=[],
     )
 
-    component.execute(np.zeros(_NU, dtype=np.float64))
+    _execute(component, np.zeros(_NU, dtype=np.float64))
 
     assert env.step_full_calls == 1
     assert component.execution_stop_reason is None
@@ -231,7 +242,7 @@ def test_custom_x_wall_limit_takes_effect(
         env, x_wall_limit=limit, x_wall_enabled=True,
     )
 
-    component.execute(np.zeros(_NU, dtype=np.float64))
+    _execute(component, np.zeros(_NU, dtype=np.float64))
 
     expected = "x_wall_violation" if expect_violation else None
     assert component.execution_stop_reason == expected
@@ -261,7 +272,7 @@ def test_observer_stop_reason_takes_precedence_over_latched_wall() -> None:
         env, x_wall_limit=_DEFAULT_X_LIMIT, x_wall_enabled=True,
     )
 
-    component.execute(np.zeros(_NU, dtype=np.float64))
+    _execute(component, np.zeros(_NU, dtype=np.float64))
     # 墙原因已锁存，但 observer 原因优先。
     observer.stop_reason = "observed_forbidden_contact"
     assert component.execution_stop_reason == "observed_forbidden_contact"
@@ -276,7 +287,7 @@ def test_execution_stop_reason_none_without_observer_or_violation() -> None:
     component = _component(
         env, x_wall_limit=_DEFAULT_X_LIMIT, x_wall_enabled=True,
     )
-    component.execute(np.zeros(_NU, dtype=np.float64))
+    _execute(component, np.zeros(_NU, dtype=np.float64))
     assert component.execution_stop_reason is None
 
 
@@ -286,15 +297,15 @@ def test_execution_stop_reason_none_without_observer_or_violation() -> None:
 
 
 class _RunnerMPC:
-    """runner + SimComponent 共用的最小 MPC 替身。"""
-
-    _k_hit = 50
-    _p_hit = np.array([0.30, 0.0, 1.00], dtype=np.float64)
-    _n_des = np.array([0.0, -1.0, 0.0], dtype=np.float64)
+    """runner 的最小 MPC 替身：只经正式 API 发布执行目标。"""
 
     def __init__(self) -> None:
         self._done = False
         self.step_calls = 0
+
+    def execution_target_snapshot(self) -> ExecutionTarget:
+        """公开只读目标快照（首计划交付与逐步结果共用同一事实）。"""
+        return _target()
 
     def start(self, ball_pos: Any, ball_vel: Any, arm_state: Any, *, ball_estimate: object | None = None) -> None:
         return None
@@ -302,7 +313,10 @@ class _RunnerMPC:
     def step(self, ball_pos: Any, ball_vel: Any, arm_state: Any, *, ball_estimate: object | None = None) -> MPCStepResult:
         self.step_calls += 1
         return MPCStepResult(
-            u_cmd=np.zeros(_NU, dtype=np.float64), phase="far", k_hit=50,
+            u_cmd=np.zeros(_NU, dtype=np.float64),
+            phase="far",
+            k_hit=50,
+            execution_target=self.execution_target_snapshot(),
         )
 
     def stop(self) -> None:
@@ -359,7 +373,6 @@ def test_runner_stops_after_single_wall_violation_execute() -> None:
     mpc = _RunnerMPC()
     component = SimComponent(
         env=env,
-        mpc=mpc,
         robot_limits=SimpleNamespace(qdot_max=np.full(_NU, 10.0)),
         init_q=np.zeros(_NQ, dtype=np.float64),
         is_position_mode=False,
@@ -404,7 +417,6 @@ def test_runner_stop_step_records_one_recorder_frame() -> None:
     mpc = _RunnerMPC()
     component = SimComponent(
         env=env,
-        mpc=mpc,
         robot_limits=SimpleNamespace(qdot_max=np.full(_NU, 10.0)),
         init_q=np.zeros(_NQ, dtype=np.float64),
         is_position_mode=False,

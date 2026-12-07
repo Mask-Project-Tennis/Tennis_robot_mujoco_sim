@@ -45,6 +45,7 @@ import pytest
 from src.ilqt import episode_runner as episode_runner_module
 from src.ilqt.episode_runner import EpisodeRunner
 from src.ilqt.mpc_controller import MPCStepResult
+from src.ilqt.step_context import ExecutionTarget
 from src.perception.types import BallEstimate
 
 _NU = 7
@@ -184,7 +185,14 @@ class _ScriptedMPC:
         if self._on_step is not None:
             self._on_step(self)
         return MPCStepResult(
-            u_cmd=np.zeros(_NU, dtype=np.float64), phase="far", k_hit=10
+            u_cmd=np.zeros(_NU, dtype=np.float64),
+            phase="far",
+            k_hit=10,
+            execution_target=ExecutionTarget(
+                k_hit=10,
+                p_hit=np.array([0.40, 0.20, 0.80], dtype=np.float64),
+                n_des=np.array([0.0, 1.0, 0.0], dtype=np.float64),
+            ),
         )
 
     def stop(self) -> None:
@@ -223,7 +231,14 @@ class _LegacyPlannerErrorMPC:
         self.step_calls += 1
         self._done = True
         return MPCStepResult(
-            u_cmd=np.zeros(_NU, dtype=np.float64), phase="far", k_hit=10
+            u_cmd=np.zeros(_NU, dtype=np.float64),
+            phase="far",
+            k_hit=10,
+            execution_target=ExecutionTarget(
+                k_hit=10,
+                p_hit=np.array([0.40, 0.20, 0.80], dtype=np.float64),
+                n_des=np.array([0.0, 1.0, 0.0], dtype=np.float64),
+            ),
         )
 
     def stop(self) -> None:

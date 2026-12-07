@@ -940,7 +940,6 @@ def _build_runtime_parts(
 
 def _build_sim_component(
     prep: Any,
-    mpc: Any | None,
     *,
     sim_component_cls: Callable[..., Any],
     initial_hitting_tube: Any,
@@ -951,7 +950,6 @@ def _build_sim_component(
 
     Args:
         prep: :class:`EpisodePreparation` 或 :class:`EpisodeWorld`。
-        mpc: 已绑定控制器或 ``None``（显式 timing 的 World 阶段）。
         sim_component_cls: 执行组件类（facade 注入以支持 monkeypatch）。
         initial_hitting_tube: 首计划 Tube（World 阶段可为 ``None``）。
         x_wall_kwargs: RM65 执行层 X 墙参数（R1D 为空 dict）。
@@ -987,7 +985,6 @@ def _build_sim_component(
         contact_face_geom_name = str(bundle.geometry.racket_face_geom)
     sim_component = sim_component_cls(
         execution,
-        mpc,
         prep.limits,
         prep.init_q,
         prep.is_position_mode,
@@ -1142,9 +1139,10 @@ def assemble_timed_world(
     """显式 timing 的 World 阶段装配：先有执行器/观察器/安全器（S5）。
 
     与旧装配共用同一安全参数绑定与 ``SimComponent`` 构造知识；区别仅在
-    目标未知、MPC 未绑定（``mpc=None``），候选控制器由
+    目标未知、执行端不持有控制器（``mpc=None``），候选控制器由
     :func:`prepare_initial_response` 的 controller factory 在 D0 内部构造，
-    宿主在首响应可见且门控通过后才 ``bind_controller``。
+    宿主在首响应可见且门控通过后才经 ``install_initial_hitting_tube``
+    交付首输入 Tube 数据（执行端不保存控制器对象）。
 
     Args:
         world: :class:`EpisodeWorld` 或同字段替身。
@@ -1157,7 +1155,6 @@ def assemble_timed_world(
     parts = _build_runtime_parts(world, perception=perception)
     sim_component, geometry = _build_sim_component(
         world,
-        None,
         sim_component_cls=sim_component_cls,
         initial_hitting_tube=None,
         x_wall_kwargs=parts.x_wall_kwargs,
@@ -1616,7 +1613,6 @@ def assemble_episode(
     # 执行+诊断组件与球/拍接触几何（旧 L919-982；构造知识单源）。
     sim_component, geometry = _build_sim_component(
         prep,
-        mpc,
         sim_component_cls=sim_component_cls,
         initial_hitting_tube=prep.initial_hitting_tube,
         x_wall_kwargs=parts.x_wall_kwargs,

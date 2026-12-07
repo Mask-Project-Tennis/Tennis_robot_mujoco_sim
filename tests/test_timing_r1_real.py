@@ -12,7 +12,6 @@
 from __future__ import annotations
 
 from pathlib import Path
-from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -24,6 +23,7 @@ from src.ilqt.components.predictive_safety import (
 )
 from src.ilqt.components.sim_component import SimComponent
 from src.ilqt.robot_limits import RobotLimits
+from src.ilqt.step_context import ExecutionTarget
 from src.ilqt.tube_types import TubeConfig
 from src.robot.robot_profile import load_robot_profile
 from src.robot.runtime_parameters import load_runtime_parameters
@@ -83,19 +83,22 @@ def _build_limits(env: ProfileSimEnv) -> RobotLimits:
     )
 
 
+def _execution_target() -> ExecutionTarget:
+    """构造 accepted plan 的执行目标（数值与旧假 MPC 事实逐字一致）。"""
+    return ExecutionTarget(
+        k_hit=40,
+        p_hit=np.array([0.3, 0.0, 1.0], dtype=np.float64),
+        n_des=np.array([1.0, 0.0, 0.0], dtype=np.float64),
+    )
+
+
 def _build_component(
     env: ProfileSimEnv, *, mode: str = "position"
 ) -> SimComponent:
-    """构建只含执行/安全事实的最小 SimComponent（MPC 为只读替身）。"""
+    """构建只含执行/安全事实的最小 SimComponent（构造不再接收 MPC）。"""
     nq = int(env.NQ if hasattr(env, "NQ") else env.model.nq)
-    mpc = SimpleNamespace(
-        _k_hit=40,
-        _p_hit=np.array([0.3, 0.0, 1.0], dtype=np.float64),
-        _n_des=np.array([1.0, 0.0, 0.0], dtype=np.float64),
-    )
     return SimComponent(
         env=env,  # type: ignore[arg-type]
-        mpc=mpc,
         robot_limits=_build_limits(env),
         init_q=np.array(env.data.qpos[:nq], dtype=np.float64, copy=True),
         is_position_mode=(mode == "position"),
@@ -149,26 +152,28 @@ def test_timed_phase_step_matches_isolated_clone(
 
     if phase == "waiting":
         comp.enable_timed_phase_contract()
-        comp.prepare_execution_phase("waiting", physical_step=0)
+        comp.prepare_execution_step(None, phase="waiting", physical_step=0)
         u_cmd = comp.wait_hold_control(arm, q_hold=q_hold)
         comp.execute_unplanned(
             u_cmd, control_source="startup_hold", physical_step=0
         )
     elif phase == "active":
         comp.enable_timed_phase_contract()
-        comp.prepare_execution_phase("active", physical_step=0)
+        comp.prepare_execution_step(
+            _execution_target(), phase="active", physical_step=0
+        )
         u_cmd = np.full(int(env.NU if hasattr(env, "NU") else env.model.nu), 0.01)
         comp.execute(u_cmd)
     elif phase == "policy_stop":
         comp.enable_timed_phase_contract()
-        comp.prepare_execution_phase("policy_stop", physical_step=0)
+        comp.prepare_execution_step(None, phase="policy_stop", physical_step=0)
         u_cmd = comp.stop_braking_control(arm)
         comp.execute_unplanned(
             u_cmd, control_source="policy_stop", physical_step=0
         )
     else:
         comp.enable_timed_phase_contract()
-        comp.prepare_execution_phase("recovery", physical_step=0)
+        comp.prepare_execution_step(None, phase="recovery", physical_step=0)
         u_cmd = comp.wait_hold_control(arm, q_hold=q_hold)
         comp.execute(u_cmd)
 

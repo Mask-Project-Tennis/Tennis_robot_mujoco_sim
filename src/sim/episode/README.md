@@ -8,7 +8,7 @@ L703-1480）。B2 把它拆成下列阶段模块；旧路径只保留 facade：
 | 模块 | 职责 | 稳定入口 |
 |------|------|----------|
 | `preparation.py` | 运行时覆盖解析、`build_v12_robot`、限位应用、机器人/场景事实、发球（RNG 唯一创建/消费）、击打点 + IK 余量过滤、候选窗口/Tube、球速扰动、环境重置与球初态 | `prepare_episode(config, *, 9 个覆盖参数, robot_builder=...)` → `EpisodePreparation` |
-| `assembly.py` | MPCConfig/MPCController、感知/安全/执行组件、`EpisodeRunner`、轨迹记录 hook 组装；RM65/R1D 分支差异；感知模式先构造唯一 `build_episode_perception(world)` 再复用 | `assemble_episode(prep, *, mpc_controller_cls, sim_component_cls, dump_trajectory, post_exec_hooks, perception=None)` → `EpisodeAssembly` |
+| `assembly.py` | MPCConfig/MPCController、感知/安全/执行组件、`EpisodeRunner`、轨迹记录 hook 组装；RM65/R1D 分支差异；感知模式先构造唯一 `build_episode_perception(world)` 再复用；B1 起执行组件构造不再接收 MPC 参数（MPC 仍由装配层唯一构造，仅供规划与恢复快照） | `assemble_episode(prep, *, mpc_controller_cls, sim_component_cls, dump_trajectory, post_exec_hooks, perception=None)` → `EpisodeAssembly` |
 | `hooks.py` | `TrajectoryRecorder` 构造、`on_executed_hooks`（记录类）与 `post_exec_hooks`（诊断类）分槽、球初态 history 播种 | `build_execution_hooks(prep, *, dump_trajectory, post_exec_hooks)` → `(recorder_or_none, on_executed_hooks, post_exec_hooks)` **3 元组**（仅 `dump_trajectory` 非 None 时构造 recorder）；`_seed_ball_history(...)` |
 | `post_hit.py` | 击打后 20 步保持（stop_reason 门控 + 逐帧 append；每步先经 `assembly.safety.filter`） | `run_post_hit(prep=, assembly=, run_metrics=)`、`post_hit_hold_control(...)`、`_apply_post_hit_phase`、`_run_post_hit_hold` |
 | `execution_safety.py` | 规划候选的执行安全事实（I1/B3）：克隆执行环境只读视图，对完整 `(X, U)` 逐步检查关节/控制盒、制动速度、TCP、X 墙与保护对；由 `assemble_episode` 注入 `MPCController.set_execution_candidate_validator`；同名模块的 `repair_initial_sequence` 用原制动律修复被执行准入拒绝的初值（C） | `ExecutionSafetyFacts(env, robot_limits, ...)`、`validate_trajectory(X, U)`、`repair_initial_sequence(arm_state, U_init)` |
@@ -37,6 +37,59 @@ L703-1480）。B2 把它拆成下列阶段模块；旧路径只保留 facade：
   （I2），验证失败继续 fail-closed，不返回未经验证的制动命令。
 - `run_post_hit` 在生产路径缺 `assembly.safety` 时直接 `ValueError`，不再默认放行
   未滤波尾段控制。
+
+## 执行端去 MPC 与 prepared 执行目标（B1/S1–S2）
+
+B1 撤掉执行组件对 `MPCController` 的对象依赖：`SimComponent.__init__` 不再接收 `mpc`，
+实例上无 `_mpc`、无 `bind_controller` / `prepare_execution_phase` / `_prepared_step_k_hit`；
+规划器只由装配层构造并交给 `EpisodeRunner` 使用。每步“用哪个击球窗口”改为显式只读数据交接：
+
+- **普通路径**：`mpc.step(...)` 返回后，runner 先在本步局部固定 `result.execution_target`
+  （post_plan hooks 之前，hook 改旧诊断副本不影响它）；hooks 与安全检查后、`safety.filter`
+  之前调用 `executor.prepare_execution_step(target)`。首计划成功后若没有第一个 step
+  （例如立即进入恢复），在门禁（取消/超时、规划失败、执行侧停止）之后显式交付一次
+  `mpc.execution_target_snapshot()`。
+- **timed 路径**：`_timed_execute_checked_step` 在安全滤波前交付
+  `prepare_execution_step(target, phase=映射相位, physical_step=step_count)`；
+  `active` 使用 `result.execution_target`，`waiting`/`policy_stop`/`planner_failure`/
+  `recovery` 一律显式 `None`（不从未知旧字段补齐）。
+- **无计划步**：等待首计划、策略停止、规划失败走 `execute_unplanned`；
+  timed recovery 制动段先显式 `prepare_execution_step(None, phase="recovery",
+  physical_step=_step)`，再沿原 `execute` 执行（不走 `execute_unplanned`）；
+  普通/timed active 的 `execute` 要求本步已准备非空目标。同一准备只在当前权威
+  物理步有效：prepare 后物理步前进（首飞 `advance_ball` 或一次执行）再 `execute`
+  会被拒绝，必须按当前步重新 prepare（不静默沿用上一步）。
+- **首 Tube**：普通路径构造时传 `initial_hitting_tube`；timed 路径构造 `None`，
+  首响应被接纳后经 `install_initial_hitting_tube(tube)` 一次性安装（ignored 不安装、
+  首次显式 `None` 也计一次交付、重复安装或构造已有非空 Tube 时 `RuntimeError`），
+  随后 `enable_timed_phase_contract()`；`InitialResponse` 的 take/close 与 stop-once 不变。
+- **恢复**：legacy recovery 在门禁后经 `assembly.mpc.execution_target_snapshot()` 取保留目标
+  （stop 后仍可查、不要求 `_episode_started`），每步滤波前重新交付；timed recovery 每步
+  `prepare_execution_step(None, phase="recovery", physical_step=_step)`；控制/预算/计数不变。
+- **目标通道零复制**：`ExecutionTarget.p_hit/n_des` 是 MPC 自有 `_p_hit`/`_n_des` 的只读
+  view（安装后 `setflags(write=False)`），MPC→Runner→Sim 不复制数组；执行端只保存引用。
+  保留的 copy 各有隔离责任：PlanResult→MPC 安装 copy、`MPCStepResult` 旧诊断 copy、
+  `U_buffer` 行→`u_cmd` copy、异步请求隔离 deepcopy、历史/热启动/refiner 复制。
+  “零复制”只指本通道，**不代表整回合零分配，也未做性能测量，不得称实时/加速**。
+- **语义与 None**：`ExecutionTarget.k_hit` 是返回边界的执行窗口（世界系 `p_hit`/`n_des`
+  的单位与法向约定见 `src/ilqt/step_context.py` 该类型 docstring，单一来源）；正常消费分支
+  先递减再发布，初始/随挥/恢复等分支保留当前窗口，不是每步都递减的倒计时，也不等同于安全
+  速度豁免预算；`MPCStepResult.k_hit`/`phase` 仍是遥测/相位口径（随挥时 result.k_hit=0 表示
+  相位，而目标仍是触发前窗口）；普通 done 当轮一次 hold、timed done 不补步的执行次数差异
+  保持；从未接纳计划时公开快照返回 `None`，不拿 0/99 伪装窗口。
+- **D4 规划失败归属**：`SimComponent.get_metrics()` 只汇总自身物理指标，不再追加
+  `planning_failed`/`planner_error`；最终键由 `EpisodeRunner` 既有失败锁存与结果汇总输出
+  （键/文本/优先级不变），Sim 不新增影子错误字段。
+- **真实设备边界**：本交接只涉及仿真执行组件；真实设备 `RobotExecutor.execute(u)` 签名与
+  发送路径不变，`execute`/send 返回仍只表示指令已提交/调用返回，**不当作设备完成确认**。
+
+验证：`tests/test_timing_r2_component_evidence.py::test_prepared_target_is_shared_without_controller`
+/ `::test_stale_preparation_cannot_authorize_next_execute`、
+`tests/test_timed_episode.py::test_unbound_world_never_reads_candidate_mpc`、
+`tests/test_episode_runner.py::test_runner_prepares_before_filter_after_post_plan_hook`、
+`tests/test_episode_decomposition.py::test_zero_main_steps_recovery_uses_initial_execution_target`、
+`tests/test_timing_r1_regressions.py::test_r2_first_plan_rejection_retries_on_real_boundaries`
+/ `::test_r2_first_solver_error_preserves_planning_failure`。
 
 ## B2/T6 目标输入接线（episode 层）
 
@@ -529,6 +582,7 @@ B5/S12 起 R1D 评价分支的默认评分合同是 `r1d_protocol_scoring_v3`；
 | RNG（`np.random.default_rng`） | `EpisodePreparation` | **只创建一次**；准备阶段消费次数/顺序与旧实现一致，后续阶段不得新增采样 |
 | `x0` / `p0_real` / `v0_real` | `EpisodePreparation` | 组装阶段写入 SimComponent histories 时使用副本 |
 | `mpc` / `perception` / `safety` / `sim_component` / `runner` | `EpisodeAssembly` | `runner.run` 由编排层调用，阶段内不重复创建 |
+| `SimComponent` 本步 prepared 目标/相位 | `EpisodeRunner` → `SimComponent.prepare_execution_step` | 每步一次，`execute` 消费后失效；执行端只保存只读引用与标量，不复制数组、不反查控制器 |
 | timed 候选控制器 | `InitialResponse` → `EpisodeRunner` | 交付前由 `InitialResponse` 独占（`close()` 幂等清理）；`applied`/`ignored` 经 `take_controller()` 一次性移交后由 runner 恰一次 `stop()`，`error`/`unreachable` 不接管 |
 | `TrajectoryRecorder` | `EpisodeAssembly.recorder` | 由 `hooks.build_execution_hooks` 创建，hook 放 `on_executed_hooks` 槽 |
 | `SimComponent.X_history` / `ball_*_history` | `post_hit` 阶段追加 | `assembly` 只做初始播种；`build_result` 只读并拷贝成数组 |
@@ -688,6 +742,9 @@ python -m pytest tests/test_r1d_tuning_schema.py tests/test_r1d_tuning_evaluatio
 python -m ruff check src/sim/episode src/ilqt/episode_runner.py tests/test_episode_decomposition.py tests/test_episode_runner.py tests/test_r1d_tuning_evaluation.py
 # B4/S11 失败生命周期与软 deadline
 python -m pytest tests/test_episode_failure_lifecycle.py tests/test_episode_safety_evidence.py tests/test_v12_episode_termination.py -q
+# B1/S1–S2 执行端去 MPC 与 prepared 执行目标（目标共享/严准备/首 Tube/0 主段恢复）
+python -m pytest tests/test_timing_r2_component_evidence.py tests/test_timed_episode.py \
+  tests/test_episode_runner.py tests/test_episode_decomposition.py tests/test_mpc_controller.py -q
 # B5/S12 评分版本（v3 默认、env 覆盖、k_hit 接线、严格协议）
 python -m pytest tests/test_episode_scoring_v3.py tests/test_episode_protocol_strict.py \
   tests/test_episode_safety_evidence.py tests/test_episode_assessment_current_behavior.py -q
@@ -794,7 +851,7 @@ hash、校验矩阵）、`tests/test_r1d_tuning_evaluation.py`（成功/失败�
 
 ## 何时读
 
-改 V12 回合阶段顺序、RNG 消费、配置应用、post-hit/hold 或结果字段时；
+- 改 V12 回合阶段顺序、RNG 消费、配置应用、执行端目标交接（`prepare_execution_step`）、post-hit/hold 或结果字段时；
 只调用回合时用 `from src.sim.v12_episode import run_v12_episode`，不必进入阶段模块。
 
 ## 最小用例

@@ -53,6 +53,7 @@ from src.ilqt.components.sim_component import (
     classify_contact_hit_type,
     classify_surface_kind,
 )
+from src.ilqt.step_context import ExecutionTarget
 from src.ilqt.tube_types import TubeConfig
 from src.sim import episode_artifacts as artifacts
 from src.sim.artifacts import ArtifactIntegrityError
@@ -110,17 +111,19 @@ class _FakeModel:
         return SimpleNamespace(name=self._names[int(geom_id)])
 
 
-class _FakeMPC:
-    """最小 MPC 替身（读取 _k_hit / _p_hit / _n_des）。"""
-
-    def __init__(self, *, k_hit: int = 1, p_hit: np.ndarray | None = None) -> None:
-        self._k_hit = int(k_hit)
-        self._p_hit = (
+def _execution_target(
+    *, k_hit: int = 1, p_hit: np.ndarray | None = None
+) -> ExecutionTarget:
+    """构造本步执行目标（数值沿用原假 MPC 的 _k_hit/_p_hit/_n_des）。"""
+    return ExecutionTarget(
+        k_hit=int(k_hit),
+        p_hit=(
             np.array([0.30, 0.0, 1.00], dtype=np.float64)
             if p_hit is None
             else np.asarray(p_hit, dtype=np.float64)
-        )
-        self._n_des = np.array([0.0, -1.0, 0.0], dtype=np.float64)
+        ),
+        n_des=np.array([0.0, -1.0, 0.0], dtype=np.float64),
+    )
 
 
 class _FakeLimits:
@@ -246,10 +249,13 @@ def _make_component(
     ball_geom_id: int | None = None,
     racket_geom_ids: tuple[int, ...] | None = None,
 ) -> SimComponent:
-    """构造被测 SimComponent（接触 ID 走 R1D 分支，缺省走 RM65 分支）。"""
-    return SimComponent(
+    """构造被测 SimComponent（接触 ID 走 R1D 分支，缺省走 RM65 分支）。
+
+    S2 后执行端不再持有 MPC 对象：构造后先交付本步执行目标，供随后直接
+    调用的 ``execute`` 消费（``k_hit`` 决定碰撞窗口，按测试逐个保留）。
+    """
+    component = SimComponent(
         env=env,
-        mpc=_FakeMPC(k_hit=k_hit),
         robot_limits=_FakeLimits(env.NQ),
         init_q=np.zeros(env.NQ, dtype=np.float64),
         is_position_mode=False,
@@ -260,6 +266,8 @@ def _make_component(
         ball_geom_id=ball_geom_id,
         racket_geom_ids=racket_geom_ids,
     )
+    component.prepare_execution_step(_execution_target(k_hit=k_hit))
+    return component
 
 
 def _r1d_names() -> list[str]:
@@ -444,7 +452,8 @@ def test_multiple_contacts_same_step_all_recorded_once() -> None:
     assert component.physical_hit_type == "active"
     # legacy 仍是"第一个球—拍接触即命中"（RM65 行为逐字保留）
     assert component.active_contact is True
-    # 第二步：已击中，碰撞窗口关闭，不再追加事件
+    # 第二步：已击中，碰撞窗口关闭，不再追加事件（重交本步目标后才可执行）
+    component.prepare_execution_step(_execution_target())
     component.execute(np.zeros(env.NU))
     assert len(component.contact_events) == 3
     assert component.hit_step == 0

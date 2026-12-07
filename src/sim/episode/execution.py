@@ -2394,7 +2394,8 @@ def _run_timed_v12_episode(
         world, sim_component_cls=sim_component_cls
     )
     runner = EpisodeRunner(
-        # timed 模式下候选控制器在首响应可见时经 bind_controller 绑定；
+        # timed 模式下候选控制器由首响应准备链构造，执行端不持有控制器对象；
+        # 首响应被接纳后经 install_initial_hitting_tube 交付初始候选窗口数据。
         # 构造期显式传 None 是规范 §3.2 允许的唯一入口。
         mpc=None,  # type: ignore[arg-type]
         perception=timed_assembly.perception,

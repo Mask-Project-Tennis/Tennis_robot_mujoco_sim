@@ -9,7 +9,7 @@ import pytest
 
 from src.ilqt.episode_runner import EpisodeRunner
 from src.ilqt.mpc_controller import MPCStepResult
-from src.ilqt.step_context import StepContext
+from src.ilqt.step_context import ExecutionTarget, StepContext
 from src.perception.types import BallEstimate
 
 
@@ -24,6 +24,12 @@ class FakeMPC:
         # R2-03a：记录 runner 实际交付的球估计快照（None 表示未携带）。
         self.start_estimates: list[object] = []
         self.step_estimates: list[object] = []
+        # S2：已接纳执行窗口的正式只读目标（与旧遥测 k_hit 分开）。
+        self._execution_target = ExecutionTarget(
+            k_hit=10,
+            p_hit=np.array([0.40, 0.20, 0.80], dtype=np.float64),
+            n_des=np.array([0.0, 1.0, 0.0], dtype=np.float64),
+        )
 
     def start(self, ball_pos, ball_vel, arm_state, *, ball_estimate=None) -> None:
         self.start_estimates.append(ball_estimate)
@@ -34,8 +40,17 @@ class FakeMPC:
         if self._step_count >= 5:
             self._done = True
         return MPCStepResult(
-            u_cmd=np.zeros(6), phase="far", k_hit=10,
+            u_cmd=np.zeros(6),
+            phase="far",
+            k_hit=10,
+            p_hit=self._execution_target.p_hit.copy(),
+            n_des=self._execution_target.n_des.copy(),
+            execution_target=self._execution_target,
         )
+
+    def execution_target_snapshot(self) -> ExecutionTarget:
+        """返回已接纳执行窗口的只读目标快照（首计划成功交付用）。"""
+        return self._execution_target
 
     def stop(self) -> None:
         pass
@@ -200,6 +215,296 @@ def test_mpc_controller_accepts_custom_strategy():
 
 
 # ---------------------------------------------------------------------------
+# S2：普通路径执行目标捕获/交付顺序与旧诊断副本隔离
+# ---------------------------------------------------------------------------
+
+
+class _TargetSnapshotMPC:
+    """每步发布独立只读执行目标、并记录公开快照调用的 MPC 替身。"""
+
+    def __init__(self, *, done_after: int = 2) -> None:
+        self._done_after = done_after
+        self._done = False
+        self.step_calls = 0
+        self.snapshot_calls = 0
+        self.step_targets: list[ExecutionTarget] = []
+        # 显式物理步长：供 runner 由步号换算球查询物理时刻。
+        self.config = SimpleNamespace(dt=0.005)
+        self._snapshot_target = self._make_target(7)
+
+    @staticmethod
+    def _make_target(k_hit: int) -> ExecutionTarget:
+        """构造与生产同形的只读目标（p/n 不可写，k_hit 为整步窗口）。"""
+        p_hit = np.array([0.40, 0.20, 0.80], dtype=np.float64)
+        n_des = np.array([0.0, 1.0, 0.0], dtype=np.float64)
+        p_hit.setflags(write=False)
+        n_des.setflags(write=False)
+        return ExecutionTarget(k_hit=int(k_hit), p_hit=p_hit, n_des=n_des)
+
+    def start(self, ball_pos, ball_vel, arm_state, *, ball_estimate=None) -> None:
+        return None
+
+    def step(self, ball_pos, ball_vel, arm_state, *, ball_estimate=None) -> MPCStepResult:
+        self.step_calls += 1
+        target = self._make_target(7 - self.step_calls)
+        self.step_targets.append(target)
+        if self.step_calls >= self._done_after:
+            self._done = True
+        return MPCStepResult(
+            u_cmd=np.full(6, 1.0),
+            phase="far",
+            k_hit=7 - self.step_calls,
+            # 旧诊断副本是独立可写存储：hook 改写不得污染执行目标。
+            p_hit=target.p_hit.copy(),
+            n_des=target.n_des.copy(),
+            execution_target=target,
+        )
+
+    def execution_target_snapshot(self) -> ExecutionTarget:
+        """返回首计划成功后已接纳的公开只读目标快照。"""
+        self.snapshot_calls += 1
+        return self._snapshot_target
+
+    def stop(self) -> None:
+        return None
+
+    @property
+    def done(self) -> bool:
+        return self._done
+
+
+class _RecordingPrepareExecutor:
+    """记录 prepare/execute 事件、目标引用与指令的执行器替身。"""
+
+    def __init__(self) -> None:
+        self.events: list[str] = []
+        self.prepared: list[ExecutionTarget | None] = []
+        self.prepared_phases: list[str | None] = []
+        self.prepared_physical_steps: list[int | None] = []
+        self.executed: list[np.ndarray] = []
+        self.executed_targets: list[ExecutionTarget | None] = []
+
+    def get_arm_state(self) -> np.ndarray:
+        return np.zeros(12)
+
+    def prepare_execution_step(
+        self,
+        target: ExecutionTarget | None,
+        *,
+        phase: str | None = None,
+        physical_step: int | None = None,
+    ) -> None:
+        """记录本步交付的目标与标量（不复制数组、不推进物理）。"""
+        self.events.append("prepare")
+        self.prepared.append(target)
+        self.prepared_phases.append(phase)
+        self.prepared_physical_steps.append(physical_step)
+
+    def execute(self, u_cmd: np.ndarray) -> None:
+        """记录执行指令及执行时可见的已交付目标。"""
+        self.events.append("execute")
+        self.executed.append(np.array(u_cmd, copy=True))
+        self.executed_targets.append(self.prepared[-1] if self.prepared else None)
+
+
+class _RecordingSafety:
+    """记录 filter 顺序、输入指令与当时已交付目标；总是放行。"""
+
+    def __init__(self, executor: _RecordingPrepareExecutor) -> None:
+        self._executor = executor
+        self.events = executor.events
+        self.inputs: list[np.ndarray] = []
+        self.targets: list[ExecutionTarget | None] = []
+
+    def filter(self, u_cmd, arm_state):
+        """记录滤波看到的指令与 prepared 目标，原样放行。"""
+        self.events.append("filter")
+        self.inputs.append(np.array(u_cmd, copy=True))
+        self.targets.append(
+            self._executor.prepared[-1] if self._executor.prepared else None
+        )
+        return np.array(u_cmd, copy=True), True
+
+
+def test_runner_prepares_before_filter_after_post_plan_hook() -> None:
+    """S2：首计划快照先交付；每步 hook 之后、filter 之前 prepare，filter/execute 同源。"""
+    mpc = _TargetSnapshotMPC(done_after=2)
+    executor = _RecordingPrepareExecutor()
+    safety = _RecordingSafety(executor)
+
+    def hook(ctx: StepContext) -> None:
+        executor.events.append("post_plan")
+
+    runner = EpisodeRunner(
+        mpc=mpc,
+        perception=FakePerception(),
+        safety=safety,
+        executor=executor,
+        post_plan_hooks=[hook],
+    )
+    metrics = runner.run(max_steps=5)
+
+    assert metrics["total_steps"] == 2
+    # 首计划成功后显式交付一次公开快照；随后每步 post_plan→prepare→filter→execute。
+    assert executor.events == [
+        "prepare",
+        "post_plan", "prepare", "filter", "execute",
+        "post_plan", "prepare", "filter", "execute",
+    ]
+    assert mpc.snapshot_calls == 1
+    assert executor.prepared[0] is mpc._snapshot_target
+    # 每步交付的是该步结果携带的目标引用，不是 hook 可改写的旧字段。
+    assert executor.prepared[1:] == mpc.step_targets
+    assert safety.targets == mpc.step_targets
+    assert executor.executed_targets == mpc.step_targets
+    for safety_target, step_target in zip(safety.targets, mpc.step_targets):
+        assert safety_target is step_target
+        assert np.shares_memory(safety_target.p_hit, step_target.p_hit)
+        np.testing.assert_array_equal(safety_target.p_hit, step_target.p_hit)
+    # 普通路径不传 phase/physical_step（相位保留原记录口径，步号取执行器权威值）。
+    assert executor.prepared_phases == [None, None, None]
+    assert executor.prepared_physical_steps == [None, None, None]
+
+
+def test_post_plan_hook_does_not_mutate_captured_execution_target() -> None:
+    """hook 改旧 p/n 诊断副本与 u_cmd：已捕获/交付目标不变，指令修改仍进安全滤波。"""
+    mpc = _TargetSnapshotMPC(done_after=2)
+    executor = _RecordingPrepareExecutor()
+    safety = _RecordingSafety(executor)
+    hook_calls: list[int] = []
+
+    def hook(ctx: StepContext) -> None:
+        executor.events.append("post_plan")
+        hook_calls.append(ctx.step_count)
+        # 旧遥测诊断副本：生产上 hook 可写，必须与执行目标隔离。
+        assert ctx.mpc_result.p_hit is not None
+        assert ctx.mpc_result.n_des is not None
+        assert not np.shares_memory(
+            ctx.mpc_result.p_hit, ctx.mpc_result.execution_target.p_hit
+        )
+        ctx.mpc_result.p_hit[:] = -9.0
+        ctx.mpc_result.n_des[:] = -9.0
+        # 替换 result 字段本身同样不得改变 Runner 在 hook 之前捕获的引用。
+        ctx.mpc_result.execution_target = ExecutionTarget(
+            k_hit=99,
+            p_hit=np.full(3, -1.0),
+            n_des=np.full(3, -1.0),
+        )
+        # 旧指令通道保持：hook 写入的 u_cmd 仍进入安全滤波/执行。
+        ctx.u_cmd = np.full(6, 3.0)
+
+    runner = EpisodeRunner(
+        mpc=mpc,
+        perception=FakePerception(),
+        safety=safety,
+        executor=executor,
+        post_plan_hooks=[hook],
+    )
+    runner.run(max_steps=5)
+
+    assert hook_calls == [0, 1]
+    # 已捕获/交付的目标对象与数值不受 hook 改写旧诊断副本影响。
+    assert executor.prepared[1:] == mpc.step_targets
+    for target, expected_k_hit in zip(mpc.step_targets, (6, 5)):
+        assert target.k_hit == expected_k_hit
+        np.testing.assert_array_equal(
+            target.p_hit, np.array([0.40, 0.20, 0.80])
+        )
+        np.testing.assert_array_equal(
+            target.n_des, np.array([0.0, 1.0, 0.0])
+        )
+    # hook 对 u_cmd 的修改进入安全滤波，并原样进入执行。
+    for filtered_u in safety.inputs:
+        np.testing.assert_array_equal(filtered_u, np.full(6, 3.0))
+    for executed_u in executor.executed:
+        np.testing.assert_array_equal(executed_u, np.full(6, 3.0))
+
+
+class _TargetlessStepResult:
+    """旧式结果对象：只有控制/相位字段，没有正式的 ``execution_target``。"""
+
+    def __init__(self) -> None:
+        self.u_cmd = np.zeros(6)
+        self.phase = "far"
+        self.k_hit = 7
+
+
+class _TargetlessResultMPC:
+    """发布公开快照、但每步结果缺正式执行目标的 MPC 替身。"""
+
+    def __init__(self) -> None:
+        self.config = SimpleNamespace(dt=0.005)
+        self._done = False
+        self.step_calls = 0
+        self._snapshot_target = _TargetSnapshotMPC._make_target(7)
+
+    def start(
+        self, ball_pos, ball_vel, arm_state, *, ball_estimate=None
+    ) -> None:
+        return None
+
+    def step(
+        self, ball_pos, ball_vel, arm_state, *, ball_estimate=None
+    ) -> _TargetlessStepResult:
+        self.step_calls += 1
+        return _TargetlessStepResult()
+
+    def execution_target_snapshot(self) -> ExecutionTarget:
+        """返回首计划成功后已接纳的公开只读目标快照。"""
+        return self._snapshot_target
+
+    def stop(self) -> None:
+        return None
+
+    @property
+    def done(self) -> bool:
+        return self._done
+
+
+def test_missing_execution_target_raises_attribute_error() -> None:
+    """有 prepare 能力时结果缺正式 ``execution_target`` 必须暴露 AttributeError。
+
+    正式执行目标字段不是可选探测点：执行器提供 ``prepare_execution_step``
+    后 Runner 必须直接访问 ``result.execution_target``；缺字段静默退 None
+    会把“无可交付目标”伪装成显式 None。
+    """
+    runner = EpisodeRunner(
+        mpc=_TargetlessResultMPC(),
+        perception=FakePerception(),
+        safety=FakeSafety(),
+        executor=_RecordingPrepareExecutor(),
+    )
+
+    with pytest.raises(AttributeError):
+        runner.run(max_steps=3)
+
+
+def test_missing_execution_target_snapshot_raises_attribute_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """首计划交付不得探测快照方法：缺 ``execution_target_snapshot`` 即抛错。
+
+    公开快照是正式交付入口，不能因方法缺失而静默跳过首次交付（
+    ``max_steps=0`` 时 prepared 应为空且无异常是缺陷行为）。
+    """
+    mpc = _TargetSnapshotMPC(done_after=2)
+    monkeypatch.delattr(type(mpc), "execution_target_snapshot")
+    executor = _RecordingPrepareExecutor()
+    runner = EpisodeRunner(
+        mpc=mpc,
+        perception=FakePerception(),
+        safety=FakeSafety(),
+        executor=executor,
+    )
+
+    assert not hasattr(mpc, "execution_target_snapshot")
+    with pytest.raises(AttributeError):
+        runner.run(max_steps=0)
+    # 首次交付在异常前未发生（不得先交付其它目标再抛错）。
+    assert executor.prepared == []
+
+
+# ---------------------------------------------------------------------------
 # E2a S3：run 的有界异常清理与「确认完整返回的 execute 次数」日志回归
 # ---------------------------------------------------------------------------
 
@@ -259,7 +564,16 @@ class _RecordingMPC:
         self._step_count += 1
         if self._step_count >= self._done_after:
             self._done = True
-        return MPCStepResult(u_cmd=np.zeros(6), phase="far", k_hit=10)
+        return MPCStepResult(
+            u_cmd=np.zeros(6),
+            phase="far",
+            k_hit=10,
+            execution_target=ExecutionTarget(
+                k_hit=10,
+                p_hit=np.array([0.40, 0.20, 0.80], dtype=np.float64),
+                n_des=np.array([0.0, 1.0, 0.0], dtype=np.float64),
+            ),
+        )
 
     def stop(self) -> None:
         """记录清理；``stop_error`` 非空时抛该异常。"""

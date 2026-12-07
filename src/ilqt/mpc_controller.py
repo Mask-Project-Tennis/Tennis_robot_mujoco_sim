@@ -27,6 +27,7 @@ from src.ilqt.planning_env import PlanningEnv
 from src.ilqt.replan_core import do_replan
 from src.ilqt.robot_limits import RobotLimits
 from src.ilqt.solver import build_solver
+from src.ilqt.step_context import ExecutionTarget
 from src.ilqt.strategies.direction import DirectionPolicy, ReflectDirection
 from src.ilqt.strategies.follow_through import (
     FollowContext,
@@ -247,6 +248,8 @@ class MPCStepResult:
     control_source: str = "unknown"
     plan_id: int | None = None
     accepted_buffer_index: int | None = None
+    # S1：本步返回边界的只读执行目标快照（未接纳计划时为 None；结果本身不冻结）。
+    execution_target: ExecutionTarget | None = None
 
 
 def describe_solver_backend(solver: object) -> str:
@@ -616,6 +619,51 @@ class MPCController:
         修改本属性会抛 ``AttributeError``（不提供隔离快照出口）。
         """
         return float(self._config.dt)
+
+    def execution_target_snapshot(self) -> ExecutionTarget | None:
+        """返回当前已接纳执行窗口的单步只读目标快照。
+
+        纯查询：不推进仿真时钟、``_step_count``、``_buffer_idx``，不改物理、
+        不触发重规划；仅复用既有接纳事实 ``_active_plan_id`` 判断“是否已接纳”，
+        不引入第二套有效性账本。
+
+        约定：
+
+        - ``start`` 前、``reset_episode_state`` 后、从未接纳计划时返回 ``None``；
+        - ``stop`` 后仍可查询（``stop`` 不清 ``_active_plan_id``）；
+        - ``k_hit`` 取发布时刻的真实执行窗口整数；``p_hit``/``n_des`` 是 MPC
+          自有只读存储的只读 view，递减/重规划/reset 不会改写旧快照数值。
+
+        Returns:
+            只读执行目标快照；未接纳任何计划时为 ``None``。
+        """
+        return self._publish_execution_target()
+
+    def _publish_execution_target(self) -> ExecutionTarget | None:
+        """集中构造返回边界的只读执行目标（所有结果分支与快照共用）。
+
+        不复制数组：``p_hit``/``n_des`` 是 MPC 安装时冻结的自有数组的只读 view，
+        保证 MPC → Runner → Sim 观察到同一不可写存储。
+
+        Returns:
+            只读执行目标快照；未接纳任何计划时为 ``None``。
+        """
+        if self._active_plan_id is None:
+            return None
+        p_hit = self._p_hit.view()
+        p_hit.setflags(write=False)
+        n_des = self._n_des.view()
+        n_des.setflags(write=False)
+        return ExecutionTarget(
+            k_hit=int(self._k_hit),
+            p_hit=p_hit,
+            n_des=n_des,
+        )
+
+    def _freeze_plan_target_arrays(self) -> None:
+        """冻结 MPC 自有的击球点/法向数组（只读执行目标的同源存储）。"""
+        self._p_hit.setflags(write=False)
+        self._n_des.setflags(write=False)
 
     def _make_replan_mode(self) -> ReplanMode:
         """按 timing 配置/``MPCConfig.async_mode`` 构建重规划模式对象。
@@ -1110,6 +1158,7 @@ class MPCController:
         self._v_ball_hit = result.v_ball_hit_new.copy()
         self._n_des = result.n_des_new.copy()
         self._U_prev = result.U_prev.copy()
+        self._freeze_plan_target_arrays()
 
         # 8. refine_hit_point 初始过滤 → HitPointRefiner（V11 行 1590 调用点）
         # B-007：refine 只产出建议（_refine_suggestion + REFINE_SUGGEST 日志），
@@ -1973,6 +2022,7 @@ class MPCController:
             ball_unreachable=self._ball_unreachable,
             info={"timed_stop_reason": self._timed_stop_reason},
             control_source="policy_stop",
+            execution_target=self.execution_target_snapshot(),
         )
 
     def _consume_visible_timed_results(
@@ -2077,6 +2127,7 @@ class MPCController:
                 ball_unreachable=self._ball_unreachable,
                 info={"timed_stop_reason": self._timed_stop_reason},
                 control_source="hold",
+                execution_target=self.execution_target_snapshot(),
             )
 
         # 虚拟时钟只服务延迟可见性；物理切换始终按绝对物理步 n 驱动。
@@ -2136,6 +2187,7 @@ class MPCController:
                     n_des=self._n_des.copy(),
                     info={"timed_awaiting_first_plan": True},
                     control_source="startup_hold",
+                    execution_target=self.execution_target_snapshot(),
                 )
 
         # 3) 已接纳计划的真实随挥：优先于主截止判断（R2-02）。随挥按原
@@ -2161,6 +2213,7 @@ class MPCController:
                 ball_unreachable=self._ball_unreachable,
                 info={"timed_stop_reason": "main_cutoff"},
                 control_source="hold",
+                execution_target=self.execution_target_snapshot(),
             )
 
         # 5) 已接纳计划：按发球绝对步的重规划节奏提交下一次请求。
@@ -2225,6 +2278,7 @@ class MPCController:
                 k_hit=0,
                 info={"timed_stop_reason": "plan_exhausted"},
                 control_source="policy_stop",
+                execution_target=self.execution_target_snapshot(),
             )
 
         self._k_hit = max(0, self._k_hit - 1)
@@ -2248,6 +2302,7 @@ class MPCController:
             control_source=control_source,
             plan_id=consumed_plan_id,
             accepted_buffer_index=accepted_buffer_index,
+            execution_target=self.execution_target_snapshot(),
         )
 
     def _timed_follow_through_step(
@@ -2303,6 +2358,7 @@ class MPCController:
                     n_des=self._n_des.copy(),
                     info={"follow_step": 0, "timed_follow_through": True},
                     control_source="follow_through",
+                    execution_target=self.execution_target_snapshot(),
                 )
             return None
         step_in_follow = int(sc) - int(
@@ -2327,6 +2383,7 @@ class MPCController:
                     "timed_follow_through": True,
                 },
                 control_source="follow_through",
+                execution_target=self.execution_target_snapshot(),
             )
         # 随挥完成：保持 hold，回合由宿主按原截止结束（不重复进入随挥）。
         self._done = True
@@ -2340,6 +2397,7 @@ class MPCController:
                 "timed_stop_reason": "follow_through_done",
             },
             control_source="hold",
+            execution_target=self.execution_target_snapshot(),
         )
 
     def step(self, ball_pos: np.ndarray, ball_vel: np.ndarray,
@@ -2384,6 +2442,7 @@ class MPCController:
                 u_cmd=u_hold, phase="done", k_hit=0,
                 ball_unreachable=self._ball_unreachable,
                 control_source="hold",
+                execution_target=self.execution_target_snapshot(),
             )
 
         # ── 1. 检查随挥触发 → FollowThroughPolicy ──
@@ -2413,6 +2472,7 @@ class MPCController:
                     p_hit=self._p_hit.copy(), n_des=self._n_des.copy(),
                     info={"follow_step": 0},
                     control_source="follow_through",
+                    execution_target=self.execution_target_snapshot(),
                 )
         else:
             # ── 已在随挥阶段 ──
@@ -2424,6 +2484,7 @@ class MPCController:
                     p_hit=self._p_hit.copy(), n_des=self._n_des.copy(),
                     info={"follow_step": step_in_follow},
                     control_source="follow_through",
+                    execution_target=self.execution_target_snapshot(),
                 )
             else:
                 # 随挥完成
@@ -2432,6 +2493,7 @@ class MPCController:
                 return MPCStepResult(
                     u_cmd=u_hold, phase="done", k_hit=0,
                     control_source="hold",
+                    execution_target=self.execution_target_snapshot(),
                 )
 
         # ── 2. MPC 阶段（A3 统一：ReplanMode 调度）──
@@ -2520,6 +2582,7 @@ class MPCController:
             control_source=control_source,
             plan_id=consumed_plan_id,
             accepted_buffer_index=accepted_buffer_index,
+            execution_target=self.execution_target_snapshot(),
         )
 
     def stop(self) -> None:
@@ -3252,6 +3315,7 @@ class MPCController:
         self._v_ball_hit = result.v_ball_hit_new.copy()
         self._n_des = result.n_des_new.copy()
         self._U_prev = result.U_prev.copy()
+        self._freeze_plan_target_arrays()
         self._replan_state.k_hit_new = self._k_hit
         self._replan_state.p_hit_new = self._p_hit.copy()
         self._replan_state.v_ball_hit_new = self._v_ball_hit.copy()
@@ -3322,6 +3386,7 @@ class MPCController:
                 "planning_error": self._planning_error,
             },
             control_source="hold",
+            execution_target=self.execution_target_snapshot(),
         )
 
     def _apply_sync_result(

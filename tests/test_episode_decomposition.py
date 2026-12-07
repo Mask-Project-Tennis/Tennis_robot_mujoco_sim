@@ -21,6 +21,7 @@ from src.ilqt.components.sim_component import SimComponent
 from src.ilqt.episode_runner import EpisodeRunner
 from src.ilqt.mpc_controller import MPCConfig, MPCController, MPCStepResult
 from src.ilqt.planning_env import PlanningEnv
+from src.ilqt.step_context import ExecutionTarget
 from src.perception.types import BallEstimate
 from src.real.config import RealRobotConfig
 from src.real.runner_factory import (
@@ -1412,6 +1413,322 @@ def test_evaluation_control_then_recovery_respects_total_budget(
     for index in range(3):
         assert not np.shares_memory(sim.u_history[index], stub_u)
         assert not np.shares_memory(sim.u_history[index], controller_us[index])
+
+
+def test_zero_main_steps_recovery_uses_initial_execution_target(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """S2：主段 0 步的 legacy 恢复从公有快照取初始执行目标并每步滤波前准备。
+
+    真实 ``MPCController.start/stop``（只把规划计算 ``do_replan`` 换成确定性
+    桩）与真实 ``run_recovery_hold``；执行/滤波为记录型替身。恢复目标必须
+    来自 ``assembly.mpc.execution_target_snapshot()``（首计划接纳后的只读
+    快照），不得重新规划或私造状态；``stop`` 后快照仍可查询且数值不变；
+    每步在 ``safety.filter`` 之前交付同一步目标，恢复预算/控制不因 0 步主段
+    改变。
+    """
+    from src.sim.episode.evaluation import run_recovery_hold
+
+    stub_results: list[PlanResult] = []
+
+    def _deterministic_do_replan(*args: object, **kwargs: object) -> PlanResult:
+        """规划计算确定性替身：只返回固定 PlanResult，不触碰 Controller 生命周期。"""
+        assert len(args) == 6
+        assert set(kwargs) <= {
+            "objective_factory",
+            "objective_inputs",
+            "candidate_validator",
+            "candidate_initializer",
+        }
+        result = _make_s4_plan_result()
+        stub_results.append(result)
+        return result
+
+    monkeypatch.setattr(
+        "src.ilqt.mpc_controller.do_replan", _deterministic_do_replan
+    )
+    planning_env = _build_s4_planning_env()
+    mpc = MPCController(
+        planning_env,
+        _build_s4_mpc_config(),
+        robot_limits=build_robot_limits(planning_env, RealRobotConfig()),
+    )
+    arm_state = _S4_AUDITED_X_BASE.copy()
+    mpc.start(
+        np.array([0.0, 0.0, 1.0]),
+        np.array([0.0, 0.0, -1.0]),
+        arm_state,
+    )
+    # 真实 start 成功：首计划被接纳并发布执行目标（0 步主段不消耗目标）。
+    assert len(stub_results) == 1
+    assert mpc.done is False
+    snapshot = mpc.execution_target_snapshot()
+    assert snapshot is not None
+    assert snapshot.k_hit == 10
+    np.testing.assert_array_equal(snapshot.p_hit, [0.0, -0.6, 1.2])
+    np.testing.assert_array_equal(snapshot.n_des, [0.0, 1.0, 0.0])
+    # stop 后仍可查询：旧快照数值不被清理/改写，新快照数值一致。
+    mpc.stop()
+    after_stop = mpc.execution_target_snapshot()
+    assert after_stop is not None
+    assert after_stop is not snapshot
+    assert after_stop.k_hit == snapshot.k_hit == 10
+    np.testing.assert_array_equal(after_stop.p_hit, snapshot.p_hit)
+    np.testing.assert_array_equal(after_stop.n_des, snapshot.n_des)
+
+    events: list[tuple[str, object]] = []
+    windows: list[tuple[int, int, int]] = []
+
+    class _RecoveryFakeExecution:
+        """恢复段执行替身：状态固定为 start 时的非零臂状态。"""
+
+        NQ = _S4_NQ
+        NU = _S4_NU
+
+        def __init__(self) -> None:
+            self.executed: list[np.ndarray] = []
+            self.prepared: list[object] = []
+            self.prepared_target: object | None = None
+
+        def get_arm_state(self) -> np.ndarray:
+            """返回固定 12 维臂状态（主段 0 步 → 恢复 q_ref 即初始状态）。"""
+            return arm_state.copy()
+
+        def prepare_execution_step(
+            self,
+            target: object,
+            *,
+            phase: str | None = None,
+            physical_step: int | None = None,
+        ) -> None:
+            """记录每步滤波前交付的执行目标（legacy 路径应恰为快照对象）。"""
+            assert phase is None
+            self.prepared.append(target)
+            self.prepared_target = target
+            events.append(("prepare", target))
+
+        def execute(self, u_cmd: object) -> None:
+            """记录恢复控制；执行前必须已准备本步目标。"""
+            assert self.prepared_target is not None
+            self.executed.append(np.asarray(u_cmd, dtype=np.float64).copy())
+            events.append(("execute", self.prepared_target))
+
+    sim = _RecoveryFakeExecution()
+
+    class _RecoveryFakeSafety:
+        """恢复段安全滤波替身：记录滤波时已经交付的执行目标。"""
+
+        def set_recovery_window(
+            self,
+            *,
+            physical_step: int,
+            remaining_main_steps: int,
+            remaining_post_hit_steps: int,
+        ) -> None:
+            """记录有限恢复窗口（主段预算已结束，剩余步作为尾段预算）。"""
+            windows.append(
+                (
+                    int(physical_step),
+                    int(remaining_main_steps),
+                    int(remaining_post_hit_steps),
+                )
+            )
+
+        def filter(
+            self, u_cmd: np.ndarray, state: np.ndarray
+        ) -> tuple[np.ndarray, bool]:
+            """记录滤波时执行端已看到的执行目标，并原样放行。"""
+            del state
+            events.append(("filter", sim.prepared_target))
+            return np.asarray(u_cmd, dtype=np.float64).copy(), True
+
+    safety = _RecoveryFakeSafety()
+    assembly = SimpleNamespace(
+        mpc=mpc,
+        sim_component=sim,
+        safety=safety,
+        runner=None,
+        set_recovery_window=safety.set_recovery_window,
+    )
+    prep = _s4_prep(total_steps=0, execution=sim)
+    run_metrics = {
+        "total_steps": 0,
+        "safe_steps": 0,
+        "stop_reason": "max_steps",
+        "mpc_done": False,
+        "unsafe": False,
+    }
+    # 记录恢复段对公有快照入口的调用：目标只能来自它，且只取一次。
+    snapshot_calls: list[object] = []
+    real_snapshot = mpc.execution_target_snapshot
+
+    def _recording_snapshot() -> object:
+        target = real_snapshot()
+        snapshot_calls.append(target)
+        return target
+
+    monkeypatch.setattr(
+        mpc, "execution_target_snapshot", _recording_snapshot
+    )
+
+    outcome = run_recovery_hold(
+        prep=prep,
+        assembly=assembly,
+        protocol=_make_episode_protocol(3),
+        run_metrics=run_metrics,
+        step_contract="legacy",
+    )
+
+    # 预算/控制不变：恢复仍执行完整 3 步，控制恒为 0 步主段末态的 q_ref。
+    assert outcome.failed is False
+    assert (outcome.start_step, outcome.end_step, outcome.steps) == (0, 3, 3)
+    assert [entry for entry in windows] == [(0, 0, 3), (1, 0, 2), (2, 0, 1)]
+    assert len(sim.executed) == 3
+    q_ref = arm_state[:_S4_NQ].copy()
+    for control in sim.executed:
+        np.testing.assert_array_equal(control, q_ref)
+    # 每步在 filter 之前交付同一步目标；恢复段经公有快照取一次目标并逐步
+    # 重交付同一个对象（与 stop 后的公有快照数值一致，不重新规划/私造）。
+    assert len(sim.prepared) == 3
+    recovery_target = sim.prepared[0]
+    assert recovery_target is not None
+    # 恢复段经 assembly.mpc.execution_target_snapshot() 恰好取一次目标。
+    assert snapshot_calls == [recovery_target]
+    assert all(target is recovery_target for target in sim.prepared)
+    assert recovery_target.k_hit == after_stop.k_hit
+    np.testing.assert_array_equal(recovery_target.p_hit, after_stop.p_hit)
+    np.testing.assert_array_equal(recovery_target.n_des, after_stop.n_des)
+    assert len(events) == 9
+    for index in range(3):
+        step_events = events[index * 3 : index * 3 + 3]
+        assert [name for name, _ in step_events] == [
+            "prepare",
+            "filter",
+            "execute",
+        ]
+        assert all(target is recovery_target for _, target in step_events)
+    # 恢复 fact 正常落账（0 步主段不被回填成其它指标）。
+    assert run_metrics["recovery_steps"] == 3
+    assert run_metrics["recovery_failed"] is False
+    assert run_metrics["total_steps"] == 0
+    assert run_metrics["safe_steps"] == 0
+
+
+def test_legacy_recovery_prepares_each_step_without_set_window_capability() -> None:
+    """S2：legacy 恢复每步滤波前交付目标，独立于可选 set_recovery_window。
+
+    assembly 不提供 ``set_recovery_window`` 时恢复窗口设置可以缺省，但执行
+    目标准备仍是正式合同：既有门禁之后经 ``mpc.execution_target_snapshot()``
+    取一次目标，并在每步 ``safety.filter`` 之前交付同一对象。
+    """
+    from src.sim.episode.evaluation import run_recovery_hold
+
+    target = ExecutionTarget(
+        k_hit=10,
+        p_hit=np.array([0.40, 0.20, 0.80], dtype=np.float64),
+        n_des=np.array([0.0, 1.0, 0.0], dtype=np.float64),
+    )
+
+    class _SnapshotMpc:
+        """只提供恢复门禁事实与公开目标快照的最小控制器替身。"""
+
+        ball_unreachable = False
+
+        def __init__(self) -> None:
+            self.snapshot_calls = 0
+
+        def execution_target_snapshot(self) -> ExecutionTarget:
+            """返回已接纳计划的公开只读目标快照。"""
+            self.snapshot_calls += 1
+            return target
+
+    events: list[tuple[str, object]] = []
+
+    class _RecoveryFakeExecution:
+        """恢复段执行替身：记录准备/执行顺序与目标引用。"""
+
+        NQ = _S4_NQ
+        NU = _S4_NU
+
+        def __init__(self) -> None:
+            self.executed = 0
+            self.prepared: list[object] = []
+            self.prepared_target: object | None = None
+
+        def get_arm_state(self) -> np.ndarray:
+            """返回固定 12 维臂状态（position 模式下 q_ref 即该状态）。"""
+            return np.zeros(_S4_STATE_DIM, dtype=np.float64)
+
+        def prepare_execution_step(
+            self,
+            target_obj: object,
+            *,
+            phase: str | None = None,
+            physical_step: int | None = None,
+        ) -> None:
+            """记录 legacy 每步准备；正常路径不传 phase/physical_step。"""
+            assert phase is None
+            assert physical_step is None
+            self.prepared.append(target_obj)
+            self.prepared_target = target_obj
+            events.append(("prepare", target_obj))
+
+        def execute(self, u_cmd: object) -> None:
+            """执行前必须已准备本步目标。"""
+            assert self.prepared_target is not None
+            self.executed += 1
+            events.append(("execute", self.prepared_target))
+
+    sim = _RecoveryFakeExecution()
+
+    class _RecoveryFakeSafety:
+        """没有 set_recovery_window 能力的安全滤波替身。"""
+
+        def filter(
+            self, u_cmd: np.ndarray, state: np.ndarray
+        ) -> tuple[np.ndarray, bool]:
+            """记录滤波时执行端已看到的准备目标，并原样放行。"""
+            del state
+            events.append(("filter", sim.prepared_target))
+            return np.asarray(u_cmd, dtype=np.float64).copy(), True
+
+    safety = _RecoveryFakeSafety()
+    mpc = _SnapshotMpc()
+    assembly = SimpleNamespace(
+        mpc=mpc,
+        sim_component=sim,
+        safety=safety,
+        runner=None,
+    )
+    assert not hasattr(assembly, "set_recovery_window")
+    prep = _s4_prep(total_steps=0, execution=sim)
+    run_metrics = {
+        "total_steps": 0,
+        "safe_steps": 0,
+        "stop_reason": "max_steps",
+        "mpc_done": False,
+        "unsafe": False,
+    }
+
+    outcome = run_recovery_hold(
+        prep=prep,
+        assembly=assembly,
+        protocol=_make_episode_protocol(3),
+        run_metrics=run_metrics,
+        step_contract="legacy",
+    )
+
+    assert outcome.failed is False
+    assert (outcome.start_step, outcome.end_step, outcome.steps) == (0, 3, 3)
+    assert sim.executed == 3
+    # 门禁后经公有快照取一次目标，逐步重交付同一对象。
+    assert mpc.snapshot_calls == 1
+    assert len(sim.prepared) == 3
+    assert all(prepared is target for prepared in sim.prepared)
+    # 即使窗口能力缺失，每步顺序仍固定为 prepare → filter → execute。
+    assert [name for name, _ in events] == ["prepare", "filter", "execute"] * 3
+    for _, prepared_target in events:
+        assert prepared_target is target
 
 
 def test_evaluation_runner_error_skips_recovery_and_result(

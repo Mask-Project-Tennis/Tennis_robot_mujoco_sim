@@ -24,6 +24,7 @@ import pytest
 from src.ilqt.components.sim_component import SimComponent
 from src.ilqt.episode_runner import EpisodeRunner
 from src.ilqt.mpc_controller import MPCStepResult
+from src.ilqt.step_context import ExecutionTarget
 from src.ilqt.tube_types import TubeConfig
 from src.perception.types import BallEstimate
 from tests.test_active_dof_addressing import (
@@ -117,7 +118,6 @@ def _component(
     """构造被测 SimComponent（无 X 墙，R1D 布局）。"""
     return SimComponent(
         env=env,
-        mpc=_ConstantMPC(),
         robot_limits=SimpleNamespace(qdot_max=np.full(_NU, 10.0)),
         init_q=np.zeros(_NQ, dtype=np.float64),
         is_position_mode=is_position_mode,
@@ -298,6 +298,12 @@ class _ConstantMPC:
     def __init__(self) -> None:
         self._done = False
         self.step_calls = 0
+        # S2：执行目标通过正式只读快照通道交付；数组与旧遥测字段同源。
+        self._target = ExecutionTarget(
+            k_hit=int(self._k_hit),
+            p_hit=self._p_hit,
+            n_des=self._n_des,
+        )
 
     def start(self, ball_pos: Any, ball_vel: Any, arm_state: Any, *, ball_estimate: object | None = None) -> None:
         return None
@@ -305,8 +311,17 @@ class _ConstantMPC:
     def step(self, ball_pos: Any, ball_vel: Any, arm_state: Any, *, ball_estimate: object | None = None) -> MPCStepResult:
         self.step_calls += 1
         return MPCStepResult(
-            u_cmd=np.zeros(_NU, dtype=np.float64), phase="far", k_hit=50,
+            u_cmd=np.zeros(_NU, dtype=np.float64),
+            phase="far",
+            k_hit=50,
+            p_hit=self._p_hit.copy(),
+            n_des=self._n_des.copy(),
+            execution_target=self._target,
         )
+
+    def execution_target_snapshot(self) -> ExecutionTarget:
+        """返回首计划成功后已接纳的只读执行目标快照。"""
+        return self._target
 
     def stop(self) -> None:
         return None
@@ -373,7 +388,6 @@ def test_runner_first_plan_flight_records_six_histories_and_phases() -> None:
     mpc = _ConstantMPC()
     component = _FixedElapsedComponent(
         env=env,
-        mpc=mpc,
         robot_limits=SimpleNamespace(qdot_max=np.full(_NU, 10.0)),
         init_q=np.zeros(_NQ, dtype=np.float64),
         is_position_mode=False,
@@ -424,6 +438,10 @@ class _FailingFirstPlanMPC(_ConstantMPC):
         self._planning_failed = True
         self._planner_error = "first_plan_failed"
 
+    def execution_target_snapshot(self) -> ExecutionTarget | None:
+        """首计划失败/未接纳：无可用执行目标快照。"""
+        return None
+
     @property
     def planning_failed(self) -> bool:
         return self._planning_failed
@@ -441,7 +459,6 @@ def test_first_plan_failure_skips_flight_advance_and_execution() -> None:
     mpc = _FailingFirstPlanMPC()
     component = _FixedElapsedComponent(
         env=env,
-        mpc=mpc,
         robot_limits=SimpleNamespace(qdot_max=np.full(_NU, 10.0)),
         init_q=np.zeros(_NQ, dtype=np.float64),
         is_position_mode=False,

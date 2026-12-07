@@ -32,9 +32,9 @@ from src.ilqt.components.execution_physics import (
     is_ball_racket_contact,
     refresh_kinematic_queries,
 )
-from src.ilqt.mpc_controller import MPCController
 from src.ilqt.robot_limits import RobotLimits
 from src.ilqt.run_control import cancellation_requested, deadline_reached
+from src.ilqt.step_context import ExecutionTarget
 from src.ilqt.tube_types import HittingTube, TubeConfig
 
 if TYPE_CHECKING:
@@ -428,7 +428,6 @@ class SimComponent:
     def __init__(
         self,
         env: SimExecutionEnv,
-        mpc: MPCController | None,
         robot_limits: RobotLimits,
         init_q: np.ndarray,
         is_position_mode: bool,
@@ -452,9 +451,6 @@ class SimComponent:
         Args:
             env: 仿真执行环境（RM65Env / ProfileSimEnv，按
                 ``SimExecutionEnv`` 协议消费）。
-            mpc: MPCController，或显式 ``None``（显式 timing 的 World 阶段：
-                目标候选尚未可见，执行端不得读取任何候选 MPC 事实；普通
-                ``execute`` 在绑定前会明确拒绝）。
             robot_limits: 关节约束参数。
             init_q: 初始关节角度（PD 推回用）。
             is_position_mode: 位置模式标志。
@@ -508,7 +504,6 @@ class SimComponent:
                 f"{x_wall_limit!r}"
             )
         self._env = env
-        self._mpc: MPCController | None = mpc
         self._limits = robot_limits
         self._init_q = init_q
         self._is_position_mode = is_position_mode
@@ -520,6 +515,9 @@ class SimComponent:
         )
         self._execution_stop_reason: str | None = None
         self._initial_tube = initial_hitting_tube
+        # timed 首输入入口是否已调用过：允许一次真实交付（含首次显式
+        # ``None``）；构造阶段已提供非空 Tube 时禁止再用该入口覆盖。
+        self._initial_tube_install_called: bool = False
         self._tube_cfg = tube_cfg
         self._dt = dt
         self._always_collision = always_collision
@@ -605,12 +603,18 @@ class SimComponent:
         # ``execute_unplanned`` 置真，普通 ``execute`` 复位；用于让预测侧
         # ``prediction_facts().k_hit`` 返回 None，不把窗口事实伪装成 0。
         self._unplanned_phase: bool = False
-        # R1-06：timed 阶段契约默认关闭。启用后由 ``prepare_execution_phase``
-        # 在安全滤波前固定本步相位事实，保证“滤波器看到的窗口”与“执行器
-        # 实际使用的窗口”同源；旧装配/旧测试替身不启用，逐字保持旧语义。
+        # R1-06：timed 阶段契约默认关闭。启用后由
+        # ``prepare_execution_step`` 在安全滤波前交付本步相位与目标事实，
+        # 保证“滤波器看到的窗口”与“执行器实际使用的窗口”同源；旧装配/
+        # 旧测试替身不启用，逐字保持旧语义。
         self._timed_phase_contract: bool = False
         self._prepared_step_phase: str | None = None
         self._prepared_physical_step: int | None = None
+        # 本步已交付的执行目标（只读引用，不复制 p_hit/n_des 数据）。
+        # 执行成功后保留末次目标/步供 post_hit 事实查询；``execute`` 只用
+        # ``_prepared_physical_step`` 与权威 ``_physical_step`` 相等判定
+        # “本步已准备”，不建立第二套消费游标（旧准备不得授权下一次执行）。
+        self._prepared_target: ExecutionTarget | None = None
         # R2-07/R2-09：执行证据与半帧事实。只通过只读属性对外暴露，
         # 不写入 ``get_metrics`` 旧键集（避免改变既有产物序列化口径）。
         # ``step_full`` 成功后物理推进事实立即固化；记录/诊断抛错只锁存
@@ -629,49 +633,66 @@ class SimComponent:
         """返回当前臂状态 [q(n), qdot(n)]，形状 (2n,)（n=env.NQ）。"""
         return self._env.get_arm_state()
 
-    def bind_controller(
+    def install_initial_hitting_tube(
         self,
-        mpc: MPCController,
-        *,
         initial_hitting_tube: HittingTube | None,
     ) -> None:
-        """绑定本回合唯一 MPC 控制器与初始候选 Tube（只允许首次绑定）。
+        """安装显式 timing 首输入携带的初始候选 Tube（只允许交付一次）。
 
-        显式 timing 路径先以 ``mpc=None`` 构造 World 阶段执行端，待首响应
-        整包在 D0 可见且门禁通过后再绑定；不得在未绑定状态读取候选 MPC 的
-        目标/窗口事实。
+        显式 timing 路径先以无 Tube 构造 World 阶段执行端，待首响应整包
+        可见、被接纳且发球边界到达后，由编排层把首响应数据里的初始候选
+        窗口一次性交给执行端。本方法只安装数据引用，不读取任何规划器对象。
+
+        构造阶段已提供非空 Tube 的普通路径不得被本入口覆盖；每回合只允许
+        交付一次（首次显式 ``None`` 也计一次真实交付）。
 
         Args:
-            mpc: 本回合唯一的 MPC 控制器实例。
-            initial_hitting_tube: 首响应 Target 携带的初始候选窗口。
+            initial_hitting_tube: 首响应 Target 携带的初始候选窗口，允许
+                ``None``（表示该次交付确实没有候选窗口）。
 
         Raises:
-            RuntimeError: 重复绑定（每回合只允许一次）。
+            RuntimeError: 本入口已被调用过，或构造阶段已提供非空 Tube。
         """
-        if self._mpc is not None:
-            raise RuntimeError("SimComponent 已绑定 MPC 控制器，禁止重复绑定")
-        self._mpc = mpc
+        if self._initial_tube_install_called:
+            raise RuntimeError(
+                "SimComponent 初始命中窗口已交付，禁止重复安装"
+            )
+        if self._initial_tube is not None:
+            raise RuntimeError(
+                "构造阶段已提供初始命中窗口，禁止用 timed 首输入入口覆盖"
+            )
+        self._initial_tube_install_called = True
         self._initial_tube = initial_hitting_tube
 
     def prediction_facts(self) -> ExecutionPhysicsFacts:
-        """导出预测侧可复用的执行层只读物理事实（R1-S04）。"""
+        """导出预测侧可复用的执行层只读物理事实（R1-S04）。
+
+        击球窗口事实只来自本步经 :meth:`prepare_execution_step` 交付的只读
+        执行目标；执行端不再反查规划器私有字段。无已交付目标时
+        ``k_hit=None``，不用 0/99 伪装未知窗口。
+
+        Returns:
+            ``ExecutionPhysicsFacts``：``k_hit`` 为本步执行窗口，
+            ``step`` 为与既有口径一致的物理步号。
+        """
         ball_geom_id: int | None = None
         racket_geom_ids: tuple[int, ...] | None = None
         if self._contact_geom_ids is not None:
             ball_geom_id = int(self._contact_geom_ids[0])
             racket_geom_ids = tuple(int(v) for v in self._contact_geom_ids[1])
+        target = self._prepared_target
+        k_hit: int | None
+        if self._unplanned_phase or target is None:
+            k_hit = None
+        else:
+            k_hit = int(target.k_hit)
         if self._timed_phase_contract:
-            k_hit = self._prepared_step_k_hit()
             step = (
                 int(self._prepared_physical_step)
                 if self._prepared_physical_step is not None
                 else int(self._physical_step)
             )
         else:
-            if self._mpc is None or self._unplanned_phase:
-                k_hit = None
-            else:
-                k_hit = int(self._mpc._k_hit)
             step = int(self._physical_step)
         return ExecutionPhysicsFacts(
             k_hit=k_hit,
@@ -685,71 +706,72 @@ class SimComponent:
     def enable_timed_phase_contract(self) -> None:
         """启用 timed 阶段“滤波/执行同源事实”契约（默认关闭）。
 
-        仅显式 timing 回合在绑定控制器后启用；旧 ``execute`` /
+        仅显式 timing 回合在首输入交付完成后启用；旧 ``execute`` /
         ``advance_ball`` / 旧装配路径不启用，保持逐字旧行为。
         """
         self._timed_phase_contract = True
 
-    def prepare_execution_phase(self, phase: str, *, physical_step: int) -> None:
-        """在安全滤波前固定本步相位事实（R1-06/R1-09 共用边界）。
+    def prepare_execution_step(
+        self,
+        target: ExecutionTarget | None,
+        *,
+        phase: str | None = None,
+        physical_step: int | None = None,
+    ) -> None:
+        """在安全滤波前交付本步执行目标与相位事实（唯一准备入口）。
 
-        四阶段事实必须与随后真正执行的物理步一致，否则滤波器会按上一步
-        的 ``_unplanned_phase`` 读取窗口（旧缺陷）：WAIT/策略停止/规划失败/
-        正常恢复固定为空击球窗口（``k_hit=None``，碰撞门控仍取真实首次
-        接触通道）；ACTIVE 使用控制器当前真实窗口。本方法只记录事实，
-        不推进物理、不产生控制，也不改变旧路径。
+        编排层把本步 MPC 返回的目标引用（或显式 ``None``）交给执行端；
+        安全滤波、``execute`` 与单击执行消费同一份 prepared 事实，保证
+        “滤波看到的窗口”与“执行实际使用的窗口”同源。本方法只记录引用
+        与标量事实，不复制目标数组、不推进物理、不产生控制。
 
-        相位语义（R2-03）：``active`` 保留真实接受窗口——``prediction_facts``
-        的 ``k_hit`` 为控制器当前真实窗口，安全滤波、``execute`` 与单击
-        执行消费同一 prepared 事实，不得在滤波后改写；其他相位固定
-        ``k_hit=None`` 且目标诊断中性（不读旧窗口方向），也不得回退到
-        “控制器当前窗口”猜测。``execute`` 在 timed 契约下要求本方法先被
-        调用（未 prepare 显式报错），保证“滤波看到的窗口”与“执行实际使用
-        的窗口”同源。
+        相位语义：普通路径 ``phase=None``，保留原记录相位口径；显式
+        timing 相位允许 ``waiting`` / ``active`` / ``policy_stop`` /
+        ``planner_failure`` / ``recovery``。``active`` 必须携带非空执行
+        目标；其余相位由编排层显式交付 ``None``（无窗口），执行端不得
+        回退到“控制器当前窗口”猜测。
 
         Args:
-            phase: 本步相位，允许 ``waiting`` / ``active`` /
-                ``policy_stop`` / ``planner_failure`` / ``recovery``。
-            physical_step: 本步在发球后绝对物理步号。
+            target: 本步已接纳执行目标的只读引用；无已接受窗口时为
+                ``None``（不得用零初始化数组冒充）。
+            phase: 显式 timing 相位；普通路径为 ``None``。
+            physical_step: 本步在发球后绝对物理步号；``None`` 时取执行端
+                自己的权威物理步号。
 
         Raises:
             ValueError: phase 非法或 physical_step 越界/倒退。
         """
-        allowed = (
-            "waiting",
-            "active",
-            "policy_stop",
-            "planner_failure",
-            "recovery",
-        )
-        if phase not in allowed:
-            raise ValueError(
-                f"prepare_execution_phase 非法相位 {phase!r}，允许 {allowed}"
+        if phase is not None:
+            allowed = (
+                "waiting",
+                "active",
+                "policy_stop",
+                "planner_failure",
+                "recovery",
             )
-        n = int(physical_step)
-        if n < 0:
-            raise ValueError(f"physical_step 必须非负，收到 {physical_step!r}")
-        if n > int(self._physical_step):
-            raise ValueError(
-                "prepare_execution_phase physical_step 超出执行器物理步："
-                f"{n} > {int(self._physical_step)}"
-            )
+            if phase not in allowed:
+                raise ValueError(
+                    f"prepare_execution_step 非法相位 {phase!r}，允许 {allowed}"
+                )
+        if physical_step is None:
+            n = int(self._physical_step)
+        else:
+            n = int(physical_step)
+            if n < 0:
+                raise ValueError(
+                    f"physical_step 必须非负，收到 {physical_step!r}"
+                )
+            if n > int(self._physical_step):
+                raise ValueError(
+                    "prepare_execution_step physical_step 超出执行器物理步："
+                    f"{n} > {int(self._physical_step)}"
+                )
         self._prepared_step_phase = phase
         self._prepared_physical_step = n
-        # 非 ACTIVE 相位（含恢复候选）一律无“当前击球窗口”，防止滤波器
-        # 把猜测窗口当作可豁免预算；真实碰撞门控仍由 ballistic 事实决定。
-        self._unplanned_phase = phase != "active"
-
-    def _prepared_step_k_hit(self) -> int | None:
-        """返回本步预置相位对应的物理窗口事实（timed 契约开启时）。"""
-        if not self._timed_phase_contract:
-            if self._mpc is None or self._unplanned_phase:
-                return None
-            return int(self._mpc._k_hit)
-        phase = self._prepared_step_phase
-        if phase != "active" or self._mpc is None:
-            return None
-        return int(self._mpc._k_hit)
+        self._prepared_target = target
+        # 无目标相位一律无“当前击球窗口”，防止滤波器把猜测窗口当作
+        # 可豁免预算；真实碰撞门控仍由 ballistic 事实决定。
+        self._unplanned_phase = target is None
 
     # ── R2-07/R2-09：执行证据只读事实 ──────────────────────────────────
 
@@ -978,52 +1000,50 @@ class SimComponent:
     def execute(self, u_cmd: np.ndarray) -> None:
         """执行控制指令 — 封装 V11 逐步仿真逻辑。
 
-        普通（已接受计划）路径：从 MPC 读取本步目标/窗口事实后交给共享
-        物理步原语 ``_execute_common``。无计划相位必须走
-        :meth:`execute_unplanned`，不得在未绑定/无计划时调用本方法。
-
-        timed 相位契约开启时（R2-03）：本方法只消费
-        :meth:`prepare_execution_phase` 已固定的本步相位事实——ACTIVE 使用
-        真实接受窗口（k_hit/p_hit/n_des），其他相位窗口与目标为空；未
-        prepare 时显式报错，禁止隐式复用“控制器当前窗口”。旧路径（未启用
-        契约）保持逐字旧行为（读控制器当前 ``_k_hit/_p_hit/_n_des``）。
+        只消费本步经 :meth:`prepare_execution_step` 交付的只读执行目标：
+        普通/随挥/终态步使用已接纳窗口，显式 timing 的 recovery 相位允许
+        显式 ``None`` 目标。执行端不保存、不反查规划器对象或其私有数组，
+        也不复制目标数组。未准备，或准备步与执行端权威物理步不一致
+        （准备已过期/执行已推进）时显式报错，禁止静默沿用上一步目标；
+        无计划步进必须走 :meth:`execute_unplanned`。
 
         Args:
             u_cmd: 安全滤波后的控制指令 (n,)。
 
         Raises:
-            RuntimeError: 未绑定控制器，或 timed 契约下未先 prepare 本步
-                相位事实。
+            RuntimeError: 本步未准备、准备步与权威物理步不一致（旧准备
+                不能授权下一次 execute），或本步无可执行目标。
         """
-        if self._mpc is None:
-            raise RuntimeError(
-                "SimComponent 尚未绑定 MPC 控制器，禁止普通 execute；"
-                "无计划步进必须走显式的无计划执行入口"
-            )
         self._execute_attempts += 1
-        if self._timed_phase_contract:
-            if self._prepared_step_phase is None:
-                raise RuntimeError(
-                    "timed 阶段契约已启用，execute 前必须调用 "
-                    "prepare_execution_phase 固定本步相位事实"
-                )
-            k_hit = self._prepared_step_k_hit()
-            if self._prepared_step_phase == "active":
-                p_hit = self._mpc._p_hit.copy()
-                n_des = self._mpc._n_des
-            else:
-                p_hit = None
-                n_des = None
-        else:
-            self._unplanned_phase = False
-            k_hit = int(self._mpc._k_hit)
-            p_hit = self._mpc._p_hit.copy()
-            n_des = self._mpc._n_des
+        if self._prepared_physical_step is None:
+            raise RuntimeError(
+                "execute 前必须调用 prepare_execution_step 交付本步执行"
+                "目标与相位事实"
+            )
+        if int(self._prepared_physical_step) != int(self._physical_step):
+            raise RuntimeError(
+                "prepare_execution_step 准备步已过期/与权威物理步不一致："
+                f"准备步 {int(self._prepared_physical_step)}，当前物理步 "
+                f"{int(self._physical_step)}；旧准备步不能授权下一次 "
+                "execute，必须按当前物理步重新调用 prepare_execution_step"
+            )
+        target = self._prepared_target
+        if target is None and not (
+            self._timed_phase_contract
+            and self._prepared_step_phase == "recovery"
+        ):
+            raise RuntimeError(
+                "本步无可执行目标：普通/timed active 步必须交付 "
+                "ExecutionTarget；无计划步应走 execute_unplanned"
+            )
+        # 成功后保留末次目标/步供 post_hit 事实查询（不清空）；下一次
+        # execute 因权威物理步已前进而步号不相等被拒绝。
+        self._unplanned_phase = target is None
         self._execute_common(
             u_cmd,
-            k_hit=k_hit,
-            p_hit=p_hit,
-            n_des=n_des,
+            k_hit=None if target is None else int(target.k_hit),
+            p_hit=None if target is None else target.p_hit,
+            n_des=None if target is None else target.n_des,
             advance_observer_phase=True,
         )
 
@@ -1039,7 +1059,7 @@ class SimComponent:
         """执行一个"无已接受计划"的受检物理步（显式 timing 相位）。
 
         与普通 ``execute`` 共用同一物理步/接触/反弹/history 记录原语，但
-        **不读取**控制器私有的 ``p_hit/k_hit/n_des``：等待首计划、策略停止
+        **不读取**任何执行目标或规划器私有字段：等待首计划、策略停止
         与规划失败相位只执行安全滤波后的控制，仍观察真实球—拍接触、禁止
         接触与 X 墙锁存。目标相关的诊断历史记录 NaN（明确表示无目标），
         不伪造零误差。
@@ -1750,11 +1770,11 @@ class SimComponent:
     # ── 指标汇总 ─────────────────────────────────────────────────────────
 
     def get_metrics(self) -> dict:
-        """返回汇总指标字典。
+        """返回汇总指标字典（只含执行端自身物理/诊断事实）。
 
-        S11/C-002：仅当控制器已标记规划失败（``planning_failed``）时追加
-        ``planning_failed``/``planner_error`` 两个诊断键；正常路径键集合逐字
-        不变（产物哈希不漂移）。
+        规划失败遥测的最终键 ``planning_failed``/``planner_error`` 由编排层
+        （EpisodeRunner）汇总，执行端不再重复上报（B1/D4，S11/C-002 语义已
+        迁移）；本方法正常路径键集合与旧路径逐字一致（产物哈希不漂移）。
         """
         metrics = {
             "X_history": self.X_history,
@@ -1790,14 +1810,4 @@ class SimComponent:
             # T6：新旧命中口径独立汇总（含全部接触事件）
             **self.contact_summary(),
         }
-        # S11/C-002：规划失败遥测只在真实失败时追加，正常路径键集不变。
-        # 控制器只读属性为 planning_failed/planning_error（A2 设计名），
-        # run_metrics 对外键仍沿用设计合同的 "planner_error"。
-        planning_failed = bool(getattr(self._mpc, "planning_failed", False))
-        if planning_failed:
-            planning_error = getattr(self._mpc, "planning_error", None)
-            metrics["planning_failed"] = True
-            metrics["planner_error"] = (
-                "" if planning_error is None else str(planning_error)
-            )
         return metrics

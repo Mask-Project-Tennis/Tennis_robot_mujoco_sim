@@ -25,6 +25,7 @@ import numpy as np
 import pytest
 
 from src.ilqt.components.sim_component import SimComponent
+from src.ilqt.step_context import ExecutionTarget
 from src.ilqt.tube_types import TubeConfig
 from src.sim.episode.assessment.recovery import _hold_control
 from src.sim.v12_robot_adapter import V12RobotBundle
@@ -130,18 +131,31 @@ class _FakeR1DExecutionEnv:
         )
 
 
+def _default_target() -> ExecutionTarget:
+    """构造真实接受窗口的最小执行目标（数值与旧假 MPC 事实逐字一致）。
+
+    执行端不再持有/私读规划器对象；本目标的 k_hit/p_hit/n_des 与旧
+    ``SimpleNamespace(_k_hit=50, _p_hit=..., _n_des=...)`` 逐字相同。
+    """
+    return ExecutionTarget(
+        k_hit=50,
+        p_hit=np.array([0.30, 0.0, 1.00], dtype=np.float64),
+        n_des=np.array([0.0, -1.0, 0.0], dtype=np.float64),
+    )
+
+
+def _prepare_step(sim: SimComponent) -> None:
+    """在 execute 前交付本步执行目标（S2：execute 必须有未被消费的 prepare）。"""
+    sim.prepare_execution_step(_default_target())
+
+
 def _sim(env: Any, active_dof_indices: tuple[int, ...] | None = None) -> SimComponent:
-    """构造被测 SimComponent（只传可选 dof 地址，其余行为与旧调用一致）。"""
+    """构造被测 SimComponent（只传可选 dof 地址，构造不再接收 MPC）。"""
     kwargs: dict[str, Any] = {}
     if active_dof_indices is not None:
         kwargs["active_dof_indices"] = active_dof_indices
     return SimComponent(
         env=env,
-        mpc=SimpleNamespace(
-            _k_hit=50,
-            _p_hit=np.array([0.30, 0.0, 1.00], dtype=np.float64),
-            _n_des=np.array([0.0, -1.0, 0.0], dtype=np.float64),
-        ),
         robot_limits=SimpleNamespace(
             qdot_max=np.full(int(env.NU), 10.0, dtype=np.float64),
         ),
@@ -205,6 +219,7 @@ def test_effort_excludes_ball_and_inactive_dofs() -> None:
     env = _FakeR1DExecutionEnv()
     actuator, applied = _fill_effort(env)
     sim = _sim(env)
+    _prepare_step(sim)
     sim.execute(np.zeros(_NU, dtype=np.float64))
 
     assert len(sim.tau_history) == 1
@@ -218,6 +233,7 @@ def test_effort_uses_non_contiguous_binding_order() -> None:
     actuator, applied = _fill_effort(env)
     mapping = (12, 7, 10, 6, 11, 9, 8)
     sim = _sim(env, active_dof_indices=mapping)
+    _prepare_step(sim)
     sim.execute(np.zeros(_NU, dtype=np.float64))
 
     expected = actuator[list(mapping)] + applied[list(mapping)]
@@ -229,6 +245,7 @@ def test_effort_derives_active_dofs_from_env_binding() -> None:
     env = _FakeR1DExecutionEnv()
     actuator, applied = _fill_effort(env)
     sim = _sim(env)
+    _prepare_step(sim)
     sim.execute(np.zeros(_NU, dtype=np.float64))
 
     expected = actuator[list(_ACTIVE_DOF_INDICES)] + applied[list(_ACTIVE_DOF_INDICES)]
@@ -243,6 +260,7 @@ def test_effort_derives_active_dofs_from_model_actuators() -> None:
     env.data.qfrc_actuator[:] = actuator
     env.data.qfrc_applied[:] = applied
     sim = _sim(env)
+    _prepare_step(sim)
     sim.execute(np.zeros(2, dtype=np.float64))
 
     expected = actuator[[6, 7]] + applied[[6, 7]]
@@ -255,6 +273,7 @@ def test_explicit_addresses_override_env_binding() -> None:
     actuator, applied = _fill_effort(env)
     mapping = (12, 7, 10, 6, 11, 9, 8)
     sim = _sim(env, active_dof_indices=mapping)
+    _prepare_step(sim)
     sim.execute(np.zeros(_NU, dtype=np.float64))
 
     expected = actuator[list(mapping)] + applied[list(mapping)]
@@ -277,6 +296,7 @@ def test_binding_overrides_model_facts() -> None:
     env.data.qfrc_actuator[:] = actuator
     env.data.qfrc_applied[:] = applied
     sim = _sim(env)
+    _prepare_step(sim)
     sim.execute(np.zeros(2, dtype=np.float64))
 
     expected = actuator[[7, 6]] + applied[[7, 6]]

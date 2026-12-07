@@ -11,6 +11,7 @@
 
 - 修改 iLQR 求解器、代价项、MPC 重规划、Tube 走廊、安全滤波或规划环境时。
 - 排查「规划结果不符合预期」类问题：先确认是求解器/代价（本目录）还是执行环境/配置（`src/sim/`）。
+- 修改执行端目标交接、`ExecutionTarget` 或 `MPCStepResult.execution_target` 时。
 - 给 R1D 等非 RM65 机器人接入规划层时：本目录已按环境维数与 `RobotEnv` Protocol 解耦，
   但部分策略（`fix_joint5`、后摆、关节 1 额外 R 退火）仍是 RM65 专属，见「限制」。
 
@@ -25,11 +26,11 @@
 | `utils.py` | 增益计算、前向传递与线搜索、约束检查、`apply_control_beta` |
 | `robot_limits.py` | 关节位置/速度/加速度/力矩约束与安全滤波（`RobotLimits`、`strict_braking_check`） |
 | `replan_core.py` | 单次重规划 `do_replan`：击打点/权重调度/迭代策略/求解/结果封装 |
-| `mpc_controller.py` | `MPCController` 可组合规划模块（策略注入）+ `MPCConfig` / `MPCStepResult` |
+| `mpc_controller.py` | `MPCController` 可组合规划模块（策略注入）+ `MPCConfig` / `MPCStepResult`；已接纳计划经 `MPCStepResult.execution_target` / `execution_target_snapshot()` 发布单步执行目标（S1：只读 view、零数组复制） |
 | `warm_start.py` | B1/T2 热启动来源 `WarmStartSource`：完整已安装控制序列 + 绝对 `request_step`/代际，`remaining(step, generation)` 只按绝对步取未来窗口（控制器唯一权威，杜绝旧 `U_prev` 尾部的相对时间漂移） |
-| `episode_runner.py` | `EpisodeRunner` 通用回合管线（4 组件 + 5 hook 插入点） |
+| `episode_runner.py` | `EpisodeRunner` 通用回合管线（4 组件 + 5 hook 插入点）；每步把执行目标经 `prepare_execution_step` 交给执行端、首 Tube 经 `install_initial_hitting_tube` 交付（S2：执行端不持有控制器） |
 | `run_control.py` | 协作式执行控制原语：绝对 monotonic deadline、取消令牌协议/实现与检查函数（runner、首飞推进、post_hit、recovery 共用；取消优先于超时；不持有执行状态） |
-| `step_context.py` / `strategy_config.py` | hook 间上下文容器 / 策略注入容器（None → 默认实现） |
+| `step_context.py` / `strategy_config.py` | `StepContext` hook 间上下文容器、`ExecutionTarget`（MPC→Runner→Sim 的单步执行目标只读快照，S1）/ 策略注入容器（None → 默认实现） |
 | `async_replanner.py` | 异步重规划器（后台线程 iLQR、双缓冲控制序列；代际标记与迟到/跨代结果丢弃） |
 | `mpc_helpers.py` | JT 初始控制、后摆 warm-start、`fix_joint5`、R 退火调度 |
 | `jt_init.py` | 位置模式 JT 初始控制与后摆 warm-start 的分派/校验 |
@@ -65,7 +66,7 @@ from src.ilqt.mpc_controller import MPCController, MPCConfig, MPCStepResult
 from src.ilqt.async_replanner import AsyncReplanner, PlanRequest, PlanResult
 # 回合管线
 from src.ilqt.episode_runner import EpisodeRunner
-from src.ilqt.step_context import StepContext
+from src.ilqt.step_context import ExecutionTarget, StepContext
 # 规划环境
 from src.ilqt.planning_env import PlanningEnv
 from src.ilqt.profile_planning_env import ProfilePlanningEnv
@@ -148,6 +149,15 @@ MPCController(env, config, robot_limits, strategies=None, *,
 MPCController.start(ball_pos, ball_vel, arm_state) -> None
 MPCController.step(ball_pos, ball_vel, arm_state) -> MPCStepResult
 MPCController.stop() -> None
+MPCController.execution_target_snapshot() -> ExecutionTarget | None
+    # 纯查询：已接纳计划的当前执行窗口只读快照；未接纳返回 None；
+    # p_hit/n_des 为 MPC 自有只读 np.ndarray view（与安装存储共享内存，零复制）
+
+ExecutionTarget(k_hit: int, p_hit: np.ndarray, n_des: np.ndarray)  # frozen dataclass
+    # 单步执行目标；p_hit/n_des 的坐标系、单位与法向约定见
+    # src/ilqt/step_context.py 中 ExecutionTarget docstring（单一来源）；
+    # k_hit 为返回边界的执行窗口（正常消费分支已递减，初始/随挥/恢复保留当前窗口）；
+    # 不是有效性账本/相位标记
 
 EpisodeRunner(mpc, perception, safety, executor, *, pre_plan_hooks=..., ...)
 EpisodeRunner.run(max_steps=500, first_plan_flight=False)
@@ -178,6 +188,50 @@ scripts/rm65_mpc_v12.py
 旧 `scripts/rm65_mpc_ilqr_5_5.py` 直接使用 `ILQTSolver` + `PlanningEnv` 的基线链路仍保留，
 但其中大量数值是历史脚本口径，不能当作现行 V12 默认值（见核心机制文档的「历史口径」说明）。
 
+## 执行目标交付（B1/S1–S2：ExecutionTarget 与 prepared 目标）
+
+B1 撤掉执行端对 `MPCController` 对象的依赖，把“本步用哪个击球窗口”变成显式只读数据交接。
+职责边界如下：
+
+- **规划层发布（S1）**：`_install_first_plan` / `_apply_plan_fields` 安装 `p_hit`/`n_des` 后
+  立即 `setflags(write=False)`；`MPCStepResult.execution_target` 与公有
+  `MPCController.execution_target_snapshot()` 发布 `ExecutionTarget(k_hit, p_hit, n_des)`，
+  其中 `p_hit`/`n_des` 是 MPC 自有数组的**只读 view**（`np.shares_memory` 成立，无 copy）。
+  未接纳任何计划时返回 `None`（复用既有 `_active_plan_id` 事实，不新增有效性账本）；
+  替换计划/reset 只换新数组，旧快照保持旧值；`stop()` 不清已接纳计划，因此 stop 后仍可查。
+- **执行端消费（S2）**：`SimComponent` 构造不再接收 `mpc`，实例上也没有
+  `_mpc` / `bind_controller` / `prepare_execution_phase`；普通与 timed 路径都由
+  `EpisodeRunner` 在安全滤波前调用
+  `prepare_execution_step(target, *, phase=None, physical_step=None)` 交付本步目标。
+  等待首计划/策略停止/规划失败走 `execute_unplanned(...)`；timed recovery 制动段
+  显式 `prepare_execution_step(None, phase="recovery", physical_step=_step)` 后沿用
+  原 `execute`（不走 `execute_unplanned`）。同一准备只在当前权威物理步有效：
+  prepare 后物理步前进（首飞 `advance_ball` 或一次执行）再 `execute` 会被拒绝，
+  必须按当前步重新 prepare；未准备/步号过期/无目标时显式 `RuntimeError`，
+  不静默沿用上一步窗口。
+- **相位与 None**：普通路径 `phase=None`；timed 的 `waiting`/`policy_stop`/`planner_failure`/
+  `recovery` 由编排层显式交付 `None`（`active` 必须是已接纳目标），执行端不得回退猜测窗口。
+- **首 Tube**：普通路径仍在构造时传 `initial_hitting_tube`；timed 路径先以 `None` 构造，
+  首响应被接纳后经 `install_initial_hitting_tube(tube)` 一次性安装（ignored 不安装；
+  首次显式 `None` 也计一次交付；重复安装或构造已提供非空 Tube 时覆盖会 `RuntimeError`），
+  随后 `enable_timed_phase_contract()`。
+- **保留的 copy（有真实隔离责任，不是新通道）**：`PlanResult` 控制序列到 MPC 的安装 copy、
+  `MPCStepResult` 旧诊断字段 copy、`U_buffer` 行到 `u_cmd` 的 copy、异步请求 `submit` 的
+  隔离 deepcopy、历史/热启动/refiner 预测环境的复制均不变；“零复制”只指新目标交接不复制
+  ndarray 数据，**不代表整回合零分配**。本批未做性能测量，不得据此声称实时或加速。
+- **冻结行为**：`_p_hit`/`n_des` 安装后只读，任何 MPC 内部原地写会 `ValueError`；
+  旧消费者 `SimComponent`、`hit_point_refiner` 均只读。
+- **同名 k_hit 语义不同**：`MPCStepResult.k_hit`/`phase` 仍是遥测/相位口径
+  （随挥时 `k_hit=0` 只表示相位），`ExecutionTarget.k_hit` 是执行窗口（触发随挥那一步仍为
+  触发前窗口，如 7）；该执行窗口在正常消费分支先递减再发布，初始/随挥/恢复等分支保留
+  当前窗口，不是每步都递减的倒计时，也不等同于安全速度豁免预算；普通 done 当轮一次
+  hold、timed done 不补步的次数语义保持；未接纳计划返回 `None`，不拿 0/99 伪装窗口。
+
+验证入口：`tests/test_mpc_controller.py::TestExecutionTargetContract`（7→6、随挥 0/7、
+只读共享、替换/reset、hook copy、stop 后快照）、
+`tests/test_timing_r2_component_evidence.py::test_prepared_target_is_shared_without_controller`、
+`tests/test_episode_runner.py::test_runner_prepares_before_filter_after_post_plan_hook`。
+
 ## 异步重规划结果契约（B4/S10；B-001/B-002/B-007/B-008）
 
 `async_mode=True` 时，后台线程算出的结果必须经代际与前缀校验才能成为控制事实；
@@ -207,11 +261,11 @@ B4 把这条边界固化为下列可观测契约（由 `tests/test_async_plan_ge
 - **规划终止可见**：`PlanResult.outcome ∈ {ok, degraded, unreachable, error}`。
   `degraded`（`solver_ok=False`）仍走既有 JT fallback，不终止；`error`
   （规划线程异常，`failure_reason="planner_exception"`）与 `unreachable`
-  （球不可达，`failure_reason="ball_unreachable"`）被记为 `planning_failed` /
-  `planning_error` / `ball_unreachable`，`step()` 立即返回 `phase="done"` 的保持控制
-  （`info.plan_outcome` 带原因）；`SimComponent.get_metrics()` **仅**在失败时追加
-  `planning_failed` / `planner_error` 键（正常路径键集逐字不变），失败经
-  `execution_outcome`/`failure_reason` 进入产物，不被当成正常完成。
+  （球不可达，`failure_reason="ball_unreachable"`）通过 `info.plan_outcome` 暴露，`step()` 立即返回 `phase="done"` 的保持控制；
+  **最终** `planning_failed` / `planner_error` 键由 `EpisodeRunner` 既有失败锁存与结果
+  汇总输出（D4：键/文本/优先级不变），`SimComponent.get_metrics()` 只报自身物理指标、
+  不再重复汇总规划失败；失败经 `execution_outcome`/`failure_reason` 进入产物，
+  不被当成正常完成。
 - **球输入溯源随结果与计划台账保留（R3-02）**：`PlanResult` 新增
   `ball_sample_id` / `ball_observed_at` / `ball_state_at` / `ball_source`
   四个溯源标量；`carry_ball_provenance(source, result)` 是唯一复制点，在
@@ -224,7 +278,7 @@ B4 把这条边界固化为下列可观测契约（由 `tests/test_async_plan_ge
   `MPCController.refine_suggestion` 属性与 `REFINE_SUGGEST` 日志；**不得**覆写
   `_p_hit/_k_hit/_v_ball_hit/_n_des` 等控制事实或控制缓冲。下一次
   `_build_replan_request` 的 `p_hit_current` / `k_hit_current` 仍取本次已求解结果；
-  自动采纳 refine 建议不在本批范围。R4-02 起 refiner 在
+  自动采纳 refine 建议不在本批范围；S1 起 `_p_hit`/`_n_des` 安装后置只读，refine 路径只读消费、不能写回。R4-02 起 refiner 在
   `clone_prediction_environment(env)` 的独立模型/MjData 副本上执行 IK 与
   轨迹预测，live 执行环境、模型动态数组、雅可比缓存与观测状态均只读；
   返回建议只含 `p_hit/k_hit`，不保留任何预测侧物理副作用。
@@ -450,6 +504,9 @@ B4 把这条边界固化为下列可观测契约（由 `tests/test_async_plan_ge
 - 求解器/MPC/重规划：`tests/test_mpc.py`、`tests/test_replan_core.py`、
   `tests/test_mpc_controller.py`、`tests/test_episode_runner.py`、
   `tests/test_solver_backend_selection.py`、`tests/test_task2_replan_config_elimination.py`。
+- 执行目标交接（B1/S1–S2）：`tests/test_mpc_controller.py::TestExecutionTargetContract`、
+  `tests/test_episode_runner.py`（hook 前捕获目标、prepare 先于 safety filter）、
+  `tests/test_timing_r2_component_evidence.py`（prepared 目标共享只读、旧准备不可授权）。
 - 热启动来源/绝对时间窗口：`tests/test_warm_start.py`。
 - 异步规划生命周期：`tests/test_async_plan_generation.py`（代际/迟到丢弃/1..N 前缀/终止可见/
   refine 仅遥测/击球时刻 guard 参考 request）。

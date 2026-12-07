@@ -178,6 +178,16 @@ class EpisodeRunner:
         self._perception = perception
         self._safety = safety
         self._executor = executor
+        # S2：执行端准备能力在构造时一次性识别（按明确方法名调用；旧测试
+        # 替身没有该能力时完全不调用，不做参数探测/旧字段兜底）。
+        self._prepare_execution_step = getattr(
+            executor, "prepare_execution_step", None
+        )
+        # S2：timed 首输入安装能力（只负责把首响应 Tube 数据交给执行端，
+        # 不再绑定任何规划器对象）。
+        self._install_initial_hitting_tube = getattr(
+            executor, "install_initial_hitting_tube", None
+        )
         self._pre_plan_hooks = pre_plan_hooks or []
         self._post_plan_hooks = post_plan_hooks or []
         self._post_exec_hooks = post_exec_hooks or []
@@ -658,17 +668,19 @@ class EpisodeRunner:
         return None
 
     def _timed_attach_controller(self, mpc: Any, package: Any = None) -> None:
-        """把候选控制器接入执行器（仅在首响应已接纳后才允许绑定）。
+        """把候选控制器接入编排状态，并交付首输入 Tube 数据（仅首响应接纳后）。
 
-        R1-02：受理前不得绑定；普通拒绝只保留未绑定的规划服务。本方法
-        幂等——同一控制器重复调用不重复绑定。
+        R1-02：受理前不得接入；普通拒绝只保留未接入的规划服务。本方法
+        幂等——同一控制器重复调用不重复交付首输入。执行端不再绑定规划器
+        对象：只经 ``install_initial_hitting_tube`` 接收首响应携带的初始
+        候选窗口数据（首次显式 ``None`` 也计一次真实交付）。
 
         Args:
             mpc: 候选控制器对象。
             package: 可选首响应整包（提供 target 的初始 Tube）。
         """
         self._mpc = mpc
-        if getattr(self, "_timed_executor_bound", False):
+        if getattr(self, "_timed_initial_input_delivered", False):
             return
         tube = None
         target = getattr(package, "target", None) if package is not None else None
@@ -679,20 +691,20 @@ class EpisodeRunner:
                 self._timed_released_package, "target", None,
             )
             tube = getattr(fallback_target, "initial_hitting_tube", None)
-        bind = getattr(self._executor, "bind_controller", None)
-        if callable(bind):
-            bind(mpc, initial_hitting_tube=tube)
-            self._timed_executor_bound = True
+        install = self._install_initial_hitting_tube
+        if callable(install):
+            install(tube)
+            self._timed_initial_input_delivered = True
         enable_contract = getattr(
             self._executor, "enable_timed_phase_contract", None
         )
         if callable(enable_contract):
-            # R1-06：绑定后启用滤波/执行同源事实契约（旧路径不启用）。
+            # R1-06：首输入交付后启用滤波/执行同源事实契约（旧路径不启用）。
             enable_contract()
 
     @staticmethod
     def _timed_phase_for_source(control_source: str) -> str:
-        """把控制来源映射为 ``prepare_execution_phase`` 四阶段相位名。
+        """把控制来源映射为 ``prepare_execution_step`` 四阶段相位名。
 
         Args:
             control_source: 控制来源（``planned``/``startup_hold`` 等）。
@@ -759,10 +771,17 @@ class EpisodeRunner:
         from src.ilqt.step_context import StepContext
 
         self._timed_set_window(step_count, total_steps)
-        prepare_phase = getattr(self._executor, "prepare_execution_phase", None)
-        if callable(prepare_phase):
-            prepare_phase(
-                self._timed_phase_for_source(control_source),
+        # S2：timed 正常步只消费本步结果携带的执行目标：ACTIVE 用结果目标，
+        # 等待/策略停止/规划失败/恢复显式交付 None（不从未知旧字段补齐）。
+        # 正式字段严格访问：有计划结果缺 execution_target 必须暴露异常。
+        if control_source in _UNPLANNED_CONTROL_SOURCES:
+            execution_target = None
+        else:
+            execution_target = result.execution_target
+        if self._prepare_execution_step is not None:
+            self._prepare_execution_step(
+                execution_target,
+                phase=self._timed_phase_for_source(control_source),
                 physical_step=int(step_count),
             )
         safe_u, is_safe = self._safety.filter(raw_control, arm_state)
@@ -809,7 +828,7 @@ class EpisodeRunner:
         call_id = self._begin_execute_evidence(start_record)
         use_unplanned = (
             control_source in _UNPLANNED_CONTROL_SOURCES
-            or not getattr(self, "_timed_executor_bound", False)
+            or not getattr(self, "_timed_initial_input_delivered", False)
         )
         try:
             if use_unplanned:
@@ -1268,7 +1287,7 @@ class EpisodeRunner:
             self._timed_released_package = None
             self._timed_record_errors: list[dict[str, object]] = []
             self._timed_hook_errors: list[dict[str, object]] = []
-            self._timed_executor_bound = False
+            self._timed_initial_input_delivered = False
             # R3-03：完整返回的 execute 次数在 hook 之前固定。
             self._timed_completed_execute_calls = 0
             # R3-04.3：首响应可能未绑定执行控制器（error/未交付），其权威账本
@@ -2494,6 +2513,21 @@ class EpisodeRunner:
                 self._executor, "execution_stop_reason", None
             )
 
+            # 2.45 S2：首计划成功后、任何执行查询/首次飞行推进之前，把公开
+            # 目标快照显式交付给执行端一次（只交付引用，不产生执行事件）。
+            # 门禁顺序保持：取消/超时、规划失败、执行侧停止均先于本次交付。
+            if (
+                self._prepare_execution_step is not None
+                and execution_stop_reason is None
+                and not self._stop_latched
+                and not self._planning_failed
+            ):
+                # 正式只读快照是首计划交付入口：不探测方法是否存在，缺失即
+                # 暴露 AttributeError，不得静默跳过首次交付。
+                self._prepare_execution_step(
+                    self._mpc.execution_target_snapshot()
+                )
+
             # 2.5 不冻结时间：首次规划墙钟期间球继续飞行（PD 保持臂位形）
             if (
                 first_plan_flight
@@ -2607,6 +2641,12 @@ class EpisodeRunner:
                         ball_estimate=step_estimate,
                     )
                 ctx.mpc_result = result
+                # S2：先固定本步结果携带的执行目标引用（post_plan hook
+                # 之前），hook 改写旧诊断副本/结果字段不得改变已交付目标。
+                # 执行器提供 prepare 能力时严格访问正式字段，缺字段即暴露
+                # AttributeError，不静默退 None。
+                if self._prepare_execution_step is not None:
+                    execution_target = result.execution_target
 
                 # 检查点 6：``mpc.step`` 返回后、任何 post_plan hook/安全滤波/
                 # execute 之前。慢求解器或 done=True 的最后一步都不能绕开该
@@ -2666,6 +2706,10 @@ class EpisodeRunner:
 
                 # 安全滤波。滤波抛错同样发生在 step 已产生控制之后：异常清理
                 # 路径保留消费事实，且不覆盖原异常（R1-E5/R1-E6）。
+                # S2：滤波前把本步目标交给执行端，保证预测/滤波与执行同源；
+                # 未提供该能力的旧执行端保持原行为。
+                if self._prepare_execution_step is not None:
+                    self._prepare_execution_step(execution_target)
                 u_for_safety = ctx.u_cmd if ctx.u_cmd is not None else result.u_cmd
                 try:
                     safe_u, is_safe = self._safety.filter(

@@ -15,7 +15,7 @@
   并写入 metrics）。
 * R2-07 observer recovery：组件提供幂等、只向前推进
   ``first_plan_flight → execution → recovery`` 的入口，不回退。
-* R2-03 组件侧：``prepare_execution_phase`` 的 prepared 事实（k_hit/step）
+* R2-03 组件侧：``prepare_execution_step`` 的 prepared 事实（k_hit/step）
   必须与滤波、执行同源；ACTIVE 保留真实窗口，其他相位为 None；无计划时
   诊断中性（不读旧 ``_initial_tube`` 方向）。
 * 旧路径（未启用 timed 相位契约）行为保持：逻辑步/命中步/诊断来源不变。
@@ -26,6 +26,7 @@ fake 状态并把控制写入臂状态），不 mock 物理步本身。
 
 from __future__ import annotations
 
+import inspect
 from types import SimpleNamespace
 from typing import Any
 
@@ -33,6 +34,7 @@ import numpy as np
 import pytest
 
 from src.ilqt.components.sim_component import SimComponent
+from src.ilqt.step_context import ExecutionTarget
 from src.ilqt.tube_types import HittingTube, TubeConfig
 from tests.test_active_dof_addressing import (
     _ACTIVE_DOF_INDICES,
@@ -115,20 +117,24 @@ class _PhaseObserver:
         self.calls.append(phase)
 
 
+def _default_target() -> ExecutionTarget:
+    """构造本步 accepted plan 的执行目标（数值与旧假 MPC 事实逐字一致）。"""
+    return ExecutionTarget(
+        k_hit=50,
+        p_hit=np.array([0.30, 0.0, 1.00], dtype=np.float64),
+        n_des=np.array([0.0, -1.0, 0.0], dtype=np.float64),
+    )
+
+
 def _component(
     env: Any,
     *,
     always_collision: bool = False,
     initial_hitting_tube: HittingTube | None = None,
 ) -> SimComponent:
-    """构造被测组件（R1D fake 布局，mpc 事实固定可断言）。"""
+    """构造被测组件（R1D fake 布局，执行目标由 ``_default_target`` 提供）。"""
     return SimComponent(
         env=env,
-        mpc=SimpleNamespace(
-            _k_hit=50,
-            _p_hit=np.array([0.30, 0.0, 1.00], dtype=np.float64),
-            _n_des=np.array([0.0, -1.0, 0.0], dtype=np.float64),
-        ),
         robot_limits=SimpleNamespace(
             qdot_max=np.full(_NU, 10.0, dtype=np.float64),
         ),
@@ -173,14 +179,14 @@ def test_contact_event_steps_use_absolute_physical_step_after_wait() -> None:
     sim.enable_timed_phase_contract()
 
     for expected in range(3):
-        sim.prepare_execution_phase("waiting", physical_step=expected)
+        sim.prepare_execution_step(None, phase="waiting", physical_step=expected)
         sim.execute_unplanned(
             _u(0.1), control_source="startup_hold", physical_step=expected,
         )
         assert sim.physical_step == expected + 1
         assert sim.logical_step == 0, "WAIT 的 unplanned 步不得增加逻辑计数"
 
-    sim.prepare_execution_phase("active", physical_step=3)
+    sim.prepare_execution_step(_default_target(), phase="active", physical_step=3)
     sim.execute(_u(0.2))
 
     assert sim.physical_step == 4
@@ -196,7 +202,7 @@ def test_timed_planned_hit_step_uses_physical_index() -> None:
     sim.enable_timed_phase_contract()
 
     for expected in range(2):
-        sim.prepare_execution_phase("waiting", physical_step=expected)
+        sim.prepare_execution_step(None, phase="waiting", physical_step=expected)
         sim.execute_unplanned(
             _u(0.1), control_source="startup_hold", physical_step=expected,
         )
@@ -205,7 +211,7 @@ def test_timed_planned_hit_step_uses_physical_index() -> None:
     # 第 3 个物理步（index 2）才出现真实接触：命中步必须是物理步 2，
     # 而不是逻辑步 0（WAIT 步不增逻辑计数）。
     env.data.contact[0].dist = 0.0
-    sim.prepare_execution_phase("active", physical_step=2)
+    sim.prepare_execution_step(_default_target(), phase="active", physical_step=2)
     sim.execute(_u(0.2))
     assert sim.physical_hit is True
     assert sim.physical_hit_step == 2 == sim.hit_step
@@ -227,6 +233,7 @@ def test_physical_advance_survives_post_step_record_error(
         raise RuntimeError("history_after_physics")
 
     monkeypatch.setattr(sim, "_record_step_histories", _raise)
+    sim.prepare_execution_step(_default_target())
     with pytest.raises(RuntimeError, match="history_after_physics"):
         sim.execute(_u(0.3))
 
@@ -276,6 +283,7 @@ def test_partial_history_rows_are_rolled_back_on_record_error(
     monkeypatch.setattr(
         SimComponent, "_record_step_histories", _partial_then_raise,
     )
+    sim.prepare_execution_step(_default_target())
     with pytest.raises(RuntimeError, match="record_partial_failure"):
         sim.execute(_u(0.1))
 
@@ -303,7 +311,7 @@ def test_completed_execute_count_fixed_at_return_boundary() -> None:
     sim.enable_timed_phase_contract()
 
     assert sim.completed_execute_count == 0
-    sim.prepare_execution_phase("waiting", physical_step=0)
+    sim.prepare_execution_step(None, phase="waiting", physical_step=0)
     sim.execute_unplanned(_u(0.1), control_source="startup_hold", physical_step=0)
     assert sim.completed_execute_count == 1
     assert sim.execute_attempts == 1
@@ -312,7 +320,7 @@ def test_completed_execute_count_fixed_at_return_boundary() -> None:
     facts = sim.last_executed_facts
     assert ccount == 1 and facts is not None and facts["history_committed"] is True
 
-    sim.prepare_execution_phase("active", physical_step=1)
+    sim.prepare_execution_step(_default_target(), phase="active", physical_step=1)
     sim.execute(_u(0.2))
     assert sim.completed_execute_count == 2
     assert sim.execute_attempts == 2
@@ -377,7 +385,7 @@ def test_begin_recovery_phase_from_post_hit_does_not_regress() -> None:
     assert sim.begin_recovery_phase() is True
     assert observer.calls == ["recovery"]
     # 已处于 recovery 后普通执行不得把相位回退到 execution
-    sim.prepare_execution_phase("active", physical_step=0)
+    sim.prepare_execution_step(_default_target(), phase="active", physical_step=0)
     sim.execute(_u(0.1))
     assert observer.phase == "recovery"
 
@@ -397,7 +405,7 @@ def test_prepared_active_phase_keeps_real_hitting_window() -> None:
     env = _ContactEnv()
     sim = _component(env)
     sim.enable_timed_phase_contract()
-    sim.prepare_execution_phase("active", physical_step=0)
+    sim.prepare_execution_step(_default_target(), phase="active", physical_step=0)
 
     facts = sim.prediction_facts()  # 安全滤波在 prepare 之后、execute 之前读取
     assert facts.k_hit == 50
@@ -413,7 +421,7 @@ def test_prepared_non_active_phase_is_neutral_and_same_source() -> None:
     env = _ContactEnv()
     sim = _component(env)
     sim.enable_timed_phase_contract()
-    sim.prepare_execution_phase("recovery", physical_step=0)
+    sim.prepare_execution_step(None, phase="recovery", physical_step=0)
 
     facts = sim.prediction_facts()
     assert facts.k_hit is None
@@ -432,7 +440,7 @@ def test_execute_requires_prepared_phase_under_timed_contract() -> None:
     env = _ContactEnv()
     sim = _component(env)
     sim.enable_timed_phase_contract()
-    with pytest.raises(RuntimeError, match="prepare_execution_phase"):
+    with pytest.raises(RuntimeError, match="prepare_execution_step"):
         sim.execute(_u(0.1))
 
 
@@ -449,6 +457,7 @@ def test_legacy_planned_step_still_reads_initial_tube_direction() -> None:
     """旧路径（未启用 timed 契约）已接受计划仍用初始窗口方向诊断。"""
     env = _ContactEnv()
     sim = _component(env, initial_hitting_tube=_hitting_tube())
+    sim.prepare_execution_step(_default_target())
     sim.execute(_u(0.1))
     assert sim.normal_align_history[-1] == pytest.approx(1.0)
     assert sim.pos_error_history[-1] == pytest.approx(
@@ -464,9 +473,185 @@ def test_legacy_contact_steps_remain_logical_and_unchanged() -> None:
     env = _ContactEnv()
     sim = _component(env, always_collision=True)
 
+    sim.prepare_execution_step(_default_target())
     sim.execute(_u(0.1))
+    sim.prepare_execution_step(_default_target())
     sim.execute(_u(0.2))
     assert [event.step for event in sim.contact_events] == [0, 1]
     assert sim.physical_step == sim.logical_step == 2
     assert sim.completed_execute_count == 2
     assert sim.record_error is None
+
+
+# ── S2：prepared 目标共享只读存储；旧准备不得授权下一次 execute ─────────
+
+
+def test_prepared_target_is_shared_without_controller() -> None:
+    """S2：执行端只保存 prepared 目标引用，不持有/反查任何控制器对象。
+
+    断言链路：prepare 后同一对象引用（不复制 ndarray 数据）→ 预测事实与
+    目标同源 → execute 前后目标数值不变；并验证构造签名/实例上不再有
+    MPC 参数、旧 ``bind_controller`` / ``prepare_execution_phase`` 入口。
+    """
+    env = _ContactEnv()
+    sim = _component(env)
+    target = ExecutionTarget(
+        k_hit=50,
+        p_hit=np.array([0.30, 0.0, 1.00], dtype=np.float64),
+        n_des=np.array([0.0, -1.0, 0.0], dtype=np.float64),
+    )
+
+    init_params = inspect.signature(SimComponent.__init__).parameters
+    assert "mpc" not in init_params, "SimComponent 构造不得再接收 MPC 参数"
+    assert not hasattr(sim, "_mpc"), "Sim 实例不得持有 MPC 对象"
+    assert not hasattr(SimComponent, "bind_controller"), "旧 bind_controller 必须删除"
+    assert not hasattr(
+        SimComponent, "prepare_execution_phase"
+    ), "旧 prepare_execution_phase 必须删除"
+
+    sim.prepare_execution_step(target)
+    facts = sim.prediction_facts()
+    assert facts.k_hit == target.k_hit
+    assert facts.step == sim.physical_step, "未显式给步号时沿用执行端权威物理步"
+    # 只读引用而非数组复制：同一对象、同一底层存储。
+    assert sim._prepared_target is target
+    assert np.shares_memory(sim._prepared_target.p_hit, target.p_hit)
+    assert np.shares_memory(sim._prepared_target.n_des, target.n_des)
+
+    sim.execute(_u(0.1))
+    # execute 只读消费：目标对象仍是同一个引用，数值逐位不变。
+    assert sim._prepared_target is target
+    assert sim.prediction_facts().k_hit == target.k_hit
+    np.testing.assert_array_equal(target.p_hit, [0.30, 0.0, 1.00])
+    np.testing.assert_array_equal(target.n_des, [0.0, -1.0, 0.0])
+    assert sim.completed_execute_count == 1
+
+
+def test_stale_preparation_cannot_authorize_next_execute() -> None:
+    """S2：一份准备只能消费一次；旧准备不得静默授权下一步 execute。"""
+    env = _ContactEnv()
+    sim = _component(env)
+
+    sim.prepare_execution_step(_default_target())
+    sim.execute(_u(0.1))
+    assert sim.completed_execute_count == 1
+
+    with pytest.raises(RuntimeError, match="prepare_execution_step"):
+        sim.execute(_u(0.2))
+    assert sim.completed_execute_count == 1, "被拒绝的 execute 不得虚增完成计数"
+    assert sim.logical_step == 1, "被拒绝的 execute 不得推进逻辑步"
+
+    # 重新 prepare 后可执行下一步，目标语义不变。
+    sim.prepare_execution_step(_default_target())
+    sim.execute(_u(0.2))
+    assert sim.completed_execute_count == 2
+    assert sim.logical_step == 2
+    assert sim.record_error is None
+
+
+# ── R1-01：权威物理步必须与 prepared 步相等（旧准备不得授权执行）────────
+
+
+def test_authoritative_physical_step_advance_rejects_stale_preparation() -> None:
+    """R1-01：prepare 后首飞推进权威物理步，execute 必须拒绝过期准备。"""
+    env = _ContactEnv()
+    sim = _component(env)
+    sim.enable_timed_phase_contract()
+
+    sim.prepare_execution_step(_default_target(), phase="active", physical_step=0)
+    facts_before = sim.prediction_facts()
+    assert facts_before.k_hit == 50
+    assert facts_before.step == 0
+
+    # 首飞推进（与 Runner 首次规划飞球同源）：权威物理步 0 → 1。
+    advanced = sim.advance_ball(env.dt)
+    assert advanced == 1, "首飞演练必须真实推进一个物理步"
+    assert sim.physical_step == 1
+
+    before = (
+        sim.physical_step,
+        sim.logical_step,
+        sim.completed_execute_count,
+        len(sim.X_history),
+        len(sim.U_history),
+    )
+    with pytest.raises(RuntimeError, match="prepare_execution_step") as excinfo:
+        sim.execute(_u(0.1))
+    message = str(excinfo.value)
+    assert "过期" in message or "不一致" in message, (
+        f"拒绝消息必须说明准备步已过期/与权威物理步不一致: {message}"
+    )
+    assert (
+        sim.physical_step,
+        sim.logical_step,
+        sim.completed_execute_count,
+        len(sim.X_history),
+        len(sim.U_history),
+    ) == before, "被拒绝的过期 execute 不得推进物理/逻辑/完成计数或写 history"
+    assert sim.record_error is None
+    # 被拒绝的 execute 不得改写已交付的预测事实：仍报告 prepared 的旧步号。
+    facts_after = sim.prediction_facts()
+    assert facts_after.k_hit == facts_before.k_hit == 50
+    assert facts_after.step == facts_before.step == 0
+
+    # 按当前权威物理步重新 prepare 后，execute 成功且计数/逻辑步正确。
+    sim.prepare_execution_step(_default_target(), phase="active", physical_step=1)
+    sim.execute(_u(0.1))
+    assert sim.physical_step == 2
+    assert sim.logical_step == 1
+    assert sim.completed_execute_count == 1
+    assert sim.record_error is None
+
+
+def test_old_step_prepare_cannot_authorize_next_execute() -> None:
+    """R1-01：成功后旧步号 prepare 仍被拒绝，按当前步准备才可执行。"""
+    env = _ContactEnv()
+    sim = _component(env)
+    sim.enable_timed_phase_contract()
+
+    sim.prepare_execution_step(_default_target(), phase="active", physical_step=0)
+    sim.execute(_u(0.1))
+    assert sim.physical_step == 1
+    assert sim.logical_step == 1
+    assert sim.completed_execute_count == 1
+    assert sim.record_error is None
+
+    # 显式旧步号仍允许 prepare（滤波可能需要旧窗口事实），但不得授权 execute。
+    sim.prepare_execution_step(_default_target(), phase="active", physical_step=0)
+    assert sim.prediction_facts().step == 0
+    with pytest.raises(RuntimeError, match="prepare_execution_step"):
+        sim.execute(_u(0.2))
+    assert sim.physical_step == 1, "被拒绝的 execute 不得推进物理步"
+    assert sim.logical_step == 1, "被拒绝的 execute 不得推进逻辑步"
+    assert sim.completed_execute_count == 1, "被拒绝的 execute 不得虚增完成计数"
+    assert sim.record_error is None
+
+    # 按当前权威物理步 1 重新 prepare → execute 成功。
+    sim.prepare_execution_step(_default_target(), phase="active", physical_step=1)
+    sim.execute(_u(0.2))
+    assert sim.physical_step == 2
+    assert sim.logical_step == 2
+    assert sim.completed_execute_count == 2
+    assert sim.record_error is None
+
+
+def test_successful_execute_keeps_last_prepared_target_for_post_hit() -> None:
+    """R1-01：成功后保留末次目标/步供 post_hit 查询，但旧步不授权下次执行。"""
+    env = _ContactEnv()
+    sim = _component(env)
+    sim.enable_timed_phase_contract()
+    target = _default_target()
+
+    sim.prepare_execution_step(target, phase="active", physical_step=0)
+    sim.execute(_u(0.1))
+    # 执行后不清空末次 prepared 目标与步号（post_hit 的 prediction_facts 依据）。
+    assert sim._prepared_target is target
+    assert sim._prepared_physical_step == 0
+    facts = sim.prediction_facts()
+    assert facts.k_hit == target.k_hit
+    assert facts.step == 0
+    # 但权威物理步已前进，旧准备不得授权下一次 execute。
+    with pytest.raises(RuntimeError, match="prepare_execution_step"):
+        sim.execute(_u(0.2))
+    assert sim.completed_execute_count == 1
+    assert sim._prepared_target is target

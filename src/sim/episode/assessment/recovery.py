@@ -556,6 +556,18 @@ def run_recovery_hold(
     execution = prep.execution
     sim_component = assembly.sim_component
     safety = assembly.safety
+    # S2：执行端准备能力（真实 SimComponent 提供；旧轻量替身没有时保持
+    # 原“直调 execute”路径，不新增旧签名兼容层）。
+    prepare_execution_step = getattr(
+        sim_component, "prepare_execution_step", None
+    )
+    legacy_execution_target: Any | None = None
+    if step_contract == "legacy" and callable(prepare_execution_step):
+        # 旧（非 timed）路径：规划已停止，但已接纳目标仍保留在执行控制器上，
+        # 经公有只读快照在既有门禁之后取一次；每步滤波前重新交付同一步目标。
+        # 快照是正式公开接口，不探测方法是否存在：缺 assembly mpc 本身也由
+        # 同一属性访问暴露 AttributeError，不得静默跳过恢复目标交付。
+        legacy_execution_target = assembly_mpc.execution_target_snapshot()  # type: ignore[union-attr]
     nq = int(execution.NQ)
     nu = int(execution.NU)
     q_ref = np.asarray(execution.get_arm_state()[:nq], dtype=np.float64).copy()
@@ -640,13 +652,17 @@ def run_recovery_hold(
                 "（只允许 legacy/timed_braking）"
             )
         set_window = getattr(assembly, "set_recovery_window", None)
+        # S2：每步滤波前的执行目标准备是正式合同，独立于可选的
+        # ``set_recovery_window`` 能力；窗口设置缺失不得阻断准备。
         if step_contract == "timed_braking":
             # R1-06：正常恢复候选仍是固定 q_ref/runtime kp/kd（控制律不换），
             # 但窗口改为 (n, T−n, 0)：其后每一步必须按既有制动律在有限预算
-            # 内验证；滤波前固定 recovery 相位事实，保证同源。
-            prepare_phase = getattr(sim_component, "prepare_execution_phase", None)
-            if callable(prepare_phase):
-                prepare_phase("recovery", physical_step=int(_step))
+            # 内验证；滤波前交付本步执行事实（恢复相位无击球窗口，显式
+            # None），保证“滤波看到的窗口”与执行端实际使用的事实同源。
+            if callable(prepare_execution_step):
+                prepare_execution_step(
+                    None, phase="recovery", physical_step=int(_step)
+                )
             if callable(set_window):
                 set_window(
                     physical_step=int(_step),
@@ -655,14 +671,19 @@ def run_recovery_hold(
                     ),
                     remaining_post_hit_steps=0,
                 )
-        elif callable(set_window):
-            set_window(
-                physical_step=int(_step),
-                remaining_main_steps=0,
-                remaining_post_hit_steps=max(
-                    0, int(protocol.total_steps) - int(_step)
-                ),
-            )
+        else:
+            # S2：legacy 恢复在每步滤波前重交付门禁后取得的保留只读目标
+            # （不重新规划、不私造状态）；无 set_recovery_window 能力也执行。
+            if callable(prepare_execution_step):
+                prepare_execution_step(legacy_execution_target)
+            if callable(set_window):
+                set_window(
+                    physical_step=int(_step),
+                    remaining_main_steps=0,
+                    remaining_post_hit_steps=max(
+                        0, int(protocol.total_steps) - int(_step)
+                    ),
+                )
         safe_u, is_safe = safety.filter(control, arm_state)
         if not is_safe:
             reason = getattr(safety, "last_stop_reason", None) or "safety_filter_stop"
