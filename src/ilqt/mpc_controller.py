@@ -193,8 +193,8 @@ class MPCConfig:
 
     # ── 多机器人（阶段 3 Task 3.8）──
     # task YAML cost_config 透传（3.6 键域：MPCConfig 字段名 + Q_p/Q_v
-    # + tube 子字典）。do_replan 会把 Q_p/Q_v 提取为终端基准（乘 sigmoid
-    # 调度 scale），其余键透传 build_production_cost。None = RM65 缺省路径。
+    # + tube 子字典）。生产目标工厂消费 Q_p/Q_v（乘 sigmoid 调度 scale）与
+    # 其余已声明键；None = RM65 缺省路径。
     cost_config: Mapping[str, Any] | None = None
     # 主动关节名（绑定顺序；V12 装配由机器人 bundle 注入，缺省空表示未知）。
     joint_names: tuple[str, ...] = ()

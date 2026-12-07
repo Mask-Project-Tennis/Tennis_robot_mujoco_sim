@@ -38,11 +38,6 @@ import numpy as np
 import pytest
 
 from src.ilqt.async_replanner import AsyncReplanner, PlanRequest
-from src.ilqt.cost import (
-    CompositeCost,
-    build_legacy_objective,
-    build_production_cost,
-)
 from src.ilqt.jt_init import (
     compute_jacobian_init_control_position,
     solve_ik_checked,
@@ -56,6 +51,12 @@ from src.ilqt.mpc_helpers import (
     compute_r_schedule,
     validate_workspace_against_model,
 )
+from src.ilqt.objectives import PlanningObjective
+from src.ilqt.objectives.factory import (
+    DefaultObjectiveFactory,
+    default_objective_spec,
+)
+from src.ilqt.objectives.types import ObjectiveBuildContext
 from src.ilqt.profile_planning_env import ProfilePlanningEnv
 from src.ilqt.replan_core import _resolve_cost_bases, do_replan
 from src.ilqt.robot_limits import RobotLimits
@@ -179,6 +180,138 @@ def _first_plan_request(env: ProfilePlanningEnv) -> PlanRequest:
         d_hat=np.array([1.0, 0.0, 0.0]),
         is_first_plan=True,
     )
+
+
+# ---------- 短求解目标装配（唯一默认工厂；S2 测试数据显式冻结） ----------
+#
+# 三个短求解测试的科学合同（测试数据，不是产品默认）：终端基底
+# Qp=2000·I、Qv=100·I，R=1e-4；速度权重 20.001（原夹具
+# 0.001 + 0.0005/dt²，此处直接固化测试数据，不在 helper 内复算旧迁移公式）、
+# 控制差分 0.001、加速度 0；三个阶段填相同有效权重，终端四个调度比例显式
+# 全 1，R 退火关闭。这样冻结的是原测试的有效目标，不随 k_hit 改目标。
+# 原 n_des=None 的用例改为 normal_weight=0 并给合法三维法向向量，法向贡献
+# 仍保持关闭。
+
+_SHORT_SOLVE_PHASE_WEIGHTS: dict[str, float] = {
+    "Q_velocity": 20.001,
+    "Q_control_difference": 1.0e-3,
+    "Q_acceleration": 0.0,
+}
+
+
+def _short_solve_settings(*, normal_weight: float) -> dict[str, object]:
+    """构造短求解测试的显式目标 settings（经白名单规范化校验）。
+
+    Args:
+        normal_weight: 终端法向对齐权重；原 n_des=None 用例显式传 0 以保持
+            法向贡献关闭。
+
+    Returns:
+        可直接交给 ``DefaultObjectiveFactory.prepare`` 的 settings 映射；
+        覆盖三个阶段、终端基底、全 1 调度与关闭的 R 退火。
+    """
+    return {
+        "R": 1.0e-4,
+        "normal_weight": normal_weight,
+        "Q_p_base": np.eye(3, dtype=np.float64) * 2000.0,
+        "Q_v_base": np.eye(3, dtype=np.float64) * 100.0,
+        "terminal_schedule": {
+            "Q_p_scale_far": 1.0,
+            "Q_v_scale_far": 1.0,
+            "Q_p_scale_near": 1.0,
+            "Q_v_scale_near": 1.0,
+            "sigmoid_center": 0.10,
+            "sigmoid_width": 0.03,
+        },
+        "phases": {
+            stage: dict(_SHORT_SOLVE_PHASE_WEIGHTS)
+            for stage in ("far", "mid", "near")
+        },
+        "r_decay": {"use_r_decay": False, "ratio": 0.40},
+    }
+
+
+def _env_joint_names(env: ProfilePlanningEnv) -> tuple[str, ...]:
+    """按绑定顺序返回主动关节名（与状态/控制向量行序一致）。"""
+    return tuple(
+        str(env.model.joint(int(joint_id)).name)
+        for joint_id in env.binding.joint_ids
+    )
+
+
+def _limits_snapshot(limits: RobotLimits) -> dict[str, object]:
+    """把 RobotLimits 投影为 context 限位快照（数组保持环境绑定顺序）。"""
+    return {
+        "max_tcp_speed": float(limits.max_tcp_speed),
+        "qdot_max": np.array(limits.qdot_max, dtype=np.float64),
+    }
+
+
+def _build_factory_objective(
+    env: ProfilePlanningEnv,
+    *,
+    horizon: int,
+    k_hit: int,
+    x_current: np.ndarray,
+    p_hit: np.ndarray,
+    p_schedule: np.ndarray,
+    v_hit: np.ndarray,
+    n_des: np.ndarray,
+    normal_weight: float,
+    limits: dict[str, object],
+) -> PlanningObjective:
+    """经唯一默认目标工厂构建短求解目标（每次调用返回独占实例）。
+
+    冻结事实走 ``DefaultObjectiveFactory.prepare``（每环境各自的绑定关节序），
+    动态快照走 ``ObjectiveBuildContext``；``p_hit`` 为含随挥偏移的终端击打
+    目标，``p_schedule`` 为未偏移的调度目标。
+
+    Args:
+        env: 规划环境（提供维度/dt/FK 与绑定关节序）。
+        horizon: 本次短求解窗口步数 N。
+        k_hit: 击球剩余步数（三阶段测试权重同值，仅作 context 事实）。
+        x_current: 线性化起点状态，形状 (NX,)。
+        p_hit: 终端击打位置目标，形状 (3,)。
+        p_schedule: 终端权重调度的未偏移目标，形状 (3,)。
+        v_hit: 终端击打速度目标，形状 (3,)。
+        n_des: 合法三维期望法向；法向权重为 0 时不计。
+        normal_weight: 终端法向权重。
+        limits: 本回合规划限位快照。
+
+    Returns:
+        本次调用独占的 ``PlanningObjective``。
+    """
+    joint_names = _env_joint_names(env)
+    factory = DefaultObjectiveFactory()
+    inputs = factory.prepare(
+        default_objective_spec(),
+        dt=env.dt,
+        joint_names=joint_names,
+        actuator_mode="torque",
+        settings=_short_solve_settings(normal_weight=normal_weight),
+        base_dir=Path("."),
+    )
+    context = ObjectiveBuildContext(
+        request_step=0,
+        dt=env.dt,
+        horizon=horizon,
+        horizon_full=horizon,
+        nq=env.NQ,
+        nx=env.NX,
+        nu=env.NU,
+        joint_names=joint_names,
+        actuator_mode="torque",
+        k_hit=k_hit,
+        x_current=x_current,
+        p_hit=p_hit,
+        p_schedule=p_schedule,
+        v_hit=v_hit,
+        n_des=n_des,
+        tube=None,
+        ablation_mode="none",
+        limits=limits,
+    )
+    return factory(inputs, context, env)
 
 
 # ---------- 可达工作空间中心夹具（B-003） ----------
@@ -601,19 +734,27 @@ class TestSevenDimReplan:
 
         # 成本不发散：短视野直接求解（首算成本 vs 终算成本有限且受控）
         p_follow = result.p_hit_new + config.follow_through_length * request.d_hat
-        cost_fn = build_production_cost(
-            env, config, limits,
-            p_hit=p_follow, v_hit=request.v_hit_desired,
-            n_des=result.n_des_new,
-            Q_p_mat=np.eye(3) * 2000.0, Q_v_mat=np.eye(3) * 100.0,
-            cost_config=None,
-        )
         x0 = request.x_current
         U_warm = compute_jacobian_init_control(
             env, x0, p_follow, horizon=6, gain=30.0,
         )[:6]
-        # 旧 CompositeCost 含 Q_du：必须显式适配为统一目标（不再静默丢弃）。
-        objective = build_legacy_objective(cost_fn, horizon=len(U_warm))
+        # 旧工厂/legacy 适配已退休：直接经唯一默认目标工厂构建独占目标，
+        # Qdu 由规划目标自身承担（不再静默丢弃，也不再需要测试侧适配）。
+        # 显式测试 settings 冻结原有效权重（Qp=2000·I/Qv=100·I/R=1e-4，
+        # 速度 20.001、Qdu=1e-3、Qacc=0，全 1 调度、R 退火关闭）；
+        # 终端位置用含随挥偏移的 p_follow，p_schedule 用未偏移 p_hit_new。
+        objective = _build_factory_objective(
+            env,
+            horizon=len(U_warm),
+            k_hit=int(result.k_hit_new),
+            x_current=x0,
+            p_hit=p_follow,
+            p_schedule=result.p_hit_new,
+            v_hit=request.v_hit_desired,
+            n_des=result.n_des_new,
+            normal_weight=2.0e5,
+            limits=_limits_snapshot(limits),
+        )
         objective_solver = build_solver(
             env=env, backend="python", objective=objective, horizon=len(U_warm),
         )
@@ -913,17 +1054,21 @@ class TestPermutationConsistency:
                 u_min=-np.array(env._parameters.torque_max),  # noqa: SLF001
                 u_max=np.array(env._parameters.torque_max),  # noqa: SLF001
             )
-            cfg = MPCConfig(
-                dt=0.005, R=1.0e-4, Q_qdot_base=0.001,
-                Q_qddot_base=0.0005, Q_du_base=0.001,
+            # 两环境各自按自己的绑定关节序 prepare/context/build；目标实例与
+            # 求解器均独占（本函数每次调用新构建）。原 n_des=None 的科学含义
+            # 是法向贡献关闭：显式 normal_weight=0 + 合法三维法向向量。
+            objective = _build_factory_objective(
+                env,
+                horizon=len(U_warm),
+                k_hit=10,
+                x_current=x0,
+                p_hit=p_hit,
+                p_schedule=p_hit,
+                v_hit=np.array([1.0, 0.0, 0.0]),
+                n_des=np.array([0.0, 0.0, 1.0]),
+                normal_weight=0.0,
+                limits=_limits_snapshot(limits),
             )
-            cost = build_production_cost(
-                env, cfg, limits, p_hit=p_hit,
-                v_hit=np.array([1.0, 0.0, 0.0]), n_des=None,
-                Q_p_mat=np.eye(3) * 2000.0, Q_v_mat=np.eye(3) * 100.0,
-            )
-            # 旧 CompositeCost 含 Q_du：显式适配为统一目标（不静默丢弃）。
-            objective = build_legacy_objective(cost, horizon=len(U_warm))
             solver = build_solver(
                 env=env, backend="python", objective=objective,
                 horizon=len(U_warm),
@@ -1005,30 +1150,32 @@ class TestFastLinFDFallback:
             qdot_max=np.full(7, 100.0), qddot_max=np.full(7, np.inf),
             u_min=-np.full(7, 1e6), u_max=np.full(7, 1e6),
         )
-        cfg = MPCConfig(dt=0.005, R=1.0e-4)
+        def make_objective() -> PlanningObjective:
+            """构造独立的短求解目标（fast/full 各一份，不共享可写缓冲）。
 
-        def make_cost() -> CompositeCost:
-            """构造独立的 cost 实例。
-
-            注意：``solve_few_iters`` 内部的 ``_running_cost_derivatives`` 会
-            通过 ``set_u_prev(U[k-1])`` 修改 cost 对象状态（平滑项 Δu），若两次
-            solve 共享同一实例，第二次 solve 的初始 cost 会额外包含 Δu 项，
-            导致成本历史不可比（与本次求解路径无关）。因此 fast/full 各建一个
-            实例，保证比较的是求解路径本身。
+            所有权说明：目标工厂每次调用返回独占 ``PlanningObjective``，
+            其局部/终端项与控制差分权重都由本次目标实例拥有；
+            ``solve_few_iters`` 只消费该目标，不会把 Δu 记忆写回共享 cost
+            对象。因此两次真实 solve 比较的确实是求解路径本身；这里保留
+            两次独立构建与两次真实求解，不把结果缓存成一次求解的别名。
             """
-            return build_production_cost(
-                env, cfg, limits, p_hit=p_hit,
-                v_hit=np.array([1.0, 0.0, 0.0]), n_des=None,
-                Q_p_mat=np.eye(3) * 2000.0, Q_v_mat=np.eye(3) * 100.0,
+            return _build_factory_objective(
+                env,
+                horizon=len(U_warm),
+                k_hit=10,
+                x_current=x0,
+                p_hit=p_hit,
+                p_schedule=p_hit,
+                v_hit=np.array([1.0, 0.0, 0.0]),
+                n_des=np.array([0.0, 0.0, 1.0]),  # 原 n_des=None：法向关闭
+                normal_weight=0.0,
+                limits=_limits_snapshot(limits),
             )
 
         def make_solver() -> ILQTSolver:
-            """每个 cost 实例适配为独立目标（Q_du 显式进入统一目标）。"""
-            objective = build_legacy_objective(
-                make_cost(), horizon=len(U_warm),
-            )
+            """每个目标实例独立构建求解器（不共享可写缓冲）。"""
             return build_solver(
-                env=env, backend="python", objective=objective,
+                env=env, backend="python", objective=make_objective(),
                 horizon=len(U_warm),
             )
 
@@ -1050,7 +1197,7 @@ class TestFastLinFDFallback:
 
 
 # ==============================================================================
-# 9. cost_config 透传（replan_core → build_production_cost）
+# 9. cost_config 透传（replan_core._resolve_cost_bases 终端基底与剩余键）
 # ==============================================================================
 
 

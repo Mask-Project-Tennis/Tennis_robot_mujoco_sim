@@ -85,10 +85,10 @@ l_terminal(x) = ½·‖p_ee(x) - p_hit‖²_{Q_p}
 
 ### 2.2 运行代价
 
-现行生产目标由 `src/ilqt/cost.py::build_production_objective`（内部
-`build_production_terms`）装配；`build_production_cost` 仅保留给测试与旧调用者的
-`CompositeCost` 兼容入口（V12 规划期不再调用；含 Q_du 的旧代价不得直接送 legacy
-求解器，必须先 `build_legacy_objective`）。
+现行生产目标由 `src/ilqt/objectives/factory.py::DefaultObjectiveFactory` 装配
+（`prepare` 每回合冻结 `ObjectiveInputs` → `build_objective` 每次构建
+`PlanningObjective`）；旧 `CompositeCost` 只保留显式 legacy 适配入口
+`build_legacy_objective`（含 Q_du 的旧代价直接送 legacy 求解器会显式报错，需先适配）。
 活跃运行项为：
 
 | 代价项 | 作用 | 配置键 |
@@ -100,9 +100,9 @@ l_terminal(x) = ½·‖p_ee(x) - p_hit‖²_{Q_p}
 | `TcpSoftTerm` | TCP 速度 hinge 软惩罚（默认权重 0 禁用；全 `J_v` 一阶梯度 + GN Hessian `J_vᵀ(Q·v̂v̂ᵀ)J_v`，q 块与交叉块非零） | `Q_tcp_soft` |
 | `TerminalHitTerm` | 终端击打代价 | `Q_p/Q_v/normal_weight` |
 
-注：`JointLimitTerm`（`src/ilqt/cost_terms.py:665`）是存在的普通代价类，但
-`build_production_cost`（`cost.py:668-784`，兼容/测试入口）**未装配**它；生产路径的关节位置
-硬限位由 `RobotLimits` 在求解/执行侧独立执行，不应把 `JointLimitTerm` 当作活跃代价项。
+注：`JointLimitTerm`（`src/ilqt/cost_terms.py`）是存在的普通代价类，但现行生产目标
+工厂不装配它，旧 `CompositeCost` 经 `build_legacy_objective` 适配时也不新增它；生产路径的
+关节位置硬限位由 `RobotLimits` 在求解/执行侧独立执行，不应把 `JointLimitTerm` 当作活跃代价项。
 
 - 旧 `Q_qddot` 不再以 `qdot/dt` 项出现在生产运行代价中：T4 按等价公式
   `W_velocity = Q_qdot·m_dot + Q_qddot·m_ddot/dt²` 一次性迁移到三阶段

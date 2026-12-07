@@ -719,7 +719,7 @@ def main() -> None:
     # 初始化代价函数
     r_joint_scale = {5: 1000.0} if fix_joint5_angle is not None else None
     # 组装：控制代价（含关节级缩放）+ 终端击打代价
-    # 注：原 Q_p_running 运行位置代价已弃用（与 V12 生产路径 build_production_cost 一致，
+    # 注：原 Q_p_running 运行位置代价已弃用（与 V12 生产目标路径一致，
     # 终端 TerminalHitTerm 已保证末端到达击打点）
     cost_fn = CompositeCost(
         env,

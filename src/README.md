@@ -128,7 +128,7 @@ from src.real.r1d_factory import build_r1d_arm              # R1D 单臂驱动�
 > 完整清单、调用链、感知/噪声输入、PlanningEnv 边界与限制见 [ilqt/README.md](ilqt/README.md)；本节只保留索引要点。
 
 - `solver.py`：纯 Python iLQR 求解器（后向 Riccati + 前向线搜索）+ `build_solver` 工厂函数
-- `cost.py`：`CompositeCost` 组合代价聚合器 + `FKContext` FK 缓存 + 统一目标装配 `build_production_terms`/`build_production_objective`（旧 `build_production_cost` 仅兼容/测试入口）
+- `cost.py`：`CompositeCost` 组合代价聚合器 + `FKContext` FK 缓存 + 旧代价 legacy 适配 `build_legacy_objective`（生产目标装配见 `objectives/` 目标工厂）
 - `cost_terms.py`：8 个独立代价项（ControlEffort/Smoothness/QdotLimit/TcpSoft/TerminalHit/JointLimit/BodyAvoidance/XWall）
 - `robot_limits.py`：`RobotLimits` 约束参数 + `check_step_feasibility`（制动感知 qdot + 滑窗 qddot）
 - `utils.py`：前向传递（含 alpha 回退）+ 轨迹指标 + 控制量缩放

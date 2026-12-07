@@ -26,8 +26,8 @@ ablation_mode     走廊运行代价      softmin 击球终端
 ================  ================  ==================
 
 四种模式都保留 ``extra_terminal_terms``（例如二次关节终端项）；``Q_du``
-等跨步惩罚位于 ``running_terms``（``SmoothnessTerm``）内，只由
-``CompositeCost`` 计一次，本模块不重建、不复制。
+等跨步惩罚由统一目标外层 ``PlanningObjective.control_difference`` 承担，
+不在本函数装配的局部运行项内；本模块不重建、不复制。
 """
 
 from __future__ import annotations
@@ -59,9 +59,9 @@ _SOFTMIN_MODES: frozenset[str] = frozenset({"softmin_only", "full"})
 def _infer_horizon(tube: HittingTube) -> int:
     """按候选步推断规划地平线。
 
-    ``assemble_tennis_local_cost`` 的 ``horizon`` 缺省为 None（显式地平线由
-    T6 生产工厂后续接入）；此时用 ``max(k_candidates) + 1`` 推断，保证走廊
-    步集合的 ``0 <= k < horizon`` 过滤不会把全部候选裁掉。空候选返回 0。
+    ``assemble_tennis_local_cost`` 的 ``horizon`` 缺省为 None（生产目标工厂
+    已显式传入 ``context.horizon``）；缺省时用 ``max(k_candidates) + 1`` 推断，
+    保证走廊步集合的 ``0 <= k < horizon`` 过滤不会把全部候选裁掉。空候选返回 0。
 
     Args:
         tube: 候选化击球管道。
@@ -100,7 +100,8 @@ def assemble_tennis_local_cost(
 
     Args:
         env: 规划环境（满足 RobotEnv 协议）。
-        running_terms: 运行项集合（含 ``SmoothnessTerm``/``Q_du``；本函数不重建）。
+        running_terms: 局部运行项集合（生产由目标工厂装配；本函数不重建、
+            不新增跨步惩罚）。
         hit_term: 候选化击球终端项（``TerminalHitTerm``），必须显式传入。
         extra_terminal_terms: 额外终端项集合；不得包含 ``hit_term``（避免双计）。
         tube: 候选化击球管道；``none`` 模式可为 None。

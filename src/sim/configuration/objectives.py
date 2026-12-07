@@ -13,13 +13,13 @@
   ``DefaultObjectiveFactory.prepare`` 在运行时声明）。
 
 迁移只发生在输入适配层：规范化快照带 :data:`MOTION_WEIGHTS_VERSION` 标记，
-读取快照时不再迁移（幂等）。公式只有本模块一份——V12 配置解析、
-直接 ``MPCConfig`` 调用者与旧 ``build_production_cost``（兼容/测试入口）调用者共用
+读取快照时不再迁移（幂等）。公式只有本模块一份——V12 配置解析、直接
+``MPCConfig`` 调用者（含目标工厂缺失 ``motion_weights`` 时的回退）共用
 :func:`resolve_motion_weights` / :func:`resolve_mpc_config_motion_weights`。
 
-阶段划分沿用既有源码事实（``src/ilqt/replan_core.py`` 分阶段平滑度调度）：
-``k_hit > 50`` 为 far、``k_hit > 20`` 为 mid、其余为 near，与
-``MPCConfig.near_threshold`` 无关。
+阶段划分规则源自旧 replan 的分阶段平滑度调度，现唯一实现即本模块
+:func:`select_motion_phase`：``k_hit > 50`` 为 far、``k_hit > 20`` 为 mid、
+其余为 near，与 ``MPCConfig.near_threshold`` 无关。
 """
 
 from __future__ import annotations
@@ -370,10 +370,9 @@ class WeightMigrationReport:
 
 
 def select_motion_phase(k_hit: int) -> PhaseName:
-    """按击打步选择阶段名（沿用 replan 分阶段平滑度调度规则）。
+    """按击打步选择阶段名（现行唯一实现；规则源自旧 replan 平滑度调度）。
 
-    源码事实：``src/ilqt/replan_core.py`` 中 ``k_hit_new > 50`` 取
-    ``smooth_far``、``> 20`` 取 ``smooth_mid``、其余取 ``smooth_near``；
+    规则：``k_hit > 50`` 取 ``far``、``> 20`` 取 ``mid``、其余取 ``near``；
     与 ``MPCConfig.near_threshold`` 无关。
 
     Args:
@@ -911,8 +910,8 @@ def resolve_mpc_config_motion_weights(
 ) -> tuple[MotionWeights, WeightMigrationReport]:
     """从 ``MPCConfig`` 字段（或旧 ``cost_config`` 覆盖）派生三阶段权重。
 
-    供直接 ``MPCConfig`` 调用者（真机 runner / 旧 ``build_production_cost``
-    兼容调用链，非 V12 生产路径）复用 :func:`resolve_motion_weights` 的唯一公式：
+    供直接 ``MPCConfig`` 调用者（真机 runner / 目标工厂缺失 ``motion_weights``
+    时的回退，非 V12 生产主路径）复用 :func:`resolve_motion_weights` 的唯一公式：
 
     * 基底权重：``cost_config`` 的 ``Q_qdot_base``/``Q_qddot_base``/
       ``Q_du_base``（也接受 V12 名 ``Q_qdot`` 等）优先，否则读

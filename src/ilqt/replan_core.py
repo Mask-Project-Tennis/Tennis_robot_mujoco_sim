@@ -103,12 +103,13 @@ def _resolve_cost_bases(
     q_p_scale: float,
     q_v_scale: float,
 ) -> tuple[np.ndarray, np.ndarray, dict | None]:
-    """解析终端权重基底与工厂透传的 cost_config 覆盖（Task 3.8）。
+    """解析终端权重基底与 cost_config 覆盖（测试/直接调用辅助，Task 3.8）。
 
-    单源纪律（3.6 契约"避免 Q_p_mat 与 cost_config 同时给"）：
-    task ``cost_config`` 的 ``Q_p``/``Q_v`` 在此提取为终端基准并乘上
-    sigmoid 调度 scale，剩余键原样透传 ``build_production_cost``——
-    工厂不会再收到 Q_p/Q_v 键，不存在双源覆盖。
+    生产 ``do_replan`` 已改由目标工厂 settings 适配消费 cost_config，不再调用
+    本函数；本函数只保留给直接调用与测试。单源纪律（3.6 契约"避免 Q_p_mat 与
+    cost_config 同时给"）：task ``cost_config`` 的 ``Q_p``/``Q_v`` 在此提取为
+    终端基准并乘上 sigmoid 调度 scale，剩余键原样返回——调用方不会再拿到
+    Q_p/Q_v 键，不存在双源覆盖。
 
     RM65（``cost_config=None``）：与旧实现逐值一致——基底取
     ``config.Q_p_base``/``config.Q_v_base``（None → I₃，(3,) → 对角，
@@ -174,7 +175,7 @@ def _do_replan_impl(
         env_plan: 独立 MjData 的规划环境。
         state: 当前的重规划状态快照。
         config: MPCConfig（规划参数集，类型安全直接消费；cost_config
-            携带 task 代价覆盖时透传 build_production_cost）。
+            携带 task 代价覆盖时由目标工厂 settings 适配消费）。
         robot_limits: 关节约束 + 安全滤波器实例。
         solver: ILQTSolver 实例（C++ 或 Python 实现）。
         candidate_validator: 可选执行候选准入回调（X, U）-> 拒绝原因；

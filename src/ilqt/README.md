@@ -19,7 +19,7 @@
 | 模块 | 职责 |
 |------|------|
 | `solver.py` | iLQR 后向-前向迭代主循环（`ILQTSolver.solve` / `solve_few_iters`）+ `build_solver` 后端工厂 |
-| `cost.py` | `CompositeCost` 聚合器、`FKContext`、T4 生产目标装配（`build_production_terms` / `build_production_objective`）、旧代价显式适配（`build_legacy_objective`）、权重更新接口 |
+| `cost.py` | `CompositeCost` 聚合器、`FKContext`、旧代价显式适配（`build_legacy_objective`）、权重更新接口；生产目标装配已迁至 `objectives/` 目标工厂 |
 | `objectives/` | 纯目标合同与两阶段目标工厂：`PlanningObjective` 计值/导数/prepare、`ControlDifferencePenalty`、`DiscreteAccelerationPenalty`、`ObjectiveSpec/Inputs/BuildContext`、`DefaultObjectiveFactory`（`types.py` / `core.py` / `penalties.py` / `factory.py`）、网球与参考目标装配（`tennis.py` / `reference.py`） |
 | `cost_terms.py` | 独立代价项：`ControlEffortTerm` / `JointVelocityTerm` / `SmoothnessTerm`（旧口径）/ `QdotLimitTerm` / `TcpSoftTerm` / `TerminalHitTerm` / `JointLimitTerm` |
 | `utils.py` | 增益计算、前向传递与线搜索、约束检查、`apply_control_beta` |
@@ -50,7 +50,7 @@
 # 求解器与后端选择（python / cpp / auto；三种后端语义见下文「依赖与不变量」）
 from src.ilqt.solver import ILQTSolver, build_solver
 # 代价
-from src.ilqt.cost import CompositeCost, build_production_cost
+from src.ilqt.cost import CompositeCost
 from src.ilqt.cost_terms import TerminalHitTerm
 # 统一规划目标（纯计值/导数合同 + 控制差分项）；求解器适配见 T2
 from src.ilqt.objectives import (
@@ -124,29 +124,20 @@ assemble_tennis_local_cost(env, running_terms, hit_term, extra_terminal_terms,
                            tube, tube_config, ablation_mode, *,
                            horizon: int | None = None) -> LocalCost
     # 四消融模式 none/tube_only/softmin_only/full；softmin 只替换击球终端，
-    # 额外终端项与 Q_du（在 running_terms 内）均保留
+    # 额外终端项保留；Q_du 由目标外层 ControlDifferencePenalty 承担，不在 running_terms 内
 
-build_production_cost(env, config, robot_limits, p_hit, v_hit, n_des,
-                      Q_p_mat, Q_v_mat, *, cost_config: Mapping | None = None)
-    # 旧版 CompositeCost 局部代价构造：兼容/测试入口，V12 生产规划期不再调用
-    # （生产装配见 build_production_objective / build_production_terms）。
-    # 含 Q_du 时不得直接交给 legacy 求解入口（会显式报错），改用
-    # build_legacy_objective 或统一目标。
-
-build_production_terms(env, config, robot_limits, *, p_hit, v_hit, n_des,
-                       Q_p_mat, Q_v_mat, k_hit, horizon,
-                       cost_config=None, motion_weights=None, phase=None)
-    -> ProductionTerms  # 局部项 + ControlDifferencePenalty + 可选 TransitionPenalty
-    # R 退火 / Qp/Qv sigmoid 调度 / 阶段权重 / Tube 均由目标构建期固化
-
-build_production_objective(...) -> ProductionObjectiveBundle
-    # 返回 PlanningObjective + local_cost + terms；生产 replan 的默认装配入口
-
+# 生产目标装配唯一入口（回合层 prepare 一次 → 每次规划 __call__ 一次）：
 DefaultObjectiveFactory.prepare(spec, *, dt, joint_names, actuator_mode,
                                 settings, base_dir) -> ObjectiveInputs
     # 每回合一次：规范化 spec/settings、冻结声明输入（参考轨迹一次读字节+sha）
 DefaultObjectiveFactory.__call__(inputs, context, env) -> PlanningObjective
-    # 每次规划一次：只消费冻结 Inputs 与本次 ObjectiveBuildContext，不重读文件
+    # 每次规划一次：只消费冻结 Inputs 与本次 ObjectiveBuildContext，不重读文件；
+    # 默认实现 build_objective：R 退火 / Qp/Qv sigmoid 调度 / 三阶段权重 / Tube 构建期固化
+
+# 旧 CompositeCost 只保留显式 legacy 适配：
+build_legacy_objective(cost_fn, *, horizon) -> PlanningObjective
+    # 把旧 CompositeCost 拆成 JointVelocityTerm + 目标外层 ControlDifferencePenalty；
+    # 含 Q_du 的旧代价不得直接送 legacy 求解入口
 
 do_replan(request: PlanRequest, env_plan: "RobotEnv", state: ReplanState,
           config: "MPCConfig", robot_limits: "RobotLimits",
@@ -177,8 +168,9 @@ scripts/rm65_mpc_v12.py
       → src/ilqt/mpc_controller.MPCController.start/step
           → src/ilqt/replan_core.do_replan
               → solve_few_iters / build_solver
-              → cost.build_production_objective / build_production_terms（目标项；
-                tube_cost.TubeHittingCostWrapper 仅测试/旧调用者）
+              → objectives.factory.DefaultObjectiveFactory.__call__（内部
+                build_objective；回合层 prepare 一次后每次规划调用）
+              → tube_cost.TubeHittingCostWrapper 仅测试/旧调用者
       → src/ilqt/components/predictive_safety.PredictiveSafetyFilter
       → src/ilqt/robot_limits.RobotLimits
 ```
@@ -397,8 +389,9 @@ B4 把这条边界固化为下列可观测契约（由 `tests/test_async_plan_ge
   `lo==hi` 的固定控制分量 `B=0` 且不采样。位置 PD 执行器内部饱和切换点不承诺唯一导数，
   只测两侧定义与有限性；外层边界感知不消除内部非光滑。
 - `src/ilqt/objectives/tennis.py::assemble_tennis_local_cost` 是 Tube/Softmin 的唯一生产装配
-  入口（`src/ilqt/replan_core.py` 已改用）：击球终端显式声明为 `hit_term`（不再用
-  `hasattr(p_hit)` 猜角色），额外终端项四消融模式全部保留；softmin 仅替换候选化击球终端，
+  入口（目标工厂 `build_objective` 调用；`replan_core` 经目标工厂间接使用）：击球终端
+  显式声明为 `hit_term`（不再用 `hasattr(p_hit)` 猜角色），额外终端项四消融模式全部保留；
+  softmin 仅替换候选化击球终端，
   不重复计击球项；β/候选权重/候选点非有限在构造期显式失败。
   本目录没有复制实现式的兼容 facade；`robot_parameters.py` 是 RM65 旧参数适配器。
 

@@ -681,9 +681,11 @@ def test_select_motion_phase_matches_replan_thresholds(
 
 
 def test_select_motion_phase_rejects_negative_hit_step() -> None:
-    """k_hit 必须为非负整数。"""
+    """k_hit 必须为非负整数：-1 与 None 均拒绝（不静默映射到 near）。"""
     with pytest.raises(ValueError, match="k_hit"):
         select_motion_phase(-1)
+    with pytest.raises(ValueError, match="k_hit"):
+        select_motion_phase(None)  # type: ignore[arg-type]
 
 
 def test_motion_weights_for_hit_step_selects_phase() -> None:

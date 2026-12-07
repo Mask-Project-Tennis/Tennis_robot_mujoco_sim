@@ -1,30 +1,25 @@
 """T4 生产目标装配测试：运动权重迁移消费、Qdu 外置与加速度过渡能力。
 
-测试目标：
-1. ``select_motion_phase`` 沿用既有 far/mid/near 规则；
-2. ``build_production_terms`` 的 Q_velocity 与旧 SmoothnessTerm
-   （Q_qdot + Q_qddot/dt²）在相同阶段乘数下数值等价；
+测试目标（装配统一走 ``DefaultObjectiveFactory.prepare`` →
+``ObjectiveInputs`` + ``ObjectiveBuildContext`` → ``build_objective``）：
+1. ``select_motion_phase`` 的 far/mid/near 规则由配置层测试与目标工厂阶段权重测试覆盖；
+2. ``JointVelocityTerm`` 的 Q_velocity 与旧 SmoothnessTerm
+   （Q_qdot + Q_qddot/dt²）在相同阶段乘数下数值等价，并用手算
+   J=½·Wv·vᵀv / 梯度 Wv·v / Hessian Wv·I 独立对照；
 3. 控制变化率从局部项外置到 ``ControlDifferencePenalty``（k=1..N-1），
-   且通过 ``build_production_objective`` 增广；
+   且经目标 ``prepare`` 增广 Z；
 4. Q_acceleration 全零时后端能力不变；非零时声明 full_fd 并拒绝旧 C++ 内核；
-5. position 模式下控制努力项为零。
+5. position 模式下控制努力项为零（不把目标总 Hessian 写成零）。
 
-本文件使用最小 FakeEnv/MPCConfig/RobotLimits，避免真实 MuJoCo 开销；
-真实 6/7 维矩阵由 tests/test_multi_robot_cost.py 覆盖。
+本文件使用最小 FakeEnv 数据，避免真实 MuJoCo 开销；真实 6/7 维矩阵由
+tests/test_multi_robot_cost.py 覆盖。
 """
 
 from __future__ import annotations
 
-from types import SimpleNamespace
-
 import numpy as np
 import pytest
 
-from src.ilqt.cost import (
-    build_production_objective,
-    build_production_terms,
-    select_motion_phase,
-)
 from src.ilqt.cost_terms import JointVelocityTerm, SmoothnessTerm
 
 
@@ -68,86 +63,6 @@ class _FakeEnv:
         return np.array([0.0, 0.0, 1.0], dtype=float)
 
 
-class _FakeLimits:
-    max_tcp_speed = 10.0
-    qdot_max = np.array([5.0, 5.0], dtype=float)
-
-
-def _phase(q_velocity: float, q_du: float, q_acc: float = 0.0) -> SimpleNamespace:
-    return SimpleNamespace(
-        Q_velocity=q_velocity,
-        Q_control_difference=q_du,
-        Q_acceleration=q_acc,
-    )
-
-
-def _motion_weights(
-    far: tuple[float, float, float] = (20.001, 0.001, 0.0),
-    mid: tuple[float, float, float] = (40.002, 0.002, 0.0),
-    near: tuple[float, float, float] = (0.0, 0.0, 0.0),
-) -> SimpleNamespace:
-    return SimpleNamespace(
-        far=_phase(*far),
-        mid=_phase(*mid),
-        near=_phase(*near),
-    )
-
-
-def _fake_config(*, is_position_mode: bool = False) -> SimpleNamespace:
-    return SimpleNamespace(
-        R=0.1,
-        is_position_mode=is_position_mode,
-        Q_tcp_soft=0.0,
-        tcp_soft_ratio=1.0,
-        Q_qdot_limit=0.0,
-        qdot_limit_ratio=1.0,
-        normal_weight=0.5,
-        Q_qdot_base=0.001,
-        Q_qddot_base=0.0005,
-        Q_du_base=0.001,
-        smooth_far={"Q_qdot_mult": 1.0, "Q_qddot_mult": 1.0, "Q_du_mult": 1.0},
-        smooth_mid={"Q_qdot_mult": 2.0, "Q_qddot_mult": 2.0, "Q_du_mult": 2.0},
-        smooth_near={"Q_qdot_mult": 0.0, "Q_qddot_mult": 0.0, "Q_du_mult": 0.0},
-        motion_weights=None,
-    )
-
-
-def _build_terms(
-    *,
-    phase: str,
-    motion_weights: SimpleNamespace | None = None,
-    cost_config: dict | None = None,
-    is_position_mode: bool = False,
-    k_hit: int | None = None,
-):
-    env = _FakeEnv()
-    return build_production_terms(
-        env,
-        _fake_config(is_position_mode=is_position_mode),
-        _FakeLimits(),
-        p_hit=np.array([0.1, 0.2, 0.5]),
-        v_hit=np.array([0.0, 0.0, 0.0]),
-        n_des=np.array([0.0, 0.0, 1.0]),
-        Q_p_mat=np.eye(3) * 10.0,
-        Q_v_mat=np.eye(3) * 2.0,
-        k_hit=k_hit,
-        horizon=3,
-        cost_config=cost_config,
-        motion_weights=motion_weights if motion_weights is not None else _motion_weights(),
-        phase=phase,
-    )
-
-
-def test_motion_phase_selection_rules() -> None:
-    """阶段选择：k_hit>50 far、>20 mid、其余（含 None）near。"""
-    assert select_motion_phase(51) == "far"
-    assert select_motion_phase(50) == "mid"
-    assert select_motion_phase(21) == "mid"
-    assert select_motion_phase(20) == "near"
-    with pytest.raises(ValueError):
-        select_motion_phase(None)  # type: ignore[arg-type]
-
-
 def test_velocity_term_matches_legacy_smoothness_equivalence() -> None:
     """Q_velocity 与旧 SmoothnessTerm(Q_qdot + Q_qddot/dt², 同乘数) 数值等价。"""
     env = _FakeEnv()
@@ -164,49 +79,31 @@ def test_velocity_term_matches_legacy_smoothness_equivalence() -> None:
     old_d = legacy.running_derivatives(x, u, 0, fk)
     np.testing.assert_allclose(new_d.l_x, old_d.l_x, rtol=0.0, atol=1e-15)
     np.testing.assert_allclose(new_d.l_xx, old_d.l_xx, rtol=0.0, atol=1e-15)
+    # 独立手算（不只靠旧 term 对照）：dt=.005 → Wv=Q_qdot+Q_qddot/dt²=20.001；
+    # J=½·Wv·vᵀv、梯度速度块=Wv·v、Hessian 速度块=Wv·I、其余为零。
+    assert 20.001 == pytest.approx(0.001 + 0.0005 / env.dt**2, rel=1e-15)
+    qdot = x[2:]
+    wv = 20.001
+    assert new.running_cost(x, u, 0, fk) == pytest.approx(
+        0.5 * wv * float(qdot @ qdot), rel=0.0, abs=1e-15
+    )
+    expected_lx = np.zeros(4)
+    expected_lx[2:] = wv * qdot
+    expected_lxx = np.zeros((4, 4))
+    expected_lxx[2:, 2:] = wv * np.eye(2)
+    np.testing.assert_allclose(new_d.l_x, expected_lx, rtol=0.0, atol=1e-15)
+    np.testing.assert_allclose(new_d.l_xx, expected_lxx, rtol=0.0, atol=1e-15)
     assert new_d.l_u is None and new_d.l_uu is None
 
 
-def test_build_terms_selects_phase_velocity_weight() -> None:
-    """build_production_terms 按阶段选择 Q_velocity，并保留终端击球项显式身份。"""
-    far = _build_terms(phase="far")
-    mid = _build_terms(phase="mid")
-    near = _build_terms(phase="near")
-    far_velocity = [t for t in far.running_terms if isinstance(t, JointVelocityTerm)]
-    mid_velocity = [t for t in mid.running_terms if isinstance(t, JointVelocityTerm)]
-    near_velocity = [t for t in near.running_terms if isinstance(t, JointVelocityTerm)]
-    assert len(far_velocity) == 1 and far_velocity[0].Q_velocity == pytest.approx(20.001)
-    assert len(mid_velocity) == 1 and mid_velocity[0].Q_velocity == pytest.approx(40.002)
-    assert len(near_velocity) == 1 and near_velocity[0].Q_velocity == 0.0
-    # 终端击球项显式声明（不再靠 hasattr 猜角色）；far 阶段 Qdu 非零→外置差分项。
-    assert far.hit_term is not None
-    assert far.control_difference is not None
-    assert far.control_difference.is_active(3) is True
-    assert far.transitions == ()
-
-
 def test_qdu_moves_to_outer_objective_and_augments() -> None:
-    """控制变化率外置：prepare 增广 Z 的 p 块=上一控制，requirements 增广。"""
-    weights = _motion_weights(
-        far=(20.001, 0.5, 0.0),
-        mid=(40.002, 0.5, 0.0),
-        near=(0.0, 0.5, 0.0),
-    )
-    env = _FakeEnv()
-    bundle = build_production_objective(
-        env,
-        _fake_config(),
-        _FakeLimits(),
-        p_hit=np.array([0.1, 0.2, 0.5]),
-        v_hit=np.array([0.0, 0.0, 0.0]),
-        n_des=np.array([0.0, 0.0, 1.0]),
-        Q_p_mat=np.eye(3) * 10.0,
-        Q_v_mat=np.eye(3) * 2.0,
-        k_hit=30,
-        horizon=3,
-        motion_weights=weights,
-    )
-    objective = bundle.objective
+    """控制变化率外置：prepare 增广 Z 的 p 块=上一控制，requirements 增广。
+
+    现行工厂 settings：R=.1、全阶段 Wdu=.5；N=3、NX=4（NQ=2）、NU=2。
+    局部 ControlEffort 贡献 R·I，差分贡献（k≥1）Wdu·I，因此
+    stage luu=(.1+(.5 if k>=1 else 0))·I。
+    """
+    env, objective, _ = _build_factory_objective(q_acceleration=0.0)
     requirements = objective.requirements(3)
     assert requirements.needs_control_augmentation is True
     assert requirements.needs_full_fd is False
@@ -214,6 +111,7 @@ def test_qdu_moves_to_outer_objective_and_augments() -> None:
     assert requirements.supports_cpp is False
 
     N, NX, NU = 3, env.NX, env.NU
+    assert (NX, NU) == (4, 2)
     rng = np.random.default_rng(0)
     X = rng.normal(scale=0.1, size=(N + 1, NX))
     U = rng.normal(scale=0.2, size=(N, NU))
@@ -228,9 +126,6 @@ def test_qdu_moves_to_outer_objective_and_augments() -> None:
     assert problem.control_memory_enabled is True
     # 控制差分二次化：stage k>=1 的 l_uu 增加 Wdu·I；k=0 不增加。
     for k, stage in enumerate(problem.stage_derivatives):
-        expected_uu = (0.0 if k == 0 else 0.5) * np.eye(NU)
-        expected_uu += np.zeros((NU, NU))  # 局部控制项在 position/torque 模式下单独断言
-        # 局部 ControlEffortTerm 贡献 R·I（力矩模式）+ 差分 Wdu·I
         np.testing.assert_allclose(
             stage[4], np.eye(NU) * (0.1 + (0.0 if k == 0 else 0.5)),
             rtol=0.0, atol=1e-12,
@@ -239,20 +134,11 @@ def test_qdu_moves_to_outer_objective_and_augments() -> None:
 
 def test_zero_qdu_keeps_backend_eligibility() -> None:
     """Qdu 全零：不增广、无 transitions、保留 psd_local_model 的 C++ 资格。"""
-    weights = _motion_weights(
-        far=(20.001, 0.0, 0.0),
-        mid=(40.002, 0.0, 0.0),
-        near=(0.0, 0.0, 0.0),
+    env, objective, has_acceleration = _build_factory_objective(
+        q_acceleration=0.0, q_control_difference=0.0
     )
-    env = _FakeEnv()
-    bundle = build_production_objective(
-        env, _fake_config(), _FakeLimits(),
-        p_hit=np.array([0.1, 0.2, 0.5]), v_hit=np.zeros(3),
-        n_des=np.array([0.0, 0.0, 1.0]),
-        Q_p_mat=np.eye(3) * 10.0, Q_v_mat=np.eye(3) * 2.0,
-        k_hit=10, horizon=3, motion_weights=weights,
-    )
-    requirements = bundle.objective.requirements(3)
+    assert has_acceleration is False
+    requirements = objective.requirements(3)
     assert requirements.needs_control_augmentation is False
     assert requirements.needs_full_fd is False
     assert requirements.supports_cpp is True
@@ -260,39 +146,55 @@ def test_zero_qdu_keeps_backend_eligibility() -> None:
     U = np.zeros((3, env.NU))
     As = np.tile(np.eye(env.NX), (3, 1, 1))
     Bs = np.zeros((3, env.NX, env.NU))
-    problem = bundle.objective.prepare(X, U, As, Bs)
+    problem = objective.prepare(X, U, As, Bs)
     assert problem.Z.shape == (4, env.NX)
     assert problem.control_memory_enabled is False
 
 
 def test_qacceleration_requires_full_fd_and_rejects_cpp() -> None:
-    """Q_acceleration>0：声明 full-FD、supports_cpp=False，并装配过渡惩罚。"""
-    weights = _motion_weights(
-        far=(20.001, 0.0, 0.25),
-        mid=(40.002, 0.0, 0.25),
-        near=(0.0, 0.0, 0.25),
+    """Q_acceleration>0：声明 full-FD、supports_cpp=False，并装配过渡惩罚。
+
+    布尔能力不替代真实 C++ 拒绝哨兵（真实拒绝由
+    tests/test_transition_objective.py 既有测试承担）。
+    """
+    _env, objective, has_acceleration = _build_factory_objective(
+        q_acceleration=0.25, q_control_difference=0.0
     )
-    terms = _build_terms(phase="near", motion_weights=weights)
-    assert len(terms.transitions) == 1
-    env = _FakeEnv()
-    bundle = build_production_objective(
-        env, _fake_config(), _FakeLimits(),
-        p_hit=np.array([0.1, 0.2, 0.5]), v_hit=np.zeros(3),
-        n_des=np.array([0.0, 0.0, 1.0]),
-        Q_p_mat=np.eye(3) * 10.0, Q_v_mat=np.eye(3) * 2.0,
-        k_hit=10, horizon=3, motion_weights=weights,
-    )
-    requirements = bundle.objective.requirements(3)
+    assert has_acceleration is True
+    assert len(objective.transitions) == 1
+    requirements = objective.requirements(3)
     assert requirements.needs_full_fd is True
     assert requirements.supports_cpp is False
 
 
 def test_position_mode_control_effort_is_zero() -> None:
-    """position 模式控制努力项 R 矩阵为零（与既有工厂一致）。"""
-    terms = _build_terms(phase="far", is_position_mode=True)
-    effort = terms.running_terms[0]
-    derivs = effort.running_derivatives(np.zeros(4), np.ones(2), 0, None)
+    """position 模式：控制努力项 l_uu 精确为零；不把目标总 Hessian 写成零。"""
+    env, objective, _ = _build_factory_objective(
+        q_acceleration=0.0, q_control_difference=0.0, actuator_mode="position"
+    )
+    effort = objective.local_cost.running_terms[0]
+    x = np.zeros(env.NX)
+    u = np.ones(env.NU)
+    derivs = effort.running_derivatives(x, u, 0, None)
     np.testing.assert_allclose(derivs.l_uu, np.zeros((2, 2)), rtol=0.0, atol=0.0)
+    # 其他运行项不因 position 自动为零：JointVelocityTerm 仍在且速度块=Wv·I。
+    velocity = [
+        t
+        for t in objective.local_cost.running_terms
+        if isinstance(t, JointVelocityTerm)
+    ]
+    assert len(velocity) == 1
+    d_velocity = velocity[0].running_derivatives(x, u, 0, None)
+    np.testing.assert_allclose(d_velocity.l_xx[2:, 2:], np.eye(2), rtol=0.0, atol=1e-15)
+    # torque 分支保留 R·u / R·I 手算（R=.1）。
+    _, torque_objective, _ = _build_factory_objective(
+        q_acceleration=0.0, q_control_difference=0.0
+    )
+    torque_effort = torque_objective.local_cost.running_terms[0]
+    u_torque = np.full(env.NU, 0.3)
+    d_torque = torque_effort.running_derivatives(x, u_torque, 0, None)
+    np.testing.assert_allclose(d_torque.l_u, 0.1 * u_torque, rtol=0.0, atol=1e-15)
+    np.testing.assert_allclose(d_torque.l_uu, 0.1 * np.eye(2), rtol=0.0, atol=1e-15)
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -310,12 +212,16 @@ class _SolverFakeEnv(_FakeEnv):
         return np.concatenate([x[: self.NQ] + self.dt * x[self.NQ :], x[self.NQ :] + self.dt * u])
 
 
-def _factory_settings(*, q_acceleration: float) -> dict:
-    """构造目标专属 settings（b2c-config 允许 Q_acceleration 非零）。"""
+def _factory_settings(
+    *,
+    q_acceleration: float,
+    q_control_difference: float = 0.5,
+) -> dict:
+    """构造目标专属 settings（Q_acceleration 非零合法；Qdu 按用例显式给出）。"""
     phases = {
         stage: {
             "Q_velocity": 1.0,
-            "Q_control_difference": 0.5,
+            "Q_control_difference": q_control_difference,
             "Q_acceleration": q_acceleration,
         }
         for stage in ("far", "mid", "near")
@@ -338,8 +244,13 @@ def _factory_settings(*, q_acceleration: float) -> dict:
     }
 
 
-def _build_factory_objective(*, q_acceleration: float):
-    """经两阶段工厂构建生产目标（非零加速度合法路径）。"""
+def _build_factory_objective(
+    *,
+    q_acceleration: float,
+    q_control_difference: float = 0.5,
+    actuator_mode: str = "torque",
+):
+    """经现行唯一装配路径构建生产目标（加速度/Qdu/执行模式按用例显式给出）。"""
     from pathlib import Path
 
     from src.ilqt.objectives.factory import (
@@ -352,12 +263,15 @@ def _build_factory_objective(*, q_acceleration: float):
     env = _SolverFakeEnv()
     factory = DefaultObjectiveFactory()
     spec = default_objective_spec()
-    settings = _factory_settings(q_acceleration=q_acceleration)
+    settings = _factory_settings(
+        q_acceleration=q_acceleration,
+        q_control_difference=q_control_difference,
+    )
     inputs = factory.prepare(
         spec,
         dt=env.dt,
         joint_names=("q1", "q2"),
-        actuator_mode="torque",
+        actuator_mode=actuator_mode,
         settings=settings,
         base_dir=Path("."),
     )
@@ -370,7 +284,7 @@ def _build_factory_objective(*, q_acceleration: float):
         nx=env.NX,
         nu=env.NU,
         joint_names=("q1", "q2"),
-        actuator_mode="torque",
+        actuator_mode=actuator_mode,
         k_hit=10,
         x_current=np.zeros(env.NX),
         p_hit=np.array([0.1, 0.2, 0.5]),

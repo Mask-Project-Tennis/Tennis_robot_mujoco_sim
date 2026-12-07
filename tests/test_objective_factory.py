@@ -424,6 +424,8 @@ def test_normalize_settings_idempotent_with_scalar_bases() -> None:
         lambda s: s.__setitem__("robot", {}),
         lambda s: s.__setitem__("input_bindings", {}),
         lambda s: s.pop("R"),
+        lambda s: s.pop("Q_p_base"),
+        lambda s: s.pop("Q_v_base"),
         lambda s: s["terminal_schedule"].pop("sigmoid_width"),
         lambda s: s["phases"].pop("mid"),
         lambda s: s["phases"]["far"].__setitem__("Q_velocity", -1.0),
@@ -440,6 +442,33 @@ def test_normalize_settings_rejects_unknown_missing_or_invalid(mutate: Any) -> N
     settings = _base_settings()
     mutate(settings)
     with pytest.raises((TypeError, ValueError)):
+        normalize_objective_settings(settings)
+
+
+# 旧 cost_config 入口的 Q_p_base 禁令随旧签名退休（Q_p_base 在现行 settings
+# 中是合法必填键）；杜撰键与 Tube 拼写错仍由现行白名单拒绝，并保留原字段定位断言。
+def test_normalize_settings_rejects_terminal_position_weight_alias() -> None:
+    """旧 cost_config 杜撰键 terminal_position_weight 必须报错并定位字段名。"""
+    settings = _base_settings()
+    settings["terminal_position_weight"] = 100.0
+    with pytest.raises(ValueError, match="terminal_position_weight"):
+        normalize_objective_settings(settings)
+
+
+def test_normalize_settings_rejects_tube_q_p_tub_typo() -> None:
+    """TubeConfig 拼写错 tube.Q_p_tub 必须报错并定位字段路径。"""
+    settings = _base_settings()
+    settings["tube"] = {"Q_p_tub": 1.0}
+    with pytest.raises(ValueError, match=r"tube.*Q_p_tub"):
+        normalize_objective_settings(settings)
+
+
+@pytest.mark.parametrize("key", ["Q_p_base", "Q_v_base"])
+def test_normalize_settings_requires_explicit_terminal_bases(key: str) -> None:
+    """缺失 Q_p_base/Q_v_base 必须报错并定位字段名（不静默零权重）。"""
+    settings = _base_settings()
+    settings.pop(key)
+    with pytest.raises(ValueError, match=key):
         normalize_objective_settings(settings)
 
 
@@ -724,7 +753,14 @@ def test_build_returns_fresh_objective_per_call_with_requested_horizon() -> None
 
 
 def test_build_selects_phase_weights_from_k_hit() -> None:
-    """阶段权重按 k_hit 从 settings.phases 选择（far>50、mid>20、否则 near）。"""
+    """阶段权重按 k_hit 从 settings.phases 选择（far>50、mid>20、否则 near）。
+
+    同时锁定 JointVelocityTerm 接线：far/mid 速度权重 20.001/40.002，far 的
+    控制差分项 active 且无 transition、击球终端显式；near 零速度权重不装配
+    该项（零项不要求占列表槽位）。
+    """
+    from src.ilqt.cost_terms import JointVelocityTerm
+
     factory = DefaultObjectiveFactory()
     inputs = _prepare(factory, _make_spec())
 
@@ -736,6 +772,94 @@ def test_build_selects_phase_weights_from_k_hit() -> None:
     assert phase_weight(60) == pytest.approx(0.1)
     assert phase_weight(30) == pytest.approx(0.2)
     assert phase_weight(5) == pytest.approx(0.4)
+
+    def velocity_weight(k_hit: int) -> float:
+        objective = build_objective(inputs, _make_context(k_hit=k_hit), _EnvStub())
+        terms = [
+            t
+            for t in objective.local_cost.running_terms
+            if isinstance(t, JointVelocityTerm)
+        ]
+        assert len(terms) == 1
+        return float(terms[0].Q_velocity)
+
+    assert velocity_weight(60) == pytest.approx(20.001)
+    assert velocity_weight(30) == pytest.approx(40.002)
+
+    far_ctx = _make_context(k_hit=60)
+    far_objective = build_objective(inputs, far_ctx, _EnvStub())
+    assert far_objective.control_difference is not None
+    assert far_objective.control_difference.is_active(far_ctx.horizon) is True
+    assert far_objective.transitions == ()
+    assert far_objective.local_cost.hit_term is not None
+
+    near_zero_settings = _base_settings()
+    near_zero_settings["phases"]["near"]["Q_velocity"] = 0.0
+    inputs_near_zero = _prepare(factory, _make_spec(), settings=near_zero_settings)
+    near_zero = build_objective(
+        inputs_near_zero, _make_context(k_hit=20), _EnvStub()
+    )
+    assert not any(
+        isinstance(t, JointVelocityTerm) for t in near_zero.local_cost.running_terms
+    )
+
+
+def test_build_phase_selection_keeps_legacy_smoothness_fixture_values() -> None:
+    """旧 T4 夹具的 far/mid/near 阶段语义在目标工厂路径下等价保留。
+
+    承接旧 ``test_build_terms_selects_phase_velocity_weight`` 的夹具数值：
+    far/mid/near 的 Q_du 分别为 0.001/0.002/0，Q_velocity 分别为
+    20.001/40.002/0；零权重阶段不装配对应项（不占列表槽位），far 控制差分
+    激活且无 transition，击球终端显式。这里只锁定原值与装配语义，不复制旧
+    工厂实现，也不通过调参求绿。
+    """
+    from src.ilqt.cost_terms import JointVelocityTerm
+
+    settings = _base_settings()
+    settings["phases"] = {
+        "far": {
+            "Q_velocity": 20.001,
+            "Q_control_difference": 0.001,
+            "Q_acceleration": 0.0,
+        },
+        "mid": {
+            "Q_velocity": 40.002,
+            "Q_control_difference": 0.002,
+            "Q_acceleration": 0.0,
+        },
+        "near": {
+            "Q_velocity": 0.0,
+            "Q_control_difference": 0.0,
+            "Q_acceleration": 0.0,
+        },
+    }
+    inputs = _prepare(DefaultObjectiveFactory(), _make_spec(), settings=settings)
+
+    cases: tuple[tuple[int, float | None, float | None], ...] = (
+        (60, 20.001, 0.001),
+        (30, 40.002, 0.002),
+        (20, None, None),
+    )
+    for k_hit, velocity, control_difference in cases:
+        objective = build_objective(inputs, _make_context(k_hit=k_hit), _EnvStub())
+        velocity_terms = [
+            term
+            for term in objective.local_cost.running_terms
+            if isinstance(term, JointVelocityTerm)
+        ]
+        if velocity is None:
+            assert velocity_terms == []
+            assert objective.control_difference is None
+        else:
+            assert len(velocity_terms) == 1
+            assert float(velocity_terms[0].Q_velocity) == pytest.approx(velocity)
+            assert isinstance(objective.control_difference, ControlDifferencePenalty)
+            assert float(
+                objective.control_difference.weights[1, 0, 0]
+            ) == pytest.approx(control_difference)
+            assert objective.control_difference.is_active(3) is True
+        assert objective.transitions == ()
+        assert objective.local_cost.hit_term is not None
 
 
 def _arm_state(*first: float) -> np.ndarray:
@@ -1374,6 +1498,151 @@ def test_objective_settings_r1d_task_cost_config_keeps_qp_qv() -> None:
     q_v = np.asarray(objective.local_cost.Q_v)  # type: ignore[attr-defined]
     assert np.allclose(q_p, 5.0 * 50000.0 * np.eye(3), rtol=1e-9, atol=0.0)
     assert np.allclose(q_v, 3.0 * 200.0 * np.eye(3), rtol=1e-9, atol=0.0)
+
+
+def test_objective_settings_cost_config_r_normal_and_terminal_effective_values() -> None:
+    """旧 cost_config 有效值（Qp=2000、Qv=diag(9,8,7)、Qn=2e5、R=.5）仍被消费。
+
+    目标工厂保留 far Q_p/Q_v 缩放 5/3，因此显式手算相应倍数（不回到旧工厂的
+    未缩放矩阵），并用 R·u / R·I 手算控制努力项。
+    """
+    from src.ilqt.mpc_controller import MPCConfig
+    from src.ilqt.objectives.factory import objective_settings_from_config
+
+    config = MPCConfig(
+        cost_config={
+            "Q_p": 2000.0,  # 3.1 YAML cost_config 终端位置基准（标量）
+            "Q_v": np.array([9.0, 8.0, 7.0]),  # (3,) 对角
+            "normal_weight": 2.0e5,
+            "R": 0.5,
+        }
+    )
+    settings = objective_settings_from_config(config)
+    assert float(settings["R"]) == pytest.approx(0.5)
+    # 法向权重是标量直接透传（无乘加误差），沿用旧用例的精确相等断言，不放宽为 approx。
+    assert float(settings["normal_weight"]) == 2.0e5
+    objective = _build_far_objective(settings)  # EE 末端远 → far 调度 5/3
+    q_p = np.asarray(objective.local_cost.Q_p)  # type: ignore[attr-defined]
+    q_v = np.asarray(objective.local_cost.Q_v)  # type: ignore[attr-defined]
+    assert np.allclose(q_p, 5.0 * 2000.0 * np.eye(3), rtol=1e-9, atol=0.0)
+    assert np.allclose(q_v, 3.0 * np.diag([9.0, 8.0, 7.0]), rtol=1e-9, atol=0.0)
+    assert float(objective.local_cost.Q_n) == 2.0e5  # type: ignore[attr-defined]
+    effort = objective.local_cost.running_terms[0]
+    u = np.full(_NU, 0.5)
+    d = effort.running_derivatives(np.zeros(_NX), u, 0, None)
+    np.testing.assert_allclose(d.l_u, 0.5 * u, rtol=1e-9, atol=0.0)
+    np.testing.assert_allclose(d.l_uu, 0.5 * np.eye(_NU), rtol=1e-9, atol=0.0)
+
+
+def test_objective_settings_adapter_terminal_bases_fall_back_to_eye() -> None:
+    """adapter 合同保留：MPCConfig 的 Q_p_base/Q_v_base=None 回退 eye(3)。
+
+    现行 settings 规范化要求显式 Q_p_base/Q_v_base（缺失报错），但 adapter
+    负责把 None 回退为单位基底；不得改成缺失报错（否则缺省配置无法构建）。
+    """
+    from src.ilqt.mpc_controller import MPCConfig
+    from src.ilqt.objectives.factory import objective_settings_from_config
+
+    settings = objective_settings_from_config(MPCConfig(Q_p_base=None, Q_v_base=None))
+    assert np.allclose(np.asarray(settings["Q_p_base"]), np.eye(3), rtol=0.0, atol=0.0)
+    assert np.allclose(np.asarray(settings["Q_v_base"]), np.eye(3), rtol=0.0, atol=0.0)
+    objective = _build_far_objective(settings)
+    q_p = np.asarray(objective.local_cost.Q_p)  # type: ignore[attr-defined]
+    q_v = np.asarray(objective.local_cost.Q_v)  # type: ignore[attr-defined]
+    assert np.allclose(q_p, 5.0 * np.eye(3), rtol=1e-9, atol=0.0)
+    assert np.allclose(q_v, 3.0 * np.eye(3), rtol=1e-9, atol=0.0)
+
+
+# ---------------------------------------------------------------------------
+# T6 运动权重：显式权重短路、映射拒绝、legacy fallback 来源与 dt 缺失拒绝
+# ---------------------------------------------------------------------------
+_MOTION_WEIGHTS_FIXTURE: dict[str, dict[str, float]] = {
+    "far": {"Q_velocity": 20.001, "Q_control_difference": 0.001, "Q_acceleration": 0.0},
+    "mid": {"Q_velocity": 40.002, "Q_control_difference": 0.002, "Q_acceleration": 0.0},
+    "near": {"Q_velocity": 0.0, "Q_control_difference": 0.0, "Q_acceleration": 0.0},
+}
+
+
+@pytest.mark.parametrize("source", ["explicit", "config"])
+def test_objective_settings_motion_weights_short_circuit_without_dt(
+    source: str,
+) -> None:
+    """已提供运动权重时不得读取 config.dt（显式实参与 config.motion_weights 均短路）。
+
+    旧 ``build_terms`` 只在缺阶段权重时才要求 dt；工厂适配层必须保持同一短路
+    语义，否则显式权重调用者会被无关的 dt 校验挡住。夹具用无 dt 的最小配置
+    对象，确保断言失败时原因唯一。
+    """
+    from src.ilqt.objectives.factory import objective_settings_from_config
+
+    contradictory = {
+        phase: {"Q_velocity": 99.0, "Q_control_difference": 9.0, "Q_acceleration": 0.0}
+        for phase in ("far", "mid", "near")
+    }
+    if source == "explicit":
+        # 对象上放矛盾的 motion_weights：显式实参必须优先（dispatch S3-1）。
+        config = types.SimpleNamespace(
+            R=1e-4, normal_weight=5e5, motion_weights=contradictory
+        )
+        settings = objective_settings_from_config(
+            config, motion_weights=_MOTION_WEIGHTS_FIXTURE
+        )
+    else:
+        config = types.SimpleNamespace(
+            R=1e-4,
+            normal_weight=5e5,
+            motion_weights=_MOTION_WEIGHTS_FIXTURE,
+        )
+        settings = objective_settings_from_config(config)
+
+    assert settings["phases"] == _MOTION_WEIGHTS_FIXTURE
+
+
+def test_objective_settings_mapping_requires_motion_weights() -> None:
+    """映射形式的配置没有 motion_weights 时必须显式报错（不静默回退旧字段）。"""
+    from src.ilqt.objectives.factory import objective_settings_from_config
+
+    with pytest.raises(
+        ValueError, match="映射形式的配置未携带 motion_weights"
+    ):
+        objective_settings_from_config({"R": 1e-4, "normal_weight": 5e5})
+
+
+def test_objective_settings_motion_fallback_keeps_config_cost_source() -> None:
+    """缺省运动权重时：``_pick`` 仍优先显式 ``cost_config=``，legacy 换算用 config.cost_config。
+
+    两者刻意不同：显式覆盖给 R，对象自身的 ``config.cost_config`` 给基底权重。
+    若 fallback 误用显式覆盖，far ``Q_velocity`` 会变成 0.20001（MPCConfig 默认
+    基底 20 × 默认阶段倍率 0.01 + 默认 Q_qddot 贡献），而不是 10.0。
+    """
+    from src.ilqt.mpc_controller import MPCConfig
+    from src.ilqt.objectives.factory import objective_settings_from_config
+
+    config = MPCConfig(
+        cost_config={
+            "Q_qdot_base": 10.0,
+            "Q_qddot_base": 0.0,
+            "Q_du_base": 0.0,
+            "smooth_far": {"Q_qdot_mult": 1.0, "Q_qddot_mult": 0.0, "Q_du_mult": 0.0},
+            "smooth_mid": {"Q_qdot_mult": 1.0, "Q_qddot_mult": 0.0, "Q_du_mult": 0.0},
+            "smooth_near": {"Q_qdot_mult": 1.0, "Q_qddot_mult": 0.0, "Q_du_mult": 0.0},
+        }
+    )
+    settings = objective_settings_from_config(config, cost_config={"R": 0.25})
+    assert float(settings["R"]) == pytest.approx(0.25)
+    phases = settings["phases"]
+    assert float(phases["far"]["Q_velocity"]) == pytest.approx(10.0)  # type: ignore[index]
+    assert float(phases["far"]["Q_control_difference"]) == pytest.approx(0.0)  # type: ignore[index]
+
+
+def test_objective_settings_motion_fallback_missing_dt_rejected() -> None:
+    """无运动权重且无 dt 时保留原 ValueError 文案（不猜默认 dt）。"""
+    from src.ilqt.objectives.factory import objective_settings_from_config
+
+    config = types.SimpleNamespace(R=1e-4, normal_weight=5e5)
+    with pytest.raises(ValueError) as excinfo:
+        objective_settings_from_config(config)
+    assert str(excinfo.value) == "config 缺少 dt，无法解析运动权重"
 
 
 # ---------------------------------------------------------------------------

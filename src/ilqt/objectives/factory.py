@@ -73,8 +73,6 @@ __all__ = [
     "BUILTIN_OBJECTIVE_IDS",
     "DEFAULT_OBJECTIVE_FACTORY",
     "FORMULA_VERSION",
-    "PHASE_FAR_THRESHOLD",
-    "PHASE_MID_THRESHOLD",
     "DefaultObjectiveFactory",
     "build_objective",
     "default_objective_factory",
@@ -93,12 +91,6 @@ BUILTIN_OBJECTIVE_IDS: Final[tuple[str, ...]] = ("tennis_hit", "tennis_joint_ref
 
 #: 目标公式版本（由实现写入，用户不可配置）。
 FORMULA_VERSION: Final[str] = "2"
-
-#: 阶段划分阈值：k_hit > 50 为远段，> 20 为中段，否则近段。
-#: TODO(T6)：Task4 落地 ``cost.select_motion_phase`` 后改委托该入口，
-#: 避免阈值在两处维护（本模块暂保留常量以与现 replan_core 行为一致）。
-PHASE_FAR_THRESHOLD: Final[int] = 50
-PHASE_MID_THRESHOLD: Final[int] = 20
 
 _SUPPORTED_SPEC_VERSION: Final[int] = 1
 _PHASE_NAMES: Final[tuple[str, ...]] = ("far", "mid", "near")
@@ -789,17 +781,6 @@ def _validate_sources_for_build(inputs: ObjectiveInputs) -> None:
 # ---------------------------------------------------------------------------
 # 默认构建函数：只消费 Inputs + context + 线程独占 env
 # ---------------------------------------------------------------------------
-def _select_motion_phase(k_hit: int) -> str:
-    """按 k_hit 选阶段（委托唯一实现 ``cost.select_motion_phase``）。
-
-    阈值本身由 Task4 的配置迁移模块维护（k_hit>50 far、>20 mid、其余 near），
-    本模块不再复制一套阶段判定。
-    """
-    from src.ilqt.cost import select_motion_phase
-
-    return select_motion_phase(k_hit)
-
-
 def _terminal_base_matrix(value: object, *, name: str) -> F64:
     """把 settings 中的终端基底规范化为 (3,3) 只读矩阵。"""
     if isinstance(value, bool):
@@ -1005,9 +986,13 @@ def build_objective(
     if not math.isclose(env_dt, context.dt, rel_tol=0.0, abs_tol=1e-12):
         raise ValueError(f"env.dt={env_dt} 与 context.dt={context.dt} 不一致")
 
+    # 延迟导入：阶段阈值唯一实现在配置层，避免 objectives.factory 与
+    # configuration.objectives 的导入期循环。
+    from src.sim.configuration.objectives import select_motion_phase
+
     settings = inputs.settings
     phases = _settings_mapping(settings, "phases")
-    phase_name = _select_motion_phase(context.k_hit)
+    phase_name = select_motion_phase(context.k_hit)
     phase = _as_mapping(phases[phase_name], name=f"settings.phases.{phase_name}")
     q_velocity = _require_finite_float(phase["Q_velocity"], name=f"settings.phases.{phase_name}.Q_velocity", minimum=0.0)
     q_control_difference = _require_finite_float(
@@ -1550,8 +1535,9 @@ def objective_settings_from_config(
     """把运行期配置汇总为目标 settings 原始映射（交给唯一 normalize 入口）。
 
     接收 ``MPCConfig`` 等对象或 ``ResolvedV12Config.mpc_config`` 映射；只读取
-    影响目标评分的静态参数，不复制 Task4 的运动权重公式（缺失时委托
-    :func:`src.ilqt.cost.motion_weights_for_config`）。
+    影响目标评分的静态参数，不复制 Task4 的运动权重公式（缺失时委托配置层
+    :func:`src.sim.configuration.objectives.resolve_mpc_config_motion_weights`，
+    并沿用直接 ``MPCConfig`` 调用者的原 ``config.cost_config`` 来源）。
     """
     config_is_mapping = isinstance(config, Mapping)
     config_map: Mapping[str, object] = (
@@ -1583,9 +1569,20 @@ def objective_settings_from_config(
                 "映射形式的配置未携带 motion_weights；请同时传入 motion_weights="
                 "（ResolvedV12Config.cost_config['motion_weights']）"
             )
-        from src.ilqt.cost import motion_weights_for_config
+        # 延迟导入避免 objectives.factory 与 configuration.objectives 的
+        # 导入期循环；换算公式只在配置层维护一份。
+        from src.sim.configuration.objectives import (
+            resolve_mpc_config_motion_weights,
+        )
 
-        motion_weights = motion_weights_for_config(config)
+        dt = getattr(config, "dt", None)
+        if dt is None:
+            raise ValueError("config 缺少 dt，无法解析运动权重")
+        motion_weights, _report = resolve_mpc_config_motion_weights(
+            config,
+            getattr(config, "cost_config", None),
+            dt=float(dt),
+        )
     if isinstance(motion_weights, Mapping):
         phases = {
             phase: dict(_as_mapping(motion_weights[phase], name=f"motion_weights.{phase}"))

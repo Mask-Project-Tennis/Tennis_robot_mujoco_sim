@@ -192,10 +192,10 @@ class SmoothnessTerm:
     实现 SmoothnessMixin（仅此项需要 set_u_prev）与 SmoothnessScaleUpdatable
     （旧脚本/Tube 包装的显式缩放入口；V12 生产规划期不再调度）。
 
-    统一目标装配：生产路径经 ``build_production_terms`` 将本项拆成
-    ``JointVelocityTerm``（Q_qdot/Q_qddot）+ ``ControlDifferencePenalty``
-    （Q_du 跨步项）；旧 ``HittingCost`` 体系里的内联平滑实现已删除，
-    本类即唯一实现。
+    统一目标装配：旧 ``CompositeCost`` 经 :func:`build_legacy_objective` 把本项
+    拆成 ``JointVelocityTerm``（速度项）+ ``ControlDifferencePenalty``（Q_du
+    目标外层跨步项）；现行生产路径由目标工厂直接装配 ``JointVelocityTerm``，
+    不经过本类。旧 ``HittingCost`` 体系里的内联平滑实现已删除，本类即唯一实现。
 
     None 语义（对齐 ControlEffortTerm）：Q_qdot=Q_qddot=0 时 l_x=l_xx=None；
     Q_du=0 时 l_u=l_uu=None。基于基础权重判定（0*scale 恒为 0，稳定）。

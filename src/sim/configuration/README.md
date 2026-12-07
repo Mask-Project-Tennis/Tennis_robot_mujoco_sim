@@ -74,14 +74,15 @@ cost:
   `W_control_difference = Q_du*m_du`；旧键迁移不推导离散加速度项
   （`W_acceleration = 0`），新定义可直接给出非负有限 `Q_acceleration`
   （本批生产默认仍为 0，是否可用由 objectives 工厂在 `prepare` 期声明）；
-- 阶段划分沿用 replan 既有源码事实：`k_hit > 50` 为 far、`k_hit > 20` 为
-  mid、其余为 near（与 `MPCConfig.near_threshold` 无关）；生产侧请用
+- 阶段划分规则唯一实现在 `objectives.py::select_motion_phase`：`k_hit > 50` 为 far、
+  `k_hit > 20` 为 mid、其余为 near（与 `MPCConfig.near_threshold` 无关）；生产侧请用
   `MotionWeights.for_hit_step(k_hit)`，不要复制阈值；
 - 显式同时提供旧键与新定义直接 `ValueError`（拒绝双源）；旧键的默认/基线
   来源（`default.yaml`/`v5_active_hit.yaml`/`mpc.yaml`/V12 字面量）不算显式
   冲突；未知键、NaN/Inf、负权重、`dt<=0` 均早失败；
 - 规范化快照读取后不再迁移（幂等），权重 dataclass 冻结、构建后不可变；
-- 直接 `MPCConfig` / 旧 `build_production_cost`（兼容/测试入口）调用者复用同一公式：
+- 直接 `MPCConfig` 调用者（真机 runner / 旧脚本）与目标工厂缺失 `motion_weights`
+  时的回退路径复用同一公式：
 
 ```python
 from src.sim.configuration.objectives import resolve_mpc_config_motion_weights

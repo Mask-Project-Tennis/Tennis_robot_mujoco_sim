@@ -6,14 +6,14 @@
    速度残差对 q 的依赖不可丢弃：完整速度雅可比 J_v=[J_vq, J_p] 进入一阶
    导数与 q-qdot 交叉块；第七 q/qdot 变化不能被忽略（lx[6]/lx[13] 非零且
    与 FD 一致）。二阶为显式标记的 Gauss-Newton 近似，只验对称/维数/约定。
-2. ``test_running_*``：生产四运行项（ControlEffort/Smoothness/TcpSoft/
+2. ``test_running_*``：生产四运行项（ControlEffort/JointVelocity/TcpSoft/
    QdotLimit）的 lx (2n,)/lu (n,)/lxx (2n,2n)/luu (n,n)/l_ux (n,2n) 形状
    与数值；TcpSoft hinge 激活区使用完整速度雅可比（q 块非零，含 FD 与
    GN Hessian 公式对照）；精确二次项的二阶导数精确对照。
-3. ``test_factory_*``：build_production_cost 维度全部取自 env（不依赖
-   cost term 默认 6）；新增 keyword-only cost_config 消费 task YAML
-   权重（键名以 MPCConfig/TubeConfig 字段与 3.1 YAML 已有键为准），
-   RM65 缺省路径（cost_config=None）行为不变。
+3. ``test_factory_*``：现行 ``DefaultObjectiveFactory`` 唯一装配路径
+   （prepare→ObjectiveInputs→context→build_objective）的维度全部取自
+   env/context（不依赖 cost term 默认 6）；RM65 缺省数值路径（终端调度
+   全 1，不放大）不变。
 4. ``test_tube_*`` / ``test_softmin_*``：Tube 走廊 hinge（远离转折处）
    与 softmin 终端聚合的一阶导数 FD 对照（全 Q_v，含 q 块与交叉块）；
    softmin 只替换击球终端，额外终端项在 none/tube_only/softmin_only/full
@@ -37,15 +37,15 @@ from __future__ import annotations
 import atexit
 import shutil
 import tempfile
+from collections.abc import Callable
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
-from typing import Callable
 
 import numpy as np
 import pytest
 
-from src.ilqt.cost import CompositeCost, FKContext, build_production_cost
+from src.ilqt.cost import CompositeCost, FKContext
 from src.ilqt.cost_terms import (
     ControlEffortTerm,
     QdotLimitTerm,
@@ -53,8 +53,14 @@ from src.ilqt.cost_terms import (
     TcpSoftTerm,
     TerminalHitTerm,
 )
-from src.ilqt.mpc_controller import MPCConfig
-from src.ilqt.robot_limits import RobotLimits
+from src.ilqt.objectives import PlanningObjective
+from src.ilqt.objectives.factory import (
+    DefaultObjectiveFactory,
+    ObjectiveBuildContext,
+    default_objective_spec,
+    env_joint_names,
+    objective_settings_from_config,
+)
 from src.ilqt.tube_cost import TubeHittingCostWrapper
 from src.ilqt.tube_types import HittingTube, TubeConfig
 from src.robot.model_binding import bind_robot_model
@@ -390,16 +396,22 @@ def _terminal_composite(
     )
 
 
-def _make_limits(n: int, max_tcp_speed: float) -> RobotLimits:
-    """构造 n 维试验限位（阈值来源，不做执行约束）。"""
-    return RobotLimits(
-        q_lower=np.full(n, -3.0),
-        q_upper=np.full(n, 3.0),
-        qdot_max=np.full(n, 3.0),
-        qddot_max=np.full(n, 50.0),
-        u_min=np.full(n, -20.0),
-        u_max=np.full(n, 20.0),
-        max_tcp_speed=max_tcp_speed,
+def _tcp_term(case: CostCase, threshold_ratio: float) -> TcpSoftTerm:
+    """按“倍率×当前 TCP 速度”构造独立 TcpSoftTerm（不修改产品实例私有字段）。
+
+    Args:
+        case: 测试用例。
+        threshold_ratio: 阈值相对当前 TCP 速度的倍率。
+    """
+    env = case.env
+    n = case.n
+    env.set_arm_state(case.x)
+    speed = float(np.linalg.norm(env.get_ee_vel()))
+    return TcpSoftTerm(
+        Q_tcp_soft=300.0,
+        tcp_threshold=threshold_ratio * speed,
+        NQ=n,
+        NX=2 * n,
     )
 
 
@@ -685,8 +697,9 @@ def test_tcp_soft_gradient_full_fd(case_name: str) -> None:
     合同（T3）：
     - 一阶：∂l/∂x = Q·excess·J_vᵀ·v̂（J_v=[J_vq, J_p] 完整速度雅可比）；
     - 二阶：Gauss-Newton 近似 Q·J_vᵀ(v̂v̂ᵀ)J_v（仅激活集，阈值面单侧定义）。
-    用 build_production_cost 组装后把内部 ``_threshold`` 改为 0.5×当前 TCP
-    速度以激活 hinge，且两侧测试点距阈值留出步长（不做跨阈值 FD）。
+    直接构造独立 ``TcpSoftTerm``（Q=300、NQ/NX 显式、阈值分别为
+    0.5/2/0.25 倍当前 TCP 速度），不在产品实例上改 ``_threshold``；
+    两侧测试点距阈值留出步长（不做跨阈值 FD）。
     """
     case = _case(case_name)
     env = case.env
@@ -697,25 +710,21 @@ def test_tcp_soft_gradient_full_fd(case_name: str) -> None:
     v_ee = env.get_ee_vel().copy()
     speed = float(np.linalg.norm(v_ee))
     assert speed > 1e-6
-    cost = build_production_cost(
-        env,
-        MPCConfig(Q_tcp_soft=300.0, Q_qdot_limit=0.0),
-        _make_limits(n, 10.0),
-        p_hit=env.get_ee_pos() + np.array([0.05, -0.03, 0.02]),
-        v_hit=v_ee + np.array([0.2, -0.4, 0.1]),
-        n_des=np.array([0.0, 0.0, 1.0]),
-        Q_p_mat=np.diag([500.0, 400.0, 300.0]),
-        Q_v_mat=np.diag([50.0, 40.0, 30.0]),
-    )
-    tcp_terms = [t for t in cost.running_terms if isinstance(t, TcpSoftTerm)]
-    assert len(tcp_terms) == 1
-    tcp = tcp_terms[0]
+    fk = FKContext(env)
 
     # 阈值 = 0.5×当前速度 → 激活且远离阈值面（值/梯度有限）
-    tcp._threshold = 0.5 * speed  # type: ignore[attr-defined]
-    lx, _, _, _, _ = cost.running_derivatives(x, u, k=5)
+    tcp = _tcp_term(case, 0.5)
+    fk.update(x)
+    lx = tcp.running_derivatives(x, u, 5, fk).l_x
+    assert lx is not None
     dx = _random_direction(2 * n, _RNG_SEED + 111)
-    fd = _fd_directional(lambda x_: cost.running_cost(x_, u, k=5), x, dx)
+
+    def _tcp_running_cost(x_: np.ndarray) -> float:
+        """先刷新 FK 再计值（独立 term 不隐式更新 FK 缓存）。"""
+        fk.update(x_)
+        return tcp.running_cost(x_, u, 5, fk)
+
+    fd = _fd_directional(_tcp_running_cost, x, dx)
     _assert_contract_directional_close(
         float(lx @ dx), fd, f"{case_name} TcpSoft 激活区全梯度"
     )
@@ -725,11 +734,11 @@ def test_tcp_soft_gradient_full_fd(case_name: str) -> None:
 
     # 独立 FD 雅可比（J_p 来自 get_ee_jacp 语义、J_vq 来自独立中心差分）
     # 重算 GN 公式逐块对照（不使用 FKContext.velocity_jacobian）
-    cost.fk.update(x)  # FD 后 fk 缓存已失效，先恢复到参考点
+    fk.update(x)  # FD 后 fk 缓存已失效，先恢复到参考点
     J_p = env.get_ee_jacp()
     J_vq = _fd_velocity_jacobian_q(env, x, _FD_EPS)
     J_v = np.column_stack([J_vq, J_p])
-    d = tcp.running_derivatives(x, u, 5, cost.fk)
+    d = tcp.running_derivatives(x, u, 5, fk)
     v_hat = v_ee / speed
     excess = speed - tcp._threshold  # type: ignore[attr-defined]
     expected_lx = tcp._Q * excess * (J_v.T @ v_hat)  # type: ignore[attr-defined]
@@ -739,17 +748,17 @@ def test_tcp_soft_gradient_full_fd(case_name: str) -> None:
     np.testing.assert_allclose(d.l_xx, expected_lxx, rtol=2e-3, atol=1e-6)
 
     # 阈值两侧：远高于速度 → hinge 未激活，值/梯度恰为零
-    tcp._threshold = 2.0 * speed  # type: ignore[attr-defined]
-    cost.fk.update(x)
-    assert tcp.running_cost(x, u, 5, cost.fk) == 0.0
-    d_off = tcp.running_derivatives(x, u, 5, cost.fk)
+    tcp_off = _tcp_term(case, 2.0)
+    fk.update(x)
+    assert tcp_off.running_cost(x, u, 5, fk) == 0.0
+    d_off = tcp_off.running_derivatives(x, u, 5, fk)
     np.testing.assert_allclose(d_off.l_x, 0.0, atol=0.0)
     np.testing.assert_allclose(d_off.l_xx, 0.0, atol=0.0)
     # 低阈值 → 激活，值/梯度有限且非零
-    tcp._threshold = 0.25 * speed  # type: ignore[attr-defined]
-    cost.fk.update(x)
-    c_on = tcp.running_cost(x, u, 5, cost.fk)
-    d_on = tcp.running_derivatives(x, u, 5, cost.fk)
+    tcp_on = _tcp_term(case, 0.25)
+    fk.update(x)
+    c_on = tcp_on.running_cost(x, u, 5, fk)
+    d_on = tcp_on.running_derivatives(x, u, 5, fk)
     assert np.isfinite(c_on) and c_on > 0.0
     assert np.all(np.isfinite(d_on.l_x)) and np.all(np.isfinite(d_on.l_xx))
     assert np.linalg.norm(d_on.l_x) > 0.0
@@ -764,7 +773,7 @@ def test_running_hessian_exact_quadratic_terms(case_name: str) -> None:
     cost = _production_composite(case)
     u = np.full(n, 0.3)
     cost.set_u_prev(np.zeros(n))
-    lx, lu, lxx, lux, luu = cost.running_derivatives(case.x, u, k=5)
+    _, _, lxx, lux, luu = cost.running_derivatives(case.x, u, k=5)
     np.testing.assert_allclose(luu, 0.02 * np.eye(n) + 0.2 * np.eye(n), rtol=1e-12)
     scale = 0.05 + 0.01 / (case.env.dt**2)
     np.testing.assert_allclose(lxx[n:, n:], scale * np.eye(n), rtol=1e-12)
@@ -772,155 +781,218 @@ def test_running_hessian_exact_quadratic_terms(case_name: str) -> None:
     np.testing.assert_allclose(lux, 0.0, atol=1e-12)
 
 
-# ---------- 3. 工厂维度与 task cost_config 消费 ----------
+# ---------- 3. 现行工厂维度与权重消费（唯一装配路径） ----------
+
+
+def _factory_settings(
+    *,
+    q_control_difference: float = 0.0,
+    tcp_qdot_terms: bool = False,
+) -> dict:
+    """构造现行目标工厂 settings：权重显式给出，终端调度全 1（不放大）。
+
+    Args:
+        q_control_difference: 各阶段控制差分权重（0=不增广）。
+        tcp_qdot_terms: 是否启用 TCP 软惩罚与 qdot 限位两个运行项。
+    """
+    phases = {
+        stage: {
+            "Q_velocity": 20.001,
+            "Q_control_difference": q_control_difference,
+            "Q_acceleration": 0.0,
+        }
+        for stage in ("far", "mid", "near")
+    }
+    settings: dict = {
+        "R": 0.03,
+        "normal_weight": 123.0,
+        "Q_p_base": 7.0,
+        "Q_v_base": 3.0,
+        "terminal_schedule": {
+            "Q_p_scale_far": 1.0,
+            "Q_v_scale_far": 1.0,
+            "Q_p_scale_near": 1.0,
+            "Q_v_scale_near": 1.0,
+            "sigmoid_center": 0.10,
+            "sigmoid_width": 0.03,
+        },
+        "phases": phases,
+        "r_decay": {"use_r_decay": False, "ratio": 0.4},
+    }
+    if tcp_qdot_terms:
+        settings["Q_tcp_soft"] = 300.0
+        settings["tcp_soft_ratio"] = 0.8
+        settings["Q_qdot_limit"] = 150.0
+        settings["qdot_limit_ratio"] = 0.8
+    return settings
+
+
+def _build_factory_objective(
+    case: CostCase,
+    settings: dict,
+    *,
+    k_hit: int = 5,
+    horizon: int = 3,
+    limits: dict | None = None,
+) -> PlanningObjective:
+    """按现行唯一装配路径构建目标：prepare→ObjectiveInputs→build_objective。
+
+    Args:
+        case: 测试用例（env 与参考状态）。
+        settings: 目标专属 settings（显式权重，终端调度全 1）。
+        k_hit: 规划命中步（阶段选择）。
+        horizon: 局部代价步数。
+        limits: 投影后的 limits 映射（TCP/qdot 项启用时提供）。
+    """
+    env = case.env
+    env.set_arm_state(case.x)
+    p_hit = env.get_ee_pos().copy() + np.array([0.02, 0.01, -0.01])
+    joint_names = env_joint_names(env)
+    factory = DefaultObjectiveFactory()
+    inputs = factory.prepare(
+        default_objective_spec(),
+        dt=env.dt,
+        joint_names=joint_names,
+        actuator_mode="torque",
+        settings=settings,
+        base_dir=REPO_ROOT,
+    )
+    context = ObjectiveBuildContext(
+        request_step=0,
+        dt=env.dt,
+        horizon=horizon,
+        horizon_full=horizon,
+        nq=env.NQ,
+        nx=env.NX,
+        nu=env.NU,
+        joint_names=joint_names,
+        actuator_mode="torque",
+        k_hit=k_hit,
+        x_current=case.x,
+        p_hit=p_hit,
+        p_schedule=p_hit,
+        v_hit=np.zeros(3),
+        n_des=np.array([0.0, 0.0, 1.0]),
+        tube=None,
+        ablation_mode="none",
+        limits={} if limits is None else limits,
+    )
+    return factory(inputs, context, env)
 
 
 @pytest.mark.parametrize("case_name", _ALL_CASES)
 def test_factory_dims_come_from_env(case_name: str) -> None:
-    """工厂显式传 NQ/NX/NU：终端/运行导数缓冲维数全部随 env（n=7 非 6）。"""
+    """现行工厂显式传 NQ/NX/NU：运行/终端导数缓冲维数全部随 env（n=7 非 6）。
+
+    显式激活速度/TCP/Qdot 三个运行项分支（避免零项漏掉维度分支），并把局部
+    物理维度 (2n, ...) 与 Qdu 增广后的求解器维度 (NX+NU, ...) 分开断言。
+    """
     case = _case(case_name)
     n = case.n
     env = case.env
     env.set_arm_state(case.x)
-    p_hit = env.get_ee_pos() + np.array([0.02, 0.01, -0.01])
-    cost = build_production_cost(
-        env,
-        MPCConfig(),
-        _make_limits(n, 10.0),
-        p_hit=p_hit,
-        v_hit=np.array([0.0, -1.0, 0.0]),
-        n_des=np.array([0.0, 0.0, 1.0]),
-        Q_p_mat=np.eye(3) * 100.0,
-        Q_v_mat=np.eye(3) * 10.0,
+    limits = {"max_tcp_speed": 10.0, "qdot_max": np.full(n, 3.0)}
+    objective = _build_factory_objective(
+        case,
+        _factory_settings(q_control_difference=0.1, tcp_qdot_terms=True),
+        limits=limits,
     )
+    local = objective.local_cost
+    assert {type(t).__name__ for t in local.running_terms} >= {
+        "JointVelocityTerm",
+        "TcpSoftTerm",
+        "QdotLimitTerm",
+    }
     u = np.full(n, 0.1)
-    lx, lu, lxx, lux, luu = cost.running_derivatives(case.x, u, k=3)
-    tlx, tlxx = cost.terminal_derivatives(case.x)
+    lx, lu, lxx, lux, luu = local.running_derivatives(case.x, u, k=3)
+    tlx, tlxx = local.terminal_derivatives(case.x)
     assert lx.shape == (2 * n,) and lu.shape == (n,)
     assert lxx.shape == (2 * n, 2 * n) and luu.shape == (n, n)
     assert lux.shape == (n, 2 * n)
     assert tlx.shape == (2 * n,) and tlxx.shape == (2 * n, 2 * n)
+    assert env.NX == 2 * n and env.NU == n
     # 各运行项导数缓冲维数与 env 一致（异常时上方求和即广播报错，此为显式断言）
-    for t in cost.running_terms:
-        d = t.running_derivatives(case.x, u, 3, cost.fk)
+    for t in local.running_terms:
+        d = t.running_derivatives(case.x, u, 3, local.fk)
         if d.l_x is not None:
             assert d.l_x.shape == (2 * n,)
         if d.l_u is not None:
             assert d.l_u.shape == (n,)
+        if d.l_xx is not None:
+            assert d.l_xx.shape == (2 * n, 2 * n)
+    for t in local.terminal_terms:
+        d_term = t.terminal_derivatives(case.x, local.fk)
+        if d_term.l_x is not None:
+            assert d_term.l_x.shape == (2 * n,)
+        if d_term.l_xx is not None:
+            assert d_term.l_xx.shape == (2 * n, 2 * n)
+    # Qdu 增广后的求解器维度与局部物理维度分开（局部 NX vs NX+NU）
+    n_steps = 3
+    X = np.zeros((n_steps + 1, env.NX))
+    U = np.zeros((n_steps, env.NU))
+    As = np.tile(np.eye(env.NX), (n_steps, 1, 1))
+    Bs = np.zeros((n_steps, env.NX, env.NU))
+    assert objective.requirements(n_steps).needs_control_augmentation is True
+    problem = objective.prepare(X, U, As, Bs)
+    assert problem.Z.shape == (n_steps + 1, env.NX + env.NU)
+    assert problem.physical_nx == env.NX
+    assert problem.stage_derivatives[0][0].shape == (env.NX + env.NU,)
 
 
 def test_factory_rm65_default_unchanged_without_cost_config() -> None:
-    """cost_config=None（缺省）：权重全部取自 config，RM65 数值路径不变。"""
+    """缺省路径：adapter→prepare→build，终端调度显式全 1，基底数值不变。
+
+    原容差（默认 rtol=1e-7/atol=0）与 ``Q_n`` 精确相等断言保留；
+    synthetic6 不是 RM65 数值金标准，只测维度/消费语义。
+    """
+    from src.ilqt.mpc_controller import MPCConfig
+
     case = _synth6_case()
     env = case.env
     env.set_arm_state(case.x)
     config = MPCConfig(
-        R=0.03, Q_qdot_base=0.02, Q_qddot_base=0.01,
-        Q_du_base=0.1, Q_tcp_soft=0.0, Q_qdot_limit=0.0,
+        R=0.03,
+        Q_qdot_base=0.02,
+        Q_qddot_base=0.01,
+        Q_du_base=0.1,
+        Q_tcp_soft=0.0,
+        Q_qdot_limit=0.0,
         normal_weight=123.0,
+        Q_p_base=np.full(3, 7.0),
+        Q_v_base=np.full(3, 3.0),
     )
-    cost = build_production_cost(
-        env,
-        config,
-        _make_limits(6, 10.0),
-        p_hit=env.get_ee_pos() + np.array([0.05, 0.0, 0.0]),
-        v_hit=np.zeros(3),
-        n_des=np.array([0.0, 0.0, 1.0]),
-        Q_p_mat=np.eye(3) * 7.0,
-        Q_v_mat=np.eye(3) * 3.0,
-    )
-    term = cost.terminal_terms[0]
+    settings = objective_settings_from_config(config)
+    settings["terminal_schedule"] = {
+        "Q_p_scale_far": 1.0,
+        "Q_v_scale_far": 1.0,
+        "Q_p_scale_near": 1.0,
+        "Q_v_scale_near": 1.0,
+        "sigmoid_center": 0.10,
+        "sigmoid_width": 0.03,
+    }
+    objective = _build_factory_objective(case, settings)
+    term = objective.local_cost.hit_term
+    assert term is not None
     np.testing.assert_allclose(term.Q_p, 7.0 * np.eye(3))
     np.testing.assert_allclose(term.Q_v, 3.0 * np.eye(3))
     assert term.Q_n == 123.0
-    ctrl = cost.running_terms[0]
+    ctrl = objective.local_cost.running_terms[0]
     u = np.full(6, 0.5)
-    d = ctrl.running_derivatives(case.x, u, 0, cost.fk)
+    d = ctrl.running_derivatives(case.x, u, 0, objective.local_cost.fk)
     np.testing.assert_allclose(d.l_u, 0.03 * u)
     np.testing.assert_allclose(d.l_uu, 0.03 * np.eye(6))
 
 
-def test_factory_cost_config_overrides_weights() -> None:
-    """cost_config 以 MPCConfig 字段名覆盖机器人专属权重（task YAML 口径）。"""
-    case = _synth6_case()
-    env = case.env
-    env.set_arm_state(case.x)
-    config = MPCConfig()  # RM65 缺省值
-    cost = build_production_cost(
-        env,
-        config,
-        _make_limits(6, 10.0),
-        p_hit=env.get_ee_pos(),
-        v_hit=np.zeros(3),
-        n_des=None,
-        Q_p_mat=None,
-        Q_v_mat=None,
-        cost_config={
-            "Q_p": 2000.0,            # 3.1 YAML cost_config 终端位置基准（标量）
-            "Q_v": np.array([9.0, 8.0, 7.0]),  # (3,) 对角
-            "normal_weight": 2.0e5,   # MPCConfig 字段名
-            "R": 0.5,
-            "Q_qdot_base": 0.1,
-            "Q_du_base": 0.2,
-            "tube": {"softmin_beta": 5.0, "Q_p_tube": 50000.0},  # TubeConfig 字段名
-        },
-    )
-    term = cost.terminal_terms[0]
-    np.testing.assert_allclose(term.Q_p, 2000.0 * np.eye(3))
-    np.testing.assert_allclose(term.Q_v, np.diag([9.0, 8.0, 7.0]))
-    assert term.Q_n == 2.0e5
-    ctrl = cost.running_terms[0]
-    u = np.full(6, 0.5)
-    d = ctrl.running_derivatives(case.x, u, 0, cost.fk)
-    np.testing.assert_allclose(d.l_u, 0.5 * u)
-
-
-def test_factory_cost_config_rejects_unknown_keys() -> None:
-    """cost_config 未知键（含杜撰键/不支持的别名）快速失败，不静默忽略。"""
-    case = _synth6_case()
-    env = case.env
-    env.set_arm_state(case.x)
-    with pytest.raises(ValueError, match="Q_p_base"):
-        # Q_p_base 是 replan_core 调度口径，不在此消费（避免与 Q_p_mat 流歧义）
-        build_production_cost(
-            env, MPCConfig(), _make_limits(6, 10.0),
-            p_hit=env.get_ee_pos(), v_hit=np.zeros(3), n_des=None,
-            Q_p_mat=np.eye(3), Q_v_mat=np.eye(3),
-            cost_config={"Q_p_base": 100.0},
-        )
-    with pytest.raises(ValueError, match="terminal_position_weight"):
-        build_production_cost(
-            env, MPCConfig(), _make_limits(6, 10.0),
-            p_hit=env.get_ee_pos(), v_hit=np.zeros(3), n_des=None,
-            Q_p_mat=np.eye(3), Q_v_mat=np.eye(3),
-            cost_config={"terminal_position_weight": 100.0},  # 杜撰键
-        )
-    with pytest.raises(ValueError, match="tube.*Q_p_tub"):
-        build_production_cost(
-            env, MPCConfig(), _make_limits(6, 10.0),
-            p_hit=env.get_ee_pos(), v_hit=np.zeros(3), n_des=None,
-            Q_p_mat=np.eye(3), Q_v_mat=np.eye(3),
-            cost_config={"tube": {"Q_p_tub": 1.0}},  # TubeConfig 无此字段（拼写错）
-        )
-
-
-def test_factory_requires_terminal_weights_either_way() -> None:
-    """Q_p_mat=None 且 cost_config 无 Q_p/Q_v 时拒绝构造（不静默零权重）。"""
-    case = _synth6_case()
-    env = case.env
-    env.set_arm_state(case.x)
-    with pytest.raises(ValueError, match="Q_p"):
-        build_production_cost(
-            env, MPCConfig(), _make_limits(6, 10.0),
-            p_hit=env.get_ee_pos(), v_hit=np.zeros(3), n_des=None,
-            Q_p_mat=None, Q_v_mat=np.eye(3),
-        )
-    with pytest.raises(ValueError, match="Q_v"):
-        build_production_cost(
-            env, MPCConfig(), _make_limits(6, 10.0),
-            p_hit=env.get_ee_pos(), v_hit=np.zeros(3), n_des=None,
-            Q_p_mat=np.eye(3), Q_v_mat=None,
-        )
+# 旧 ``test_factory_cost_config_overrides_weights`` / ``test_factory_cost_config_rejects_unknown_keys``
+# / ``test_factory_requires_terminal_weights_either_way`` 的责任已合并到
+# ``tests/test_objective_factory.py`` 的 settings 规范化与 adapter 用例：
+# 覆盖权重（Qp=2000I、Qv=diag(9,8,7)、Qn=2e5、R=.5）走
+# ``test_objective_settings_cost_config_r_normal_and_terminal_effective_values``；
+# 未知键（terminal_position_weight / tube.Q_p_tub）与缺失 Q_p_base/Q_v_base
+# 由 ``test_normalize_settings_rejects_unknown_missing_or_invalid`` 覆盖；
+# adapter 的 None→eye(3) 回退合同由
+# ``test_objective_settings_adapter_terminal_bases_fall_back_to_eye`` 保留。
+# 旧入口特有的“cost_config 不许 Q_p_base”语义随旧签名退出。
 
 
 def test_cost_term_dimension_params_are_keyword_only() -> None:
