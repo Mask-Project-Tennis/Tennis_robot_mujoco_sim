@@ -171,19 +171,19 @@ def _install_captures(monkeypatch: pytest.MonkeyPatch) -> _Captures:
     def _capture_run(
         self: Any,
         max_steps: int = 500,
-        first_plan_flight: bool = False,
         *,
         deadline_monotonic: float | None = None,
+        simulation_dt: float | None = None,
     ) -> dict[str, Any]:
-        # B4/S11：EpisodeRunner.run 新增仅关键字软 deadline；这里记录并原样转发，
-        # 既有运行时恢复断言（max_steps/first_plan_flight）不变。
-        captures.last["first_plan_flight"] = bool(first_plan_flight)
+        # B4/S11：EpisodeRunner.run 新增仅关键字软 deadline；B2/S6 退休首飞、
+        # B1/S1 新增仅关键字显式仿真步长。这里记录并原样转发。
+        captures.last["simulation_dt"] = simulation_dt
         captures.last["deadline_monotonic"] = deadline_monotonic
         return real_run(
             self,
             max_steps=max_steps,
-            first_plan_flight=first_plan_flight,
             deadline_monotonic=deadline_monotonic,
+            simulation_dt=simulation_dt,
         )
 
     monkeypatch.setattr(v12_episode_module, "build_v12_robot", _build_bundle)
@@ -241,7 +241,8 @@ def test_saved_runtime_overrides_are_consumed_by_real_execution(
         dt=dt,
     )
     assert first_record["always_collision"] is True
-    assert first_record["first_plan_flight"] is False
+    # B2/S6：首规划飞行退休后，普通执行仍显式声明仿真步长。
+    assert first_record["simulation_dt"] == pytest.approx(float(config.dt))
 
     # 来球扰动的实际消费值：首帧球位置相对 serve.p0 偏移 0.2 m。
     serve_p0 = np.asarray(first.metrics["serve"]["p0"], dtype=np.float64)
@@ -259,6 +260,8 @@ def test_saved_runtime_overrides_are_consumed_by_real_execution(
     assert saved["dq_max_fraction"]["effective"] == pytest.approx(0.2)
     assert saved["ball_speed_perturb_pct"] == pytest.approx(10.0)
     assert saved["always_collision"] is True
+    # B2/S6：新产物不再写出退休的 first_plan_flight 覆盖键。
+    assert "first_plan_flight" not in saved
 
     restored = config_from_dict(payload)
     second = run_v12_episode(restored)
@@ -281,7 +284,6 @@ def test_saved_runtime_overrides_are_consumed_by_real_execution(
         second_record["mpc_limits"].dq_max, saved["dq_max"]
     )
     assert second_record["always_collision"] is True
-    assert second_record["first_plan_flight"] is False
     assert np.allclose(
         second_record["sim_init_q"], first_record["sim_init_q"], rtol=0.0, atol=0.0
     )
@@ -326,8 +328,6 @@ def test_explicit_false_zero_and_none_override_saved(
         rtol=0.0,
         atol=1e-12,
     )
-    assert record["first_plan_flight"] is False
-
     runtime = third.config.runtime_overrides
     assert runtime["max_tcp"]["requested"] == 0.0
     assert runtime["max_tcp"]["effective"] is None
@@ -440,12 +440,10 @@ def test_cli_forwards_only_explicit_argv_keys() -> None:
         "--dq-max-fraction", "0.2",
         "--always-collision",
         "--ball-speed-perturb-pct", "10",
-        "--no-freeze-first-plan",
     ]
     args = parser.parse_args(argv)
     options = v12._runtime_explicit_options(parser, args, argv)
     assert options == {
-        "first_plan_flight": True,
         "always_collision": True,
         "ball_speed_perturb_pct": 10.0,
         "max_tcp": 0.45,
@@ -457,6 +455,29 @@ def test_cli_forwards_only_explicit_argv_keys() -> None:
     limits_args = parser.parse_args(limits_argv)
     limits_options = v12._runtime_explicit_options(parser, limits_args, limits_argv)
     assert limits_options == {"limits_config": Path("configs/real_robot.yaml")}
+
+
+# ── 4b. B2/S6 退休键：旧保存配置的规范化与拒绝 ────────────────────────
+
+
+def test_retired_first_plan_flight_saved_value_is_normalized_or_rejected() -> None:
+    """旧 artifact 的首飞覆盖：缺省/None/严格 False 移除，True 或结构拒绝。"""
+    base: dict[str, Any] = {"always_collision": True}
+    for retired in (None, False):
+        resolved = resolve_runtime_overrides({}, {**base, "first_plan_flight": retired})
+        assert "first_plan_flight" not in resolved
+        assert resolved["always_collision"] is True
+
+    # 缺省同样不写回/不注入。
+    assert "first_plan_flight" not in resolve_runtime_overrides({}, base)
+
+    for invalid in (True, {"requested": True, "effective": True}, "true", 1):
+        with pytest.raises(ValueError, match="first_plan_flight"):
+            resolve_runtime_overrides({}, {**base, "first_plan_flight": invalid})
+
+    # 新显式覆盖（Python 参数路径）以正常未知键参数错误失败。
+    with pytest.raises(ValueError, match="first_plan_flight"):
+        resolve_runtime_overrides({"first_plan_flight": False}, base)
 
 
 # ── 5. 显式新 limits 文件：不得叠加旧 effective ────────────────────────

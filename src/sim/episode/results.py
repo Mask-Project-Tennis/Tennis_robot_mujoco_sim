@@ -332,7 +332,6 @@ def _model_dependency_manifest(bundle: V12RobotBundle) -> list[dict[str, Any]]:
 
 def _explicit_runtime_options(
     *,
-    first_plan_flight: bool | UnsetType,
     always_collision: bool | UnsetType,
     ball_speed_perturb_pct: float | UnsetType,
     fixed_direction: bool | UnsetType,
@@ -345,7 +344,6 @@ def _explicit_runtime_options(
     """收集调用方「真正传入」的运行时覆盖键（F01）。
 
     Args:
-        first_plan_flight: 首规划飞行开关；``UNSET`` 表示未传。
         always_collision: 球-拍碰撞常开开关；``UNSET`` 表示未传。
         ball_speed_perturb_pct: 球速耦合扰动百分比；``UNSET`` 表示未传。
         fixed_direction: 固定随挥方向开关；``UNSET`` 表示未传。
@@ -359,7 +357,6 @@ def _explicit_runtime_options(
         仅含显式键的字典（可空字段保留显式 ``None``）。
     """
     candidates: dict[str, Any] = {
-        "first_plan_flight": first_plan_flight,
         "always_collision": always_collision,
         "ball_speed_perturb_pct": ball_speed_perturb_pct,
         "fixed_direction": fixed_direction,
@@ -376,7 +373,6 @@ def _explicit_runtime_options(
     }
     # 非可空字段的显式 None 等价于「未提供」：继续继承已保存值/默认
     for key in (
-        "first_plan_flight",
         "always_collision",
         "ball_speed_perturb_pct",
         "fixed_direction",
@@ -399,7 +395,6 @@ def _runtime_option_overrides(
     *,
     ball_speed_perturb_pct: float,
     always_collision: bool,
-    first_plan_flight: bool,
     fixed_direction: bool,
     hit_direction: tuple[float, float, float] | None,
 ) -> dict[str, Any]:
@@ -411,7 +406,6 @@ def _runtime_option_overrides(
     Args:
         ball_speed_perturb_pct: 球速耦合扰动百分比。
         always_collision: 击球前球-拍碰撞是否常开。
-        first_plan_flight: 首次规划期间是否让球飞行。
         fixed_direction: 随挥方向是否用配置固定方向。
         hit_direction: 固定随挥方向覆盖（None 表示用配置值）。
 
@@ -427,7 +421,6 @@ def _runtime_option_overrides(
     return {
         "ball_speed_perturb_pct": float(ball_speed_perturb_pct),
         "always_collision": bool(always_collision),
-        "first_plan_flight": bool(first_plan_flight),
         "fixed_direction": bool(fixed_direction),
         "hit_direction": hit_direction_value,
     }
@@ -1990,8 +1983,8 @@ def build_result(
         })
         # MC-10：落盘前按「实际被记录的物理步集合」fail-closed 校验帧数。
         # 记录器只记录主循环完整返回的 execute 步（E == total_steps，含执行
-        # 侧停止步）与打后段 post-hit 步（P == post_hit_steps）；首飞
-        # （advance_ball）与评价 recovery 保持步按设计不进记录器。基准以
+        # 侧停止步）与打后段 post-hit 步（P == post_hit_steps）；
+        # 评价 recovery 保持步按设计不进记录器。基准以
         # S2 交接合同的计数关系为准：observed = E + P，expected 直接由
         # run_metrics["total_steps"] + post_hit_steps 计算，不用含初始帧的
         # X/U 历史长度推算。少帧/多帧在 save 之前抛错，天然不留半份 NPZ；

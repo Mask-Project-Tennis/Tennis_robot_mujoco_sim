@@ -147,7 +147,9 @@ do_replan(request: PlanRequest, env_plan: "RobotEnv", state: ReplanState,
 MPCController(env, config, robot_limits, strategies=None, *,
               planning_env_factory=None)
 MPCController.start(ball_pos, ball_vel, arm_state) -> None
-MPCController.step(ball_pos, ball_vel, arm_state) -> MPCStepResult
+MPCController.step(ball_pos, ball_vel, arm_state, *, physical_step=None, ball_estimate=None)
+    # 普通 run 的显式物理边界（B1/I3/S3）：None 时沿内部连续步推进；
+    # 显式 int/np.integer 必须是下一个期望边界（bool/负/回退/重复在副作用前报错）
 MPCController.stop() -> None
 MPCController.execution_target_snapshot() -> ExecutionTarget | None
     # 纯查询：已接纳计划的当前执行窗口只读快照；未接纳返回 None；
@@ -160,7 +162,15 @@ ExecutionTarget(k_hit: int, p_hit: np.ndarray, n_des: np.ndarray)  # frozen data
     # 不是有效性账本/相位标记
 
 EpisodeRunner(mpc, perception, safety, executor, *, pre_plan_hooks=..., ...)
-EpisodeRunner.run(max_steps=500, first_plan_flight=False)
+EpisodeRunner.run(
+    max_steps=500, *,
+    deadline_monotonic=None, cancellation=None,
+    initial_ball_estimate=None, ball_state_at_offset=0.0,
+    now_provider=None, simulation_dt=None,
+)
+    # simulation_dt（B1/S1）：普通 run 的显式执行环境步长（秒），用于把
+    # n>0 的球读取时刻换算为发球后物理时刻；n=0 只需 ball_state_at_offset。
+    # now_provider 优先；真机路径只传 now_provider，不伪装物理时钟。
 
 PlanningEnv(model_path: Path | str | None = None, dt: float = 0.005)
 BallPredictor(dt: float, g: float = 9.81)
@@ -206,11 +216,31 @@ B1 撤掉执行端对 `MPCController` 对象的依赖，把“本步用哪个击
   等待首计划/策略停止/规划失败走 `execute_unplanned(...)`；timed recovery 制动段
   显式 `prepare_execution_step(None, phase="recovery", physical_step=_step)` 后沿用
   原 `execute`（不走 `execute_unplanned`）。同一准备只在当前权威物理步有效：
-  prepare 后物理步前进（首飞 `advance_ball` 或一次执行）再 `execute` 会被拒绝，
+  prepare 后物理步前进（一次 `execute`/`execute_unplanned`）再 `execute` 会被拒绝，
   必须按当前步重新 prepare；未准备/步号过期/无目标时显式 `RuntimeError`，
   不静默沿用上一步窗口。
 - **相位与 None**：普通路径 `phase=None`；timed 的 `waiting`/`policy_stop`/`planner_failure`/
   `recovery` 由编排层显式交付 `None`（`active` 必须是已接纳目标），执行端不得回退猜测窗口。
+- **活动计划时间消费（B1/I3/S3）**：`MPCController` 在真实安装点（`_accept_plan`，所有
+  安装路径共用）设置 `_active_buffer_start_step`（已安装缓冲第 0 行对应边界）与
+  `_active_hit_step`（安装边界 + 安装后剩余 `k_hit`）；`reset` 清空、拒收不更新、无
+  recorder 也同样存在。行号由当前物理边界投影 `row = n - _active_buffer_start_step`
+  （`_project_active_plan_at`），`_buffer_idx` 只是该投影的兼容诊断值，不得独立 `+= 1`。
+  因此迟到安装（外部 `accept` 后再 step）与外部显式 `physical_step` 都不会把已过去的
+  行重复消费或双扣龄。未激活随挥时本拍决策剩余量按 `max(0, _active_hit_step - n)`，
+  产出普通活动控制后按 `max(0, _active_hit_step - (n+1))`；随挥激活后保留原冻结执行窗口。
+- **缺拍与重规划边界（B1/I4/S4）**：普通 run 的周期触发条件为
+  `n == 0 or n // replan_interval > prev_boundary // replan_interval`（`prev_boundary`
+  为上一实际调用边界），一次跨越多个周期只按当前状态提交**一次**请求、不补发；
+  busy 不积压；原缓冲耗尽/短前缀、首 async 门禁、随挥严格 `>` 与 timed 绝对
+  cutoff/last_submit 顺序保持不变。普通仿真 Runner 只在明确 `simulation_dt` 且
+  `now_provider is None` 时向 MPC 传当前物理边界 `submitted_physical_step`。
+- **首规划飞行退休（B2/S6）**：`first_plan_flight` 的 Python/CLI 参数、内部
+  `first_plan_flight_value`、专属补飞分支、`SimComponent.advance_ball` 与
+  `exp23_nofreeze` 当前注册均已退出。旧保存配置中缺省/`None`/严格 `False` 会被
+  规范化移除，`True`/映射/其他结构显式拒绝；旧 Python/CLI 参数按正常参数错误失败。
+  `first_plan_flight` 仅作为**证据相位名**保留（timed 路径 `_timed_begin_observation_phases`
+  仍显式 `begin_phase("first_plan_flight")`），不是可执行模式。
 - **首 Tube**：普通路径仍在构造时传 `initial_hitting_tube`；timed 路径先以 `None` 构造，
   首响应被接纳后经 `install_initial_hitting_tube(tube)` 一次性安装（ignored 不安装；
   首次显式 `None` 也计一次交付；重复安装或构造已提供非空 Tube 时覆盖会 `RuntimeError`），
@@ -251,9 +281,10 @@ B4 把这条边界固化为下列可观测契约（由 `tests/test_async_plan_ge
 - **1..N 非空有效前缀**：异步结果按 `elapsed = step - request_step` 平移后，只接受
   非空有效前缀（远段 JT 的 `U_mpc_full` horizon 可为 `2 × replan_interval`，
   `U_buffer` 仍取前 `replan_interval` 行）。下列情况一律拒绝
-  并显式记录原因码，不静默接受：`request_step` 缺失/为负（`request_step`）、
-  `elapsed < 0`（`negative_elapsed`）、`elapsed >= len(U_mpc_full)`（`overrun`）、
-  `elapsed >= k_hit_new`（`k_hit`）、平移后为空（`empty_prefix`）。接受长度取
+  并显式记录原因码，不静默接受：`request_step`/`physical_step` 缺失或非法
+  （`request_step`），以及 `plan_timing.remaining_plan_window` 的统一判定
+  `negative_elapsed` → `negative_elapsed`、源为空/耗尽 → `overrun`、
+  `elapsed >= k_hit_new` → `k_hit`。接受长度取
   `replan_interval × {6,4,2,1}` 中可满足的最大档（不足一档取整段），真实长度记录在
   `MPCController.async_prefix_len`；长度不足 `2 × replan_interval` 时置内部「短前缀」
   标志，下一步的 `need_replan` 即被触发——**缓冲耗尽前就发起重规划**。应用成功时
@@ -489,8 +520,7 @@ B4 把这条边界固化为下列可观测契约（由 `tests/test_async_plan_ge
   `tests/test_planning_contact_contract.py` 覆盖这些路径；结果契约（代际标记、1..N 有效前缀、
   终止可见性、refine 仅遥测）见「异步重规划结果契约（B4/S10）」。
 - 软 deadline 与失败生命周期在回合层（`EpisodeRunner.run(deadline_monotonic=...)`），
-  不在规划线程内硬停求解器；首次飞行的 `advance_ball` 直接接收
-  `deadline_monotonic`/`cancellation` 关键字，不再按签名探测能力。见
+  不在规划线程内硬停求解器；协作检查点由 `run_control` 原语统一判定。见
   [src/sim/episode/README.md §B4](../sim/episode/README.md#b4-失败生命周期与软-deadlines11c-002e-101)。
 - RM65 专属策略：`fix_joint5`、后摆 warm-start、关节 1 额外 R 退火；在绑定/R1D 环境上会被
   显式拒绝或走均匀退火。

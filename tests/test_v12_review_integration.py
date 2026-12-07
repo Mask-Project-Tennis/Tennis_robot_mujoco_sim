@@ -53,7 +53,6 @@ SAVED_OPTIONS: dict[str, Any] = {
     "dq_max_fraction": 0.2,
     "ball_speed_perturb_pct": 10.0,
     "always_collision": True,
-    "first_plan_flight": False,
     "fixed_direction": False,
     "hit_direction": None,
 }
@@ -151,6 +150,8 @@ def test_artifact_records_result_dependency_manifest(tmp_path: Path) -> None:
     assert files
     assert any(item["role"] == "model" for item in files)
     assert payload["dependencies"]["missing"] == []
+    # B2/S6：首飞运行选项退休，新产物 runtime_overrides 不得再写该键。
+    assert "first_plan_flight" not in payload["config"]["runtime_overrides"]
 
 
 def test_replay_bundle_restores_saved_limits(tmp_path: Path) -> None:
@@ -161,6 +162,8 @@ def test_replay_bundle_restores_saved_limits(tmp_path: Path) -> None:
     saved = config.runtime_overrides
     assert saved["max_tcp"]["effective"] == pytest.approx(0.45)
     assert saved["terminal_exempt_steps"]["effective"] == 4
+    # B2/S6：解析后的新运行时覆盖不再携带退休的 first_plan_flight。
+    assert "first_plan_flight" not in saved
     write_episode_artifacts(_synthetic_result(config, bundle), tmp_path)
 
     replay = build_replay_bundle(tmp_path)

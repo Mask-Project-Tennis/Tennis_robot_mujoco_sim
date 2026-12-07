@@ -5,9 +5,12 @@
 * 公共 ``run_v12_episode`` 新增 keyword-only ``cancellation``（默认 ``None``，
   位于 ``physics_override`` 之后），并原样传给 ``run_v12_episode_impl``；
 * ``run_v12_episode_impl`` 只在显式提供令牌时把它透传进 ``EpisodeRunner``，
-  runner 再透传给签名支持 ``cancellation`` 的 ``advance_ball``；
-* 首次规划飞行期间（``first_plan_flight``）取消后，必须停止继续推进物理步，
-  回合归一为 ``cancelled``/``error``，MPC ``stop`` 恰好调用一次。
+  runner 在协作检查点停止新增普通步：首次规划期间取消 → 检查点 1 命中，
+  0 次 execute、0 次 ``mpc.step``，回合归一为 ``cancelled``/``error``，
+  MPC ``stop`` 恰好调用一次；
+* 首规划飞行模式（``first_plan_flight``）与 ``SimComponent.advance_ball``
+  已整体退休（B2/S6）：facade/impl 不再接受该关键字（``TypeError``），旧
+  saved runtime 的拒绝语义由 ``test_v12_runtime_restore`` 覆盖。
 
 A 段只替换 facade 的委托目标与注入类，验证参数与调用时读取语义；
 B 段使用**真实** ``run_v12_episode_impl`` 编排，只替换准备/组装/结果三个
@@ -115,77 +118,120 @@ def test_facade_default_cancellation_is_none(monkeypatch: Any) -> None:
     assert captured["cancellation"] is None
 
 
+def test_retired_first_plan_flight_keyword_is_rejected() -> None:
+    """首飞模式退休：facade/impl 都不再接受 ``first_plan_flight`` 关键字。
+
+    旧 saved runtime 覆盖的规范化/拒绝语义（缺省/None/严格 false 移除，
+    true 或非布尔结构显式拒绝）由 runtime 恢复测试覆盖；本节点只锁调用面
+    参数错误，避免退休参数被静默忽略。
+    """
+    assert "first_plan_flight" not in inspect.signature(
+        run_v12_episode
+    ).parameters
+    assert "first_plan_flight" not in inspect.signature(
+        run_v12_episode_impl
+    ).parameters
+    with pytest.raises(TypeError, match="first_plan_flight"):
+        run_v12_episode(object(), first_plan_flight=True)  # type: ignore[call-arg]
+    with pytest.raises(TypeError, match="first_plan_flight"):
+        run_v12_episode_impl(object(), first_plan_flight=True)  # type: ignore[call-arg]
+
+
 # ──────────────────────────────────────────────────────────────────────
-# B 段：真实 impl 编排 + 真实 runner，令牌到达 advance 层
+# B 段：真实 impl 编排 + 真实 runner，令牌在首规划期间置位、检查点 1 命中
 # ──────────────────────────────────────────────────────────────────────
 class _CountingMPC(_RunnerMPC):
-    """最小 MPC 替身 + stop 调用计数（验证取消后只停止一次）。"""
+    """最小 MPC 替身 + stop 调用计数（验证取消后只停止一次）。
 
-    def __init__(self) -> None:
+    ``cancellation_during_start`` 在首次同步规划内部置位取消，模拟“首规划
+    期间取消”：runner 只能在 ``mpc.start`` 返回后的检查点 1 观测到该事实，
+    因此仍能锁定“首规划返回后取消不再执行控制”的行为。
+    """
+
+    def __init__(
+        self, *, cancellation_during_start: CancelToken | None = None
+    ) -> None:
         super().__init__()
         self.stop_calls = 0
+        self._cancellation_during_start = cancellation_during_start
+
+    def start(
+        self,
+        ball_pos: Any,
+        ball_vel: Any,
+        arm_state: Any,
+        *,
+        ball_estimate: object | None = None,
+    ) -> None:
+        super().start(ball_pos, ball_vel, arm_state, ball_estimate=ball_estimate)
+        if self._cancellation_during_start is not None:
+            self._cancellation_during_start.cancel()
 
     def stop(self) -> None:
         self.stop_calls += 1
 
 
-class _FakeAdvanceExecutor:
-    """首次规划飞行推进替身：记录令牌并在推进内部触发取消。
+class _FakeExecutor:
+    """普通执行器替身：只记录 execute 次数并保持执行侧停止原因为空。
 
-    真实 ``SimComponent.advance_ball`` 收到令牌后会在每个物理步顶部检查取消；
-    此处用「收到令牌即取消并返回 0 步」模拟首个物理步内部取消，在覆盖同一
-    接线路径的同时不引入真实长耗时仿真。
+    B2/S6：首飞专属 ``advance_ball`` 已从生产 ``SimComponent`` 删除，本替身
+    不再提供该方法；首规划返回后的取消由 runner 检查点 1 负责短路。
     """
 
     def __init__(self) -> None:
         self.execution_stop_reason: str | None = None
-        self.received_cancellation: Any = "unset"
-        self.received_deadline: Any = "unset"
-        self.advance_calls = 0
-
-    def advance_ball(
-        self,
-        elapsed_s: float,
-        *,
-        deadline_monotonic: float | None = None,
-        clock: Any = time.monotonic,
-        cancellation: Any = None,
-    ) -> int:
-        assert elapsed_s >= 0.0
-        self.advance_calls += 1
-        self.received_cancellation = cancellation
-        self.received_deadline = deadline_monotonic
-        if cancellation is not None:
-            cancellation.cancel()
-        return 0
+        self.execute_calls = 0
 
     def get_arm_state(self) -> np.ndarray:
         return np.zeros(_NU, dtype=np.float64)
+
+    def execute(self, u_cmd: np.ndarray) -> None:
+        self.execute_calls += 1
 
     def get_metrics(self) -> dict[str, Any]:
         return {}
 
 
+class _SpyRunner(EpisodeRunner):
+    """记录本回合对现行 ``runner.run`` 的关键字（只记录，不替换参数）。"""
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.run_kwargs: list[dict[str, Any]] = []
+
+    def run(self, *args: Any, **kwargs: Any) -> dict:
+        self.run_kwargs.append(dict(kwargs))
+        return super().run(*args, **kwargs)
+
+
 class _ImplFakes:
     """真实 impl 编排测试的替身集合与记录槽。"""
 
-    def __init__(self) -> None:
-        self.executor = _FakeAdvanceExecutor()
-        self.mpc = _CountingMPC()
-        self.runner = EpisodeRunner(
+    def __init__(
+        self,
+        *,
+        cancellation_during_first_plan: CancelToken | None = None,
+        runner_cls: type[EpisodeRunner] = EpisodeRunner,
+    ) -> None:
+        self.executor = _FakeExecutor()
+        self.mpc = _CountingMPC(
+            cancellation_during_start=cancellation_during_first_plan
+        )
+        self.runner = runner_cls(
             mpc=self.mpc,
             perception=_RunnerPerception(),
             safety=_RunnerSafety(),
             executor=self.executor,
         )
         self.prep = SimpleNamespace(
-            first_plan_flight_value=True,
             hit_info=object(),
             physics_snapshot=None,
             total_steps=6,
             limits=SimpleNamespace(terminal_exempt_steps=0),
+            # S7：真实 impl 把 prep.execution.dt 作为 simulation_dt 显式交给普通 run。
             execution=SimpleNamespace(
-                get_arm_state=lambda: np.zeros(_NU, dtype=np.float64)
+                get_arm_state=lambda: np.zeros(_NU, dtype=np.float64),
+                dt=0.005,
             ),
             is_position_mode=False,
             dt=0.005,
@@ -212,9 +258,17 @@ class _ImplFakes:
         self.sentinel_result = object()
 
 
-def _install_impl_fakes(monkeypatch: Any) -> _ImplFakes:
+def _install_impl_fakes(
+    monkeypatch: Any,
+    *,
+    cancellation_during_first_plan: CancelToken | None = None,
+    runner_cls: type[EpisodeRunner] = EpisodeRunner,
+) -> _ImplFakes:
     """替换准备/组装/结果三个阶段函数，返回替身集合与记录槽。"""
-    fakes = _ImplFakes()
+    fakes = _ImplFakes(
+        cancellation_during_first_plan=cancellation_during_first_plan,
+        runner_cls=runner_cls,
+    )
 
     def _fake_prepare(config: Any, **kwargs: Any) -> Any:
         fakes.prepare_calls["config"] = config
@@ -237,12 +291,16 @@ def _install_impl_fakes(monkeypatch: Any) -> _ImplFakes:
     return fakes
 
 
-def test_real_impl_cancel_reaches_advance_and_stops_once(
+def test_real_impl_cancel_during_first_plan_skips_all_execution(
     monkeypatch: Any,
 ) -> None:
-    """真实 impl：注入类传入准备/组装，令牌到达 advance 层并归为 cancelled。"""
-    fakes = _install_impl_fakes(monkeypatch)
+    """真实 impl：首规划期间取消 → 检查点 1 命中，0 execute、0 mpc.step。"""
     token = CancelToken()
+    fakes = _install_impl_fakes(
+        monkeypatch,
+        cancellation_during_first_plan=token,
+        runner_cls=_SpyRunner,
+    )
     fake_robot_builder = object()
     fake_mpc_cls = object()
     fake_sim_cls = object()
@@ -250,30 +308,34 @@ def test_real_impl_cancel_reaches_advance_and_stops_once(
 
     result = run_v12_episode_impl(
         config,
-        first_plan_flight=True,
         robot_builder=fake_robot_builder,
         mpc_controller_cls=fake_mpc_cls,
         sim_component_cls=fake_sim_cls,
         cancellation=token,
     )
 
-    # 注入对象经真实 impl 编排到达准备/组装阶段
+    # 注入对象经真实 impl 编排到达准备/组装阶段；首飞退休键不再下传。
     assert fakes.prepare_calls["config"] is config
     assert fakes.prepare_calls["robot_builder"] is fake_robot_builder
-    assert fakes.prepare_calls["first_plan_flight"] is True
+    assert "first_plan_flight" not in fakes.prepare_calls
     assert fakes.assemble_calls["prep"] is fakes.prep
     assert fakes.assemble_calls["mpc_controller_cls"] is fake_mpc_cls
     assert fakes.assemble_calls["sim_component_cls"] is fake_sim_cls
-    # 取消令牌到达真实 runner 的 advance_ball
-    assert fakes.executor.advance_calls == 1
-    assert fakes.executor.received_cancellation is token
+    # 现行 runner.run 关键字：取消令牌、显式物理步长、未设 deadline 时为 None。
+    assert len(fakes.runner.run_kwargs) == 1
+    run_kwargs = fakes.runner.run_kwargs[0]
+    assert run_kwargs["cancellation"] is token
+    assert run_kwargs["deadline_monotonic"] is None
+    assert run_kwargs["simulation_dt"] == 0.005
+    # 首规划期间取消：检查点 1 命中，0 次 execute、0 次 mpc.step，只 stop 一次。
     assert token.is_cancelled() is True
-    # 取消在首个规划飞行内部命中：0 个物理步、MPC 只停止一次
+    assert fakes.executor.execute_calls == 0
     assert fakes.mpc.stop_calls == 1
     assert fakes.mpc.step_calls == 0
     run_metrics = fakes.build_calls["run_metrics"]
     assert run_metrics["stop_reason"] == "cancelled"
     assert run_metrics["cancelled"] is True
+    assert "timed_out" not in run_metrics
     assert run_metrics["total_steps"] == 0
     assert run_metrics["safe_steps"] == 0
     assert fakes.build_calls["post_hit_steps"] == 0
@@ -285,23 +347,35 @@ def test_real_impl_cancel_reaches_advance_and_stops_once(
     assert result is fakes.sentinel_result
 
 
-def test_real_impl_passes_deadline_and_cancellation_together(
+def test_real_impl_passes_deadline_cancellation_and_simulation_dt(
     monkeypatch: Any,
 ) -> None:
-    """软 deadline 与取消令牌同时生效时，advance 接到同一令牌与绝对 deadline。"""
-    fakes = _install_impl_fakes(monkeypatch)
+    """软 deadline 与取消同时生效：runner 收到同一绝对 deadline、令牌与显式 dt。"""
     token = CancelToken()
+    fakes = _install_impl_fakes(
+        monkeypatch,
+        cancellation_during_first_plan=token,
+        runner_cls=_SpyRunner,
+    )
+    called_after = time.monotonic()
 
     result = run_v12_episode_impl(
         _resolved_config(),
-        first_plan_flight=True,
         soft_deadline_s=30.0,
         cancellation=token,
     )
 
-    assert fakes.executor.received_cancellation is token
-    assert fakes.executor.received_deadline is not None
+    assert len(fakes.runner.run_kwargs) == 1
+    run_kwargs = fakes.runner.run_kwargs[0]
+    assert run_kwargs["cancellation"] is token
+    assert run_kwargs["simulation_dt"] == 0.005
+    deadline = run_kwargs["deadline_monotonic"]
+    assert deadline is not None
+    # 同一绝对截止时刻由 impl 折算一次后原样透传（不重置、不重算预算）。
+    assert deadline >= called_after + 29.0
+    assert deadline <= time.monotonic() + 31.0
     assert token.is_cancelled() is True
+    assert fakes.executor.execute_calls == 0
     assert fakes.mpc.stop_calls == 1
     run_metrics = fakes.build_calls["run_metrics"]
     # 取消优先于超时：即便 deadline 仍有效，也归为 cancelled
@@ -358,6 +432,20 @@ class _StubMPC(_RunnerMPC):
     def set_execution_candidate_initializer(self, initializer: Any) -> None:
         """记录装配阶段注入的候选初值修复回调。"""
         self.execution_candidate_initializer = initializer
+
+    def step(
+        self,
+        ball_pos: Any,
+        ball_vel: Any,
+        arm_state: Any,
+        *,
+        physical_step: int | None = None,
+        ball_estimate: object | None = None,
+    ) -> Any:
+        """S4/S7：显式 dt 的普通 run 会透传物理边界 n；本替身只转发。"""
+        return super().step(
+            ball_pos, ball_vel, arm_state, ball_estimate=ball_estimate
+        )
 
     def stop(self) -> None:
         self.stop_calls += 1

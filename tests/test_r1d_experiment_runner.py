@@ -568,8 +568,10 @@ def test_exp28_import_is_lazy() -> None:
     spec = overnight.EXPERIMENTS["exp28_always_collision"]
     assert spec.grid == []
     assert spec.grid_factory is not None
-    # 旧 22 个实验键仍存在且可用（不破坏旧默认行为）
-    assert len(overnight.EXPERIMENTS) == 23
+    # exp23_nofreeze 已随首飞功能退休移除（历史数据仍由只读分析/视频脚本消费）
+    assert "exp23_nofreeze" not in overnight.EXPERIMENTS
+    # 原 22 个旧键去掉 exp23 后剩 21 个，加延迟工厂 exp28 共 22 个
+    assert len(overnight.EXPERIMENTS) == 22
     for name, other in overnight.EXPERIMENTS.items():
         if name != "exp28_always_collision":
             assert not other.grid_factory

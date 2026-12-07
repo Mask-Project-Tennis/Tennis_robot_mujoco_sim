@@ -22,7 +22,11 @@ import numpy as np
 
 from src.ilqt.async_replanner import AsyncReplanner, PlanRequest, PlanResult
 from src.ilqt.mpc_helpers import _is_bound_env, validate_workspace_against_model
-from src.ilqt.plan_timing import TimingExperimentSpec, validate_runtime_s
+from src.ilqt.plan_timing import (
+    TimingExperimentSpec,
+    remaining_plan_window,
+    validate_runtime_s,
+)
 from src.ilqt.planning_env import PlanningEnv
 from src.ilqt.replan_core import do_replan
 from src.ilqt.robot_limits import RobotLimits
@@ -75,6 +79,18 @@ def _sha256_controls(controls: Any) -> str:
 
 # R1-E8：controller 侧拒收明细的硬上限（防无限增长；超出部分只保留计数）。
 _DIAG_MAX_REJECTION_RECORDS = 256
+
+# S2：共同候选窗口的拒绝原因到两个接纳点原原因码的映射（原因码合同不变）。
+_TIMED_WINDOW_REJECTION_CODES: dict[str, str] = {
+    "negative_elapsed": "timed_negative_elapsed",
+    "source_expired": "timed_expired_prefix",
+    "hit_expired": "timed_k_hit_expired",
+}
+_ORDINARY_WINDOW_REJECTION_CODES: dict[str, str] = {
+    "negative_elapsed": "negative_elapsed",
+    "source_expired": "overrun",
+    "hit_expired": "k_hit",
+}
 
 
 @dataclass
@@ -494,6 +510,11 @@ class MPCController:
         # 的重复 start（MC-04(a)），避免覆盖正在运行的回合状态。
         self._episode_started: bool = False
         self._U_buffer: np.ndarray = np.zeros((0, self._NU))
+        # S3：活动计划消费锚点（物理边界 n）。行号与剩余 k_hit 只从这两个
+        # 安装事实投影，不再依赖独立自增计数器。
+        self._active_buffer_start_step: int | None = None
+        self._active_hit_step: int | None = None
+        # 兼容诊断投影：本控制边界的行号（只由 `_project_active_plan_at` 写）。
         self._buffer_idx: int = 0
         self._k_hit: int = 0
         self._p_hit: np.ndarray = np.zeros(3)
@@ -611,15 +632,6 @@ class MPCController:
     # 公有接口
     # ──────────────────────────────────────────────────────────────────
 
-    @property
-    def config_dt(self) -> float:
-        """回合冻结配置的控制时间步长（秒，R1-14 窄只读视图）。
-
-        不暴露可写 ``MPCConfig`` 对象；调用方只能读取回合时间步，
-        修改本属性会抛 ``AttributeError``（不提供隔离快照出口）。
-        """
-        return float(self._config.dt)
-
     def execution_target_snapshot(self) -> ExecutionTarget | None:
         """返回当前已接纳执行窗口的单步只读目标快照。
 
@@ -700,6 +712,8 @@ class MPCController:
         self._step_count = 0
         self._U_buffer = np.zeros((0, self._NU))
         self._buffer_idx = 0
+        self._active_buffer_start_step = None
+        self._active_hit_step = None
         self._active_plan_id = None
         self._active_plan_control_source = "unknown"
         self._k_hit = 0
@@ -755,6 +769,67 @@ class MPCController:
         # R1-E8：回合级异步诊断记录（拒收/接受计数/收尾快照）随 reset 清空。
         self._reset_async_diagnostics()
 
+    # ── S3：活动计划消费锚点（唯一安装事实 → 物理边界投影） ──
+
+    def _project_active_plan_at(self, physical_step: int) -> None:
+        """把活动计划的行号与剩余击球量投影到当前物理边界 n。
+
+        行号 = ``n - _active_buffer_start_step``，饱和在缓冲长度；剩余量 =
+        ``max(0, _active_hit_step - n)``。安装锚点缺失时（旧测试替身手动写
+        ``_U_buffer``/``_k_hit`` 的路径）不做投影，保留原字段语义。
+
+        Args:
+            physical_step: 本控制边界对应的发球后绝对物理步 n。
+        """
+        start = getattr(self, "_active_buffer_start_step", None)
+        if start is None:
+            return
+        n = int(physical_step)
+        row = n - int(start)
+        self._buffer_idx = min(max(0, row), len(self._U_buffer))
+        hit_step = getattr(self, "_active_hit_step", None)
+        if hit_step is not None:
+            self._k_hit = max(0, int(hit_step) - n)
+
+    def _advance_active_buffer_projection(self) -> None:
+        """把诊断索引投影到下一边界（``min(row+1, len)``，不独立计数）。"""
+        self._buffer_idx = min(int(self._buffer_idx) + 1, len(self._U_buffer))
+
+    def _advance_hit_after_boundary(self, physical_step: int) -> None:
+        """产出本拍控制后更新剩余击球量（原返回边界语义的投影）。
+
+        有安装锚点时取 ``max(0, _active_hit_step - (n+1))``；旧测试替身没有
+        锚点字段时保持原“每调用减 1”的兼容语义。
+
+        Args:
+            physical_step: 本控制边界对应的发球后绝对物理步 n。
+        """
+        hit_step = getattr(self, "_active_hit_step", None)
+        if hit_step is None:
+            self._k_hit = max(0, int(self._k_hit) - 1)
+            return
+        self._k_hit = max(0, int(hit_step) - (int(physical_step) + 1))
+
+    def _replan_period_due(self, current_step: int, prev_boundary: int) -> bool:
+        """周期跨越判定：当前边界是否跨过一个新的重规划周期。
+
+        连续调用时与原 ``step % replan_interval == 0`` 逐边界等价；缺拍时
+        只在当前边界最多触发一次（``n // ri > p // ri``），不补发过去请求。
+
+        Args:
+            current_step: 当前控制边界 n。
+            prev_boundary: 上一实际调用边界 p（旧 next_expected - 1）。
+
+        Returns:
+            本边界是否需要按周期提交一次重规划请求。
+        """
+        interval = int(self._config.replan_interval)
+        if interval <= 0:
+            return False
+        if int(current_step) == 0:
+            return True
+        return int(current_step) // interval > int(prev_boundary) // interval
+
     def _sync_replan_fn(self, request: PlanRequest) -> Any:
         """同步重规划闭包 — 供 SyncReplanMode 调用。
 
@@ -790,6 +865,9 @@ class MPCController:
         "_plan_id_counter": 0,
         "_active_plan_id": None,
         "_active_plan_control_source": "unknown",
+        # S3：测试替身未注入安装锚点；缺失时投影退化（保留手动字段语义）。
+        "_active_buffer_start_step": None,
+        "_active_hit_step": None,
         "_last_plan_outcome": "ok",
         "_last_plan_far_policy": "jt",
         "_last_plan_solver_step_policy": "line_search",
@@ -1185,7 +1263,6 @@ class MPCController:
 
         # 9. 初始化 buffer（V11 行 1381-1382）
         self._U_buffer = result.U_buffer.copy()
-        self._buffer_idx = 0
         self._accept_plan(
             result, accepted_step, plan_id=plan_id,
             accepted_prefix_len=len(self._U_buffer), source_offset=0,
@@ -1527,51 +1604,34 @@ class MPCController:
         origin_step = (
             int(getattr(timing, "origin_step", 0)) if timing is not None else 0
         )
-        elapsed = step - origin_step
         # 延迟首响应按规范 §3.2 使用同步 U_buffer（可执行序列）作来源，
         # 不拿 U_mpc_full 换取免费的未来控制。
         source = result.U_buffer
         source_len = len(source)
-        if elapsed < 0:
+        # S2：候选有效窗口（负 elapsed → 源耗尽 → 击球期限）由共同函数
+        # 判定；本接纳点只把共同原因映射为原 timed 原因码并记录诊断。
+        window = remaining_plan_window(
+            origin_step=origin_step,
+            current_step=step,
+            source_length=source_len,
+            k_hit=int(result.k_hit_new),
+        )
+        if window.rejection is not None:
+            reason = _TIMED_WINDOW_REJECTION_CODES[window.rejection]
             self._record_async_rejection(
-                result, step, "timed_negative_elapsed", elapsed=elapsed,
+                result, step, reason, elapsed=window.elapsed_steps,
                 source="U_buffer", source_len=source_len,
             )
             self._last_plan_outcome = "stale"
             self._record_timed_request_outcome(
                 request_id,
                 "ignored",
-                "timed_negative_elapsed",
-                physical_step=step,
-            )
-            return "ignored"
-        if source_len == 0 or elapsed >= source_len:
-            self._record_async_rejection(
-                result, step, "timed_expired_prefix", elapsed=elapsed,
-                source="U_buffer", source_len=source_len,
-            )
-            self._last_plan_outcome = "stale"
-            self._record_timed_request_outcome(
-                request_id,
-                "ignored",
-                "timed_expired_prefix",
-                physical_step=step,
-            )
-            return "ignored"
-        if elapsed >= int(result.k_hit_new):
-            self._record_async_rejection(
-                result, step, "timed_k_hit_expired", elapsed=elapsed,
-                source="U_buffer", source_len=source_len,
-            )
-            self._last_plan_outcome = "stale"
-            self._record_timed_request_outcome(
-                request_id,
-                "ignored",
-                "timed_k_hit_expired",
+                reason,
                 physical_step=step,
             )
             return "ignored"
 
+        elapsed = window.elapsed_steps
         u_shifted = source[elapsed:]
         self._last_plan_outcome = "ok"
         self._k_hit = max(1, int(result.k_hit_new) - elapsed)
@@ -1603,7 +1663,6 @@ class MPCController:
             refine_result.log,
         )
         self._U_buffer = u_shifted.copy()
-        self._buffer_idx = 0
         self._async_prefix_len = len(self._U_buffer)
         self._async_short_prefix = False
         plan_id = self._record_plan_attempt(result, step)
@@ -1987,8 +2046,11 @@ class MPCController:
         Raises:
             ValueError: physical_step 为负或小于已推进的物理步。
         """
+        # 上一实际调用边界 p（旧 next_expected - 1）必须在改写 _step_count
+        # 之前捕获，供 S4 周期跨越判定使用（缺拍时只按当前边界触发一次）。
+        prev_expected = int(self._step_count)
         if physical_step is None:
-            n = int(self._step_count)
+            n = prev_expected
         else:
             if isinstance(physical_step, bool) or not isinstance(
                 physical_step, (int, np.integer),
@@ -1999,7 +2061,7 @@ class MPCController:
             n = int(physical_step)
         if n < 0:
             raise ValueError(f"physical_step 必须非负，实际 {physical_step!r}")
-        if n < int(self._step_count):
+        if n < prev_expected:
             raise ValueError(
                 f"timed 物理步不得倒退：{n} < 已推进 {self._step_count}"
             )
@@ -2007,6 +2069,7 @@ class MPCController:
         self._x_current = arm_state.copy()
         result = self._timed_step(
             ball_pos, ball_vel, arm_state, n, ball_estimate=ball_estimate,
+            period_prev_boundary=prev_expected - 1,
         )
         # R1-03：timed 单步完成后绝对物理步前进一步（n → n+1）；
         # 接纳结果不得再回拨计数，下一控制边界由宿主显式传入 n+1。
@@ -2094,6 +2157,7 @@ class MPCController:
         sc: int,
         *,
         ball_estimate: BallEstimate | None = None,
+        period_prev_boundary: int | None = None,
     ) -> MPCStepResult:
         """timed 模式的一步切换：可见性轮询 → 提交 → 控制选择 → 停止决定。
 
@@ -2107,12 +2171,18 @@ class MPCController:
             ball_vel: 球当前速度。
             arm_state: 臂状态 [q, qdot]。
             sc: 发球后已完成物理步数 n（本边界）。
+            ball_estimate: 本边界观测球的同一估计快照。
+            period_prev_boundary: 上一实际调用边界 p（旧 next_expected-1）；
+                None 时按连续调用推断为 ``sc-1``（兼容既有单测直接入口）。
 
         Returns:
             :class:`MPCStepResult`（phase/control_source 显式标记 timed 阶段）。
         """
         assert self._timing_spec is not None
         sc = int(sc)
+        prev_boundary = (
+            sc - 1 if period_prev_boundary is None else int(period_prev_boundary)
+        )
         dt = float(getattr(self._config, "dt", 0.0))
         replan_interval = int(getattr(self._config, "replan_interval", 0) or 0)
         if not isinstance(self._replan_mode, DelayedReplanMode):
@@ -2158,7 +2228,7 @@ class MPCController:
                 not self._timed_first_response_pending
                 and not self._replan_mode.is_busy()
                 and replan_interval > 0
-                and sc % replan_interval == 0
+                and self._replan_period_due(sc, prev_boundary)
                 and self._timed_last_submit_step != sc
             ):
                 request = self._build_timed_first_request(
@@ -2193,9 +2263,14 @@ class MPCController:
         # 3) 已接纳计划的真实随挥：优先于主截止判断（R2-02）。随挥按原
         #    FollowThroughPolicy 从触发步连续运行 follow_through_steps 步；
         #    随挥完成即正常规划终态（mpc_done，后续由恢复段填满观察）。
+        # S3：未激活随挥时先把活动计划投影到当前物理边界 n；已激活随挥的
+        # 分支保持冻结值（不越过原随挥/冻结诊断语义）。
+        follow_policy = getattr(self, "_follow_through", None)
+        if follow_policy is None or not follow_policy.is_active:
+            self._project_active_plan_at(sc)
         # R2-02：是否触发由原 FollowThroughPolicy 自身判断（步数=0 时其
         # should_trigger 返回 False），不在此处用配置二次门禁。
-        if getattr(self, "_follow_through", None) is not None:
+        if follow_policy is not None:
             follow_result = self._timed_follow_through_step(
                 ball_pos, ball_vel, arm_state, sc,
             )
@@ -2223,7 +2298,7 @@ class MPCController:
             and replan_interval > 0
             and sc > 0
             and sc < int(self._mpc_horizon)
-            and sc % replan_interval == 0
+            and self._replan_period_due(sc, prev_boundary)
             and self._timed_last_submit_step != sc
         ):
             request = self._build_replan_request(
@@ -2256,7 +2331,7 @@ class MPCController:
             control_source = getattr(
                 self, "_active_plan_control_source", "unknown",
             )
-            self._buffer_idx += 1
+            self._advance_active_buffer_projection()
         elif self._timing_spec.exhaustion_policy == "jt":
             # 首计划之前不得借用旧目标 JT（上面 waiting 分支已返回）。
             if self._k_hit > 0:
@@ -2281,7 +2356,8 @@ class MPCController:
                 execution_target=self.execution_target_snapshot(),
             )
 
-        self._k_hit = max(0, self._k_hit - 1)
+        # S3：剩余击球量由安装锚点按物理边界投影（不独立自减）。
+        self._advance_hit_after_boundary(sc)
         phase = self._phase_schedule.classify(self._k_hit)
         return MPCStepResult(
             u_cmd=u_cmd,
@@ -2415,8 +2491,10 @@ class MPCController:
             ball_pos: 球当前位置 (3,)。
             ball_vel: 球当前速度 (3,)。
             arm_state: 臂状态 [q(NQ), qdot(NV)]，形状 (NQ+NV,)；NQ/NV 由环境决定（R1D 7、RM65 6）。
-            physical_step: 显式 timing 模式下本控制边界对应的发球后绝对物理步
-                n；仅 timed 模式生效，None 时由内部步计数推断。
+            physical_step: 本控制边界对应的发球后绝对物理步 n（S4 后 ordinary
+                也接受显式值）；None 时沿内部连续步计数推进。显式值必须是
+                非负 int/np.integer，不得倒退或重复，在推进状态/提交/取结果前
+                校验失败即报错（bool/浮点按类型错误拒绝）。
             ball_estimate: 本边界观测球的同一估计快照；请求携带最小溯源标量。
 
         Returns:
@@ -2431,8 +2509,31 @@ class MPCController:
                 ball_estimate=ball_estimate,
             )
 
-        sc = self._step_count
-        self._step_count += 1
+        # S4：ordinary 也接受显式物理边界 n；bool/负数/回退/重复必须在本步
+        # 任何状态更新、轮询与提交之前 fail-closed。None 保持原连续边界语义：
+        # 上一实际调用边界 p = 旧 next_expected - 1。
+        prev_expected = int(self._step_count)
+        if physical_step is None:
+            sc = prev_expected
+        else:
+            if isinstance(physical_step, bool) or not isinstance(
+                physical_step, (int, np.integer)
+            ):
+                raise TypeError(
+                    f"physical_step 必须是 int/np.integer，实际 {physical_step!r}"
+                )
+            sc = int(physical_step)
+            if sc < 0:
+                raise ValueError(
+                    f"physical_step 必须非负，实际 {physical_step!r}"
+                )
+            if sc < prev_expected:
+                raise ValueError(
+                    "ordinary 物理步不得倒退或重复："
+                    f"{sc} < 下一期望边界 {prev_expected}"
+                )
+        prev_boundary = prev_expected - 1
+        self._step_count = sc + 1
         self._x_current = arm_state.copy()
 
         # ── 已结束：返回 hold 控制 ──
@@ -2446,6 +2547,10 @@ class MPCController:
             )
 
         # ── 1. 检查随挥触发 → FollowThroughPolicy ──
+        # S3：未激活随挥时先把活动计划投影到当前物理边界 n（已激活随挥的
+        # 早退分支保持冻结值，不越过原 done/随挥语义）。
+        if not self._follow_through.is_active:
+            self._project_active_plan_at(sc)
         follow_ctx = FollowContext(
             step_count=sc,
             mpc_horizon=self._mpc_horizon,
@@ -2497,8 +2602,10 @@ class MPCController:
                 )
 
         # ── 2. MPC 阶段（A3 统一：ReplanMode 调度）──
+        # S4：缺拍时周期触发只在当前边界最多一次（n//ri > p//ri），
+        # 连续调用与原 sc % replan_interval == 0 逐边界等价。
         need_replan = (
-            (sc % self._config.replan_interval == 0)
+            self._replan_period_due(sc, prev_boundary)
             or (self._buffer_idx >= len(self._U_buffer))
             # B-001/D3：异步短前缀（<2*replan_interval）提前重规划，避免执行段耗尽
             or (self._config.async_mode and self._async_short_prefix)
@@ -2546,7 +2653,7 @@ class MPCController:
                 if sync_status == "applied":
                     replanned = True
 
-        # ── 3. 提取 U_buffer（V11 行 1889-1912）──
+        # ── 3. 提取 U_buffer（V11 行 1889-1912；行号由安装锚点投影）──
         accepted_buffer_index: int | None = None
         consumed_plan_id: int | None = None
         if self._buffer_idx < len(self._U_buffer):
@@ -2554,15 +2661,15 @@ class MPCController:
             accepted_buffer_index = self._buffer_idx
             consumed_plan_id = getattr(self, "_active_plan_id", None)
             control_source = getattr(self, "_active_plan_control_source", "unknown")
-            self._buffer_idx += 1
+            self._advance_active_buffer_projection()
         else:
             u_cmd = self._compute_buffer_fallback(arm_state)
             control_source = "buffer_fallback"
 
-        # ── 3.5 递减 k_hit（每步减 1，触发随挥 should_trigger 的 k_hit<=1 条件）──
+        # ── 3.5 更新剩余击球量（S3：由安装锚点按物理边界投影，不独立自减）──
         # 不递减则 k_hit 保持在最近一次 replan 的值，随挥永远不触发，
         # 而 post-hit replan 会判定球不可达 → _done=True → 提前结束。
-        self._k_hit = max(0, self._k_hit - 1)
+        self._advance_hit_after_boundary(sc)
 
         # ── 4. 确定阶段 → PhaseSchedule ──
         phase = self._phase_schedule.classify(self._k_hit)
@@ -2921,7 +3028,25 @@ class MPCController:
         source_offset: int,
         control_origin: str | None = None,
     ) -> None:
-        """在控制序列真正安装进 buffer 后登记接受事实（不接受=不记录）。"""
+        """登记真实安装事实（不接受=不记录）。
+
+        逐条比对安装事实：只有真正安装进 ``_U_buffer`` 的序列才登记；被拒收/
+        过期/重置的候选不调用本方法。S3：活动计划的时间锚点也在此（任何
+        recorder/诊断提前返回之前）设置，保证无 recorder 时也正确。
+
+        Args:
+            result: PlanResult（或兼容对象）。
+            step: 安装时刻的绝对物理步 n（发球后已完成的步数）。
+            plan_id: 本回合内稳定的计划编号。
+            accepted_prefix_len: 实际安装的控制行数。
+            source_offset: 安装序列在来源中的起始行偏移。
+            control_origin: 控制来源标记；None 时从结果推导。
+        """
+        # S3：真实安装点即设置活动时间锚点（不依赖 recorder/evidence）。
+        # 行号与剩余 k_hit 后续只从这两个锚点按物理边界投影。
+        self._active_buffer_start_step = int(step)
+        self._active_hit_step = int(step) + max(0, int(getattr(self, "_k_hit", 0)))
+        self._buffer_idx = 0
         origin = control_origin or self._plan_control_origin(result)
         self._active_plan_id = int(plan_id)
         self._active_plan_control_source = "accepted_plan"
@@ -3469,7 +3594,6 @@ class MPCController:
         )
 
         self._U_buffer = result.U_buffer.copy()
-        self._buffer_idx = 0
         self._accept_plan(
             result, step, plan_id=plan_id,
             accepted_prefix_len=len(self._U_buffer), source_offset=0,
@@ -3555,11 +3679,6 @@ class MPCController:
             self._record_async_rejection(result, step, "request_step")
             logger.debug("ASYNC_IGNORE step=%d reason=request_step", step)
             return "ignored"
-        elapsed = step - request_step
-        if elapsed < 0:
-            self._record_async_rejection(result, step, "negative_elapsed", elapsed=elapsed)
-            logger.debug("ASYNC_IGNORE step=%d reason=negative_elapsed", step)
-            return "ignored"
         # R1-E4：安装源必须是“实际可安装的序列”，不能一律用 U_mpc_full。
         # solver_ok=True 时 U_mpc_full 是求解器（或后处理）真实序列；
         # solver_ok=False（degraded/early JT）时 U_mpc_full 仍是失败求解器
@@ -3570,33 +3689,28 @@ class MPCController:
         source_kind = "solver" if solver_ok else "fallback"
         source = result.U_mpc_full if solver_ok else result.U_buffer
         source_len = len(source)
-        if elapsed >= source_len:
+        # S2：候选有效窗口（负 elapsed → 源耗尽 → 击球期限）由共同函数
+        # 判定；本接纳点只把共同原因映射为原 ordinary 原因码并记录诊断，
+        # 源选择与安装前缀策略保持原样。
+        window = remaining_plan_window(
+            origin_step=int(request_step),
+            current_step=int(step),
+            source_length=source_len,
+            k_hit=int(result.k_hit_new),
+        )
+        if window.rejection is not None:
+            reason = _ORDINARY_WINDOW_REJECTION_CODES[window.rejection]
             self._record_async_rejection(
-                result, step, "overrun", elapsed=elapsed,
+                result, step, reason, elapsed=window.elapsed_steps,
                 source=source_kind, source_len=source_len,
             )
             logger.debug(
-                "ASYNC_IGNORE step=%d reason=overrun elapsed=%d source=%s",
-                step, elapsed, source_kind,
+                "ASYNC_IGNORE step=%d reason=%s elapsed=%d source=%s",
+                step, reason, window.elapsed_steps, source_kind,
             )
             return "ignored"
-        if elapsed >= result.k_hit_new:
-            self._record_async_rejection(
-                result, step, "k_hit", elapsed=elapsed,
-                source=source_kind, source_len=source_len,
-            )
-            logger.debug(
-                "ASYNC_IGNORE step=%d reason=k_hit elapsed=%d", step, elapsed,
-            )
-            return "ignored"
+        elapsed = window.elapsed_steps
         U_shifted = source[elapsed:]
-        if len(U_shifted) == 0:
-            self._record_async_rejection(
-                result, step, "empty_prefix", elapsed=elapsed,
-                source=source_kind, source_len=source_len,
-            )
-            logger.debug("ASYNC_IGNORE step=%d reason=empty_prefix", step)
-            return "ignored"
 
         # B-001：取真实前缀（档位 6/4/2/1；不足一档取整段）
         ri = int(self._config.replan_interval)
@@ -3608,7 +3722,6 @@ class MPCController:
                     break
         plan_id = self._record_plan_attempt(result, step)
         self._U_buffer = U_shifted[:applied_len].copy()
-        self._buffer_idx = 0
         self._async_prefix_len = int(applied_len)
         # 短前缀（<2*ri）→ 下一步触发提前重规划；长前缀应用后清除旧标志
         self._async_short_prefix = ri > 0 and applied_len < 2 * ri

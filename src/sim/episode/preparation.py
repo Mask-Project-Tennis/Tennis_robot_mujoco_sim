@@ -433,7 +433,6 @@ class EpisodePreparation:
         init_q: 初始关节角副本。
         limits: 机器人限位（与 bundle.robot_limits 同一对象）。
         backend: ``{"requested": ..., "effective": ...}`` 后端事实。
-        first_plan_flight_value: 首规划飞行开关实际生效值。
         always_collision_value: 球-拍碰撞常开实际生效值。
         ball_speed_perturb_value: 球速耦合扰动百分比实际生效值。
         fixed_direction_value: 固定随挥方向实际生效值。
@@ -489,7 +488,6 @@ class EpisodePreparation:
     init_q: np.ndarray
     limits: Any
     backend: dict[str, str]
-    first_plan_flight_value: bool
     always_collision_value: bool
     ball_speed_perturb_value: float
     fixed_direction_value: bool
@@ -578,7 +576,6 @@ class EpisodeWorld:
         init_q: 初始关节角副本。
         limits: 机器人限位。
         backend: 后端请求/生效事实。
-        first_plan_flight_value: 首规划飞行开关实际生效值。
         always_collision_value: 球-拍碰撞常开实际生效值。
         ball_speed_perturb_value: 球速耦合扰动百分比实际生效值。
         fixed_direction_value: 固定随挥方向实际生效值。
@@ -623,7 +620,6 @@ class EpisodeWorld:
     init_q: np.ndarray
     limits: Any
     backend: dict[str, str]
-    first_plan_flight_value: bool
     always_collision_value: bool
     ball_speed_perturb_value: float
     fixed_direction_value: bool
@@ -715,7 +711,6 @@ class EpisodeTargetPreparation:
 def prepare_episode_world(
     config: ResolvedV12Config,
     *,
-    first_plan_flight: bool | UnsetType = UNSET,
     always_collision: bool | UnsetType = UNSET,
     ball_speed_perturb_pct: float | UnsetType = UNSET,
     fixed_direction: bool | UnsetType = UNSET,
@@ -736,7 +731,6 @@ def prepare_episode_world(
 
     Args:
         config: 已解析配置。
-        first_plan_flight: 首规划飞行覆盖（``UNSET`` 继承已保存值）。
         always_collision: 球-拍碰撞常开覆盖（``UNSET`` 继承）。
         ball_speed_perturb_pct: 球速耦合扰动覆盖（``UNSET`` 继承）。
         fixed_direction: 固定随挥方向覆盖（``UNSET`` 继承）。
@@ -755,7 +749,6 @@ def prepare_episode_world(
     from src.sim.episode.results import _explicit_runtime_options
 
     explicit = _explicit_runtime_options(
-        first_plan_flight=first_plan_flight,
         always_collision=always_collision,
         ball_speed_perturb_pct=ball_speed_perturb_pct,
         fixed_direction=fixed_direction,
@@ -783,7 +776,6 @@ def prepare_episode_world(
     backend = _effective_backend(planning, bundle)
 
     # 实际消费值统一取自 apply 后的 runtime_overrides（结果/快照同源）
-    first_plan_flight_value = bool(runtime["first_plan_flight"])
     always_collision_value = bool(runtime["always_collision"])
     ball_speed_perturb_value = float(runtime["ball_speed_perturb_pct"])
     fixed_direction_value = bool(runtime["fixed_direction"])
@@ -961,7 +953,6 @@ def prepare_episode_world(
         init_q=init_q,
         limits=limits,
         backend=backend,
-        first_plan_flight_value=first_plan_flight_value,
         always_collision_value=always_collision_value,
         ball_speed_perturb_value=ball_speed_perturb_value,
         fixed_direction_value=fixed_direction_value,
@@ -1335,7 +1326,6 @@ def compose_episode_preparation(
 def prepare_episode(
     config: ResolvedV12Config,
     *,
-    first_plan_flight: bool | UnsetType = UNSET,
     always_collision: bool | UnsetType = UNSET,
     ball_speed_perturb_pct: float | UnsetType = UNSET,
     fixed_direction: bool | UnsetType = UNSET,
@@ -1358,7 +1348,6 @@ def prepare_episode(
 
     Args:
         config: 已解析配置。
-        first_plan_flight: 首规划飞行覆盖（``UNSET`` 继承已保存值）。
         always_collision: 球-拍碰撞常开覆盖（``UNSET`` 继承）。
         ball_speed_perturb_pct: 球速耦合扰动覆盖（``UNSET`` 继承）。
         fixed_direction: 固定随挥方向覆盖（``UNSET`` 继承）。
@@ -1377,7 +1366,6 @@ def prepare_episode(
     """
     world = prepare_episode_world(
         config,
-        first_plan_flight=first_plan_flight,
         always_collision=always_collision,
         ball_speed_perturb_pct=ball_speed_perturb_pct,
         fixed_direction=fixed_direction,

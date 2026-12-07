@@ -220,8 +220,6 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--perturb-alpha-min", type=float, default=0.0, help="衰减扰动保底值")
     parser.add_argument("--shared-input-full", action="store_true",
                         help="统一观测扰动（chat12 C2）: ballstate 口径下时序/可达性也消费受扰球态")
-    parser.add_argument("--no-freeze-first-plan", action="store_true",
-                        help="不冻结时间端到端（chat12 C1）: 首次规划期间球继续飞行，计算延迟计入任务时间")
     parser.add_argument("--always-collision", action="store_true",
                         help="击球前球-拍碰撞常开（chat14 碰撞窗口验证）: 绕过 k_hit/距离窗口判定")
     parser.add_argument("--random-perturb", action="store_true", help="随机扰动")
@@ -340,16 +338,13 @@ def _runtime_explicit_options(
         argv: 原始命令行参数（不含程序名）。
 
     Returns:
-        形如 ``{"first_plan_flight": True, "max_tcp": 1.25}`` 的显式覆盖
+        形如 ``{"always_collision": True, "max_tcp": 1.25}`` 的显式覆盖
         dict；只含用户真正给出的键。
     """
     explicit_dests = {
         action.dest for action in _explicit_cli_actions(parser, argv)
     }
     options: dict[str, object] = {}
-    if "no_freeze_first_plan" in explicit_dests:
-        # 旧 CLI 语义：--no-freeze-first-plan 表示首规划期间让球飞行
-        options["first_plan_flight"] = bool(args.no_freeze_first_plan)
     if "always_collision" in explicit_dests:
         options["always_collision"] = bool(args.always_collision)
     if "ball_speed_perturb_pct" in explicit_dests:

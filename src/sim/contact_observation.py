@@ -383,8 +383,8 @@ class ContactObservation:
         """推进观测相位（允许同相重复，允许向前跳过，禁止回退）。
 
         合法顺序为 ``first_plan_flight → execution → post_hit → recovery``；
-        ``None``（尚未开始）视为最前，可直接进入任一向后相位（例如
-        first_plan_flight 未启用时 ``execute`` 直接进入 ``execution``）。
+        ``None``（尚未开始）视为最前，可直接进入任一向后相位（timed 之外的
+        旧路径由 ``execute`` 直接进入 ``execution``）。
         ``initial`` 只能由 :meth:`check_initial` 隐含设置，不可显式进入。
 
         Args:

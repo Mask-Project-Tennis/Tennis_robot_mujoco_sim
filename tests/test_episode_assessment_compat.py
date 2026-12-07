@@ -564,16 +564,17 @@ def _resolved_config_stub() -> ResolvedV12Config:
 def _fake_prep(
     *,
     hit_info: Any = _HIT_INFO,
-    first_plan_flight_value: bool = False,
     total_steps: int = 3,
 ) -> SimpleNamespace:
+    # S6：首飞运行选项退休，prep 不再携带 first_plan_flight_value；
+    # S1：普通 run 的球读取时域只消费显式 execution.dt。
     execution = SimpleNamespace(
         NQ=_NQ,
         NU=_NU,
+        dt=0.005,
         get_arm_state=lambda: np.zeros(2 * _NQ, dtype=np.float64),
     )
     return SimpleNamespace(
-        first_plan_flight_value=first_plan_flight_value,
         hit_info=hit_info,
         total_steps=total_steps,
         limits=SimpleNamespace(terminal_exempt_steps=20),
@@ -782,20 +783,10 @@ def test_execution_stage_order_unchanged(monkeypatch: pytest.MonkeyPatch) -> Non
     assert "recovery" not in events
     assert "capture" not in events and "score" not in events
 
-    # --- first_plan_flight=True + 协议：仍在 prepare 后立即拒绝 ---
-    events = []
-    captured = {}
-    prep = _fake_prep(first_plan_flight_value=True, total_steps=3)
-    assembly = _fake_assembly(captured=captured)
-    _install_execution_stubs(
-        monkeypatch, prep=prep, assembly=assembly, events=events, captured=captured
-    )
-    _install_stage_spies(monkeypatch, events, captured)
-    with pytest.raises(ValueError, match="first_plan_flight"):
-        execution_module.run_v12_episode_impl(
-            _resolved_config_stub(), evaluation_protocol=protocol
-        )
-    assert events == ["prepare"]
+    # 首飞运行选项已退休（B2/S6）：评价协议不再需要“解析为 True 即拒绝”
+    # 专属分支；旧保存配置的拒绝/规范化由 episode_runtime 的退休键入口与
+    # tests/test_v12_runtime_restore.py 的
+    # test_retired_first_plan_flight_saved_value_is_normalized_or_rejected 覆盖。
 
 
 # ---------------------------------------------------------------------------

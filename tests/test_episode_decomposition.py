@@ -163,7 +163,7 @@ def test_private_compat_names_are_same_objects(
 
 
 def test_facade_signature_unchanged() -> None:
-    """facade 签名逐字保留（含 9 个 UNSET 覆盖参数与顺序；R3-03 追加取消令牌 keyword-only）。"""
+    """facade 签名逐字保留（B2/S6 退休首飞后含 8 个 UNSET 覆盖参数与顺序）。"""
     import inspect
 
     from src.sim.episode_runtime import UNSET
@@ -172,7 +172,6 @@ def test_facade_signature_unchanged() -> None:
     assert params == [
         "config",
         "dump_trajectory",
-        "first_plan_flight",
         "always_collision",
         "ball_speed_perturb_pct",
         "fixed_direction",
@@ -193,7 +192,6 @@ def test_facade_signature_unchanged() -> None:
     ]
     defaults = inspect.signature(v12_episode.run_v12_episode).parameters
     for name in (
-        "first_plan_flight",
         "always_collision",
         "ball_speed_perturb_pct",
         "fixed_direction",
@@ -234,7 +232,6 @@ def test_facade_reads_patched_symbols_at_call_time(monkeypatch: pytest.MonkeyPat
     config = object()  # 类型校验在 impl 内；spy 不校验
     result = v12_episode.run_v12_episode(
         config,  # type: ignore[arg-type]
-        first_plan_flight=False,
         hit_direction=(1.0, 0.0, 0.0),
     )
 
@@ -243,8 +240,9 @@ def test_facade_reads_patched_symbols_at_call_time(monkeypatch: pytest.MonkeyPat
     assert captured["robot_builder"] is fake_builder
     assert captured["mpc_controller_cls"] is _FakeMPC
     assert captured["sim_component_cls"] is _FakeSim
-    assert captured["first_plan_flight"] is False
     assert captured["hit_direction"] == (1.0, 0.0, 0.0)
+    # B2/S6：首飞参数已退休，facade 不再透传该关键字。
+    assert "first_plan_flight" not in captured
 
 
 def test_impl_forwards_robot_builder_to_prepare(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -291,9 +289,10 @@ def test_stage_order_and_injected_classes(monkeypatch: pytest.MonkeyPatch) -> No
     fake_prep = SimpleNamespace(
         hit_info=object(),
         total_steps=7,
-        first_plan_flight_value=False,
+        # B2/S7：impl 用显式执行步长构造普通 run 的时间输入。
         execution=SimpleNamespace(
-            get_arm_state=lambda: np.zeros(12, dtype=np.float64)
+            dt=0.005,
+            get_arm_state=lambda: np.zeros(12, dtype=np.float64),
         ),
         physics_snapshot=None,
     )
@@ -331,8 +330,8 @@ def test_stage_order_and_injected_classes(monkeypatch: pytest.MonkeyPatch) -> No
     assert sequence == ["prepare", "assemble", "run", "post_hit", "result"]
     assert captured["run_kwargs"] == {
         "max_steps": 7,
-        "first_plan_flight": False,
-        # B4/S11：EpisodeRunner.run 新增仅关键字 deadline_monotonic（无预算时显式传 None）
+        # B1/S1 + B2/S7：普通 run 显式声明执行环境步长；无预算时显式传 None deadline。
+        "simulation_dt": 0.005,
         "deadline_monotonic": None,
     }
     assemble_kwargs = captured["assemble_kwargs"]
@@ -465,16 +464,15 @@ def _make_orchestration_prep(
     *,
     hit_info: object | None,
     total_steps: int = 7,
-    first_plan_flight_value: bool = False,
 ) -> SimpleNamespace:
     """构造编排测试用准备快照（字段与 execution.py 实际读取的属性一致）。"""
     return SimpleNamespace(
         hit_info=hit_info,
         total_steps=total_steps,
-        first_plan_flight_value=first_plan_flight_value,
         limits=SimpleNamespace(terminal_exempt_steps=20),
+        # B2/S7：impl 用显式执行步长构造普通 run 的时间输入。
         execution=SimpleNamespace(
-            get_arm_state=lambda: np.zeros(12, dtype=np.float64)
+            dt=0.005, get_arm_state=lambda: np.zeros(12, dtype=np.float64)
         ),
         physics_snapshot=None,
     )
@@ -573,8 +571,8 @@ def test_evaluation_main_budget_preserves_prepared_horizon(
     ]
     assert captured["run_kwargs"] == {
         "max_steps": expected_max_steps,
-        "first_plan_flight": False,
-        # B4/S11：一致地显式传 deadline_monotonic=None（无软预算）
+        # B1/S1 + B2/S7：普通 run 显式声明执行环境步长；一致地显式传 None deadline。
+        "simulation_dt": 0.005,
         "deadline_monotonic": None,
     }
     # D-002：评价路径 k_hit 直接取协议值（默认 99），不再 max(99, exempt+1)。
@@ -604,141 +602,18 @@ def test_evaluation_main_budget_preserves_prepared_horizon(
     assert result_kwargs["post_hit_skipped_reason"] == "evaluation_protocol"
 
 
-@pytest.mark.parametrize(
-    ("prep_hit_info", "explicit_first_plan_flight", "resolved_first_plan_flight",
-     "expect_rejected"),
-    [
-        pytest.param(
-            object(), True, True, True,
-            id="saved_false_explicit_true_reachable",
-        ),
-        pytest.param(
-            None, True, True, True,
-            id="saved_false_explicit_true_unreachable",
-        ),
-        pytest.param(
-            object(), False, False, False,
-            id="saved_true_explicit_false_overridden",
-        ),
-    ],
-)
-def test_evaluation_rejects_effective_first_plan_flight(
-    monkeypatch: pytest.MonkeyPatch,
-    prep_hit_info: object | None,
-    explicit_first_plan_flight: bool,
-    resolved_first_plan_flight: bool,
-    expect_rejected: bool,
-) -> None:
-    """评价协议下解析后的 first_plan_flight=True 必须在 assembly 之前拒绝。
-
-    解析优先级（显式 > 保存 > 默认）由 prepare 负责；这里 monkeypatch 的
-    prepare 直接返回解析结果，只验证编排层行为：True 拒绝（含 hit_info=None
-    时先拒绝而非早退），False 正常进入 assembly。
-    """
-    sequence: list[str] = []
-    captured: dict[str, object] = {}
-    protocol = _make_episode_protocol(5)
-    fake_prep = _make_orchestration_prep(
-        hit_info=prep_hit_info,
-        first_plan_flight_value=resolved_first_plan_flight,
-    )
-
-    def fake_prepare(*args: object, **kwargs: object) -> SimpleNamespace:
-        sequence.append("prepare")
-        captured["prepare_kwargs"] = kwargs
-        return fake_prep
-
-    def fake_run(**kwargs: object) -> dict[str, object]:
-        sequence.append("run")
-        captured["run_kwargs"] = kwargs
-        return {"stop_reason": "max_steps", "total_steps": 1}
-
-    fake_assembly = SimpleNamespace(
-        runner=SimpleNamespace(run=fake_run), safety=SimpleNamespace()
-    )
-
-    def fake_assemble(*args: object, **kwargs: object) -> SimpleNamespace:
-        sequence.append("assemble")
-        return fake_assembly
-
-    def fake_recovery(**kwargs: object) -> str:
-        sequence.append("recovery")
-        return "recovery-sentinel"
-
-    def fake_capture(**kwargs: object) -> str:
-        sequence.append("capture")
-        return "evidence-sentinel"
-
-    def fake_score(
-        evidence: object, protocol: object, **kwargs: object
-    ) -> dict[str, object]:
-        sequence.append("score")
-        return {"status": "ok"}
-
-    def fake_post_hit(**kwargs: object) -> tuple[int, None]:
-        sequence.append("post_hit")
-        return 0, None
-
-    def fake_result(**kwargs: object) -> str:
-        sequence.append("result")
-        return "result-sentinel"
-
-    def forbidden(*args: object, **kwargs: object) -> None:
-        raise AssertionError("评价飞行拒绝必须发生在不可达早退之前")
-
-    monkeypatch.setattr(execution, "prepare_episode", fake_prepare)
-    monkeypatch.setattr(execution, "assemble_episode", fake_assemble)
-    monkeypatch.setattr(execution, "run_recovery_hold", fake_recovery)
-    monkeypatch.setattr(evidence_module, "capture_evaluation_evidence", fake_capture)
-    monkeypatch.setattr(scoring_module, "evaluate_evidence", fake_score)
-    monkeypatch.setattr(execution, "run_post_hit", fake_post_hit)
-    monkeypatch.setattr(execution, "build_result", fake_result)
-    monkeypatch.setattr(execution, "evaluate_unreachable", forbidden)
-    monkeypatch.setattr(execution, "build_unreachable_result", forbidden)
-
-    if expect_rejected:
-        with pytest.raises(ValueError) as excinfo:
-            execution.run_v12_episode_impl(
-                _resolved_config(),
-                first_plan_flight=explicit_first_plan_flight,
-                evaluation_protocol=protocol,
-            )
-        assert str(excinfo.value) == "evaluation_protocol 不支持 first_plan_flight=True"
-        # prepare 之后立即拒绝：assemble/run/recovery/evaluate/result 全为零次
-        assert sequence == ["prepare"]
-        prepare_kwargs = captured["prepare_kwargs"]
-        assert isinstance(prepare_kwargs, dict)
-        assert prepare_kwargs["first_plan_flight"] is explicit_first_plan_flight
-    else:
-        result = execution.run_v12_episode_impl(
-            _resolved_config(),
-            first_plan_flight=explicit_first_plan_flight,
-            evaluation_protocol=protocol,
-        )
-        assert result == "result-sentinel"
-        assert sequence == [
-            "prepare",
-            "assemble",
-            "run",
-            "recovery",
-            "capture",
-            "score",
-            "result",
-        ]
-        prepare_kwargs = captured["prepare_kwargs"]
-        assert isinstance(prepare_kwargs, dict)
-        assert prepare_kwargs["first_plan_flight"] is explicit_first_plan_flight
+# B2/S6：首规划飞行退休后，评价协议不再存在“生效首飞”需要拒绝的编排分
+# 支；旧 ``first_plan_flight`` Python 参数现按正常参数错误失败（见 timed 契约
+# 测试），本文件不再保留该模式的专用编排断言。
 
 
-def test_legacy_budget_and_flight_unchanged(
+def test_legacy_budget_and_post_hit_unchanged(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """无评价协议：主段预算、first_plan_flight 原值与 post_hit 阶段完全保留。"""
+    """无评价协议：主段预算、显式仿真步长与 post_hit 阶段完全保留。"""
     sequence: list[str] = []
     captured: dict[str, object] = {}
-    fake_prep = _make_orchestration_prep(
-        hit_info=object(), total_steps=7, first_plan_flight_value=True
-    )
+    fake_prep = _make_orchestration_prep(hit_info=object(), total_steps=7)
 
     def fake_prepare(*args: object, **kwargs: object) -> SimpleNamespace:
         sequence.append("prepare")
@@ -779,11 +654,10 @@ def test_legacy_budget_and_flight_unchanged(
 
     assert result == "result-sentinel"
     assert sequence == ["prepare", "assemble", "run", "post_hit", "result"]
-    # 无协议时 first_plan_flight=True 原值直接透传，max_steps 用准备预算
+    # 无协议时 max_steps 用准备预算；普通 run 显式声明执行环境步长。
     assert captured["run_kwargs"] == {
         "max_steps": 7,
-        "first_plan_flight": True,
-        # B4/S11：legacy 预算/飞行语义不变，仅新增显式 deadline=None
+        "simulation_dt": 0.005,
         "deadline_monotonic": None,
     }
     # legacy 分支不得触碰评价模式安全器设置
@@ -833,11 +707,11 @@ class _S4FakeSim:
 
     NQ = _S4_NQ
     NU = _S4_NU
+    # B2/S7：impl 用显式执行步长构造普通 run 的时间输入。
+    dt = 0.005
 
     def __init__(self, fail_at: int | None = None, error: BaseException | None = None) -> None:
         self.executed: list[np.ndarray] = []
-        # 供 runner 由步号换算球查询物理时刻（镜像生产 SimComponent 的 _env.dt）
-        self._env = SimpleNamespace(dt=0.005)
         self.arm_state = np.zeros(_S4_STATE_DIM, dtype=np.float64)
         self.fail_at = fail_at
         self.error = error
@@ -852,9 +726,6 @@ class _S4FakeSim:
             assert self.error is not None
             raise self.error
         self.executed.append(np.asarray(u_cmd, dtype=np.float64).copy())
-
-    def advance_ball(self, seconds: float) -> None:
-        """仅为 first_plan_flight 接口占位（本测试不启用）。"""
 
 
 class _S4FakePerception:
@@ -911,6 +782,8 @@ class _S4FakeMpc:
         self.stop_calls = 0
         self.fail_step = fail_step
         self._done = False
+        # B2/S7：Runner 在明确仿真步长且无 now_provider 时显式传物理边界。
+        self.physical_steps: list[int | None] = []
 
     def start(
         self,
@@ -930,8 +803,10 @@ class _S4FakeMpc:
         arm_state: np.ndarray,
         *,
         ball_estimate: object | None = None,
+        physical_step: int | None = None,
     ) -> _S4StepResult:
         """返回随步数递增的确定性控制；fail_step 命中时抛错。"""
+        self.physical_steps.append(physical_step)
         index = self.step_calls
         if self.fail_step is not None and index == self.fail_step:
             raise RuntimeError("mpc step boom")
@@ -1029,11 +904,11 @@ class _S4AuditedExecution:
 
     NQ = _S4_NQ
     NU = _S4_NU
+    # B2/S7：impl 用显式执行步长构造普通 run 的时间输入。
+    dt = 0.005
 
     def __init__(self) -> None:
         self.step_index = 0
-        # 供 runner 由步号换算球查询物理时刻（镜像生产 SimComponent 的 _env.dt）
-        self._env = SimpleNamespace(dt=0.005)
         self.X = _S4_AUDITED_X_BASE.copy()
         # 历史含初态：随后每次 execute 追加一个推进后的新状态，5 次后共 6 行。
         self.x_history: list[np.ndarray] = [
@@ -1052,9 +927,6 @@ class _S4AuditedExecution:
         self.step_index += 1
         self.x_history.append(np.array(self.X, dtype=np.float64, copy=True))
 
-    def advance_ball(self, seconds: float) -> None:
-        """仅为 first_plan_flight 接口占位（本测试不启用）。"""
-
 
 def _s4_prep(*, total_steps: int = 3, execution: object) -> SimpleNamespace:
     """构造 execution/恢复所需的最小 prep 替身（position 模式）。
@@ -1066,7 +938,6 @@ def _s4_prep(*, total_steps: int = 3, execution: object) -> SimpleNamespace:
     return SimpleNamespace(
         hit_info=object(),
         total_steps=total_steps,
-        first_plan_flight_value=False,
         limits=SimpleNamespace(terminal_exempt_steps=0),
         physics_snapshot=object(),
         execution=execution,

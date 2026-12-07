@@ -310,7 +310,16 @@ class _RunnerMPC:
     def start(self, ball_pos: Any, ball_vel: Any, arm_state: Any, *, ball_estimate: object | None = None) -> None:
         return None
 
-    def step(self, ball_pos: Any, ball_vel: Any, arm_state: Any, *, ball_estimate: object | None = None) -> MPCStepResult:
+    def step(
+        self,
+        ball_pos: Any,
+        ball_vel: Any,
+        arm_state: Any,
+        *,
+        ball_estimate: object | None = None,
+        physical_step: int | None = None,
+    ) -> MPCStepResult:
+        # B1/S1 + B2/S7：真实 impl 在显式 simulation_dt 时传物理边界；本替身只计数。
         self.step_calls += 1
         return MPCStepResult(
             u_cmd=np.zeros(_NU, dtype=np.float64),

@@ -1,7 +1,8 @@
-"""R1D 显式 timing 实验的时序数据与延迟交付测试（S1）。
+"""R1D 显式 timing 实验的时序数据、候选窗口与延迟交付测试（S1/S2）。
 
-本文件只覆盖 S1 的窄接口合同，不涉及回合编排：
+本文件覆盖 S1/S2 的窄接口合同，不涉及回合编排：
 - ``TimingExperimentSpec`` / ``PlanTiming`` 的严格时间输入验证；
+- ``remaining_plan_window`` 的候选接纳共同窗口（手算表 oracle 与严格入参）；
 - ``DelayedReplanMode`` 的“单在途、未就绪不可见、一次消费、busy 不占请求序号”语义；
 - 虚拟时钟只能单调前进，非有限/负值/倒退在入口拒绝。
 
@@ -15,7 +16,12 @@ import numpy as np
 import pytest
 
 from src.ilqt.async_replanner import PlanRequest, PlanResult
-from src.ilqt.plan_timing import PlanTiming, TimingExperimentSpec
+from src.ilqt.plan_timing import (
+    PlanTiming,
+    PlanWindow,
+    TimingExperimentSpec,
+    remaining_plan_window,
+)
 from src.ilqt.strategies.replan_mode import (
     DelayedReplanMode,
     ReplanMode,
@@ -350,3 +356,97 @@ def test_served_first_request_origin_uses_submission_step() -> None:
     result = mode.get_result()
     assert result.timing is not None
     assert result.timing.origin_step == 3
+
+
+# ----------------------------------------------------------------------
+# S2：候选接纳共同窗口（plan.md I2）
+# ----------------------------------------------------------------------
+
+
+def test_remaining_plan_window_manual_cases() -> None:
+    """候选接纳共同窗口按手算表判定，期望值全部是函数外的字面量 oracle。
+
+    判定顺序：负 elapsed → 源耗尽 → 击球期限；有效时
+    ``available_steps = source_length - elapsed_steps``，拒绝时 0。
+    """
+    # (origin, current, source_length, k_hit) -> (elapsed, available, rejection)
+    cases: tuple[tuple[int, int, int, int, int, int, str | None], ...] = (
+        # 有效：elapsed=3，源 12 行还剩 9 行，未到击球期限 8。
+        (10, 13, 12, 8, 3, 9, None),
+        # 当前步早于原点：elapsed=-1，拒绝且可用 0。
+        (10, 9, 12, 8, -1, 0, "negative_elapsed"),
+        # elapsed=12 恰达源长度：源耗尽（即使 k_hit=20 更大）。
+        (10, 22, 12, 20, 12, 0, "source_expired"),
+        # elapsed=8 恰达击球期限：击球期限先于源耗尽（源还有 10 行）。
+        (10, 18, 20, 8, 8, 0, "hit_expired"),
+        # 源与击球同时到期（elapsed=12=source_length=k_hit）：源耗尽优先。
+        (0, 12, 12, 12, 12, 0, "source_expired"),
+        # 空源：即使 elapsed=0 也按源耗尽拒绝。
+        (10, 10, 0, 8, 0, 0, "source_expired"),
+        # 原点处有效：整套源可用（available=12）。
+        (10, 10, 12, 8, 0, 12, None),
+        # 击球期限前最后一步（elapsed=7 < 8）：仍有效，available=3。
+        (0, 7, 10, 8, 7, 3, None),
+    )
+    for origin, current, source_length, k_hit, elapsed, available, rejection in cases:
+        window = remaining_plan_window(
+            origin_step=origin,
+            current_step=current,
+            source_length=source_length,
+            k_hit=k_hit,
+        )
+        label = (
+            f"origin={origin}, current={current}, "
+            f"source_length={source_length}, k_hit={k_hit}"
+        )
+        assert isinstance(window, PlanWindow), label
+        assert window.elapsed_steps == elapsed, label
+        assert window.available_steps == available, label
+        assert window.rejection == rejection, label
+
+
+def test_remaining_plan_window_rejects_invalid_inputs() -> None:
+    """窗口入参严格校验：bool/非整数抛 TypeError，负整数抛 ValueError。"""
+    # bool 虽是 int 子类也必须拒绝（每个字段逐一覆盖）。
+    with pytest.raises(TypeError):
+        remaining_plan_window(
+            origin_step=True, current_step=13, source_length=12, k_hit=8
+        )
+    with pytest.raises(TypeError):
+        remaining_plan_window(
+            origin_step=10, current_step=True, source_length=12, k_hit=8
+        )
+    with pytest.raises(TypeError):
+        remaining_plan_window(
+            origin_step=10, current_step=13, source_length=True, k_hit=8
+        )
+    with pytest.raises(TypeError):
+        remaining_plan_window(
+            origin_step=10, current_step=13, source_length=12, k_hit=True
+        )
+    # 负整数在入口拒绝（不夹成 0）。
+    with pytest.raises(ValueError):
+        remaining_plan_window(
+            origin_step=-1, current_step=13, source_length=12, k_hit=8
+        )
+    with pytest.raises(ValueError):
+        remaining_plan_window(
+            origin_step=10, current_step=-1, source_length=12, k_hit=8
+        )
+    with pytest.raises(ValueError):
+        remaining_plan_window(
+            origin_step=10, current_step=13, source_length=-1, k_hit=8
+        )
+    with pytest.raises(ValueError):
+        remaining_plan_window(
+            origin_step=10, current_step=13, source_length=12, k_hit=-1
+        )
+    # 非整数类型同样拒绝。
+    with pytest.raises(TypeError):
+        remaining_plan_window(
+            origin_step=10.0, current_step=13, source_length=12, k_hit=8
+        )
+    with pytest.raises(TypeError):
+        remaining_plan_window(
+            origin_step=10, current_step=13, source_length=12, k_hit="8"
+        )

@@ -1333,13 +1333,16 @@ class _VersionHarness:
     def __init__(self) -> None:
         self.observer = _VersionObserver()
         self.safety = SimpleNamespace(k_hit_remaining=0, emergency_stop_count=None)
+        # S6：首飞运行选项退休，prep 不再携带 first_plan_flight_value；
+        # S1：普通 run 的球读取时域只消费显式 execution.dt。
         self.prep = SimpleNamespace(
-            first_plan_flight_value=False,
             hit_info=object(),
             physics_snapshot=None,
             total_steps=100,
             limits=SimpleNamespace(terminal_exempt_steps=2),
-            execution=SimpleNamespace(get_arm_state=lambda: np.zeros(12)),
+            execution=SimpleNamespace(
+                dt=0.005, get_arm_state=lambda: np.zeros(12),
+            ),
         )
         self.assembly = SimpleNamespace(
             safety=self.safety,

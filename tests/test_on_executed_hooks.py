@@ -32,6 +32,8 @@ from src.perception.types import BallEstimate
 from src.real.trajectory_recorder import TrajectoryRecorder
 
 _NU = 6
+#: S7：普通 run 在 n>0 的球读取需要显式物理步长（生产 SimComponent 的 dt）。
+_SIM_DT = 0.005
 _REAL_PERF_COUNTER = _real_time.perf_counter
 
 
@@ -163,15 +165,14 @@ class _RecordingExecutor:
         if self._advance_clock_to is not None and self._clock is not None:
             self._clock.value = float(self._advance_clock_to)
 
-    def advance_ball(self, elapsed_s: float, *, deadline_monotonic: float | None = None, cancellation: object | None = None) -> int:
-        return 0
-
 
 class _ScriptedMPC:
-    """脚本化 MPC 替身：第 ``done_after`` 次 step 后置 ``done=True``。"""
+    """脚本化 MPC 替身：第 ``done_after`` 次 step 后置 ``done=True``。
 
-    # 供 runner 由步号换算球查询物理时刻（fake MPC 无执行世界，显式给出物理步长）
-    config = SimpleNamespace(dt=0.005)
+    S1/S7：物理步长只由 ``runner.run(simulation_dt=...)`` 显式声明，本替身不再
+    提供 ``config`` 反查假属性；显式 dt 时 runner 会把物理边界 n 作为
+    ``physical_step`` 透传，因此 step 签名接纳该关键字。
+    """
 
     def __init__(self, done_after: int) -> None:
         self._done_after = done_after
@@ -195,6 +196,7 @@ class _ScriptedMPC:
         ball_vel: np.ndarray,
         arm_state: np.ndarray,
         *,
+        physical_step: int | None = None,
         ball_estimate: object | None = None,
     ) -> MPCStepResult:
         self.step_calls += 1
@@ -249,7 +251,7 @@ def _recorder_hook(
 
 def _assert_frames_aligned(runner: EpisodeRunner, executor: _RecordingExecutor) -> dict:
     """运行 runner 并断言行对齐，返回 metrics。"""
-    metrics = runner.run(max_steps=10)
+    metrics = runner.run(max_steps=10, simulation_dt=_SIM_DT)
     assert len(executor.executed) == metrics["total_steps"], (
         "执行步数必须等于 runner 计数"
     )
@@ -282,7 +284,7 @@ def test_normal_path_on_executed_runs_before_post_exec() -> None:
         post_exec_hooks=[_post_exec],
     )
 
-    metrics = runner.run(max_steps=10)
+    metrics = runner.run(max_steps=10, simulation_dt=_SIM_DT)
 
     assert len(executor.executed) == 3
     assert order == [
@@ -322,7 +324,7 @@ def test_execution_stop_step_is_recorded_and_post_exec_skipped() -> None:
         post_exec_hooks=[lambda ctx: post_exec_calls.append(ctx.step_count)],
     )
 
-    metrics = runner.run(max_steps=10)
+    metrics = runner.run(max_steps=10, simulation_dt=_SIM_DT)
 
     assert len(executor.executed) == 2, "不得追加第三个物理步"
     assert executed_calls == [0, 1], "停止步（step 1）也必须记录"
@@ -361,7 +363,7 @@ def test_cancel_after_execute_step_is_recorded() -> None:
         post_exec_hooks=[lambda ctx: post_exec_calls.append(ctx.step_count)],
     )
 
-    metrics = runner.run(max_steps=10, cancellation=token)
+    metrics = runner.run(max_steps=10, cancellation=token, simulation_dt=_SIM_DT)
 
     assert len(executor.executed) == 1
     assert executed_calls == [0]
@@ -398,7 +400,7 @@ def test_timeout_after_execute_step_is_recorded(clock: _Clock) -> None:
         post_exec_hooks=[lambda ctx: post_exec_calls.append(ctx.step_count)],
     )
 
-    metrics = runner.run(max_steps=10, deadline_monotonic=1.0)
+    metrics = runner.run(max_steps=10, deadline_monotonic=1.0, simulation_dt=_SIM_DT)
 
     assert len(executor.executed) == 1
     assert executed_calls == [0]
@@ -422,7 +424,7 @@ def test_on_executed_hooks_default_empty_keeps_old_behavior() -> None:
     executor = _RecordingExecutor()
     runner = _runner(mpc=mpc, executor=executor)
 
-    metrics = runner.run(max_steps=10)
+    metrics = runner.run(max_steps=10, simulation_dt=_SIM_DT)
 
     assert len(executor.executed) == 2
     assert metrics["total_steps"] == 2
@@ -445,7 +447,7 @@ def test_on_executed_hook_error_propagates_and_stops_once() -> None:
     runner = _runner(mpc=mpc, executor=executor, on_executed_hooks=[_boom])
 
     with pytest.raises(RuntimeError, match="on_executed boom"):
-        runner.run(max_steps=5)
+        runner.run(max_steps=5, simulation_dt=_SIM_DT)
 
     assert len(executor.executed) == 1, "抛错发生在 1 次完整 execute 之后"
     assert mpc.stop_calls == 1, "异常路径仍只 stop 一次"
@@ -473,7 +475,7 @@ def test_on_executed_hook_error_keeps_execute_completed() -> None:
     )
 
     with pytest.raises(RuntimeError, match="on_executed boom"):
-        runner.run(max_steps=5)
+        runner.run(max_steps=5, simulation_dt=_SIM_DT)
 
     assert len(executor.executed) == 1, "抛错发生在 1 次完整 execute 之后"
     assert mpc.stop_calls == 1, "异常路径仍只 stop 一次"

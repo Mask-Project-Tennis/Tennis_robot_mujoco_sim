@@ -63,7 +63,7 @@ class UnsetType:
         return "UNSET"
 
 
-#: 模块级单例哨兵（``run_v12_episode`` 的 9 个覆盖参数缺省值）。
+#: 模块级单例哨兵（``run_v12_episode`` 的 8 个覆盖参数缺省值）。
 UNSET: Final[UnsetType] = UnsetType()
 
 
@@ -75,10 +75,13 @@ UNSET: Final[UnsetType] = UnsetType()
 _OPTION_KEYS: Final[tuple[str, ...]] = (
     "ball_speed_perturb_pct",
     "always_collision",
-    "first_plan_flight",
     "fixed_direction",
     "hit_direction",
 )
+
+#: B2/S6 退休的运行时覆盖键。旧 artifact 里可能仍保存该键（裸标量）；
+#: 恢复时只接受缺省/None/严格 False 并移除，True 或任何非布尔结构显式拒绝。
+_RETIRED_KEYS: Final[frozenset[str]] = frozenset({"first_plan_flight"})
 
 #: 限位请求键（每项在 runtime_overrides 里是 requested/effective 记录）。
 _LIMIT_REQUEST_KEYS: Final[tuple[str, ...]] = (
@@ -92,7 +95,7 @@ _CLEARABLE_KEYS: Final[frozenset[str]] = frozenset(
     {"hit_direction", "limits_config", *_LIMIT_REQUEST_KEYS}
 )
 
-#: 本模块认识的 9 个运行时覆盖键。
+#: 本模块认识的 8 个运行时覆盖键（first_plan_flight 已在 B2/S6 退休）。
 _KNOWN_KEYS: Final[frozenset[str]] = frozenset(
     {*_OPTION_KEYS, "limits_config", *_LIMIT_REQUEST_KEYS}
 )
@@ -101,7 +104,6 @@ _KNOWN_KEYS: Final[frozenset[str]] = frozenset(
 _OPTION_DEFAULTS: Final[dict[str, Any]] = {
     "ball_speed_perturb_pct": 0.0,
     "always_collision": False,
-    "first_plan_flight": False,
     "fixed_direction": False,
     "hit_direction": None,
 }
@@ -339,6 +341,44 @@ def _resolve_limits_layer(
 # ---------------------------------------------------------------------------
 
 
+def _normalize_retired_options(saved: Mapping[str, Any]) -> dict[str, Any]:
+    """从已保存覆盖中识别并规范化退休键（B2/S6：first_plan_flight）。
+
+    首规划飞行模式已整体退休；旧 artifact 的 ``runtime_overrides`` 可能仍
+    携带裸标量 ``first_plan_flight``。恢复规则必须显式（不能靠未知键忽略）：
+
+    * 缺省 / ``None`` / 严格 ``False``：规范化移除，旧产物仍可恢复，且新一
+      轮的运行时快照不再写回该字段；
+    * 严格 ``True``：显式拒绝——旧的首飞配置不能静默当作关闭执行；
+    * 任何非布尔结构（映射/字符串/数值等）：显式拒绝，不猜测旧格式。
+
+    Args:
+        saved: ``ResolvedV12Config.runtime_overrides``（可能来自旧 artifact）。
+
+    Returns:
+        移除退休键后的浅拷贝字典。
+
+    Raises:
+        ValueError: 保存值不是缺省/None/严格 False，或使用了非布尔结构。
+    """
+    normalized = dict(saved)
+    for key in _RETIRED_KEYS:
+        if key not in normalized:
+            continue
+        value = normalized.pop(key)
+        if value is None or (isinstance(value, bool) and value is False):
+            logger.debug("忽略已保存的退休运行时覆盖 %s=%r", key, value)
+            continue
+        raise ValueError(
+            "已保存的运行时覆盖 "
+            f"{key}={value!r} 已退休（B2/S6：首规划飞行模式退出）；"
+            "该旧产物既不能被静默当作关闭，也不支持非布尔旧结构。"
+            "如需复现旧首飞结果，请在原始基点 "
+            "394274ec8e836a94361df1259b8f20dc32c3995c 上运行。"
+        )
+    return normalized
+
+
 def _resolve_option(
     key: str, explicit: Mapping[str, Any], saved: Mapping[str, Any]
 ) -> Any:
@@ -404,7 +444,7 @@ def resolve_runtime_overrides(
     Returns:
         JSON 原生的运行时覆盖字典（键顺序与旧产物一致：limits_config、
         max_tcp、terminal_exempt_steps、dq_max_fraction、qdot_max、dq_max、
-        init_q，随后是 5 个运行选项）。
+        init_q，随后是 4 个运行选项；退休的 first_plan_flight 不再写出）。
 
     Raises:
         ValueError: 显式键未知，或 hit_direction 不是三维向量。
@@ -415,7 +455,7 @@ def resolve_runtime_overrides(
             "未知的运行时覆盖键: " + ", ".join(unknown)
             + "；允许的键: " + ", ".join(sorted(_KNOWN_KEYS))
         )
-    saved_map = dict(saved or {})
+    saved_map = _normalize_retired_options(saved or {})
     layer, layer_explicit = _resolve_limits_layer(saved_map, explicit)
 
     resolved: dict[str, Any] = {"limits_config": layer}

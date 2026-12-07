@@ -379,6 +379,10 @@ B5/S12 起新物化的 T7 任务默认使用 `r1d_tuning_task_v3`；
 > 对照实验设计以 `docs/experiments/design/r1d_timing_comparison.md` 为唯一事实来源
 > （v5 合同：`r1d_timing_evidence.py` 为统一证据判定）。不修改 R1D 权重、周期、求解
 > 预算、物理与安全阈值，也不改默认策略或 `src` 默认值。
+> 成本字段口径（`preparation_wall_s`/`solver_wall_s` 的范围与不可相加规则、如何据
+> 既有报告显式填 `TimingExperimentSpec`）见
+> [r1d_timing_simulation.md §成本字段口径](../../docs/experiments/design/r1d_timing_simulation.md#成本字段口径延迟参数的输入来源)；
+> 本目录脚本不复制请求日志或另做测量。
 
 | 文件 | 职责 |
 |------|------|

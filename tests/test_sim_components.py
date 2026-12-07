@@ -11,6 +11,8 @@
 from __future__ import annotations
 
 import copy
+from types import SimpleNamespace
+from typing import Any
 
 import numpy as np
 import pytest
@@ -36,6 +38,12 @@ from src.real.runner_factory import (
     KD,
     KP,
     build_robot_limits,
+)
+from tests.test_active_dof_addressing import (
+    _ACTIVE_DOF_INDICES,
+    _NU,
+    _NV,
+    _FakeR1DExecutionEnv,
 )
 
 _CFG = RealRobotConfig()
@@ -356,11 +364,11 @@ def test_effort_excludes_ball_and_inactive_dofs() -> None:
     assert not np.array_equal(expected, prefix_expected)
 
 
-# ── Test 6: R1-12 保持控制律唯一实现（wait 与首次飞行共享） ────────────────
+# ── Test 6: R1-12 保持控制律唯一实现（wait 与无计划启动步共享） ─────────────
 
 
 class _HoldFakeEnv:
-    """仅覆盖保持控制所需接口的最小执行环境替身。"""
+    """仅覆盖保持控制与单步执行所需接口的最小执行环境替身。"""
 
     def __init__(self, nq: int = 7, dt: float = 0.01) -> None:
         self.NQ = nq
@@ -372,8 +380,11 @@ class _HoldFakeEnv:
         self._x = np.zeros(2 * nq, dtype=np.float64)
         self._ball = np.array([0.3, 0.0, 1.0], dtype=np.float64)
         self._ball_vel = np.array([0.0, -1.0, 0.0], dtype=np.float64)
+        # 无真实接触：单步执行只走诊断/六类 history 记录路径。
         self.data = type(
             "Data", (), {
+                "ncon": 0,
+                "contact": [],
                 "qfrc_actuator": np.zeros(nq, dtype=np.float64),
                 "qfrc_applied": np.zeros(nq, dtype=np.float64),
             },
@@ -393,11 +404,23 @@ class _HoldFakeEnv:
         self.steps += 1
         return self._x.copy(), self._ball.copy(), self._ball_vel.copy()
 
+    def get_ball_pos(self) -> np.ndarray:
+        return self._ball.copy()
+
     def get_ball_vel(self) -> np.ndarray:
         return self._ball_vel.copy()
 
+    def get_ee_pos(self) -> np.ndarray:
+        return np.zeros(3, dtype=np.float64)
+
     def get_ee_vel(self) -> np.ndarray:
         return np.zeros(3, dtype=np.float64)
+
+    def get_ee_normal(self) -> np.ndarray:
+        return np.array([0.0, -1.0, 0.0], dtype=np.float64)
+
+    def get_racket_face_speed(self) -> float:
+        return 0.0
 
 
 def _hold_component(
@@ -419,10 +442,16 @@ def _hold_component(
     )
 
 
-def test_hold_control_law_is_shared_between_wait_and_first_flight(
+def test_hold_control_law_is_shared_between_wait_and_unplanned_steps(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """R1-12：wait 与首次飞行保持律共用唯一实现且冻结进入时 q_hold。"""
+    """R1-12：wait 与无计划启动保持步共用唯一实现，冻结 q_hold 由调用方传入。
+
+    B2/S6：首飞专属 ``SimComponent.advance_ball`` 已退休；其“进入时冻结
+    ``q_hold``、逐物理步保持”的语义由 Runner WAIT 路径承担——Runner 进入
+    时冻结一次 ``q_hold``，每个物理步用当前状态重新求控制并经唯一无计划
+    入口 ``execute_unplanned`` 执行。本用例按同一调用面验证共享保持律。
+    """
     calls: list[dict[str, object]] = []
     original = sim_component_module._hold_control_for
 
@@ -451,15 +480,22 @@ def test_hold_control_law_is_shared_between_wait_and_first_flight(
         [q_hold + 0.1, np.full(env.NQ, -0.3, dtype=np.float64)],
     )
     env_initial_arm = env.get_arm_state()
+    # Runner WAIT 路径：进入时冻结一次 q_hold；此后每步用当前状态重新求控制。
+    frozen_q_hold = env_initial_arm[: env.NQ].copy()
 
     wait_u = component.wait_hold_control(arm, q_hold=q_hold)
-    advanced = component.advance_ball(2 * env.dt)
+    for k in range(2):
+        step_u = component.wait_hold_control(
+            env.get_arm_state(), q_hold=frozen_q_hold,
+        )
+        component.execute_unplanned(
+            step_u, control_source="startup_hold", physical_step=k,
+        )
 
-    # wait 1 次 + 首次飞行 2 个物理步，全部走同一实现。
-    assert advanced == 2
+    # wait 1 次 + 无计划启动保持 2 个物理步，全部走同一实现。
     assert len(calls) == 3
     assert all(call["is_position_mode"] is False for call in calls)
-    # wait 用调用方传入的状态与 q_hold；首次飞行冻结进入时的 env 状态。
+    # wait 用调用方传入的状态与 q_hold；无计划启动步冻结进入时的 env 状态。
     np.testing.assert_array_equal(calls[0]["arm"], arm)
     np.testing.assert_array_equal(calls[0]["q_hold"], q_hold)
     for call in calls[1:]:
@@ -475,29 +511,242 @@ def test_hold_control_law_is_shared_between_wait_and_first_flight(
         env.control_range[:, 1],
     )
     np.testing.assert_array_equal(wait_u, reference)
-    # 首次飞行两物理步的 history 控制与其冻结目标一致（env 初始 q=0）。
-    flight_reference = np.clip(
+    # 无计划启动两物理步的 history 控制与其冻结目标一致（env 初始 q=0）。
+    hold_reference = np.clip(
         100.0 * (env_initial_arm[: env.NQ] - env_initial_arm[: env.NQ])
         - 10.0 * env_initial_arm[env.NQ:],
         env.control_range[:, 0],
         env.control_range[:, 1],
     )
     np.testing.assert_array_equal(
-        np.asarray(component.U_history[0]), flight_reference,
+        np.asarray(component.U_history[0]), hold_reference,
     )
     np.testing.assert_array_equal(
-        np.asarray(component.U_history[1]), flight_reference,
+        np.asarray(component.U_history[1]), hold_reference,
     )
     assert env.steps == 2
+    # 无计划入口的真实执行事实：物理步前进、逻辑步保持 0、来源为启动保持。
+    assert component.physical_step == 2
+    assert component._step_count == 0
+    assert component.completed_execute_count == 2
+    facts = component.last_executed_facts
+    assert facts is not None
+    assert facts["control_source"] == "startup_hold"
+    assert facts["execution_kind"] == "unplanned"
+    assert facts["logical_step"] == 0
+    assert facts["physical_step_count"] == 2
+    assert facts["history_committed"] is True
 
-    # 位置模式：wait 直接保持调用方冻结目标；首次飞行保持 env 进入时 q。
+    # 位置模式：wait 直接保持调用方冻结目标；无计划启动步保持 env 进入时 q。
     position_env = _HoldFakeEnv()
     position_component = _hold_component(position_env, is_position_mode=True)
+    position_frozen_q_hold = position_env.get_arm_state()[
+        : position_env.NQ
+    ].copy()
     position_u = position_component.wait_hold_control(arm, q_hold=q_hold)
-    position_advanced = position_component.advance_ball(env.dt)
+    position_step_u = position_component.wait_hold_control(
+        position_env.get_arm_state(), q_hold=position_frozen_q_hold,
+    )
+    position_component.execute_unplanned(
+        position_step_u, control_source="startup_hold", physical_step=0,
+    )
     np.testing.assert_array_equal(position_u, q_hold)
-    assert position_advanced == 1
+    assert position_component.physical_step == 1
     np.testing.assert_array_equal(
         np.asarray(position_component.U_history[0]),
         np.zeros(position_env.NQ, dtype=np.float64),
     )
+
+
+# ── B2/S6：首飞退出后的行为迁移（原 test_first_plan_flight_history.py） ─────
+#
+# 首飞模式整体退休（``EpisodeRunner.run`` 不再接收 ``first_plan_flight``，
+# ``SimComponent.advance_ball`` 已删除）；其中仍有效的通用行为迁到唯一无计划
+# 入口：Runner WAIT 路径先 ``wait_hold_control`` 求控制，再逐物理步
+# ``execute_unplanned(control_source="startup_hold", physical_step=k)`` 执行。
+# 下列夹具为半隐式欧拉积分环境，不加载 MuJoCo、不跑完整回合。
+
+# 初始位形/速度取非零值：旧实现“每步取当前 q”会立刻产生可观测漂移。
+_HOLD_Q0 = np.array(
+    [0.10, -0.20, 0.30, 0.05, -0.15, 0.25, -0.10], dtype=np.float64,
+)
+_HOLD_QDOT0 = np.array(
+    [0.50, -0.40, 0.30, -0.20, 0.10, -0.05, 0.04], dtype=np.float64,
+)
+
+
+class _IntegratingHoldEnv(_FakeR1DExecutionEnv):
+    """半隐式欧拉积分执行环境替身：q += dt*qdot；qdot += dt*u。
+
+    与真实 ``step_full`` 一样：一次调用只推进一个 ``dt``，返回
+    ``(arm_state, ball_pos, ball_vel)``。步前状态与所有 ``step_full`` 入参
+    都被记录，供“保持目标是否固定”的断言使用。
+    """
+
+    def __init__(self, q0: np.ndarray, qdot0: np.ndarray) -> None:
+        super().__init__()
+        q0 = np.asarray(q0, dtype=np.float64)
+        qdot0 = np.asarray(qdot0, dtype=np.float64)
+        assert q0.shape == (int(self.NQ),) and qdot0.shape == (int(self.NQ),)
+        self._state[: self.NQ] = q0
+        self._state[self.NQ:] = qdot0
+        self.step_full_calls = 0
+        self.executed_u: list[np.ndarray] = []
+        self.pre_states: list[np.ndarray] = []
+        # 力矩记录判据：所有 dof 取可区分值，错误索引会立刻暴露。
+        self.data.qfrc_actuator = np.linspace(1.0, 2.0, _NV)
+        self.data.qfrc_applied = np.linspace(-0.5, 0.5, _NV)
+
+    def get_arm_state(self) -> np.ndarray:
+        """返回当前臂状态 [q(n), qdot(n)]（模拟真实执行环境接口）。"""
+        return self._state.copy()
+
+    def step_full(
+        self, u_cmd: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """半步显式欧拉（先位置后速度），并记录调用证据。"""
+        u = np.asarray(u_cmd, dtype=np.float64)
+        self.step_full_calls += 1
+        self.executed_u.append(u.copy())
+        q_before = self._state[: self.NQ].copy()
+        qdot_before = self._state[self.NQ:].copy()
+        self.pre_states.append(self._state.copy())
+        dt = float(self.dt)
+        self._state[: self.NQ] = q_before + dt * qdot_before
+        self._state[self.NQ:] = qdot_before + dt * u[: self.NQ]
+        return self._state.copy(), self.get_ball_pos(), self.get_ball_vel()
+
+
+def _integrating_component(
+    env: _IntegratingHoldEnv, *, is_position_mode: bool = False,
+) -> SimComponent:
+    """构造被测 ``SimComponent``（R1D 布局，无 X 墙）。"""
+    return SimComponent(
+        env=env,
+        robot_limits=SimpleNamespace(qdot_max=np.full(_NU, 10.0)),
+        init_q=np.zeros(_NU, dtype=np.float64),
+        is_position_mode=is_position_mode,
+        hard_x_body_ids=[],
+        initial_hitting_tube=None,
+        tube_cfg=TubeConfig(),
+        dt=env.dt,
+        active_dof_indices=_ACTIVE_DOF_INDICES,
+    )
+
+
+def _unplanned_hold_steps(
+    component: SimComponent,
+    env: _IntegratingHoldEnv,
+    step_count: int,
+) -> np.ndarray:
+    """按 Runner WAIT 调用面执行 ``step_count`` 个无计划启动保持步。
+
+    冻结 ``q_hold`` 只在进入时取一次（与 Runner 相同）；每个物理步用当前
+    臂状态重新求控制并交给唯一无计划执行入口。
+
+    Returns:
+        进入时冻结的 ``q_hold`` 副本。
+    """
+    frozen_q_hold = env.get_arm_state()[: int(env.NQ)].copy()
+    for k in range(int(step_count)):
+        step_u = component.wait_hold_control(
+            env.get_arm_state(), q_hold=frozen_q_hold,
+        )
+        component.execute_unplanned(
+            step_u, control_source="startup_hold", physical_step=k,
+        )
+    return frozen_q_hold
+
+
+def _six_histories(component: SimComponent) -> list[list[Any]]:
+    """按设计合同顺序返回六类逐物理步 history。"""
+    return [
+        component.X_history,
+        component.U_history,
+        component.ball_pos_history,
+        component.ball_vel_history,
+        component.tcp_speed_history,
+        component.tau_history,
+    ]
+
+
+def _implied_torque_target(
+    u: np.ndarray, q_before: np.ndarray, qdot_before: np.ndarray,
+) -> np.ndarray:
+    """由力矩模式控制律反解隐含保持目标：q = q_before + (u + 10 qdot)/100。"""
+    return q_before + (u + 10.0 * qdot_before) / 100.0
+
+
+def test_unplanned_hold_target_is_frozen_at_entry() -> None:
+    """力矩模式：每步隐含目标恒等于进入时冻结的 q_hold（不随当前 q 漂移）。"""
+    env = _IntegratingHoldEnv(_HOLD_Q0, _HOLD_QDOT0)
+    component = _integrating_component(env)
+
+    frozen_q_hold = _unplanned_hold_steps(component, env, 4)
+
+    np.testing.assert_array_equal(frozen_q_hold, _HOLD_Q0)
+    assert env.step_full_calls == 4
+    # 每步的控制都指向同一个进入时目标，而不是“当时的当前位形”。
+    for pre_state, u in zip(env.pre_states, env.executed_u):
+        implied = _implied_torque_target(
+            u, pre_state[: env.NQ], pre_state[env.NQ:],
+        )
+        np.testing.assert_allclose(implied, _HOLD_Q0, rtol=0.0, atol=1e-12)
+    # fake 环境确实在运动：末步步前位置已偏离初值（旧实现会据此漂移）。
+    assert not np.allclose(env.pre_states[-1][: env.NQ], _HOLD_Q0)
+    assert not np.allclose(
+        env.pre_states[-1][: env.NQ], env.pre_states[0][: env.NQ],
+    )
+
+
+def test_unplanned_position_mode_hold_repeats_entry_configuration() -> None:
+    """位置模式：每步 U 恒等于进入时冻结的 q_hold（固定，不随步进更新）。"""
+    env = _IntegratingHoldEnv(_HOLD_Q0, _HOLD_QDOT0)
+    component = _integrating_component(env, is_position_mode=True)
+
+    _unplanned_hold_steps(component, env, 4)
+
+    assert env.step_full_calls == 4
+    for u in env.executed_u:
+        np.testing.assert_array_equal(u, _HOLD_Q0)
+
+
+def test_unplanned_steps_record_six_histories_and_advance_physical_step() -> None:
+    """无计划物理步：六类 history 同长同口径，且只推进权威物理步号。"""
+    env = _IntegratingHoldEnv(_HOLD_Q0, _HOLD_QDOT0)
+    component = _integrating_component(env)
+
+    _unplanned_hold_steps(component, env, 4)
+
+    assert [len(history) for history in _six_histories(component)] == [4] * 6
+    # X / U / ball_pos / ball_vel 与最后一步真实状态一致。
+    np.testing.assert_array_equal(component.X_history[-1], env.get_arm_state())
+    np.testing.assert_array_equal(component.U_history[-1], env.executed_u[-1])
+    np.testing.assert_array_equal(
+        component.ball_pos_history[-1], env.get_ball_pos(),
+    )
+    np.testing.assert_array_equal(
+        component.ball_vel_history[-1], env.get_ball_vel(),
+    )
+    # tcp_speed_history = norm(env.get_ee_vel())（fake 恒为 0）。
+    assert component.tcp_speed_history == [0.0, 0.0, 0.0, 0.0]
+    # tau_history = 主动 dof 的 qfrc_actuator + qfrc_applied（不是 [:nu] 前缀）。
+    active = list(_ACTIVE_DOF_INDICES)
+    expected_tau = env.data.qfrc_actuator[active] + env.data.qfrc_applied[active]
+    assert expected_tau.shape == (_NU,)
+    for tau in component.tau_history:
+        np.testing.assert_array_equal(tau, expected_tau)
+
+    # R1-P05：无计划步只推进真实物理步，主循环逻辑步保持 0。
+    assert component.physical_step == 4
+    assert component.prediction_facts().step == 4
+    assert component._step_count == 0
+    assert component.completed_execute_count == 4
+    facts = component.last_executed_facts
+    assert facts is not None
+    assert facts["physical_step_index"] == 3
+    assert facts["physical_step_count"] == 4
+    assert facts["logical_step"] == 0
+    assert facts["control_source"] == "startup_hold"
+    assert facts["execution_kind"] == "unplanned"
+    assert facts["history_committed"] is True

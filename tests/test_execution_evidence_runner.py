@@ -131,6 +131,7 @@ class _FakeMPC:
         ball_vel: np.ndarray,
         arm_state: np.ndarray,
         *,
+        physical_step: int | None = None,
         ball_estimate: object | None = None,
     ) -> MPCStepResult:
         self._steps += 1
@@ -284,6 +285,7 @@ class _CancellingMPC(_FakeMPC):
         ball_vel: np.ndarray,
         arm_state: np.ndarray,
         *,
+        physical_step: int | None = None,
         ball_estimate: object | None = None,
     ) -> MPCStepResult:
         self.step_calls += 1
@@ -301,6 +303,7 @@ class _PlanningFailureMPC(_FakeMPC):
         ball_vel: np.ndarray,
         arm_state: np.ndarray,
         *,
+        physical_step: int | None = None,
         ball_estimate: object | None = None,
     ) -> MPCStepResult:
         result = super().step(ball_pos, ball_vel, arm_state)
@@ -382,7 +385,7 @@ def test_runner_records_started_completed_then_raised_on_execute_error() -> None
         on_executed_hooks=[_on_executed],
     )
     with pytest.raises(RuntimeError) as excinfo:
-        runner.run(max_steps=10)
+        runner.run(max_steps=10, simulation_dt=0.005)
 
     # 原异常对象与 traceback 原样传播；stop 只一次、不 on_done。
     assert excinfo.value is boom
@@ -465,7 +468,7 @@ def test_recorder_failure_does_not_change_execution_semantics() -> None:
         mpc=mpc,
         executor=executor,
     )
-    metrics = runner.run(max_steps=10)
+    metrics = runner.run(max_steps=10, simulation_dt=0.005)
 
     assert metrics["total_steps"] == 2
     assert metrics["safe_steps"] == 2
@@ -534,7 +537,7 @@ def test_execute_keyboard_interrupt_records_raised_then_reraises() -> None:
         on_done_hooks=[lambda ctx: on_done_calls.append(ctx.step_count)],
     )
     with pytest.raises(KeyboardInterrupt) as excinfo:
-        runner.run(max_steps=10)
+        runner.run(max_steps=10, simulation_dt=0.005)
 
     assert excinfo.value is interrupt
     assert evidence.statuses == {0: "completed", 1: "failed"}
@@ -549,7 +552,7 @@ def test_real_objective_evidence_recorder_accepts_runner_calls() -> None:
     recorder = ObjectiveEvidenceRecorder()
     mpc = _FakeMPC(done_after=2)
     runner, _, executor = _build_runner(evidence=recorder, mpc=mpc)
-    metrics = runner.run(max_steps=10)
+    metrics = runner.run(max_steps=10, simulation_dt=0.005)
 
     assert metrics["total_steps"] == 2
     assert executor.executed == 2
@@ -741,7 +744,7 @@ def test_each_step_records_exactly_one_consumption_with_known_input() -> None:
     executor = _FakeExecutor()
     runner, _, _ = _build_runner(evidence=evidence, mpc=mpc, executor=executor)
 
-    metrics = runner.run(max_steps=10)
+    metrics = runner.run(max_steps=10, simulation_dt=0.005)
 
     assert metrics["total_steps"] == 3
     assert metrics["stop_reason"] == "mpc_done"

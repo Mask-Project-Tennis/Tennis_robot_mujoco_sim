@@ -1,11 +1,14 @@
-"""R1D 显式 timing 实验的时序数据与严格输入验证。
+"""R1D 显式 timing 实验的时序数据、严格输入验证与候选接纳窗口。
 
-本模块只承载时序实验的**纯数据**与**时间输入校验**，不持有规划环境、
-不改控制器状态，也不启动后台线程：
+本模块只承载时序实验的**纯数据**、**时间输入校验**与**候选接纳共同窗口**，
+不持有规划环境、不改控制器状态，也不启动后台线程：
 
 - :class:`TimingExperimentSpec`：一回合的虚拟延迟/发球等待配置；
 - :class:`PlanTiming`：单次规划请求/结果的时序事实（请求序号、提交时刻、
   可见时刻、相对发球的物理步原点）；
+- :class:`PlanWindow` / :func:`remaining_plan_window`：候选接纳的共同整数步
+  窗口（elapsed、可用行数与拒绝原因），供 ordinary/timed 两个接纳点共用
+  （S2：候选接纳共同窗口）；
 - :func:`validate_runtime_s` / :func:`resolve_ready_runtime_s` 等校验与换算
   助手：虚拟时钟 ``r`` 只能有限非负且单调前进，负值/NaN/Inf/bool 都在入口
   拒绝，不夹成 0。
@@ -281,3 +284,84 @@ class PlanTiming:
         if ready is None:
             return False
         return float(runtime_s) + _VISIBILITY_EPS_S >= ready
+
+
+@dataclass(frozen=True)
+class PlanWindow:
+    """候选接纳的共同整数步窗口（elapsed/可用行数/拒绝原因）。
+
+    本类型只是 :func:`remaining_plan_window` 的纯结果记录，不持有计划、
+    数组、代际或可见时钟。
+
+    Attributes:
+        elapsed_steps: 当前边界相对轨迹原点的已过步数
+            （``current_step - origin_step``）；仅 ``negative_elapsed``
+            拒绝时出现负值。
+        available_steps: 从当前边界起可安装的源行数；任一检查拒绝时为 0。
+        rejection: 拒绝原因；``None`` 表示窗口有效：
+            ``"negative_elapsed"`` 当前步早于原点、
+            ``"source_expired"`` 源为空或已耗尽、
+            ``"hit_expired"`` 已到/越过击球期限。
+    """
+
+    elapsed_steps: int
+    available_steps: int
+    rejection: Literal["negative_elapsed", "source_expired", "hit_expired"] | None
+
+
+def remaining_plan_window(
+    *,
+    origin_step: int,
+    current_step: int,
+    source_length: int,
+    k_hit: int,
+) -> PlanWindow:
+    """计算候选接纳的共同整数步窗口（ordinary/timed 两个接纳点共用）。
+
+    判定顺序固定：负 elapsed → 源耗尽 → 击球期限；前一步的拒收优先，
+    避免两个接纳点对同一结果给出不同原因码。函数不拥有状态、数组、代际
+    或可见时钟，只消费调用方显式给出的整数物理步事实。
+
+    Args:
+        origin_step: 该候选源相对发球的物理步原点（非负整数）。
+        current_step: 接纳判定的当前物理步边界（非负整数）。
+        source_length: 候选源实际可安装的行数（非负整数；0 表示空源）。
+        k_hit: 该候选的击球期限步数（非负整数；``elapsed >= k_hit`` 即过期）。
+
+    Returns:
+        :class:`PlanWindow`：窗口有效时
+        ``available_steps = source_length - elapsed_steps``；任一检查拒绝时
+        ``available_steps = 0`` 并给出对应的 ``rejection``。
+
+    Raises:
+        TypeError: 任一入参为 bool 或非整数。
+        ValueError: 任一入参为负整数。
+    """
+    origin = _validate_non_negative_int(origin_step, name="origin_step")
+    current = _validate_non_negative_int(current_step, name="current_step")
+    length = _validate_non_negative_int(source_length, name="source_length")
+    hit = _validate_non_negative_int(k_hit, name="k_hit")
+    elapsed = current - origin
+    if elapsed < 0:
+        return PlanWindow(
+            elapsed_steps=elapsed,
+            available_steps=0,
+            rejection="negative_elapsed",
+        )
+    if length <= 0 or elapsed >= length:
+        return PlanWindow(
+            elapsed_steps=elapsed,
+            available_steps=0,
+            rejection="source_expired",
+        )
+    if elapsed >= hit:
+        return PlanWindow(
+            elapsed_steps=elapsed,
+            available_steps=0,
+            rejection="hit_expired",
+        )
+    return PlanWindow(
+        elapsed_steps=elapsed,
+        available_steps=length - elapsed,
+        rejection=None,
+    )

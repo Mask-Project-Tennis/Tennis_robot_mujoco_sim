@@ -284,14 +284,12 @@ def test_runtime_option_overrides_are_json_native() -> None:
     overrides = _runtime_option_overrides(
         ball_speed_perturb_pct=10.0,
         always_collision=True,
-        first_plan_flight=False,
         fixed_direction=True,
         hit_direction=(1.0, 0.0, 0.0),
     )
     assert overrides == {
         "ball_speed_perturb_pct": 10.0,
         "always_collision": True,
-        "first_plan_flight": False,
         "fixed_direction": True,
         "hit_direction": [1.0, 0.0, 0.0],
     }
@@ -300,7 +298,6 @@ def test_runtime_option_overrides_are_json_native() -> None:
     default = _runtime_option_overrides(
         ball_speed_perturb_pct=0.0,
         always_collision=False,
-        first_plan_flight=False,
         fixed_direction=False,
         hit_direction=None,
     )

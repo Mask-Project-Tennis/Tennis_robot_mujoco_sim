@@ -11,6 +11,7 @@ from src.ilqt.episode_runner import EpisodeRunner
 from src.ilqt.mpc_controller import MPCStepResult
 from src.ilqt.step_context import ExecutionTarget, StepContext
 from src.perception.types import BallEstimate
+from tests.helpers.ball_perception import FixedBallPerception
 
 
 class FakeMPC:
@@ -19,8 +20,6 @@ class FakeMPC:
     def __init__(self) -> None:
         self._step_count = 0
         self._done = False
-        # 显式物理步长：runner 用步号换算球查询物理时刻，不猜默认值。
-        self.config = SimpleNamespace(dt=0.005)
         # R2-03a：记录 runner 实际交付的球估计快照（None 表示未携带）。
         self.start_estimates: list[object] = []
         self.step_estimates: list[object] = []
@@ -34,7 +33,7 @@ class FakeMPC:
     def start(self, ball_pos, ball_vel, arm_state, *, ball_estimate=None) -> None:
         self.start_estimates.append(ball_estimate)
 
-    def step(self, ball_pos, ball_vel, arm_state, *, ball_estimate=None) -> MPCStepResult:
+    def step(self, ball_pos, ball_vel, arm_state, *, physical_step: int | None = None, ball_estimate=None) -> MPCStepResult:
         self.step_estimates.append(ball_estimate)
         self._step_count += 1
         if self._step_count >= 5:
@@ -60,40 +59,9 @@ class FakeMPC:
         return self._done
 
 
-class FakePerception:
-    """Mock 感知 — 总返回 (zeros(3), zeros(3))。
-
-    与 SimPerception 新接口对齐: observe + get_ball_estimate + reset；
-    get_ball_state 仅作为测试替身的内部取值 helper。
-    """
-
-    def get_ball_state(self, step: int = 0):
-        return np.zeros(3), np.zeros(3)
-
-    def observe(self, step: int = 0, *, now: float = 0.0) -> None:
-        """接纳本步观测（测试替身：无滤波，只记录步/时刻）。"""
-        del step, now
-
-    def get_ball_estimate(
-        self, step: int = 0, *, state_at: float = 0.0
-    ) -> BallEstimate | None:
-        """返回纯读估计（测试替身：把固定球态映射为 BallEstimate）。"""
-        state = self.get_ball_state(step=step)
-        if state is None:
-            return None
-        position, velocity = state
-        return BallEstimate(
-            sample_id=(0, int(step)),
-            observed_at=float(state_at),
-            state_at=float(state_at),
-            position=np.asarray(position, dtype=np.float64).copy(),
-            velocity=np.asarray(velocity, dtype=np.float64).copy(),
-            source="truth",
-        )
-
-    def reset(self) -> None:
-        """空操作（无门控状态）。"""
-
+# 固定球态替身统一由 tests/helpers/ball_perception.py 维护；本文件保留
+# ``FakePerception`` 名称供既有测试与专用子类使用，行为不变。
+FakePerception = FixedBallPerception
 
 
 class FakeExecutor:
@@ -133,7 +101,7 @@ def test_runner_basic():
         safety=FakeSafety(),
         executor=executor,
     )
-    metrics = runner.run(max_steps=10)
+    metrics = runner.run(max_steps=10, simulation_dt=0.005)
     assert metrics["total_steps"] == 5  # FakeMPC 在第 5 步 done
     assert metrics["safe_steps"] == 5
     assert len(executor.executed) == 5
@@ -147,7 +115,7 @@ def test_runner_safety_stop():
         safety=UnsafeSafety(),
         executor=FakeExecutor(),
     )
-    metrics = runner.run(max_steps=10)
+    metrics = runner.run(max_steps=10, simulation_dt=0.005)
     assert metrics["safe_steps"] == 0
     assert metrics["total_steps"] == 0
 
@@ -164,8 +132,112 @@ def test_runner_returns_metrics_from_executor():
         safety=FakeSafety(),
         executor=ExecutorWithMetrics(),
     )
-    metrics = runner.run(max_steps=10)
+    metrics = runner.run(max_steps=10, simulation_dt=0.005)
     assert metrics.get("custom_metric") == 42
+
+
+def test_explicit_simulation_dt_without_private_backreferences() -> None:
+    """S1：普通 run 只消费显式 ``simulation_dt``，不反查私有物理步长。
+
+    真实 ``EpisodeRunner`` 在 MPC 与执行器都**没有** ``config``/``config_dt``/
+    ``_env`` 等反查字段时仍完成正常两步：n=0 首边界只需 offset；n=1 才按显式
+    dt 推进球查询网格（查询时刻分别为 offset、offset+dt）。旧实现会因未知
+    keyword ``simulation_dt`` 直接 TypeError，或试图反查不存在的私有字段。
+    """
+    offset = 12.5
+    dt = 0.004
+
+    class _NoBackreferenceExecutor:
+        """无 ``_env`` 等环境反查字段的最小执行器替身。"""
+
+        def __init__(self) -> None:
+            self.executed: list[np.ndarray] = []
+
+        def get_arm_state(self) -> np.ndarray:
+            return np.zeros(12)
+
+        def execute(self, u_cmd: np.ndarray) -> None:
+            self.executed.append(u_cmd.copy())
+
+    class _QueryTimePerception(FixedBallPerception):
+        """记录每次查询时刻的固定球态替身（计数专用，留在本测试内）。"""
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.queries: list[tuple[int, float]] = []
+
+        def get_ball_estimate(
+            self, step: int = 0, *, state_at: float = 0.0
+        ) -> BallEstimate | None:
+            self.queries.append((int(step), float(state_at)))
+            return super().get_ball_estimate(step, state_at=state_at)
+
+    class _NoBackreferenceMPC:
+        """无 ``config``/``config_dt``/``_env`` 反查字段的最小 MPC 替身。"""
+
+        def __init__(self) -> None:
+            self._step_count = 0
+            self._done = False
+            self.ball_estimates: list[object | None] = []
+
+        def start(
+            self,
+            ball_pos,
+            ball_vel,
+            arm_state,
+            *,
+            physical_step: int | None = None,
+            ball_estimate=None,
+        ) -> None:
+            del ball_pos, ball_vel, arm_state, physical_step
+            self.ball_estimates.append(ball_estimate)
+
+        def step(
+            self,
+            ball_pos,
+            ball_vel,
+            arm_state,
+            *,
+            physical_step: int | None = None,
+            ball_estimate=None,
+        ) -> MPCStepResult:
+            del ball_pos, ball_vel, arm_state, physical_step
+            self.ball_estimates.append(ball_estimate)
+            self._step_count += 1
+            if self._step_count >= 2:
+                self._done = True
+            return MPCStepResult(u_cmd=np.zeros(6), phase="far", k_hit=10)
+
+        def stop(self) -> None:
+            pass
+
+        @property
+        def done(self) -> bool:
+            return self._done
+
+    perception = _QueryTimePerception()
+    mpc = _NoBackreferenceMPC()
+    executor = _NoBackreferenceExecutor()
+    runner = EpisodeRunner(
+        mpc=mpc,
+        perception=perception,
+        safety=FakeSafety(),
+        executor=executor,
+    )
+    metrics = runner.run(max_steps=2, ball_state_at_offset=offset, simulation_dt=dt)
+
+    assert metrics["stop_reason"] == "mpc_done"
+    assert metrics["total_steps"] == 2
+    assert metrics["safe_steps"] == 2
+    assert len(executor.executed) == 2
+    # n=0 的首查与主循环读都只需 offset；n=1 的读取按显式 dt 推进网格。
+    assert [time for step, time in perception.queries if step == 0] == [offset, offset]
+    assert [time for step, time in perception.queries if step == 1] == pytest.approx(
+        [offset + dt]
+    )
+    # 实际交付给 MPC 的快照时刻与查询一致（首规划与逐步读都按同一显式边界）。
+    assert mpc.ball_estimates[0] is not None
+    assert mpc.ball_estimates[0].state_at == pytest.approx(offset)
 
 
 def test_pre_plan_hook_called_with_context():
@@ -181,7 +253,7 @@ def test_pre_plan_hook_called_with_context():
         executor=FakeExecutor(),
         pre_plan_hooks=[hook],
     )
-    runner.run(max_steps=5)
+    runner.run(max_steps=5, simulation_dt=0.005)
     assert len(contexts) == 5
     assert contexts == [0, 1, 2, 3, 4]
 
@@ -198,7 +270,7 @@ def test_post_exec_hook_can_add_metrics():
         executor=FakeExecutor(),
         post_exec_hooks=[hook],
     )
-    metrics = runner.run(max_steps=5)
+    metrics = runner.run(max_steps=5, simulation_dt=0.005)
     assert metrics.get("hook_ran") is True
 
 
@@ -228,8 +300,6 @@ class _TargetSnapshotMPC:
         self.step_calls = 0
         self.snapshot_calls = 0
         self.step_targets: list[ExecutionTarget] = []
-        # 显式物理步长：供 runner 由步号换算球查询物理时刻。
-        self.config = SimpleNamespace(dt=0.005)
         self._snapshot_target = self._make_target(7)
 
     @staticmethod
@@ -244,7 +314,7 @@ class _TargetSnapshotMPC:
     def start(self, ball_pos, ball_vel, arm_state, *, ball_estimate=None) -> None:
         return None
 
-    def step(self, ball_pos, ball_vel, arm_state, *, ball_estimate=None) -> MPCStepResult:
+    def step(self, ball_pos, ball_vel, arm_state, *, physical_step: int | None = None, ball_estimate=None) -> MPCStepResult:
         self.step_calls += 1
         target = self._make_target(7 - self.step_calls)
         self.step_targets.append(target)
@@ -342,7 +412,7 @@ def test_runner_prepares_before_filter_after_post_plan_hook() -> None:
         executor=executor,
         post_plan_hooks=[hook],
     )
-    metrics = runner.run(max_steps=5)
+    metrics = runner.run(max_steps=5, simulation_dt=0.005)
 
     assert metrics["total_steps"] == 2
     # 首计划成功后显式交付一次公开快照；随后每步 post_plan→prepare→filter→execute。
@@ -400,7 +470,7 @@ def test_post_plan_hook_does_not_mutate_captured_execution_target() -> None:
         executor=executor,
         post_plan_hooks=[hook],
     )
-    runner.run(max_steps=5)
+    runner.run(max_steps=5, simulation_dt=0.005)
 
     assert hook_calls == [0, 1]
     # 已捕获/交付的目标对象与数值不受 hook 改写旧诊断副本影响。
@@ -433,7 +503,6 @@ class _TargetlessResultMPC:
     """发布公开快照、但每步结果缺正式执行目标的 MPC 替身。"""
 
     def __init__(self) -> None:
-        self.config = SimpleNamespace(dt=0.005)
         self._done = False
         self.step_calls = 0
         self._snapshot_target = _TargetSnapshotMPC._make_target(7)
@@ -444,7 +513,9 @@ class _TargetlessResultMPC:
         return None
 
     def step(
-        self, ball_pos, ball_vel, arm_state, *, ball_estimate=None
+        self, ball_pos, ball_vel, arm_state, *,
+        physical_step: int | None = None,
+        ball_estimate=None,
     ) -> _TargetlessStepResult:
         self.step_calls += 1
         return _TargetlessStepResult()
@@ -476,7 +547,7 @@ def test_missing_execution_target_raises_attribute_error() -> None:
     )
 
     with pytest.raises(AttributeError):
-        runner.run(max_steps=3)
+        runner.run(max_steps=3, simulation_dt=0.005)
 
 
 def test_missing_execution_target_snapshot_raises_attribute_error(
@@ -499,7 +570,7 @@ def test_missing_execution_target_snapshot_raises_attribute_error(
 
     assert not hasattr(mpc, "execution_target_snapshot")
     with pytest.raises(AttributeError):
-        runner.run(max_steps=0)
+        runner.run(max_steps=0, simulation_dt=0.005)
     # 首次交付在异常前未发生（不得先交付其它目标再抛错）。
     assert executor.prepared == []
 
@@ -525,7 +596,6 @@ class _RecordingMPC:
         done_after: int = 2,
     ) -> None:
         # 显式物理步长：供 runner 换算显式查询时刻。
-        self.config = SimpleNamespace(dt=0.005)
         self.start_calls = 0
         self.step_calls = 0
         self.stop_calls = 0
@@ -555,6 +625,7 @@ class _RecordingMPC:
         ball_vel: np.ndarray,
         arm_state: np.ndarray,
         *,
+        physical_step: int | None = None,
         ball_estimate: object | None = None,
     ) -> MPCStepResult:
         """记录规划；``fail_at="step"`` 时抛哨兵；第 done_after 步后 done。"""
@@ -588,7 +659,7 @@ class _RecordingMPC:
 
 
 class _RecordingExecutor:
-    """记录 execute/metrics/advance_ball 调用并可注入故障的执行器替身。"""
+    """记录 execute/metrics 调用并可注入故障的执行器替身。"""
 
     def __init__(
         self,
@@ -600,7 +671,6 @@ class _RecordingExecutor:
         self.execute_calls = 0
         self.get_arm_state_calls = 0
         self.get_metrics_calls = 0
-        self.advance_ball_calls = 0
         self._fail_at = fail_at
         self._sentinel = sentinel
 
@@ -608,12 +678,6 @@ class _RecordingExecutor:
         """返回固定 12 维臂状态。"""
         self.get_arm_state_calls += 1
         return np.zeros(12)
-
-    def advance_ball(self, dt: float, *, deadline_monotonic: float | None = None, cancellation: object | None = None) -> None:
-        """记录首次规划期间的球推进；``fail_at="advance_ball"`` 时抛哨兵。"""
-        self.advance_ball_calls += 1
-        if self._fail_at == "advance_ball":
-            raise self._sentinel
 
     def execute(self, u_cmd: np.ndarray) -> None:
         """记录执行；``fail_at="execute"`` 时抛哨兵。"""
@@ -694,7 +758,7 @@ def _make_runner(
     """按故障注入点构造 runner 与可断言替身。
 
     Args:
-        fault: 注入点，取值 start、advance_ball、pre_plan、mpc.step、post_plan、
+        fault: 注入点，取值 start、pre_plan、mpc.step、post_plan、
             safety.filter、execute、post_exec、on_unsafe。
         sentinel: 各注入点共同抛出的哨兵异常对象。
 
@@ -702,7 +766,7 @@ def _make_runner(
         (runner, mpc, executor, on_done 调用记录列表)。
     """
     mpc_fail_at = {"start": "start", "mpc.step": "step"}.get(fault)
-    executor_fail_at = {"advance_ball": "advance_ball", "execute": "execute"}.get(fault)
+    executor_fail_at = {"execute": "execute"}.get(fault)
     mpc = _RecordingMPC(fail_at=mpc_fail_at, sentinel=sentinel)
     executor = _RecordingExecutor(fail_at=executor_fail_at, sentinel=sentinel)
     if fault == "safety.filter":
@@ -745,7 +809,6 @@ def _make_runner(
     "fault",
     [
         "start",
-        "advance_ball",
         "pre_plan",
         "mpc.step",
         "post_plan",
@@ -761,7 +824,7 @@ def test_runner_cleans_mpc_once_on_error(fault: str) -> None:
     runner, mpc, _executor, done_calls = _make_runner(fault, sentinel)
 
     with pytest.raises(_RunnerSentinel) as excinfo:
-        runner.run(max_steps=10, first_plan_flight=fault == "advance_ball")
+        runner.run(max_steps=10, simulation_dt=0.005)
 
     assert excinfo.value is sentinel
     assert mpc.stop_calls == 1
@@ -776,7 +839,7 @@ def test_runner_post_exec_error_records_completed_execute(
     runner, mpc, executor, done_calls = _make_runner("post_exec", sentinel)
 
     with caplog.at_level(logging.ERROR), pytest.raises(_RunnerSentinel) as excinfo:
-        runner.run(max_steps=10)
+        runner.run(max_steps=10, simulation_dt=0.005)
 
     # pytest.raises 同时证明异常路径没有返回任何 metrics（不伪造 total_steps 字典）。
     assert excinfo.value is sentinel
@@ -802,7 +865,7 @@ def test_runner_partial_execute_error_does_not_guess_physical_count(
     )
 
     with caplog.at_level(logging.ERROR), pytest.raises(_RunnerSentinel) as excinfo:
-        runner.run(max_steps=10)
+        runner.run(max_steps=10, simulation_dt=0.005)
 
     assert excinfo.value is sentinel
     assert mpc.stop_calls == 1
@@ -827,7 +890,7 @@ def test_runner_preserves_primary_error_when_stop_fails(
     )
 
     with caplog.at_level(logging.ERROR), pytest.raises(_RunnerSentinel) as excinfo:
-        runner.run(max_steps=10)
+        runner.run(max_steps=10, simulation_dt=0.005)
 
     assert excinfo.value is primary
     assert mpc.stop_calls == 1
@@ -853,7 +916,7 @@ def test_runner_stop_failure_does_not_retry() -> None:
     )
 
     with pytest.raises(_RunnerSentinel) as excinfo:
-        runner.run(max_steps=10)
+        runner.run(max_steps=10, simulation_dt=0.005)
 
     assert excinfo.value is sentinel
     assert mpc.stop_calls == 1
@@ -871,7 +934,7 @@ def test_runner_does_not_stop_before_start() -> None:
         executor=_RecordingExecutor(),
     )
     with pytest.raises(_RunnerSentinel) as excinfo:
-        reset_runner.run(max_steps=10)
+        reset_runner.run(max_steps=10, simulation_dt=0.005)
     assert excinfo.value is sentinel
     assert reset_mpc.start_calls == 0
     assert reset_mpc.stop_calls == 0
@@ -883,7 +946,7 @@ def test_runner_does_not_stop_before_start() -> None:
         safety=FakeSafety(),
         executor=_RecordingExecutor(),
     )
-    metrics = no_ball_runner.run(max_steps=10)
+    metrics = no_ball_runner.run(max_steps=10, simulation_dt=0.005)
     # no_ball 原返回字典逐字不变
     assert metrics == {
         "total_steps": 0,
@@ -914,7 +977,7 @@ def test_runner_done_hook_error_does_not_stop_twice() -> None:
     )
 
     with pytest.raises(_RunnerSentinel) as excinfo:
-        runner.run(max_steps=10)
+        runner.run(max_steps=10, simulation_dt=0.005)
 
     assert excinfo.value is sentinel
     assert mpc.stop_calls == 1
@@ -934,7 +997,7 @@ def test_runner_metrics_error_does_not_stop_twice() -> None:
     )
 
     with pytest.raises(_RunnerSentinel) as excinfo:
-        runner.run(max_steps=10)
+        runner.run(max_steps=10, simulation_dt=0.005)
 
     assert excinfo.value is sentinel
     assert mpc.stop_calls == 1
@@ -1129,3 +1192,170 @@ def test_ball_state_unavailable_result_consumes_explicit_safety_evidence(
     assert result.metrics["failure_reason"] == "ball_state_unavailable"
     assert result.metrics["unreachable"] is False
     assert result.metrics["serve"]["p0"] == prep.p0_real.tolist()
+
+
+# ---------------------------------------------------------------------------
+# S4：普通 run 的显式物理边界透传与时间来源不继承（time-plan-handoff-v1）
+# ---------------------------------------------------------------------------
+class _PhysicalStepRecordingMPC(FakeMPC):
+    """记录 runner 交付给 ``mpc.step`` 的显式物理边界（None=连续调用面）。"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.physical_steps: list[int | None] = []
+
+    def step(
+        self,
+        ball_pos,
+        ball_vel,
+        arm_state,
+        *,
+        physical_step: int | None = None,
+        ball_estimate=None,
+    ) -> MPCStepResult:
+        self.physical_steps.append(
+            None if physical_step is None else int(physical_step)
+        )
+        return super().step(
+            ball_pos, ball_vel, arm_state, ball_estimate=ball_estimate,
+        )
+
+
+def test_ordinary_run_forwards_physical_step_only_with_explicit_dt() -> None:
+    """S4：只有显式 ``simulation_dt`` 且无 ``now_provider`` 才透传物理边界。
+
+    普通仿真执行路径必须把当前 ``step_count`` 作为显式物理边界交给
+    ``mpc.step``（与执行器物理推进一致）；真机语义（``now_provider``）
+    或未声明步长时不得伪装物理时钟，``mpc.step`` 收到 None。
+    """
+    # (1) 显式 simulation_dt：每次 step 都携带当前物理边界 0/1/2。
+    simulation_mpc = _PhysicalStepRecordingMPC()
+    simulation_executor = FakeExecutor()
+    EpisodeRunner(
+        mpc=simulation_mpc,
+        perception=FakePerception(),
+        safety=FakeSafety(),
+        executor=simulation_executor,
+    ).run(max_steps=3, simulation_dt=0.005)
+    assert simulation_mpc.physical_steps == [0, 1, 2]
+    assert len(simulation_executor.executed) == 3
+
+    # (2) 真机语义（now_provider）：时刻由宿主提供，不伪装物理边界。
+    provider_mpc = _PhysicalStepRecordingMPC()
+    EpisodeRunner(
+        mpc=provider_mpc,
+        perception=FakePerception(),
+        safety=FakeSafety(),
+        executor=FakeExecutor(),
+    ).run(max_steps=3, now_provider=lambda: 100.0)
+    assert provider_mpc.physical_steps == [None, None, None]
+
+    # (3) 未声明 simulation_dt：n=0 仍可执行，但不得携带显式物理步。
+    implicit_mpc = _PhysicalStepRecordingMPC()
+    EpisodeRunner(
+        mpc=implicit_mpc,
+        perception=FakePerception(),
+        safety=FakeSafety(),
+        executor=FakeExecutor(),
+    ).run(max_steps=1)
+    assert implicit_mpc.physical_steps == [None]
+
+
+def test_runner_reuse_resets_time_source() -> None:
+    """S4：同一 runner 连续两次 run 不继承上一次的时间来源。"""
+    mpc = _PhysicalStepRecordingMPC()
+    runner = EpisodeRunner(
+        mpc=mpc,
+        perception=FakePerception(),
+        safety=FakeSafety(),
+        executor=FakeExecutor(),
+    )
+    runner.run(max_steps=2, simulation_dt=0.004)
+    assert mpc.physical_steps == [0, 1]
+
+    # 第二次 run 未声明步长：n=1 需要显式 simulation_dt → RuntimeError，
+    # 说明上一次 run 的 simulation_dt 没有被继承；n=0 的 step 仍是连续面。
+    del mpc.physical_steps[:]
+    with pytest.raises(RuntimeError, match="simulation_dt"):
+        runner.run(max_steps=2)
+    assert mpc.physical_steps == [None]
+
+
+class _PlanningFailedMPC:
+    """首规划即失败的 MPC 替身：start 内置 done/planning_failed/planner_error。"""
+
+    def __init__(self) -> None:
+        self._done = False
+        self._planning_failed = False
+        self._planner_error: str | None = None
+        self.start_calls = 0
+        self.step_calls = 0
+        self.stop_calls = 0
+
+    def start(
+        self, ball_pos: Any, ball_vel: Any, arm_state: Any, *,
+        ball_estimate: object | None = None,
+    ) -> None:
+        """模拟控制器首规划 outcome=error 的终态（同时置 done）。"""
+        self.start_calls += 1
+        self._done = True
+        self._planning_failed = True
+        self._planner_error = "first_plan_failed"
+
+    def step(
+        self, ball_pos: Any, ball_vel: Any, arm_state: Any, *,
+        physical_step: int | None = None,
+        ball_estimate: object | None = None,
+    ) -> MPCStepResult:
+        """规划失败后不得进入主循环；被调用即视为门控回归。"""
+        self.step_calls += 1
+        raise AssertionError("首规划失败后不得进入控制步")
+
+    def stop(self) -> None:
+        """记录清理调用。"""
+        self.stop_calls += 1
+
+    @property
+    def done(self) -> bool:
+        """首规划失败后控制器视为终态。"""
+        return self._done
+
+    @property
+    def planning_failed(self) -> bool:
+        """是否首规划失败。"""
+        return self._planning_failed
+
+    @property
+    def planner_error(self) -> str | None:
+        """规划失败文本（供 metrics 如实报告）。"""
+        return self._planner_error
+
+
+def test_first_plan_failure_skips_execution_and_reports_planner_error() -> None:
+    """R1-08：首规划失败门控先于任何物理/执行步，且如实报告 planner_error。
+
+    B2/S6：原用例位于首飞历史文件（``first_plan_flight=True`` 路径）；首飞
+    入口退休后本普通 run 用例保留门控本身——规划失败不得推进任何物理步、
+    不得归为 ``mpc_done``，``mpc.stop`` 仍恰一次。
+    """
+    executor = _RecordingExecutor()
+    mpc = _PlanningFailedMPC()
+    runner = EpisodeRunner(
+        mpc=mpc,
+        perception=FakePerception(),
+        safety=FakeSafety(),
+        executor=executor,
+    )
+
+    metrics = runner.run(max_steps=2, simulation_dt=0.005)
+
+    # 规划失败门控在首次执行前：零物理步、零 execute、零控制步。
+    assert executor.execute_calls == 0
+    assert executor.executed == []
+    assert mpc.step_calls == 0
+    assert metrics["total_steps"] == 0
+    assert metrics["safe_steps"] == 0
+    assert metrics["stop_reason"] == "planner_error"
+    assert metrics["planning_failed"] is True
+    assert metrics["planner_error"] == "first_plan_failed"
+    assert mpc.stop_calls == 1

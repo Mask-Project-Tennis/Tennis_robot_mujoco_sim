@@ -548,37 +548,10 @@ EXPERIMENTS: dict[str, ExperimentSpec] = {
             + _perturb_cells(12, [(0, 0.2)], MODES_MECHANISM, 3000, spatial_target="ballstate")
         ),
     ),
-    "exp23_nofreeze": ExperimentSpec(
-        name="exp23_nofreeze",
-        script=V12,
-        report_ref="chat12 审稿 C1（必须项）: 不冻结时间端到端实验。"
-                   "--no-freeze-first-plan 使首次规划（~928ms）期间球继续飞行，"
-                   "计算延迟计入任务时间 —— 验证真实来球条件下的可执行性。"
-                   "对照组 A = 冻结口径既有标称数据（exp15/17a/17d 同 seeds）；"
-                   "对照组 B = 首规划加速版（--first-plan-iters 5，约 1/6 延迟），"
-                   "给出延迟-成功率权衡曲线。"
-                   "{7,9,12} m/s × 4 档 × 200 seeds + iters5 版 {9,12} × 4 档 × 100"
-                   " = 3200 runs；__RESULT__ 新增 first_plan_ms 与 ball_out_*（C6）。",
-        grid=[
-            {**base, "--seed": seed}
-            for speed in [7, 9, 12]
-            for mode in MODES_MECHANISM
-            for base in [{"--serve-box": None, "--ball-speed": speed,
-                          "--ablation": mode, "--no-plot": None,
-                          "--no-freeze-first-plan": None}]
-            for seed in range(1, SEEDS_P1 + 1)
-        ] + [
-            # 首规划加速变体：30→5 次迭代，首次可执行输出延迟 ~1/6
-            {**base, "--seed": seed}
-            for speed in [9, 12]
-            for mode in MODES_MECHANISM
-            for base in [{"--serve-box": None, "--ball-speed": speed,
-                          "--ablation": mode, "--no-plot": None,
-                          "--no-freeze-first-plan": None,
-                          "--first-plan-iters": 5}]
-            for seed in range(1, SEEDS_P2 + 1)
-        ],
-    ),
+    # exp23_nofreeze（首飞不冻结端到端）已退休：唯一开关
+    # --no-freeze-first-plan 随首飞功能删除，当前注册不再保留该实验。
+    # 历史数据 experiment_data/exp23_nofreeze 仍由只读分析/视频脚本消费；
+    # Git 历史基点 394274e 可复现旧行为（新 timed 口径不等价覆盖旧 RM65 组合）。
     "exp24_shared_full": ExperimentSpec(
         name="exp24_shared_full",
         script=V12,

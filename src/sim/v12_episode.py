@@ -111,7 +111,6 @@ def run_v12_episode(
     config: ResolvedV12Config,
     *,
     dump_trajectory: Path | None = None,
-    first_plan_flight: bool | UnsetType = UNSET,
     always_collision: bool | UnsetType = UNSET,
     ball_speed_perturb_pct: float | UnsetType = UNSET,
     fixed_direction: bool | UnsetType = UNSET,
@@ -138,8 +137,6 @@ def run_v12_episode(
         config: 解析后的唯一配置来源；``config.runtime_overrides`` 里的已保存
             覆盖会在未显式传参时被继承（F01）。
         dump_trajectory: 轨迹 npz 落盘路径（None 不记录/不落盘）。
-        first_plan_flight: 首个规划期间是否让球飞行
-            （旧 ``--no-freeze-first-plan``）；``UNSET`` 继承已保存值/默认。
         always_collision: 击球前球-拍碰撞常开（批量实验用）；``UNSET`` 继承。
         ball_speed_perturb_pct: 球速耦合扰动百分比（旧 CLI 同名参数）；
             ``UNSET`` 继承。
@@ -162,9 +159,7 @@ def run_v12_episode(
         physics_override: P3 执行侧物理覆盖；规划模型保持标称估计。
         cancellation: 协作式取消令牌（``src.ilqt.run_control.CancellationToken``）；
             ``None``（默认）表示不可取消。该令牌原样透传给实现层：runner 在
-            各协作检查点停止新增普通步，且签名支持 ``cancellation`` 的
-            ``advance_ball`` 会在首次规划期间逐物理步检查取消（R3-03），
-            取消后立即停止并保留已完成步证据。
+            各协作检查点停止新增普通步，取消后立即停止并保留已完成步证据。
         objective_evidence: 可选目标/执行证据记录器（B3/T8）；``None``（默认）
             时实现层尝试创建本回合实例。类型为
             ``src.ilqt.objectives.reporting.ObjectiveEvidenceRecorder``（该模块
@@ -185,7 +180,6 @@ def run_v12_episode(
     return run_v12_episode_impl(
         config,
         dump_trajectory=dump_trajectory,
-        first_plan_flight=first_plan_flight,
         always_collision=always_collision,
         ball_speed_perturb_pct=ball_speed_perturb_pct,
         fixed_direction=fixed_direction,

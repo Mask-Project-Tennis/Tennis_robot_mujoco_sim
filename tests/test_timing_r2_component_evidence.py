@@ -34,8 +34,11 @@ import numpy as np
 import pytest
 
 from src.ilqt.components.sim_component import SimComponent
+from src.ilqt.episode_runner import EpisodeRunner
+from src.ilqt.mpc_controller import MPCStepResult
 from src.ilqt.step_context import ExecutionTarget
 from src.ilqt.tube_types import HittingTube, TubeConfig
+from tests.helpers.ball_perception import FixedBallPerception
 from tests.test_active_dof_addressing import (
     _ACTIVE_DOF_INDICES,
     _NQ,
@@ -327,23 +330,58 @@ def test_completed_execute_count_fixed_at_return_boundary() -> None:
     assert sim.completed_execute_calls == sim.completed_execute_count
 
 
-def test_completed_execute_count_survives_advance_ball_error(
+def test_completed_execute_count_survives_unplanned_record_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """advance_ball 记录故障也保留物理推进事实，但不计入 execute 完成次数。"""
+    """无计划步记录故障也保留物理推进事实，但不计入 execute 完成次数。
+
+    B2/S6：首飞专属 ``advance_ball`` 已退休，半帧语义迁到唯一无计划入口
+    ``execute_unplanned``：``step_full`` 成功后记录抛错不得丢失物理推进，
+    也不得补成功 U/history 或虚增完成计数；``record_error["source"]`` 如实
+    记为 ``"unplanned"``（旧 ``"advance_ball"`` 来源随退休删除）。
+    """
     env = _ContactEnv()
     sim = _component(env, always_collision=True)
 
     def _raise(*args: Any, **kwargs: Any) -> None:
-        raise RuntimeError("advance_history_failure")
+        raise RuntimeError("unplanned_history_failure")
 
     monkeypatch.setattr(sim, "_record_step_histories", _raise)
-    with pytest.raises(RuntimeError, match="advance_history_failure"):
-        sim.advance_ball(env.dt)
-    assert sim.physical_step == 1
-    assert sim.completed_execute_count == 0
-    assert sim.record_error is not None
-    assert sim.record_error["physical_step_count"] == 1
+    q_hold = env.get_arm_state()[: _NQ].copy()
+    hold_u = sim.wait_hold_control(env.get_arm_state(), q_hold=q_hold)
+    with pytest.raises(RuntimeError, match="unplanned_history_failure"):
+        sim.execute_unplanned(
+            hold_u, control_source="startup_hold", physical_step=0,
+        )
+    assert sim.physical_step == 1, "已推进物理步不得因记录故障回退为 0"
+    assert sim.logical_step == 0, "无计划步不推进主循环逻辑步"
+    assert sim.completed_execute_count == 0, "异常调用不是完整返回，不得虚增计数"
+    assert sim.execute_attempts == 1
+    error = sim.record_error
+    assert error is not None
+    assert error["error_type"] == "RuntimeError"
+    assert error["error_message"] == "unplanned_history_failure"
+    assert error["source"] == "unplanned"
+    assert error["physical_step_index"] == 0
+    assert error["physical_step_count"] == 1
+    # 不补成功 U、不伪造球 history（六类核心 history 全部回滚到本步之前）
+    for name in (
+        "X_history",
+        "U_history",
+        "ball_pos_history",
+        "ball_vel_history",
+        "tcp_speed_history",
+        "tau_history",
+    ):
+        assert len(getattr(sim, name)) == 0, f"{name} 不得留下半帧记录"
+    facts = sim.last_executed_facts
+    assert facts is not None
+    assert np.array_equal(facts["control"], hold_u)
+    assert facts["physical_step_index"] == 0
+    assert facts["physical_step_count"] == 1
+    assert facts["control_source"] == "startup_hold"
+    assert facts["execution_kind"] == "unplanned"
+    assert facts["history_committed"] is False
 
 
 # ── R2-07：observer 相位推进到 recovery（幂等、不回退）────────────────
@@ -553,7 +591,12 @@ def test_stale_preparation_cannot_authorize_next_execute() -> None:
 
 
 def test_authoritative_physical_step_advance_rejects_stale_preparation() -> None:
-    """R1-01：prepare 后首飞推进权威物理步，execute 必须拒绝过期准备。"""
+    """R1-01：prepare 后无计划步推进权威物理步，execute 必须拒绝过期准备。
+
+    B2/S6：首飞专属 ``advance_ball`` 已退休；同样的“物理步前进使准备过期”
+    语义由唯一无计划入口 ``wait_hold_control`` + ``execute_unplanned`` 承担
+    （Runner WAIT/启动保持路径使用同一调用面）。
+    """
     env = _ContactEnv()
     sim = _component(env)
     sim.enable_timed_phase_contract()
@@ -563,10 +606,13 @@ def test_authoritative_physical_step_advance_rejects_stale_preparation() -> None
     assert facts_before.k_hit == 50
     assert facts_before.step == 0
 
-    # 首飞推进（与 Runner 首次规划飞球同源）：权威物理步 0 → 1。
-    advanced = sim.advance_ball(env.dt)
-    assert advanced == 1, "首飞演练必须真实推进一个物理步"
-    assert sim.physical_step == 1
+    # 无计划启动保持步（与 Runner 等待首计划同源）：权威物理步 0 → 1。
+    q_hold = env.get_arm_state()[: _NQ].copy()
+    hold_u = sim.wait_hold_control(env.get_arm_state(), q_hold=q_hold)
+    sim.execute_unplanned(
+        hold_u, control_source="startup_hold", physical_step=0,
+    )
+    assert sim.physical_step == 1, "无计划步必须真实推进一个物理步"
 
     before = (
         sim.physical_step,
@@ -590,16 +636,19 @@ def test_authoritative_physical_step_advance_rejects_stale_preparation() -> None
     ) == before, "被拒绝的过期 execute 不得推进物理/逻辑/完成计数或写 history"
     assert sim.record_error is None
     # 被拒绝的 execute 不得改写已交付的预测事实：仍报告 prepared 的旧步号。
+    # 无计划步按 R2-07 语义把 k_hit 视为 None（不把旧窗口伪装成本步目标），
+    # 因此这里核对“旧步号仍保留、窗口不冒充”；重新 prepare 后窗口恢复。
     facts_after = sim.prediction_facts()
-    assert facts_after.k_hit == facts_before.k_hit == 50
     assert facts_after.step == facts_before.step == 0
+    assert facts_after.k_hit is None
 
     # 按当前权威物理步重新 prepare 后，execute 成功且计数/逻辑步正确。
     sim.prepare_execution_step(_default_target(), phase="active", physical_step=1)
     sim.execute(_u(0.1))
     assert sim.physical_step == 2
     assert sim.logical_step == 1
-    assert sim.completed_execute_count == 1
+    # R2-09：完整返回的无计划步也计 1 次；planned execute 再 +1。
+    assert sim.completed_execute_count == 2
     assert sim.record_error is None
 
 
@@ -655,3 +704,100 @@ def test_successful_execute_keeps_last_prepared_target_for_post_hit() -> None:
         sim.execute(_u(0.2))
     assert sim.completed_execute_count == 1
     assert sim._prepared_target is target
+
+
+# ── B2/S6：普通 Runner 执行路径的六类 history/相位证据 ───────────────────
+# 原 tests/test_first_plan_flight_history.py 的 runner 集成用例依赖已退休的
+# first_plan_flight 模式；其中与模式无关的有效断言（六类 history 与 metrics
+# 同框、execute 首次推进观测相位且不重复声明）迁到普通 run 调用面。
+
+
+class _ConstantMPC:
+    """普通 run 的固定 MPC 替身：返回固定执行目标、永不 done。"""
+
+    _done = False
+
+    def __init__(self) -> None:
+        self.step_calls = 0
+        self._target = _default_target()
+
+    def start(
+        self, ball_pos: Any, ball_vel: Any, arm_state: Any, *,
+        ball_estimate: object | None = None,
+    ) -> None:
+        """记录启动（首计划成功，无需改状态）。"""
+        del ball_pos, ball_vel, arm_state, ball_estimate
+
+    def step(
+        self, ball_pos: Any, ball_vel: Any, arm_state: Any, *,
+        physical_step: int | None = None,
+        ball_estimate: object | None = None,
+    ) -> MPCStepResult:
+        """返回固定无计划推进控制与已接纳执行目标。"""
+        self.step_calls += 1
+        return MPCStepResult(
+            u_cmd=_u(0.0), phase="far", k_hit=50,
+            execution_target=self._target,
+        )
+
+    def execution_target_snapshot(self) -> ExecutionTarget:
+        """返回首计划成功后已接纳的只读执行目标快照。"""
+        return self._target
+
+    def stop(self) -> None:
+        """普通 run 收尾无额外清理。"""
+
+    @property
+    def done(self) -> bool:
+        return self._done
+
+
+class _AllowAllSafety:
+    """总是放行的安全滤波替身（本用例只验证执行事实与相位推进）。"""
+
+    def filter(
+        self, u_cmd: np.ndarray, arm_state: np.ndarray,
+    ) -> tuple[np.ndarray, bool]:
+        return u_cmd, True
+
+
+def test_runner_execution_merges_six_histories_and_advances_phase_once() -> None:
+    """普通 run 执行 2 步：六类 history 同长并入 metrics，相位只推进一次。"""
+    env = _ContactEnv()
+    observer = _PhaseObserver()
+    env.contact_observer = observer
+    sim = _component(env)
+    runner = EpisodeRunner(
+        mpc=_ConstantMPC(),
+        perception=FixedBallPerception(),
+        safety=_AllowAllSafety(),
+        executor=sim,
+    )
+
+    metrics = runner.run(max_steps=2, simulation_dt=env.dt)
+
+    assert metrics["total_steps"] == 2
+    assert metrics["stop_reason"] == "max_steps"
+    assert sim.physical_step == 2
+    # 六类 history 在组件侧完整同长；runner 指标沿用既有键集（ball_vel 不在
+    # get_metrics 的旧键集内，不新增产物键），逐步 history 键长度与步数一致。
+    for name in (
+        "X_history",
+        "U_history",
+        "ball_pos_history",
+        "ball_vel_history",
+        "tcp_speed_history",
+        "tau_history",
+    ):
+        assert len(getattr(sim, name)) == 2, name
+    for name in (
+        "X_history",
+        "U_history",
+        "ball_pos_history",
+        "tcp_speed_history",
+        "tau_history",
+    ):
+        assert len(metrics[name]) == 2, name
+    # 首次 execute 把观测相位从 initial 推进到 execution；第二次不重复声明。
+    assert observer.phase == "execution"
+    assert observer.calls == ["execution"]

@@ -323,7 +323,8 @@ def test_perception_reset_and_first_preparation_happen_once():
         safety=FakeSafety(),
         executor=FakeExecutor(),
     )
-    runner.run(max_steps=2, initial_ball_estimate=estimate)
+    # S1：普通 run 的物理步长改为显式声明（旧 FakeMPC.config.dt=0.005 反查已删除）。
+    runner.run(max_steps=2, initial_ball_estimate=estimate, simulation_dt=0.005)
     assert shared_perception.resets == 0
     # 交付快照后不再有"准备阶段 reset + 首帧采样"的重复；逐物理步的
     # 观测边界仍照常采样供后续规划（每步一次，step 0 不再重复初始化）。
@@ -338,7 +339,8 @@ def test_perception_reset_and_first_preparation_happen_once():
         safety=FakeSafety(),
         executor=FakeExecutor(),
     )
-    runner2.run(max_steps=2)
+    # S1：显式声明普通 run 的物理步长（不反查 fake MPC 私有字段）。
+    runner2.run(max_steps=2, simulation_dt=0.005)
     assert fresh_perception.resets == 1
     # 真值/未交付快照路径保持原语义：reset 一次 + 首帧读一次 +
     # step 0 的主循环读一次（两次同刻采样由门控按样本身份去重）。
@@ -510,7 +512,8 @@ def test_runner_forwards_same_estimate_to_controller() -> None:
         safety=FakeSafety(),
         executor=FakeExecutor(),
     )
-    runner.run(max_steps=2, initial_ball_estimate=estimate)
+    # S1：普通 run 的物理步长改为显式声明（旧 FakeMPC.config.dt=0.005 反查已删除）。
+    runner.run(max_steps=2, initial_ball_estimate=estimate, simulation_dt=0.005)
 
     assert len(mpc.start_estimates) == 1
     assert mpc.start_estimates[0] is estimate

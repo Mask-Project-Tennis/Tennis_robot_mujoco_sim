@@ -111,7 +111,7 @@ class _MPCStub:
     def start(self, ball_pos: Any, ball_vel: Any, arm_state: Any, *, ball_estimate: object | None = None) -> None:
         pass
 
-    def step(self, ball_pos: Any, ball_vel: Any, arm_state: Any, *, ball_estimate: object | None = None) -> Any:
+    def step(self, ball_pos: Any, ball_vel: Any, arm_state: Any, *, ball_estimate: object | None = None, physical_step: int | None = None) -> Any:
         self.steps += 1
         if self.done_after is not None and self.steps >= self.done_after:
             self._done = True
@@ -175,7 +175,7 @@ def test_initial_no_ball_reports_stop_reason_no_ball() -> None:
         safety=_SafetyStub(),
         perception=_PerceptionStub(missing_at=0),
     )
-    metrics = runner.run(max_steps=10)
+    metrics = runner.run(max_steps=10, simulation_dt=0.005)
     assert metrics["error"] == "no_ball"
     assert metrics["stop_reason"] == "no_ball"
     assert metrics["unsafe"] is False
@@ -191,7 +191,7 @@ def test_safety_reject_sets_unsafe_stop_reason() -> None:
         safety=_SafetyStub(accept_steps=2),
         perception=_PerceptionStub(),
     )
-    metrics = runner.run(max_steps=10)
+    metrics = runner.run(max_steps=10, simulation_dt=0.005)
     assert metrics["stop_reason"] == "unsafe"
     assert metrics["unsafe"] is True
     assert metrics["total_steps"] == 2
@@ -206,7 +206,7 @@ def test_mpc_done_sets_mpc_done_stop_reason() -> None:
         safety=_SafetyStub(),
         perception=_PerceptionStub(),
     )
-    metrics = runner.run(max_steps=10)
+    metrics = runner.run(max_steps=10, simulation_dt=0.005)
     assert metrics["stop_reason"] == "mpc_done"
     assert metrics["mpc_done"] is True
     assert metrics["unsafe"] is False
@@ -221,7 +221,7 @@ def test_max_steps_sets_max_steps_stop_reason() -> None:
         safety=_SafetyStub(),
         perception=_PerceptionStub(),
     )
-    metrics = runner.run(max_steps=4)
+    metrics = runner.run(max_steps=4, simulation_dt=0.005)
     assert metrics["stop_reason"] == "max_steps"
     assert metrics["mpc_done"] is False
     assert metrics["unsafe"] is False
@@ -236,7 +236,7 @@ def test_midloop_no_ball_sets_stop_reason_no_ball() -> None:
         safety=_SafetyStub(),
         perception=_PerceptionStub(missing_at=2),
     )
-    metrics = runner.run(max_steps=10)
+    metrics = runner.run(max_steps=10, simulation_dt=0.005)
     assert metrics["stop_reason"] == "no_ball"
     assert metrics["unsafe"] is False
     assert metrics["total_steps"] == 2
@@ -664,7 +664,6 @@ def test_run_v12_episode_records_runtime_options_and_initial_ball() -> None:
         config,
         ball_speed_perturb_pct=10.0,
         always_collision=True,
-        first_plan_flight=False,
         fixed_direction=False,
         hit_direction=None,
     )
@@ -672,7 +671,8 @@ def test_run_v12_episode_records_runtime_options_and_initial_ball() -> None:
     overrides = result.config.runtime_overrides
     assert overrides["ball_speed_perturb_pct"] == pytest.approx(10.0)
     assert overrides["always_collision"] is True
-    assert overrides["first_plan_flight"] is False
+    # B2/S6：新产物不再写退休的 first_plan_flight 覆盖键。
+    assert "first_plan_flight" not in overrides
     assert overrides["fixed_direction"] is False
     assert overrides["hit_direction"] is None
     assert overrides["limits_config"] is None
@@ -686,7 +686,6 @@ def test_run_v12_episode_records_runtime_options_and_initial_ball() -> None:
     for key in (
         "ball_speed_perturb_pct",
         "always_collision",
-        "first_plan_flight",
         "fixed_direction",
         "hit_direction",
         "init_q",

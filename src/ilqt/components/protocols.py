@@ -143,7 +143,7 @@ class SimExecutionEnv(Protocol):
       - ``model``/``data``：MuJoCo 模型与 live 数据（接触判定读
         ``data.ncon``/``data.contact``，geom 查询走 ``model``）；
       - ``control_range``：(n,2) 执行器控制范围副本（X 墙推回/
-        advance_ball 的力矩裁剪用它，不假设执行器占据地址前缀）；
+        保持控制的力矩裁剪用它，不假设执行器占据地址前缀）；
       - ``step_full(u)``：前进一步返回 (arm_state, ball_pos, ball_vel)；
       - ``set_arm_collision(enabled)``：碰撞窗口（RM65=臂 geom 掩码；
         ProfileSimEnv=仅球—拍 pair_margin 通道，机身保护常开）；

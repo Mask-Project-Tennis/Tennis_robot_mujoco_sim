@@ -735,15 +735,6 @@ def _controller_stub() -> MPCController:
     return controller
 
 
-def test_controller_exposes_narrow_read_only_time_step() -> None:
-    """R1-14：时间步以窄只读值暴露，不交出可写配置快照。"""
-    controller = _controller_stub()
-    assert controller.config_dt == pytest.approx(0.004)
-    assert not hasattr(controller, "config")
-    with pytest.raises(AttributeError):
-        controller.config_dt = 0.01  # type: ignore[misc]
-
-
 def test_async_and_timed_requests_carry_estimate_provenance() -> None:
     """R1-03：异步首提交与 timed 重试都经真实 MPC 构造器携带来源标量。"""
     estimate = _estimate(origin_step=7)
@@ -862,7 +853,8 @@ def test_run_estimate_mode_follows_actual_snapshot() -> None:
     runner = EpisodeRunner(
         mpc=mpc, perception=perception, safety=FakeSafety(), executor=FakeExecutor()
     )
-    metrics = runner.run(max_steps=3)
+    # S1：普通 run 的物理步长改为显式声明（旧 FakeMPC.config.dt=0.005 反查已删除）。
+    metrics = runner.run(max_steps=3, simulation_dt=0.005)
 
     assert perception.resets == 1
     assert perception.queries >= 1

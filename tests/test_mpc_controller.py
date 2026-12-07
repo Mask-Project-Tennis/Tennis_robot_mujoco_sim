@@ -6,7 +6,9 @@
 
 from __future__ import annotations
 
+import copy
 import types
+from typing import Any, Literal
 
 import numpy as np
 import pytest
@@ -14,6 +16,7 @@ import pytest
 from src.ilqt.async_replanner import PlanResult
 from src.ilqt.episode_runner import EpisodeRunner
 from src.ilqt.mpc_controller import MPCConfig, MPCController, MPCStepResult
+from src.ilqt.plan_timing import PlanTiming, TimingExperimentSpec
 from src.ilqt.planning_env import PlanningEnv
 from src.ilqt.step_context import ExecutionTarget
 from src.ilqt.strategies.follow_through import FollowContext, PlannedFollowThrough
@@ -709,10 +712,17 @@ def test_start_after_stop_with_async_mode_still_rejects_while_running(
 
 
 class _AlwaysTriggerFollowThrough:
-    """随挥策略替身：首个 step 立即触发，控制为零（只审计结果边界窗口）。"""
+    """随挥策略替身：首个 step 立即触发，控制为零（只审计结果边界窗口）。
 
-    def __init__(self) -> None:
+    ``trigger_at`` 可把首次触发推迟到指定物理边界之后（默认 0 等价旧语义），
+    用于构造“缺拍直接跨过随挥触发边界”的首次触发场景。``should_trigger``
+    记录每一步收到的 :class:`FollowContext`，供断言触发使用了本步当前值。
+    """
+
+    def __init__(self, trigger_at: int = 0) -> None:
         self._start: int = -1
+        self.trigger_at: int = int(trigger_at)
+        self.trigger_contexts: list[FollowContext] = []
 
     @property
     def is_active(self) -> bool:
@@ -725,8 +735,11 @@ class _AlwaysTriggerFollowThrough:
         return self._start
 
     def should_trigger(self, ctx: FollowContext) -> bool:
-        """首个调用即触发；触发后不再重复触发。"""
+        """记录本步上下文；到达 ``trigger_at`` 边界后首次调用即触发。"""
+        self.trigger_contexts.append(ctx)
         if self._start >= 0:
+            return False
+        if int(ctx.step_count) < self.trigger_at:
             return False
         self._start = int(ctx.step_count)
         return True
@@ -746,6 +759,7 @@ class _AlwaysTriggerFollowThrough:
     def reset(self) -> None:
         """重置替身内部触发状态（回合级 reset 合同）。"""
         self._start = -1
+        self.trigger_contexts.clear()
 
 
 def _controlled_plan(
@@ -755,10 +769,17 @@ def _controlled_plan(
     n_des: tuple[float, float, float] = (0.0, 1.0, 0.0),
     row_value: float = 0.25,
     buffer_len: int = 20,
+    row_base: float = 0.0,
 ) -> PlanResult:
-    """构造人工可辨目标的可达 PlanResult（U_buffer 每行非零且可区分）。"""
+    """构造人工可辨目标的可达 PlanResult（U_buffer 每行非零且可区分）。
+
+    ``row_base`` 只平移第 0 列首行值（默认 0 保持旧节点语义），便于让两个
+    计划连第 0 行都可区分。
+    """
     buffer = np.full((buffer_len, 6), float(row_value), dtype=np.float64)
-    buffer[:, 0] = np.arange(buffer_len, dtype=np.float64) * float(row_value)
+    buffer[:, 0] = row_base + np.arange(
+        buffer_len, dtype=np.float64,
+    ) * float(row_value)
     return PlanResult(
         U_buffer=buffer,
         k_hit_new=int(k_hit_new),
@@ -1037,3 +1058,645 @@ class TestExecutionTargetContract:
             assert np.shares_memory(after_stop.p_hit, target.p_hit)
         finally:
             mpc.stop()
+
+
+# ──────────────────────────────────────────────────────────────────────
+# S3/S4：显式物理边界、活动计划消费锚点与缺拍周期（time-plan-handoff-v1）
+# ──────────────────────────────────────────────────────────────────────
+_BALL_POS = np.array([0.0, -1.5, 1.8])
+_BALL_VEL = np.array([0.0, 2.0, 1.0])
+
+
+def _controlled_replan(
+    monkeypatch: pytest.MonkeyPatch,
+    plan: PlanResult | list[PlanResult],
+    *,
+    submitted: list[int] | None = None,
+) -> None:
+    """用受控 PlanResult 队列替换 ``do_replan``，可选记录每次提交的物理步。
+
+    传入单个 PlanResult 时每次都返回同一计划（旧节点语义）；传入列表时按序
+    消费、队尾重复，用于构造“边界 k 可见新候选”等跨计划场景。
+    """
+    queue = [plan] if isinstance(plan, PlanResult) else list(plan)
+    assert queue, "受控规划结果队列不得为空"
+
+    def fake_do_replan(
+        request: Any,
+        env_plan: Any,
+        state: Any,
+        cfg: Any,
+        robot_limits: Any,
+        solver: Any,
+        **objective_injection: Any,
+    ) -> PlanResult:
+        del env_plan, state, cfg, robot_limits, solver, objective_injection
+        if submitted is not None:
+            submitted.append(int(request.step))
+        result = copy.deepcopy(queue[0] if len(queue) == 1 else queue.pop(0))
+        result.request_step = int(request.step)
+        return result
+
+    monkeypatch.setattr("src.ilqt.mpc_controller.do_replan", fake_do_replan)
+
+
+def _make_ordinary_mpc(
+    monkeypatch: pytest.MonkeyPatch,
+    plan: PlanResult,
+    *,
+    replan_interval: int = 200,
+    submitted: list[int] | None = None,
+) -> tuple[MPCController, np.ndarray]:
+    """构造并 start 真实 MPC；禁用随挥，可选禁用/记录周期重规划。"""
+    env = _build_env()
+    config = _build_config()
+    config.replan_interval = int(replan_interval)
+    config.no_follow_through = True
+    _controlled_replan(monkeypatch, plan, submitted=submitted)
+    mpc = MPCController(env, config, robot_limits=build_robot_limits(env, _CFG))
+    arm_state = env.get_arm_state()
+    mpc.start(_BALL_POS, _BALL_VEL, arm_state)
+    return mpc, arm_state
+
+
+def _make_timed_mpc(
+    monkeypatch: pytest.MonkeyPatch,
+    plan: PlanResult,
+    *,
+    replan_interval: int = 20,
+    delays: tuple[float, ...] = (0.0,),
+    submitted: list[int] | None = None,
+    exhaustion_policy: Literal["jt", "stop"] = "jt",
+    no_follow_through: bool = True,
+    strategies: StrategyConfig | None = None,
+    main_cutoff_step: int | None = None,
+    replan_plans: list[PlanResult] | None = None,
+) -> tuple[MPCController, np.ndarray]:
+    """构造已接纳受控首结果（origin_step=0）的真实 timed MPC。
+
+    默认参数保持旧节点语义（jt 耗尽策略、禁用随挥）；可选参数用于 S4 缺拍/
+    耗尽/同边界候选/随挥触发验收。``replan_plans`` 指定后续提交返回的计划队列
+    （缺省时与首计划相同）；``main_cutoff_step`` 传给发球激活，缺省按
+    ``total_horizon``。
+    """
+    env = _build_env()
+    config = _build_config()
+    config.replan_interval = int(replan_interval)
+    config.no_follow_through = bool(no_follow_through)
+    _controlled_replan(
+        monkeypatch,
+        plan if replan_plans is None else replan_plans,
+        submitted=submitted,
+    )
+    mpc = MPCController(
+        env, config, robot_limits=build_robot_limits(env, _CFG),
+        strategies=strategies,
+    )
+    arm_state = env.get_arm_state()
+    mpc.configure_timed_mode(
+        TimingExperimentSpec(
+            prepare_wait_s=None,
+            first_response_delay_s=0.0,
+            replan_delay_cycle_s=tuple(delays),
+            exhaustion_policy=exhaustion_policy,
+        )
+    )
+    mpc.begin_deferred_start(_BALL_POS, _BALL_VEL, arm_state)
+    mpc.activate_timed_serving(0.0, main_cutoff_step=main_cutoff_step)
+    accepted = copy.deepcopy(plan)
+    accepted.timing = PlanTiming(
+        request_id=0,
+        submitted_runtime_s=0.0,
+        ready_runtime_s=0.0,
+        origin_step=0,
+    )
+    assert mpc.accept_timed_result(accepted, physical_step=0) == "applied"
+    return mpc, arm_state
+
+
+def test_active_plan_skips_elapsed_rows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """S3：活动计划行号由物理边界投影；n=0 后跳到 n=3 必须取源第 3 行。
+
+    证据只记录真实产出的两个边界（0 与 3）选择的行，不伪造 1/2 已执行。
+    """
+    plan = _controlled_plan(k_hit_new=7, row_value=1.0, buffer_len=20)
+    mpc, arm_state = _make_ordinary_mpc(monkeypatch, plan)
+    try:
+        first = mpc.step(_BALL_POS, _BALL_VEL, arm_state, physical_step=0)
+        assert float(first.u_cmd[0]) == 0.0
+        assert first.accepted_buffer_index == 0
+
+        fourth = mpc.step(_BALL_POS, _BALL_VEL, arm_state, physical_step=3)
+        assert float(fourth.u_cmd[0]) == 3.0, (
+            "显式物理边界 n=3 必须消费受控源第 3 行；取到第 1 行说明行号"
+            "仍按调用次数自增而非按物理边界投影"
+        )
+        assert fourth.accepted_buffer_index == 3
+        assert fourth.plan_id == first.plan_id
+        assert fourth.plan_id is not None
+    finally:
+        mpc.stop()
+
+
+def test_explicit_and_continuous_step_calls_agree(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """S3/S4：显式连续 n 与 None 连续调用在两种执行模式下逐项一致。
+
+    除两条调用面互相比较外，同一张人工预期表（行号/k_hit/窗口）同时钉住
+    普通与 timed 两种模式：只比较新实现的两条路径不足以证明原行为保留。
+    """
+    expected_rows = [0.0, 1.0, 2.0, 3.0]
+    expected_k_hit = [6, 5, 4, 3]
+    expected_indices = [0, 1, 2, 3]
+
+    def collect(steps: list[int | None], *, timed: bool) -> list[dict[str, Any]]:
+        plan = _controlled_plan(k_hit_new=7, row_value=1.0, buffer_len=20)
+        if timed:
+            mpc, arm_state = _make_timed_mpc(monkeypatch, plan)
+        else:
+            mpc, arm_state = _make_ordinary_mpc(monkeypatch, plan)
+        rows: list[dict[str, Any]] = []
+        try:
+            for physical_step in steps:
+                result = mpc.step(
+                    _BALL_POS, _BALL_VEL, arm_state,
+                    physical_step=physical_step,
+                )
+                target = result.execution_target
+                assert isinstance(target, ExecutionTarget)
+                rows.append(
+                    {
+                        "u": float(result.u_cmd[0]),
+                        "phase": result.phase,
+                        "k_hit": int(result.k_hit),
+                        "index": result.accepted_buffer_index,
+                        "plan_id": result.plan_id,
+                        "target_k_hit": int(target.k_hit),
+                        "target_p_hit": target.p_hit.copy(),
+                        "target_n_des": target.n_des.copy(),
+                    }
+                )
+        finally:
+            mpc.stop()
+        return rows
+
+    explicit_ordinary = collect([0, 1, 2, 3], timed=False)
+    continuous_ordinary = collect([None, None, None, None], timed=False)
+    explicit_timed = collect([0, 1, 2, 3], timed=True)
+    continuous_timed = collect([None, None, None, None], timed=True)
+
+    # 人工预期（两种模式共用同一套安装行与倒计时表）。
+    for rows in (
+        explicit_ordinary, continuous_ordinary, explicit_timed, continuous_timed,
+    ):
+        assert [item["u"] for item in rows] == expected_rows
+        assert [item["k_hit"] for item in rows] == expected_k_hit
+        assert [item["index"] for item in rows] == expected_indices
+        assert [item["target_k_hit"] for item in rows] == expected_k_hit
+        assert [item["phase"] for item in rows] == ["near"] * 4
+        plan_ids = [item["plan_id"] for item in rows]
+        assert None not in plan_ids
+        assert len(set(plan_ids)) == 1
+        for item in rows:
+            np.testing.assert_array_equal(
+                item["target_p_hit"], np.array([0.4, 0.2, 0.8]),
+            )
+            np.testing.assert_array_equal(
+                item["target_n_des"], np.array([0.0, 1.0, 0.0]),
+            )
+
+    # 调用面一致：显式连续 n 与 None 连续调用逐项相同（含 plan_id 序列）。
+    for explicit, continuous in (
+        (explicit_ordinary, continuous_ordinary),
+        (explicit_timed, continuous_timed),
+    ):
+        for left, right in zip(explicit, continuous):
+            assert left["u"] == right["u"]
+            assert left["phase"] == right["phase"]
+            assert left["k_hit"] == right["k_hit"]
+            assert left["index"] == right["index"]
+            assert left["plan_id"] == right["plan_id"]
+            assert left["target_k_hit"] == right["target_k_hit"]
+            np.testing.assert_array_equal(
+                left["target_p_hit"], right["target_p_hit"],
+            )
+            np.testing.assert_array_equal(
+                left["target_n_des"], right["target_n_des"],
+            )
+
+
+def test_missed_replan_periods_submit_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """S4：缺拍周期只在当前边界提交一次；busy 不排队；连续调用与基点一致。"""
+    # (1) ordinary 同步：上一边界 n=2，当前 n=8，只提交 step8 一次。
+    submitted_ordinary: list[int] = []
+    plan = _controlled_plan(k_hit_new=30, row_value=1.0, buffer_len=40)
+    mpc, arm_state = _make_ordinary_mpc(
+        monkeypatch, plan, replan_interval=3, submitted=submitted_ordinary,
+    )
+    try:
+        assert submitted_ordinary == [0], "start 的首计划提交"
+        for n in (0, 2):
+            mpc.step(_BALL_POS, _BALL_VEL, arm_state, physical_step=n)
+        assert submitted_ordinary == [0, 0], "n=0 与旧 sc%ri==0 基点一致"
+        mpc.step(_BALL_POS, _BALL_VEL, arm_state, physical_step=8)
+        assert submitted_ordinary == [0, 0, 8], (
+            "缺拍 2→8 只按当前状态提交一次 step8，不补 3/6"
+        )
+    finally:
+        mpc.stop()
+
+    # (2) timed 连续调用：请求时机与 n%ri==0 基点一致。
+    submitted_continuous: list[int] = []
+    plan_continuous = _controlled_plan(k_hit_new=200, row_value=1.0, buffer_len=40)
+    timed_continuous, arm_continuous = _make_timed_mpc(
+        monkeypatch,
+        plan_continuous,
+        replan_interval=3,
+        submitted=submitted_continuous,
+    )
+    try:
+        for n in range(10):
+            timed_continuous.step(
+                _BALL_POS, _BALL_VEL, arm_continuous, physical_step=n,
+            )
+        assert submitted_continuous == [3, 6, 9]
+    finally:
+        timed_continuous.stop()
+
+    # (3) timed busy：`ri=3` 下请求要 0.3s 后才可见；跨周期边界零提交，
+    # 忙清除后也不补发 3/6/…，只按当前边界提交。
+    submitted_busy: list[int] = []
+    plan_busy = _controlled_plan(k_hit_new=200, row_value=1.0, buffer_len=80)
+    timed_busy, arm_busy = _make_timed_mpc(
+        monkeypatch,
+        plan_busy,
+        replan_interval=3,
+        delays=(0.3,),
+        submitted=submitted_busy,
+    )
+    try:
+        for n in (0, 1, 2):
+            timed_busy.step(_BALL_POS, _BALL_VEL, arm_busy, physical_step=n)
+        timed_busy.step(_BALL_POS, _BALL_VEL, arm_busy, physical_step=8)
+        assert submitted_busy == [8], "2→8 只提交当前边界 step8 一次"
+        for n in range(9, 69):  # 请求在 n=68（0.34s）才可见
+            timed_busy.step(_BALL_POS, _BALL_VEL, arm_busy, physical_step=n)
+        assert submitted_busy == [8], "busy 期间零提交且不排队补 3/6/…"
+        timed_busy.step(_BALL_POS, _BALL_VEL, arm_busy, physical_step=69)
+        assert submitted_busy == [8, 69], (
+            "忙清除后只按当前边界提交，不回放 busy 期间错过的周期"
+        )
+    finally:
+        timed_busy.stop()
+
+
+def _invalid_step_state(
+    mpc: MPCController,
+    submitted: list[int],
+) -> dict[str, Any]:
+    """采集非法 physical_step 前后必须不变的副作用状态。"""
+    return {
+        "step_count": int(mpc._step_count),
+        "buffer_idx": int(mpc._buffer_idx),
+        "k_hit": int(mpc._k_hit),
+        "submitted": list(submitted),
+        "active_plan_id": getattr(mpc, "_active_plan_id", None),
+        "active_buffer_start_step": getattr(
+            mpc, "_active_buffer_start_step", None,
+        ),
+        "active_hit_step": getattr(mpc, "_active_hit_step", None),
+        "warm_start_installed_step": mpc._warm_start_installed_step,
+        "replan_busy": bool(mpc._replan_mode.is_busy()),
+        "u_buffer": mpc._U_buffer.copy(),
+        "x_current": mpc._x_current.copy(),
+        "diagnostic_repr": repr(mpc.diagnostic_snapshot()),
+    }
+
+
+def _assert_invalid_step_has_no_side_effects(
+    before: dict[str, Any],
+    after: dict[str, Any],
+) -> None:
+    """断言非法 physical_step 在任何状态更新/轮询/提交之前被拒绝。"""
+    for key in (
+        "step_count",
+        "buffer_idx",
+        "k_hit",
+        "submitted",
+        "active_plan_id",
+        "active_buffer_start_step",
+        "active_hit_step",
+        "warm_start_installed_step",
+        "replan_busy",
+        "diagnostic_repr",
+    ):
+        assert after[key] == before[key], (
+            f"非法 physical_step 失败后 {key} 发生变化："
+            f"{before[key]!r} -> {after[key]!r}"
+        )
+    np.testing.assert_array_equal(after["u_buffer"], before["u_buffer"])
+    np.testing.assert_array_equal(after["x_current"], before["x_current"])
+
+
+def test_invalid_physical_step_has_no_side_effects(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """S4：bool/负数/回退/重复在提交/取结果/推进状态前拒绝；np.integer 可用。"""
+    submitted: list[int] = []
+    plan = _controlled_plan(k_hit_new=30, row_value=1.0, buffer_len=40)
+    # ri=3：n=3 是重规划边界，可在出现非法物理步时观察是否被提前提交。
+    mpc, arm_state = _make_ordinary_mpc(
+        monkeypatch, plan, replan_interval=3, submitted=submitted,
+    )
+    try:
+        mpc.step(_BALL_POS, _BALL_VEL, arm_state, physical_step=0)
+        mpc.step(_BALL_POS, _BALL_VEL, arm_state, physical_step=1)
+        mpc.step(_BALL_POS, _BALL_VEL, arm_state, physical_step=2)
+        assert submitted == [0, 0], "n=0 已按基点提交；n=1/2 无周期提交"
+
+        invalid_calls: list[tuple[int | float | bool, type[Exception], str]] = [
+            (-1, ValueError, "physical_step|物理步"),
+            (0, ValueError, "physical_step|物理步"),   # 回退
+            (2, ValueError, "physical_step|物理步"),   # 重复已消费边界
+            (3.0, TypeError, "physical_step"),  # 不得把非整数强转成边界
+            (True, TypeError, "physical_step"),
+        ]
+        for bad_value, expected_error, message in invalid_calls:
+            before = _invalid_step_state(mpc, submitted)
+            with pytest.raises(expected_error, match=message):
+                mpc.step(
+                    _BALL_POS, _BALL_VEL, arm_state,
+                    physical_step=bad_value,  # type: ignore[arg-type]
+                )
+            after = _invalid_step_state(mpc, submitted)
+            _assert_invalid_step_has_no_side_effects(before, after)
+
+        # 合法 np.integer 边界可用：n=3 按基点提交一次并推进状态。
+        valid = mpc.step(
+            _BALL_POS, _BALL_VEL, arm_state, physical_step=np.int64(3),
+        )
+        assert mpc._step_count == 4
+        assert submitted == [0, 0, 3], "n=3 的周期提交只发生一次"
+        assert valid.accepted_buffer_index == 0, "新安装计划从边界 n=3 的第 0 行开始"
+    finally:
+        mpc.stop()
+
+
+def test_timed_active_plan_skips_missed_physical_boundaries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """S4/I4：timed 缺拍只按物理边界消费；10→13 必须取源第 13 行而非调用计数。
+
+    受控首计划 ``origin_step=0``、``buffer_len=30``、``k_hit_new=20``，真实调用
+    n=0..10 后直接 n=13（不调用 11/12）。若行号仍按“每调用自增”，第 12 次
+    控制选择会取源第 11 行；断言取到第 13 行才证明缺拍不重放已跳过的 11/12。
+
+    k_hit 口径：安装击球边界 ``_active_hit_step=20``；边界 13 的决策剩余量为
+    ``20-13=7``，按原返回边界语义“产出控制后先递减再发布”，公开返回与执行
+    窗口为 ``20-(13+1)=6``。
+    """
+    plan = _controlled_plan(k_hit_new=20, row_value=1.0, buffer_len=30)
+    mpc, arm_state = _make_timed_mpc(monkeypatch, plan, replan_interval=200)
+    try:
+        first = mpc.step(_BALL_POS, _BALL_VEL, arm_state, physical_step=0)
+        assert first.accepted_buffer_index == 0
+        assert float(first.u_cmd[0]) == 0.0
+        plan_id = first.plan_id
+        assert plan_id is not None
+        assert mpc._active_hit_step == 20
+
+        for n in range(1, 11):
+            result = mpc.step(_BALL_POS, _BALL_VEL, arm_state, physical_step=n)
+            assert result.accepted_buffer_index == n
+            assert float(result.u_cmd[0]) == float(n), (
+                f"边界 {n} 必须取源第 {n} 行"
+            )
+
+        missed = mpc.step(_BALL_POS, _BALL_VEL, arm_state, physical_step=13)
+        assert missed.accepted_buffer_index == 13
+        assert float(missed.u_cmd[0]) == 13.0, (
+            "缺拍 10→13 必须消费源第 13 行；取到第 11 行说明行号仍按调用次数"
+            "自增，把未调用的 11/12 也当作已执行"
+        )
+        assert float(missed.u_cmd[0]) != 11.0
+        assert missed.k_hit == 6
+        target = missed.execution_target
+        assert isinstance(target, ExecutionTarget)
+        assert target.k_hit == 6
+        assert missed.plan_id == plan_id
+    finally:
+        mpc.stop()
+
+
+def test_short_buffer_jt_and_stop_policies_cross_last_row(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """S4/I4：短缓冲在仍有余行时缺拍越过末行，按 exhaustion_policy 真实回退。
+
+    首计划 ``buffer_len=5``、``k_hit_new=100``：n=0 消费第 0 行后直接 n=8，
+    跳过 1–7（其中 1–4 是尚未消费的计划行，5–7 已越过末行），再 n=9 复查。
+    若行号仍按调用次数自增，n=8 会取到第 1 行而不是判耗尽。``jt`` 策略必须
+    产出真实 JT 控制（与 ``_jt_control`` 相等、不复用未消费计划行、非 hold），
+    ``_timed_jt_active=True`` 且未 done；``stop`` 策略必须锁存
+    ``plan_exhausted`` 且只发 hold，后续边界不再补控制、不重放计划行。
+    k_hit 口径：安装击球边界 ``_active_hit_step=100``；边界 8 产出控制后按
+    原返回边界语义递减为 ``100-(8+1)=91``，边界 9 为 90。
+    """
+    # (a) 耗尽后 JT：真实控制输出 + 持续回退。
+    plan_jt = _controlled_plan(k_hit_new=100, row_value=1.0, buffer_len=5)
+    mpc_jt, arm_jt = _make_timed_mpc(
+        monkeypatch, plan_jt, replan_interval=200, exhaustion_policy="jt",
+    )
+    try:
+        first = mpc_jt.step(_BALL_POS, _BALL_VEL, arm_jt, physical_step=0)
+        assert first.accepted_buffer_index == 0
+        assert float(first.u_cmd[0]) == 0.0
+        assert mpc_jt._active_hit_step == 100
+
+        # 直接跳到 8：1–4 是未消费计划行，5–7 已越过末行。
+        jt_step = mpc_jt.step(_BALL_POS, _BALL_VEL, arm_jt, physical_step=8)
+        assert jt_step.accepted_buffer_index is None
+        assert jt_step.control_source == "buffer_fallback"
+        assert bool(jt_step.info["timed_jt_active"]) is True
+        assert mpc_jt._timed_jt_active is True
+        assert mpc_jt.done is False
+        np.testing.assert_array_equal(jt_step.u_cmd, mpc_jt._jt_control(arm_jt))
+        # 未消费的计划行 1–4 不会被重放，也不是停车 hold。
+        assert float(jt_step.u_cmd[0]) not in {1.0, 2.0, 3.0, 4.0}
+        assert not np.array_equal(jt_step.u_cmd, mpc_jt._hold_control(arm_jt))
+        assert jt_step.k_hit == 91
+        assert jt_step.execution_target.k_hit == 91
+        # 继续缺拍仍走 JT 回退，不因跨末行停止，也不重放未消费行。
+        jt_next = mpc_jt.step(_BALL_POS, _BALL_VEL, arm_jt, physical_step=9)
+        assert jt_next.accepted_buffer_index is None
+        assert jt_next.control_source == "buffer_fallback"
+        assert bool(jt_next.info["timed_jt_active"]) is True
+        assert mpc_jt.done is False
+        np.testing.assert_array_equal(jt_next.u_cmd, mpc_jt._jt_control(arm_jt))
+        assert float(jt_next.u_cmd[0]) not in {1.0, 2.0, 3.0, 4.0}
+        assert jt_next.k_hit == 90
+    finally:
+        mpc_jt.stop()
+
+    # (b) 耗尽后 stop：锁存停止且不补控制。
+    plan_stop = _controlled_plan(k_hit_new=100, row_value=1.0, buffer_len=5)
+    mpc_stop, arm_stop = _make_timed_mpc(
+        monkeypatch, plan_stop, replan_interval=200, exhaustion_policy="stop",
+    )
+    try:
+        first_stop = mpc_stop.step(
+            _BALL_POS, _BALL_VEL, arm_stop, physical_step=0,
+        )
+        assert first_stop.accepted_buffer_index == 0
+        assert float(first_stop.u_cmd[0]) == 0.0
+
+        stopped = mpc_stop.step(
+            _BALL_POS, _BALL_VEL, arm_stop, physical_step=8,
+        )
+        assert stopped.phase == "policy_stop"
+        assert stopped.control_source == "policy_stop"
+        assert stopped.accepted_buffer_index is None
+        assert stopped.info["timed_stop_reason"] == "plan_exhausted"
+        assert mpc_stop.timed_stop_reason == "plan_exhausted"
+        np.testing.assert_array_equal(
+            stopped.u_cmd, mpc_stop._hold_control(arm_stop),
+        )
+        # 未消费计划行 1–4 不被重放为控制输出。
+        assert float(stopped.u_cmd[0]) not in {1.0, 2.0, 3.0, 4.0}
+        latched = mpc_stop.step(
+            _BALL_POS, _BALL_VEL, arm_stop, physical_step=9,
+        )
+        assert latched.phase == "policy_stop"
+        assert latched.control_source == "policy_stop"
+        assert mpc_stop.timed_stop_reason == "plan_exhausted"
+        np.testing.assert_array_equal(
+            latched.u_cmd, mpc_stop._hold_control(arm_stop),
+        )
+    finally:
+        mpc_stop.stop()
+
+
+def test_same_boundary_visible_candidate_precedes_exhaustion(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """S4/I4：旧缓冲耗尽与零延迟新候选同边界可见时，先消费新结果再判耗尽。
+
+    ``replan_interval=3``、首缓冲 3 行（origin=0）：n=0..2 消费第 0/1/2 行；
+    n=3 行号 3 恰为末行之后，同时 ``3//3 > 2//3`` 触发本周期请求。零延迟
+    候选在 ``_timed_step`` 的“提交后立即消费可见结果”分支先安装（安装锚点
+    =3、新缓冲第 0 行），随后才提取控制，因此不得进入 JT/停止。受控第二
+    计划把第 0 行设为可辨的 -7.0，避免与首计划第 0 行（0.0）混淆。
+    """
+    plan_first = _controlled_plan(k_hit_new=50, row_value=1.0, buffer_len=3)
+    plan_next = _controlled_plan(
+        k_hit_new=50, row_value=2.0, buffer_len=20, row_base=-7.0,
+        p_hit=(-0.3, 0.1, 1.05), n_des=(0.0, 0.0, 1.0),
+    )
+    submitted: list[int] = []
+    mpc, arm_state = _make_timed_mpc(
+        monkeypatch,
+        plan_first,
+        replan_interval=3,
+        replan_plans=[plan_next],
+        submitted=submitted,
+    )
+    try:
+        plan_ids: list[int | None] = []
+        for n in range(3):
+            result = mpc.step(
+                _BALL_POS, _BALL_VEL, arm_state, physical_step=n,
+            )
+            assert result.accepted_buffer_index == n
+            assert float(result.u_cmd[0]) == float(n)
+            assert result.control_source == "accepted_plan"
+            plan_ids.append(result.plan_id)
+        assert all(plan_id is not None for plan_id in plan_ids)
+
+        applied = mpc.step(_BALL_POS, _BALL_VEL, arm_state, physical_step=3)
+        assert submitted == [3], "边界 3 只提交当前请求一次，不补发过去的周期"
+        assert applied.control_source == "accepted_plan"
+        assert applied.accepted_buffer_index == 0, (
+            "跨末行同边界的新计划从安装边界 3 的第 0 行开始"
+        )
+        assert float(applied.u_cmd[0]) == -7.0, (
+            "控制必须取自新计划缓冲第 0 行；-7.0 在首计划中不存在"
+        )
+        assert applied.plan_id is not None
+        assert applied.plan_id not in plan_ids
+        assert applied.k_hit == 49
+        assert mpc._timed_jt_active is False
+        assert mpc.timed_stop_reason is None
+        target = applied.execution_target
+        assert isinstance(target, ExecutionTarget)
+        assert target.k_hit == 49
+        np.testing.assert_array_equal(target.p_hit, [-0.3, 0.1, 1.05])
+        np.testing.assert_array_equal(target.n_des, [0.0, 0.0, 1.0])
+    finally:
+        mpc.stop()
+
+
+def test_first_follow_trigger_uses_current_arm_and_ball_without_extending_cutoff(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """S4/I4：缺拍跨过随挥触发边界时，首次触发用本步当前臂/球且不延长预算。
+
+    随挥替身在 ``trigger_at=13`` 后才首次触发；真实调用 n=0 后直接 n=13
+    （跳过 1..12），触发时 ``FollowContext`` 必须等于本步传入的 arm/ball
+    （而非发球安装时的旧值），且发球激活的绝对 ``main_cutoff_step=25`` 在
+    触发前后不变；随挥后续步也不得重置该截止。
+    """
+    policy = _AlwaysTriggerFollowThrough(trigger_at=13)
+    plan = _controlled_plan(k_hit_new=60, row_value=1.0, buffer_len=40)
+    mpc, arm_state = _make_timed_mpc(
+        monkeypatch,
+        plan,
+        replan_interval=200,
+        strategies=StrategyConfig(follow_through=policy),
+        no_follow_through=False,
+        main_cutoff_step=25,
+    )
+    try:
+        assert mpc.timed_main_cutoff_step == 25
+        first = mpc.step(_BALL_POS, _BALL_VEL, arm_state, physical_step=0)
+        assert first.control_source == "accepted_plan"
+        assert policy.is_active is False
+        assert len(policy.trigger_contexts) == 1
+        assert mpc.timed_main_cutoff_step == 25
+
+        step_ball_pos = np.array([1.0, -1.0, 2.0])
+        step_arm_state = arm_state + 0.05
+        triggered = mpc.step(
+            step_ball_pos, _BALL_VEL, step_arm_state, physical_step=13,
+        )
+        assert triggered.phase == "follow_through"
+        assert triggered.control_source == "follow_through"
+        assert triggered.info["follow_step"] == 0
+        assert policy.is_active is True
+        assert policy.follow_through_start == 13
+        assert len(policy.trigger_contexts) == 2, (
+            "n=0 未触发、n=13 首次触发；触发前不重放 1..12"
+        )
+        ctx = policy.trigger_contexts[-1]
+        assert ctx.step_count == 13
+        np.testing.assert_array_equal(ctx.arm_state, step_arm_state)
+        np.testing.assert_array_equal(ctx.ball_pos, step_ball_pos)
+        assert not np.array_equal(ctx.arm_state, arm_state)
+        assert not np.array_equal(ctx.ball_pos, _BALL_POS)
+        assert ctx.k_hit == 47
+        assert mpc.timed_main_cutoff_step == 25, (
+            "首次随挥触发不得把宿主绝对 main_cutoff_step 从新触发点重新起算"
+        )
+
+        next_follow = mpc.step(
+            step_ball_pos, _BALL_VEL, step_arm_state, physical_step=14,
+        )
+        assert next_follow.phase == "follow_through"
+        assert next_follow.info["follow_step"] == 1
+        assert mpc.timed_main_cutoff_step == 25
+    finally:
+        mpc.stop()

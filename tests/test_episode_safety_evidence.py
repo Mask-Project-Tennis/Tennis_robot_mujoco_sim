@@ -381,6 +381,7 @@ class _FakeMPC:
         self._step = 0
         self._done_after = done_after
         self.start_calls = 0
+        self.step_calls = 0
         self.stop_calls = 0
 
     def start(self, ball_pos, ball_vel, arm_state, *, ball_estimate: object | None = None) -> None:
@@ -392,11 +393,13 @@ class _FakeMPC:
         ball_vel,
         arm_state,
         *,
+        physical_step: int | None = None,
         ball_estimate: object | None = None,
     ):
         del ball_estimate
         from src.ilqt.mpc_controller import MPCStepResult
 
+        self.step_calls += 1
         self._step += 1
         if self._step >= self._done_after:
             self._done = True
@@ -466,9 +469,6 @@ class _StopExecutor:
         stop_reason: str = "observed_forbidden_contact",
     ) -> None:
         self.executed: list[np.ndarray] = []
-        self.advance_calls: list[float] = []
-        # 供 runner 由步号换算球查询物理时刻（镜像生产 SimComponent 的 _env.dt）
-        self._env = SimpleNamespace(dt=0.005)
         self._reason = initial_reason
         self._stop_after = stop_after_executes
         self._stop_reason = stop_reason
@@ -486,13 +486,12 @@ class _StopExecutor:
             # 该步真实执行完成后再锁存停止原因（模拟观察器在本步采样到违例）。
             self._reason = self._stop_reason
 
-    def advance_ball(self, elapsed_s: float, *, deadline_monotonic: float | None = None, cancellation: object | None = None) -> int:
-        self.advance_calls.append(float(elapsed_s))
-        return 0
 
+def _run_with_executor(executor: Any, *, max_steps: int = 10):
+    """用固定 mock 组合跑一次普通 runner，返回 (metrics, mpc)。
 
-def _run_with_executor(executor: Any, *, first_plan_flight: bool = False, max_steps: int = 10):
-    """用固定 mock 组合跑一次 runner，返回 (metrics, mpc, executor)。"""
+    S7：普通 run 在 n>0 的球读取需要显式物理步长（生产 SimComponent 的 dt=0.005）。
+    """
     mpc = _FakeMPC(done_after=5)
     runner = EpisodeRunner(
         mpc=mpc,
@@ -500,7 +499,7 @@ def _run_with_executor(executor: Any, *, first_plan_flight: bool = False, max_st
         safety=_FakeSafety(),
         executor=executor,
     )
-    metrics = runner.run(max_steps=max_steps, first_plan_flight=first_plan_flight)
+    metrics = runner.run(max_steps=max_steps, simulation_dt=0.005)
     return metrics, mpc
 
 
@@ -531,11 +530,15 @@ def test_runner_stop_propagation_observation_error_reason() -> None:
 
 
 def test_runner_initial_stop_skips_first_step() -> None:
-    """初始位形违例（循环前已锁存）：不执行任何主段步，也不推进飞行段。"""
+    """初始位形违例（循环前已锁存）：任何控制执行之前短路。
+
+    B2/S6：首飞专属推进已退休，原“initial 违例必须在首飞前短路”的语义迁移为
+    “必须在任何控制执行前短路”：0 次 execute、0 次 mpc.step。
+    """
     executor = _StopExecutor(initial_reason="observed_forbidden_contact")
-    metrics, mpc = _run_with_executor(executor, first_plan_flight=True)
+    metrics, mpc = _run_with_executor(executor)
     assert executor.executed == []
-    assert executor.advance_calls == [], "初始违例必须在 first_plan_flight 之前短路"
+    assert mpc.step_calls == 0, "初始违例必须在任何 mpc.step 之前短路"
     assert metrics["total_steps"] == 0
     assert metrics["safe_steps"] == 0
     assert metrics["stop_reason"] == "execution_stop"
@@ -594,8 +597,6 @@ def test_runner_legacy_executor_without_stop_property() -> None:
     class _LegacyExecutor:
         def __init__(self) -> None:
             self.executed = 0
-            # 供 runner 由步号换算球查询物理时刻（镜像生产 SimComponent 的 _env.dt）
-            self._env = SimpleNamespace(dt=0.005)
 
         def get_arm_state(self) -> np.ndarray:
             return np.zeros(14)

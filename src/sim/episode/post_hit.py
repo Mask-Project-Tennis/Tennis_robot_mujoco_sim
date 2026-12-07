@@ -743,7 +743,7 @@ def _run_post_hit_hold(
                 "击打后保持段观测异常（%s）；保留已执行步并标记 incomplete",
                 observation_error,
             )
-        # C-004：真实 SimComponent 走统一六类记录（与 execute/advance_ball
+        # C-004：真实 SimComponent 走统一六类记录（与 execute/execute_unplanned
         # 同口径同顺序，含 tcp_speed/tau）；历史测试替身只维护四类 legacy
         # history 时保持旧 append 顺序，不新增历史宿主的必须方法。
         record_histories = getattr(

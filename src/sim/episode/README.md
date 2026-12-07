@@ -57,8 +57,8 @@ B1 撤掉执行组件对 `MPCController` 的对象依赖：`SimComponent.__init_
   timed recovery 制动段先显式 `prepare_execution_step(None, phase="recovery",
   physical_step=_step)`，再沿原 `execute` 执行（不走 `execute_unplanned`）；
   普通/timed active 的 `execute` 要求本步已准备非空目标。同一准备只在当前权威
-  物理步有效：prepare 后物理步前进（首飞 `advance_ball` 或一次执行）再 `execute`
-  会被拒绝，必须按当前步重新 prepare（不静默沿用上一步）。
+  物理步有效：prepare 后物理步前进（一次 `execute`/`execute_unplanned`）再
+  `execute` 会被拒绝，必须按当前步重新 prepare（不静默沿用上一步）。
 - **首 Tube**：普通路径构造时传 `initial_hitting_tube`；timed 路径构造 `None`，
   首响应被接纳后经 `install_initial_hitting_tube(tube)` 一次性安装（ignored 不安装、
   首次显式 `None` 也计一次交付、重复安装或构造已有非空 Tube 时 `RuntimeError`），
@@ -179,10 +179,27 @@ B1 撤掉执行组件对 `MPCController` 的对象依赖：`SimComponent.__init_
   过期重提的记录使用同一份四标量，仅记录溯源、不镜像 p/v、不改控制决策。
 - **签名探测退出（S3）**：`EpisodeRunner` 不再用 `inspect.signature` 探测控制器/
   执行器能力。估计模式只由实际读取到的非 `None` 快照与提供者来源声明决定，随后按
-  `MPCController.start/step` 的既有关键字合同直接传 `ball_estimate`；首次飞行的
-  `advance_ball` 直接接收 `deadline_monotonic`/`cancellation`（实现不支持时由 Python
-  抛 `TypeError` 暴露接线错误，而不是静默降级为单参数调用）。测试替身按同一现行合同
-  接收这些关键字。
+  `MPCController.start/step` 的既有关键字合同直接传 `ball_estimate`/`physical_step`；
+  首规划飞行模式已退休（B2/S6），不再有 `advance_ball` 单步入口。测试替身按同一现行
+  合同接收这些关键字。
+- **显式执行步长（B1/S1）**：普通 `EpisodeRunner.run` 新增 keyword-only
+  `simulation_dt`，且它是球读取时域的唯一来源：`now_provider` 优先（真机只走它），
+  否则 `n == 0` 只用 `ball_state_at_offset`、`n > 0` 必须有有限正 `simulation_dt`，
+  缺失显式 `RuntimeError`；V12 从 `prep.execution.dt`、R1D 从已校验 dt 传入。
+  唯一读取入口为 `_read_ball_estimate`（`(BallEstimate|None, (pos, vel)|None)`），
+  旧 `_read_ball_state` 与 `_ball_query_dt` 三级反查（executor `_env.dt` →
+  `mpc.config_dt` → `mpc.config.dt`）已删除；首规划前后两次读取、`no_ball`/
+  预取消/首读异常语义保持不变。
+- **活动计划显式边界与缺拍（B1/I3/I4）**：普通 `MPCController.step` 接受显式
+  `physical_step`（`None` 连续推进；bool/负/回退/重复在副作用前拒绝），运行器只在
+  明确 `simulation_dt` 且无 `now_provider` 时转发当前物理边界。已安装计划的锚点、
+  行号投影、k_hit 投影与周期触发条件（`n == 0 or n // ri > prev // ri`，跨周期只提交
+  一次、busy 不积压）见 [src/ilqt/README.md §活动计划时间消费](../../ilqt/README.md)。
+- **首规划飞行退休（B2/S6）**：`first_plan_flight` Python/CLI 参数、
+  `first_plan_flight_value`、专属补飞分支、`SimComponent.advance_ball` 与
+  `exp23_nofreeze` 当前注册均已退出；旧保存配置缺省/`None`/严格 `False` 规范化移除，
+  `True`/映射/其他结构显式拒绝，旧 Python/CLI 参数按正常参数错误失败。证据相位名
+  `first_plan_flight` 仍由 timed 路径显式声明，保留在观察相位序列中。
 - **首响应候选所有权（R2-04 / S1–S3 修订）**：`InitialResponse` 在交付前是候选
   控制器的唯一所有者：`release()` 只交付准备事实，`applied`/`ignored` 之后由调用方
   经 `take_controller()` 一次性接管（只有 `applied` 才绑定/激活），`error`/
@@ -222,9 +239,9 @@ B1 撤掉执行组件对 `MPCController` 的对象依赖：`SimComponent.__init_
   `mpc_done`/`max_steps` 才进入 `run_recovery_hold`，恢复段每步过同一
   `PredictiveSafetyFilter`；旧 `post_hit` 20 步保持自 T4 起同样逐步经
   `assembly.safety` 过滤，不再存在未滤波执行路径。
-- 评价模式在 `prepare_episode` 之后、不可达早退之前拒绝生效的
-  `first_plan_flight=True`（抛 `ValueError`）；首次飞行会改变物理步与评分口径，
-  评价路径不支持。
+- 评价模式不再有“拒绝生效首规划飞行”的分支（B2/S6）：该模式已退休，旧保存配置
+  `first_plan_flight=True` 由运行时恢复入口显式拒绝，旧 Python/CLI 参数按正常参数
+  错误失败。
 - 恢复门禁顺序固定（先拒绝，后预算/开关）：① 主段 `unsafe=True` 或
   `stop_reason` 非 `mpc_done`/`max_steps` → `main_stop_unsafe` /
   `main_stop_<reason>`；② `assembly.mpc.ball_unreachable=True` → 零步
@@ -272,8 +289,8 @@ B1 撤掉执行组件对 `MPCController` 的对象依赖：`SimComponent.__init_
 
 ## E2a 异常清理契约（`EpisodeRunner.run`）
 
-- 清理边界从“尝试 `self._mpc.start(...)`”开始，覆盖首次飞行 `advance_ball`、主
-  循环与 `stop_reason` 判定；区间内任一步抛 `BaseException`（含
+- 清理边界从“尝试 `self._mpc.start(...)`”开始，覆盖主循环与 `stop_reason` 判定；
+  区间内任一步抛 `BaseException`（含
   `KeyboardInterrupt`）时只尝试一次 `mpc.stop()`，清理错误只记录日志、不覆盖
   原异常，随后裸 `raise` 重抛原异常对象与 traceback。
 - 异常路径不调用 `on_done_hooks`、不汇总/返回 metrics、不进入恢复/评分；清理
@@ -337,13 +354,13 @@ B1 撤掉执行组件对 `MPCController` 的对象依赖：`SimComponent.__init_
   规划 scratch 数据不接入。初始位形用 `check_initial` 单列（不计
   `executed_physical_steps`），相位顺序 `first_plan_flight → execution →
   post_hit → recovery`（`begin_phase` 幂等且禁止回退）。
-- **覆盖范围**：`ProfileSimEnv.step`（普通 `execute`/`advance_ball`）、
+- **覆盖范围**：`ProfileSimEnv.step`（`execute`/`execute_unplanned`）、
   `post_hit._run_post_hit_hold` 的直接 `step_full`（每步先经
   `assembly.safety.filter`，预测拒绝即停且不补步）、`run_recovery_hold` 内
   `execute` 都经过同一步钩子；每物理步每 pair 每阶段最多一条事件，违例步按
   物理步去重计数。
 - **停止传播**（只读可选属性 `executor.execution_stop_reason`）：`EpisodeRunner`
-  在初始位形、`first_plan_flight` 后、主循环 `execute` 后检查；观测停止时该
+  在初始位形、主循环 `execute` 后检查（timed 相位照旧经同一钩子）；观测停止时该
   物理步计入 `total_steps` 但不计 `safe_steps`，终止优先级高于其他终态，
   `stop_reason="execution_stop"`，并返回额外 `execution_stop_reason`/
   `safety_stop_count`（正常/`no_ball` 路径字典键逐字不变）。击打后保持段
@@ -392,8 +409,8 @@ B1 撤掉执行组件对 `MPCController` 的对象依赖：`SimComponent.__init_
   规划异常 → `planner_error`；`_resolve_failure_reason` 对 timed_out/cancelled/
   planner_error 不落 `ball_state_unavailable`。
 - **软 deadline 是协作式的**：`EpisodeRunner.run(..., deadline_monotonic=...)`（仅关键字，
-  绝对 `time.monotonic()` 时刻）在编号检查点 0/1/3/4/5/6/7/8/9/10 检查，另在
-  `first_plan_flight` 推进前后各复查（编号含代码注释，清单以
+  绝对 `time.monotonic()` 时刻）在编号检查点 0/1/3/4/5/6/7/8/9/10 检查
+  （编号含代码注释，清单以
   `src/ilqt/episode_runner.py` 源码为准）；到期只置内部 `timed_out` 并退出，
   **不执行当步**、不计 `safe_steps`、不加 `safety_stop_count`，
   `stop_reason="timeout"` 且在 metrics 追加 `"timed_out": True`（正常路径键集逐字不变）。
@@ -593,8 +610,7 @@ B5/S12 起 R1D 评价分支的默认评分合同是 `r1d_protocol_scoring_v3`；
 例外：未接管的候选由响应 `close()` 恰一次清理，见上文 R2-04 条目。`run_v12_episode_impl` 不是“唯一退出点”，而是三条
 返回路径：①`prepare_episode` 返回边界上的**协作式早退**（绝对 deadline 已到期或取消
 令牌已置位）经 `build_early_stop_result` 返回 `timed_out`/`cancelled` 终态，不构造
-assembly/MPC/runner、不进入首次规划与不可达判定；②评价模式下解析后生效的
-`first_plan_flight=True` 直接抛 `ValueError`（先于不可达早退）；③不可达早退
+assembly/MPC/runner、不进入首次规划与不可达判定；②不可达早退
 （`hit_info is None`）经 `build_unreachable_result` 返回，不进入 `assemble`。正常路径
 在 `build_result` 返回后结束。模块级无缓存/无全局状态。
 
@@ -627,7 +643,7 @@ assembly/MPC/runner、不进入首次规划与不可达判定；②评价模式�
   （环境实际初态 `p0_real`/`v0_real`，见 `hooks._seed_ball_history`），并置
   `history_includes_initial_state=True`。此后每个**已执行物理步**由
   `SimComponent._record_step_histories` 按固定顺序追加六类各一行。以下 `n`/`n+1` 口径只适用于
-  **主控制段**（不含首次飞行的 `advance_ball`、击停后 post-hit 保持段与评价 recovery 段）：
+  **主控制段**（不含击停后 post-hit 保持段与评价 recovery 段）：
   - 主控制段完整返回 `execute` 的 `n` 个步中，`X_history`/`ball_pos_history`/
     `ball_vel_history` 在段内本地视角长度为 `n+1`：索引 `0` 是初始帧（`t=0`），索引 `k` 是
     第 `k` 个执行步末状态（`k=1..n`）；`ball_vel_history` 与 `ball_pos_history` 一样含初始帧，
@@ -642,8 +658,8 @@ assembly/MPC/runner、不进入首次规划与不可达判定；②评价模式�
   `E = run_metrics.total_steps`）；post-hit 阶段由 `post_hit.py` 显式调用
   `recorder.record(...)` 写行，时间戳按该阶段自己的索引生成，**不是** `StepContext`。
   若启用 dump，recorder 总帧数 = `E + post_hit_steps`，`results.build_result` 在保存前按该
-  expected 值 fail-closed 校验。首次飞行的 `advance_ball` 与评价 recovery 步会增长组件
-  history，但不调用该记录 hook、不进 recorder；因此**不得从全量 `X`/`U` 长度推断 recorder 帧数**。
+  expected 值 fail-closed 校验。评价 recovery 步会增长组件 history，但不调用该记录
+  hook、不进 recorder；因此**不得从全量 `X`/`U` 长度推断 recorder 帧数**。
 - **停止步的保留**：以执行侧停止（如 X 墙 `x_wall_violation`）结束的回合，停止步的物理步进
   **已实际执行**，该步六类 history 与 recorder 行各保留恰一次、不补步、不推回（主控制段首步
   即停止时 `n=1`，即 `U_history`/recorder 为 1、`X_history`/`ball_pos_history` 为 2，见
@@ -717,10 +733,8 @@ assembly/MPC/runner、不进入首次规划与不可达判定；②评价模式�
    仍调用 `evaluate_unreachable` 构造 `failed` 评价字典，再经
    `build_unreachable_result` 返回；此后不进入 `assemble`、`runner`、恢复或
    评分。早退结果不伪装成功。
-7. 评价模式下 `first_plan_flight` 解析后生效值为 True 时，在 `prepare` 之后、
-   `hit_info is None` 早退之前抛 `ValueError`；优先级高于上述不可达早退
-   （两者同时成立时只抛错，不构造不可达结果），但**低于第 4 条的协作式早退**
-   （deadline/取消已命中时先返回终态结果，不抛错）。
+7. 首规划飞行模式已退休（B2/S6）：旧保存配置 `first_plan_flight=True` 在运行时恢复
+   入口显式拒绝，旧 Python/CLI 参数按正常参数错误失败；本模块不再有该拒绝分支。
 
 ## 允许依赖
 

@@ -377,7 +377,7 @@ class TestRm65CliFailurePaths:
                 _FakeExecutor(fail_on_call=3, fail_exc=boom),
                 objective_evidence=kwargs.get("objective_evidence"),
             )
-            return runner.run(max_steps=10)
+            return runner.run(max_steps=10, simulation_dt=0.005)
 
         _patch_cli_main(monkeypatch, tmp_path, run_impl=_run_impl)
 
@@ -1151,7 +1151,7 @@ def test_secondary_evidence_interrupt_keeps_original_cause(
             executor,
             objective_evidence=evidence,
         )
-        return runner.run(max_steps=10)
+        return runner.run(max_steps=10, simulation_dt=0.005)
 
     _patch_cli_main(monkeypatch, tmp_path, run_impl=_run_impl)
 

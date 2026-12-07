@@ -1726,7 +1726,6 @@ def test_explicit_timing_rejects_left_arm_before_assembly() -> None:
             dump_trajectory=None,
             physics_override=None,
             evaluation_protocol=EvaluationProtocol(),
-            first_plan_flight=UNSET,
             always_collision=UNSET,
             ball_speed_perturb_pct=UNSET,
             fixed_direction=UNSET,

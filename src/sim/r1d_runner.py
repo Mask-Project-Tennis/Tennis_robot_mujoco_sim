@@ -227,7 +227,8 @@ def run_r1d_episode(
         int(task.max_steps), dt,
     )
     t_start = time.perf_counter()
-    metrics = runner.run(max_steps=int(task.max_steps))
+    # S1：把本函数已校验的 dt 显式声明给普通 run（执行环境步长，不重新配置）。
+    metrics = runner.run(max_steps=int(task.max_steps), simulation_dt=dt)
     wall_time_s = time.perf_counter() - t_start
 
     # ── 8. 汇总 + 产物 ──

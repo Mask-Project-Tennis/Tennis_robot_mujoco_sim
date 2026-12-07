@@ -134,7 +134,7 @@ class FakeSevenDimMPC:
     def start(self, ball_pos: Any, ball_vel: Any, arm_state: Any, *, ball_estimate: object | None = None) -> None:
         """记录启动（Mock，无规划）。"""
 
-    def step(self, ball_pos: Any, ball_vel: Any, arm_state: Any, *, ball_estimate: object | None = None) -> MPCStepResult:
+    def step(self, ball_pos: Any, ball_vel: Any, arm_state: Any, *, physical_step: int | None = None, ball_estimate: object | None = None) -> MPCStepResult:
         """返回零控制 (n,)，第 done_after 步 done；结果携带执行目标。"""
         self._count += 1
         if self._count >= self._done_after:
@@ -248,7 +248,7 @@ def _run_short_episode(
         executor=comp,
         post_plan_hooks=hooks or [],
     )
-    metrics = runner.run(max_steps=10)
+    metrics = runner.run(max_steps=10, simulation_dt=float(env.dt))
     return metrics, env, comp, mpc
 
 

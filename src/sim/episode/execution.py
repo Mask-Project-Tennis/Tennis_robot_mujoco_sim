@@ -713,7 +713,6 @@ def _perception_mode_enabled(config: ResolvedV12Config) -> bool:
 def _prepare_perception_episode(
     config: ResolvedV12Config,
     *,
-    first_plan_flight: bool | UnsetType,
     always_collision: bool | UnsetType,
     ball_speed_perturb_pct: float | UnsetType,
     fixed_direction: bool | UnsetType,
@@ -744,7 +743,6 @@ def _prepare_perception_episode(
     """
     world = prepare_episode_world(
         config,
-        first_plan_flight=first_plan_flight,
         always_collision=always_collision,
         ball_speed_perturb_pct=ball_speed_perturb_pct,
         fixed_direction=fixed_direction,
@@ -817,7 +815,6 @@ def _prepare_perception_episode(
 def _prepare_episode_inputs(
     config: ResolvedV12Config,
     *,
-    first_plan_flight: bool | UnsetType,
     always_collision: bool | UnsetType,
     ball_speed_perturb_pct: float | UnsetType,
     fixed_direction: bool | UnsetType,
@@ -844,7 +841,6 @@ def _prepare_episode_inputs(
     if _perception_mode_enabled(config):
         return _prepare_perception_episode(
             config,
-            first_plan_flight=first_plan_flight,
             always_collision=always_collision,
             ball_speed_perturb_pct=ball_speed_perturb_pct,
             fixed_direction=fixed_direction,
@@ -861,7 +857,6 @@ def _prepare_episode_inputs(
         )
     prep = prepare_episode(
         config,
-        first_plan_flight=first_plan_flight,
         always_collision=always_collision,
         ball_speed_perturb_pct=ball_speed_perturb_pct,
         fixed_direction=fixed_direction,
@@ -919,7 +914,6 @@ def run_v12_episode_impl(
     config: ResolvedV12Config,
     *,
     dump_trajectory: Path | None = None,
-    first_plan_flight: bool | UnsetType = UNSET,
     always_collision: bool | UnsetType = UNSET,
     ball_speed_perturb_pct: float | UnsetType = UNSET,
     fixed_direction: bool | UnsetType = UNSET,
@@ -950,8 +944,6 @@ def run_v12_episode_impl(
     Args:
         config: 解析后的唯一配置来源。
         dump_trajectory: 轨迹 npz 落盘路径（None 不记录/不落盘）。
-        first_plan_flight: 首个规划期间是否让球飞行。评价协议下解析为 True
-            会被拒绝（见 Raises），无评价协议时行为完全保留。
         always_collision: 击球前球-拍碰撞常开。
         ball_speed_perturb_pct: 球速耦合扰动百分比。
         fixed_direction: 随挥方向是否用配置固定方向。
@@ -997,11 +989,10 @@ def run_v12_episode_impl(
 
     Raises:
         TypeError: 传入的配置不是 :class:`ResolvedV12Config`。
-        ValueError: 机器人/配置组合不受支持，固定击打方向非法，评价协议下
-            ``first_plan_flight`` 解析为 True（评价口径不支持首个规划期间飞球，
-            在组装/MPC/恢复/评价之前拒绝）；评价协议 ``k_hit_remaining`` 不大于
-            终段豁免步数（D-002，评价全程禁止终段豁免）；或环境变量
-            ``R1D_EVALUATION_CONTRACT_VERSION`` 取值不在支持白名单内。
+        ValueError: 机器人/配置组合不受支持，固定击打方向非法；评价协议
+            ``k_hit_remaining`` 不大于终段豁免步数（D-002，评价全程禁止
+            终段豁免）；或环境变量 ``R1D_EVALUATION_CONTRACT_VERSION``
+            取值不在支持白名单内。
     """
     if not isinstance(config, ResolvedV12Config):
         raise TypeError(
@@ -1027,7 +1018,6 @@ def run_v12_episode_impl(
             config,
             timing=timing,
             dump_trajectory=dump_trajectory,
-            first_plan_flight=first_plan_flight,
             always_collision=always_collision,
             ball_speed_perturb_pct=ball_speed_perturb_pct,
             fixed_direction=fixed_direction,
@@ -1052,7 +1042,6 @@ def run_v12_episode_impl(
         prep, perception, initial_ball_estimate, unready_result = (
             _prepare_episode_inputs(
                 config,
-                first_plan_flight=first_plan_flight,
                 always_collision=always_collision,
                 ball_speed_perturb_pct=ball_speed_perturb_pct,
                 fixed_direction=fixed_direction,
@@ -1099,12 +1088,6 @@ def run_v12_episode_impl(
             evaluation_skipped_reason=evaluation_skipped_reason,
             objective_evidence=_objective_evidence_snapshot(objective_evidence),
         )
-    # 评价协议不支持“首个规划期间让球飞行”：评价与恢复从规划完成后的真实球状态
-    # 起算，飞球会挪动起算点且没有对应的预算/恢复口径。拒绝必须发生在这里——
-    # 组装、MPC start、Runner、advance_ball、恢复和评价之前，且先于不可达早退，
-    # 避免留下半初始化的执行状态；无评价协议时该参数行为完全保留。
-    if evaluation_protocol is not None and prep.first_plan_flight_value:
-        raise ValueError("evaluation_protocol 不支持 first_plan_flight=True")
     if prep.hit_info is None:
         unreachable_eval = (
             evaluate_unreachable(
@@ -1159,8 +1142,10 @@ def run_v12_episode_impl(
         runner_kwargs["cancellation"] = cancellation
     run_metrics = assembly.runner.run(
         max_steps=max_steps,
-        first_plan_flight=prep.first_plan_flight_value,
         deadline_monotonic=deadline_monotonic,
+        # S1：显式声明既有执行环境的物理步长（不重新配置环境），供普通 run
+        # 的球读取时域换算；不再由 runner 反查环境/MPC 私有字段。
+        simulation_dt=float(prep.execution.dt),
         **runner_kwargs,
     )
     t_mpc_end = time.perf_counter()
@@ -1215,7 +1200,6 @@ def run_v12_episode_impl(
 
 def _timed_explicit_overrides(
     *,
-    first_plan_flight: bool | UnsetType,
     always_collision: bool | UnsetType,
     ball_speed_perturb_pct: float | UnsetType,
     fixed_direction: bool | UnsetType,
@@ -1228,7 +1212,6 @@ def _timed_explicit_overrides(
     """收集 timed 编排真正传入的运行时覆盖键（与旧路径同口径）。"""
     explicit: dict[str, Any] = {}
     for key, value in (
-        ("first_plan_flight", first_plan_flight),
         ("always_collision", always_collision),
         ("ball_speed_perturb_pct", ball_speed_perturb_pct),
         ("fixed_direction", fixed_direction),
@@ -1250,7 +1233,6 @@ def _validate_timed_options(
     dump_trajectory: Path | None,
     physics_override: PhysicsOverride | None,
     evaluation_protocol: EvaluationProtocol | None,
-    first_plan_flight: bool | UnsetType,
     always_collision: bool | UnsetType,
     ball_speed_perturb_pct: float | UnsetType,
     fixed_direction: bool | UnsetType,
@@ -1289,10 +1271,11 @@ def _validate_timed_options(
     mpc_config = getattr(config, "mpc_config", {}) or {}
     if bool(mpc_config.get("async_mode", False)):
         raise ValueError("显式 timing 模式不支持 async_mode=True")
-    resolved = resolve_runtime_options(
+    # B2/S6：首规划飞行退休后该解析只用于让非法运行时覆盖尽早报错（与旧路径
+    # 同口径）；结果不再参与首飞判定。
+    resolve_runtime_options(
         config,
         _timed_explicit_overrides(
-            first_plan_flight=first_plan_flight,
             always_collision=always_collision,
             ball_speed_perturb_pct=ball_speed_perturb_pct,
             fixed_direction=fixed_direction,
@@ -1303,8 +1286,6 @@ def _validate_timed_options(
             dq_max_fraction=dq_max_fraction,
         ),
     )
-    if bool(resolved.runtime_overrides.get("first_plan_flight", False)):
-        raise ValueError("显式 timing 模式不允许 first_plan_flight=True")
 
 
 def _build_timed_episode_assembly(
@@ -2289,7 +2270,6 @@ def _run_timed_v12_episode(
     *,
     timing: TimingExperimentSpec,
     dump_trajectory: Path | None,
-    first_plan_flight: bool | UnsetType,
     always_collision: bool | UnsetType,
     ball_speed_perturb_pct: float | UnsetType,
     fixed_direction: bool | UnsetType,
@@ -2320,7 +2300,6 @@ def _run_timed_v12_episode(
         dump_trajectory=dump_trajectory,
         physics_override=physics_override,
         evaluation_protocol=evaluation_protocol,
-        first_plan_flight=first_plan_flight,
         always_collision=always_collision,
         ball_speed_perturb_pct=ball_speed_perturb_pct,
         fixed_direction=fixed_direction,
@@ -2338,7 +2317,6 @@ def _run_timed_v12_episode(
     t_start = time.perf_counter()
     world = prepare_episode_world(
         config,
-        first_plan_flight=first_plan_flight,
         always_collision=always_collision,
         ball_speed_perturb_pct=ball_speed_perturb_pct,
         fixed_direction=fixed_direction,

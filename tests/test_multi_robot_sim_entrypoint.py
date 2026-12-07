@@ -171,6 +171,23 @@ class TestV12LegacyArgface:
         assert args.position_mode is False
 
 
+class TestV12RetiredFirstPlanFlightFlag:
+    """退休的首飞 CLI 开关按正常 argparse 参数错误失败，不静默忽略。"""
+
+    def test_no_freeze_first_plan_is_unrecognized(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """旧 --no-freeze-first-plan 已删除 → 退出码 2 且 stderr 点名未识别参数。"""
+        import rm65_mpc_v12 as v12
+
+        with pytest.raises(SystemExit) as exc:
+            v12._build_parser().parse_args(["--no-freeze-first-plan"])
+        assert int(exc.value.code) == 2
+        stderr = capsys.readouterr().err
+        assert "unrecognized arguments" in stderr
+        assert "--no-freeze-first-plan" in stderr
+
+
 # ============================================================================
 #  2. V12 机器人选择分派（构造 runner 前退出非零）
 # ============================================================================

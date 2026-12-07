@@ -8,7 +8,9 @@
 
 本文件使用**真实** ``EpisodeRunner`` + 记录型组件替身（复用
 ``test_runner_deadline_planning`` 的假时钟与夹具），以真实 ``CancelToken``
-在 hook / 安全滤波 / execute / advance_ball 内部置位，锁定停止边界与计数。
+在 hook / 安全滤波 / execute 内部置位，锁定停止边界与计数。首飞专属
+``advance_ball`` 已退休（B2/S6），其内部逐物理步取消语义由 timed Runner
+的 ``execute_unplanned`` 循环承担（见 tests/test_timed_episode.py 的取消用例）。
 """
 
 from __future__ import annotations
@@ -29,6 +31,7 @@ from test_runner_deadline_planning import (
 )
 
 from src.ilqt import episode_runner as episode_runner_module
+from src.ilqt.mpc_controller import MPCStepResult
 from src.ilqt.run_control import CancelToken
 
 _REAL_PERF_COUNTER = _real_time.perf_counter
@@ -69,19 +72,6 @@ class _RaisingCancellingExecutor(_CancellingExecutor):
         raise RuntimeError("cancelled_execute_boom")
 
 
-class _CancellingAdvanceExecutor(_Executor):
-    """``advance_ball`` 内（旧式单参数签名）置位取消。"""
-
-    def __init__(self, clock: _Clock, token: CancelToken) -> None:
-        super().__init__(clock)
-        self._token = token
-
-    def advance_ball(self, elapsed_s: float, *, deadline_monotonic: float | None = None, cancellation: object | None = None) -> int:
-        self.advance_calls.append(float(elapsed_s))
-        self._token.cancel()
-        return 0
-
-
 class _CancellingSafety(_Safety):
     """安全滤波内部置位取消（filter 之后应停止，不得 execute）。"""
 
@@ -107,6 +97,25 @@ class _CancellingPerception(_Perception):
         result = super().get_ball_state(step)
         self._token.cancel()
         return result
+
+
+class _ScriptedMPCWithPhysicalStep(_ScriptedMPC):
+    """脚本行为不变、额外接受显式 ``physical_step`` 的 MPC 替身。
+
+    S1：显式给出 ``simulation_dt`` 时，普通 run 会把当前物理边界步号透传给
+    ``mpc.step``；本替身接收该显式参数（不改变脚本化的 done/推进行为）。
+    """
+
+    def step(
+        self, ball_pos, ball_vel, arm_state, *,
+        physical_step: int | None = None,
+        ball_estimate: object | None = None,
+    ) -> MPCStepResult:
+        """忽略显式物理步号并委托原脚本行为。"""
+        del physical_step
+        return super().step(
+            ball_pos, ball_vel, arm_state, ball_estimate=ball_estimate,
+        )
 
 
 def _cancel_hook(token: CancelToken):
@@ -339,12 +348,18 @@ def test_cancellation_precedes_timeout_at_same_boundary(clock: _Clock) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 4. 首次规划 / advance_ball 阶段的取消
+# 4. 首次规划阶段的取消
 # ---------------------------------------------------------------------------
 
 
-def test_cancel_during_first_plan_skips_advance(clock: _Clock) -> None:
-    """首规划内取消：不推进首次飞行球、不执行任何步。"""
+def test_cancel_during_first_plan_skips_execution(clock: _Clock) -> None:
+    """首规划内取消：不推进任何物理步、不执行任何控制步。
+
+    B2/S6：首飞模式与 ``advance_ball`` 已退休；保留其中的通用门控断言
+    ——首规划返回后立即观察到取消，不进入主循环、零物理步、恰好一次
+    ``mpc.stop``。取消发生在无计划物理步内的情形由 timed Runner 覆盖
+    （``tests/test_timed_episode.py::test_censored_no_contact_is_not_claimed_complete_miss``）。
+    """
     token = CancelToken()
 
     def _on_start(_mpc: _ScriptedMPC) -> None:
@@ -353,26 +368,9 @@ def test_cancel_during_first_plan_skips_advance(clock: _Clock) -> None:
     mpc = _ScriptedMPC(on_start=_on_start)
     runner, executor, _ = _runner(mpc, clock=clock)
 
-    metrics = runner.run(max_steps=5, first_plan_flight=True, cancellation=token)
+    metrics = runner.run(max_steps=5, cancellation=token)
 
     _assert_cancelled(metrics, mpc)
-    assert executor.advance_calls == []
-    assert executor.executed == []
-    assert mpc.step_calls == 0
-    assert metrics["total_steps"] == 0
-
-
-def test_cancel_during_advance_ball_skips_steps(clock: _Clock) -> None:
-    """advance_ball 内取消：推进返回后立即停止，不进入控制步。"""
-    token = CancelToken()
-    mpc = _ScriptedMPC()
-    executor = _CancellingAdvanceExecutor(clock, token)
-    runner, _, _ = _runner(mpc, clock=clock, executor=executor)
-
-    metrics = runner.run(max_steps=5, first_plan_flight=True, cancellation=token)
-
-    _assert_cancelled(metrics, mpc)
-    assert len(executor.advance_calls) == 1
     assert executor.executed == []
     assert mpc.step_calls == 0
     assert metrics["total_steps"] == 0
@@ -410,7 +408,7 @@ def test_runner_resets_cancellation_between_runs(clock: _Clock) -> None:
         if mpc.step_calls >= 2:
             mpc._done = True
 
-    mpc = _ScriptedMPC(on_step=_on_step)
+    mpc = _ScriptedMPCWithPhysicalStep(on_step=_on_step)
     runner, executor, _ = _runner(mpc, clock=clock)
 
     first = runner.run(max_steps=5, cancellation=token)
@@ -419,7 +417,7 @@ def test_runner_resets_cancellation_between_runs(clock: _Clock) -> None:
     assert first["cancelled"] is True
     assert mpc.step_calls == 0
 
-    second = runner.run(max_steps=5)
+    second = runner.run(max_steps=5, simulation_dt=0.005)
 
     assert second["stop_reason"] == "mpc_done"
     assert "cancelled" not in second

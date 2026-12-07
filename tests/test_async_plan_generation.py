@@ -18,6 +18,7 @@ refine 建议覆写控制事实 / 远段参考量错误）的测试合同，全�
 from __future__ import annotations
 
 import copy
+import hashlib
 import threading
 from types import SimpleNamespace
 from typing import Any
@@ -1477,3 +1478,284 @@ def test_r2_timed_follow_through_uses_original_policy_until_cutoff() -> None:
     )
     # 旧实现会在 n=10 用 remaining=0 提交并产生 planner_error；这里必须没有。
     assert controller.timed_stop_reason is None
+
+
+# ──────────────────────────────────────────────────────────────────────
+# S2/S3：候选替换边界与安装长度（time-plan-handoff-v1）
+# ──────────────────────────────────────────────────────────────────────
+def _install_rows(*, row_base: float, length: int) -> np.ndarray:
+    """构造行首可辨识的控制序列（第一列 = row_base + 行号）。"""
+    rows = np.zeros((length, _NU), dtype=np.float64)
+    rows[:, 0] = row_base + np.arange(length, dtype=np.float64)
+    return rows
+
+
+def _rows_sha256(rows: np.ndarray) -> str:
+    """独立计算控制序列 sha256（与生产哈希同一约定，不做实现自比）。"""
+    array = np.ascontiguousarray(np.asarray(rows, dtype=np.float64))
+    return hashlib.sha256(array.tobytes()).hexdigest()
+
+
+def _candidate_result(
+    *,
+    solver_rows: np.ndarray,
+    fallback_rows: np.ndarray,
+    k_hit_new: int,
+    request_step: int,
+    solver_ok: bool = True,
+    generation: int = 0,
+) -> PlanResult:
+    """受控候选结果：U_mpc_full（求解器源）与 U_buffer（回退源）可分别辨识。"""
+    return PlanResult(
+        U_buffer=np.asarray(fallback_rows, dtype=np.float64).copy(),
+        U_prev=np.zeros((0, _NU), dtype=np.float64),
+        U_mpc_full=np.asarray(solver_rows, dtype=np.float64).copy(),
+        nu=_NU,
+        k_hit_new=int(k_hit_new),
+        p_hit_new=np.array([0.40, -0.20, 1.10]),
+        v_ball_hit_new=np.array([-1.0, 0.0, 0.0]),
+        n_des_new=np.array([0.0, 1.0, 0.0]),
+        request_step=int(request_step),
+        generation=int(generation),
+        solver_ok=bool(solver_ok),
+    )
+
+
+def _stub_first_plan(
+    monkeypatch: pytest.MonkeyPatch, rows: np.ndarray,
+) -> None:
+    """用受控结果替换首计划求解（真实 MPC 构造，避免跑真实 iLQR）。"""
+    response = _candidate_result(
+        solver_rows=rows,
+        fallback_rows=rows,
+        k_hit_new=40,
+        request_step=0,
+    )
+
+    def fake_do_replan(
+        request: Any,
+        env_plan: Any,
+        state: Any,
+        cfg: Any,
+        robot_limits: Any,
+        solver: Any,
+        **objective_injection: Any,
+    ) -> PlanResult:
+        del env_plan, state, cfg, robot_limits, solver, objective_injection
+        result = copy.deepcopy(response)
+        result.request_step = int(request.step)
+        return result
+
+    monkeypatch.setattr("src.ilqt.mpc_controller.do_replan", fake_do_replan)
+
+
+def test_replacement_starts_at_accepted_boundary(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """S3：n=8 换计划后按安装边界取新缓冲第 0 行；拒收保持旧锚点与 warm start。"""
+    from src.real.runner_factory import build_robot_limits
+    from tests.test_mpc_controller import (
+        _BALL_POS,
+        _BALL_VEL,
+        _CFG,
+        _build_config,
+        _build_env,
+    )
+
+    env = _build_env()
+    config = _build_config()
+    config.replan_interval = 200  # 只观察安装锚点，屏蔽周期重规划
+    config.no_follow_through = True
+    _stub_first_plan(monkeypatch, _install_rows(row_base=0.0, length=20))
+    mpc = MPCController(env, config, robot_limits=build_robot_limits(env, _CFG))
+    arm_state = env.get_arm_state()
+    try:
+        mpc.start(_BALL_POS, _BALL_VEL, arm_state)
+        consumed = [
+            float(
+                mpc.step(
+                    _BALL_POS, _BALL_VEL, arm_state, physical_step=n,
+                ).u_cmd[0]
+            )
+            for n in range(8)
+        ]
+        assert consumed == [float(index) for index in range(8)]
+        assert mpc._active_buffer_start_step == 0
+
+        # 候选替换：请求在边界 0 提交（request_step=0），安装于边界 n=8
+        # （elapsed=8 → 新缓冲行 0 对应源第 8 行）。
+        replacement_source = _install_rows(row_base=100.0, length=20)
+        replacement = _candidate_result(
+            solver_rows=replacement_source,
+            fallback_rows=_install_rows(row_base=9000.0, length=20),
+            k_hit_new=40,
+            request_step=0,
+        )
+        assert mpc._apply_async_result(replacement, 8) == "applied"
+        assert mpc._active_buffer_start_step == 8
+        assert mpc._active_hit_step == 40
+        np.testing.assert_array_equal(
+            mpc._U_buffer, replacement_source[8:20],
+        )
+
+        at_boundary = mpc.step(
+            _BALL_POS, _BALL_VEL, arm_state, physical_step=8,
+        )
+        assert float(at_boundary.u_cmd[0]) == 108.0, (
+            "n=8 边界必须取新安装缓冲第 0 行（源第 8 行），"
+            "不是旧缓冲第 8 行（8.0）"
+        )
+        assert at_boundary.accepted_buffer_index == 0
+        assert at_boundary.plan_id == mpc._active_plan_id
+
+        # 拒收的候选：request_step 比当前边界晚 → 负 elapsed，必须零副作用。
+        old_buffer = mpc._U_buffer.copy()
+        old_warm_source = mpc._warm_start_source
+        old_warm_step = mpc._warm_start_installed_step
+        rejected = _candidate_result(
+            solver_rows=_install_rows(row_base=500.0, length=5),
+            fallback_rows=_install_rows(row_base=8000.0, length=5),
+            k_hit_new=40,
+            request_step=10,
+        )
+        assert mpc._apply_async_result(rejected, 9) == "ignored"
+        np.testing.assert_array_equal(mpc._U_buffer, old_buffer)
+        assert mpc._active_buffer_start_step == 8
+        assert mpc._active_hit_step == 40
+        assert mpc._warm_start_source is old_warm_source
+        assert mpc._warm_start_installed_step == old_warm_step
+
+        next_boundary = mpc.step(
+            _BALL_POS, _BALL_VEL, arm_state, physical_step=9,
+        )
+        assert float(next_boundary.u_cmd[0]) == 109.0
+        assert next_boundary.accepted_buffer_index == 1
+    finally:
+        mpc.stop()
+
+
+def test_install_lengths_use_shared_candidate_window(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """S2：ri=3、裁后 17 行 → ordinary 12 行、timed 17 行；degraded 用回退源。"""
+    from src.real.runner_factory import build_robot_limits
+    from tests.test_mpc_controller import (
+        _BALL_POS,
+        _BALL_VEL,
+        _CFG,
+        _build_config,
+        _build_env,
+    )
+
+    # (1) ordinary solver_ok=True：安装 U_mpc_full 的 elapsed 切片，取 6*ri→12 行。
+    env = _build_env()
+    config = _build_config()
+    config.replan_interval = 3
+    config.no_follow_through = True
+    _stub_first_plan(monkeypatch, _install_rows(row_base=0.0, length=20))
+    evidence = _CapturingEvidence()
+    mpc = MPCController(
+        env, config, robot_limits=build_robot_limits(env, _CFG),
+        objective_evidence=evidence,
+    )
+    try:
+        mpc.start(_BALL_POS, _BALL_VEL, env.get_arm_state())
+        solver_rows = _install_rows(row_base=1000.0, length=25)
+        fallback_rows = _install_rows(row_base=2000.0, length=25)
+        candidate = _candidate_result(
+            solver_rows=solver_rows,
+            fallback_rows=fallback_rows,
+            k_hit_new=40,
+            request_step=0,
+        )
+        assert mpc._apply_async_result(candidate, 8) == "applied"
+        expected = solver_rows[8:20]
+        np.testing.assert_array_equal(mpc._U_buffer, expected)
+        assert mpc._U_buffer.shape == (12, _NU)
+        assert not np.array_equal(mpc._U_buffer, fallback_rows[8:20])
+        accepted = evidence.accepted[-1]
+        assert accepted["installed_prefix_len"] == 12
+        assert accepted["installed_prefix_sha256"] == _rows_sha256(expected)
+    finally:
+        mpc.stop()
+
+    # (2) ordinary degraded（solver_ok=False）：真实回退源 U_buffer 的 18 行。
+    env = _build_env()
+    config = _build_config()
+    config.replan_interval = 3
+    config.no_follow_through = True
+    _stub_first_plan(monkeypatch, _install_rows(row_base=0.0, length=20))
+    evidence = _CapturingEvidence()
+    mpc = MPCController(
+        env, config, robot_limits=build_robot_limits(env, _CFG),
+        objective_evidence=evidence,
+    )
+    try:
+        mpc.start(_BALL_POS, _BALL_VEL, env.get_arm_state())
+        failed_solver_rows = _install_rows(row_base=5000.0, length=25)
+        jt_rows = _install_rows(row_base=3000.0, length=25)
+        candidate = _candidate_result(
+            solver_rows=failed_solver_rows,
+            fallback_rows=jt_rows,
+            k_hit_new=40,
+            request_step=0,
+            solver_ok=False,
+        )
+        assert mpc._apply_async_result(candidate, 5) == "applied"
+        expected = jt_rows[5:23]
+        np.testing.assert_array_equal(mpc._U_buffer, expected)
+        assert mpc._U_buffer.shape == (18, _NU)
+        assert not np.array_equal(
+            mpc._U_buffer, failed_solver_rows[5:23],
+        )
+        accepted = evidence.accepted[-1]
+        assert accepted["installed_prefix_len"] == 18
+        assert accepted["installed_prefix_sha256"] == _rows_sha256(expected)
+    finally:
+        mpc.stop()
+
+    # (3) timed：裁后 17 行必须整段安装（不做 ordinary 档位裁剪）。
+    env = _build_env()
+    config = _build_config()
+    config.replan_interval = 3
+    config.no_follow_through = True
+    mpc = MPCController(env, config, robot_limits=build_robot_limits(env, _CFG))
+    try:
+        mpc.configure_timed_mode(
+            TimingExperimentSpec(
+                prepare_wait_s=None,
+                first_response_delay_s=0.0,
+                replan_delay_cycle_s=(0.0,),
+                exhaustion_policy="jt",
+            )
+        )
+        arm_state = env.get_arm_state()
+        mpc.begin_deferred_start(_BALL_POS, _BALL_VEL, arm_state)
+        mpc.activate_timed_serving(0.0)
+        source_rows = _install_rows(row_base=7000.0, length=25)
+        candidate = PlanResult(
+            U_buffer=source_rows.copy(),
+            U_prev=np.zeros((0, _NU)),
+            U_mpc_full=_install_rows(row_base=9000.0, length=25),
+            nu=_NU,
+            k_hit_new=40,
+            p_hit_new=np.array([0.40, -0.20, 1.10]),
+            v_ball_hit_new=np.array([-1.0, 0.0, 0.0]),
+            n_des_new=np.array([0.0, 1.0, 0.0]),
+            request_step=0,
+        )
+        candidate.timing = PlanTiming(
+            request_id=0,
+            submitted_runtime_s=0.0,
+            ready_runtime_s=0.0,
+            origin_step=0,
+        )
+        assert mpc.accept_timed_result(candidate, physical_step=8) == "applied"
+        expected = source_rows[8:25]
+        np.testing.assert_array_equal(mpc._U_buffer, expected)
+        assert mpc._U_buffer.shape == (17, _NU)
+        ledger = mpc.timed_request_ledger
+        assert ledger[0]["source_prefix_sha256"] == _rows_sha256(expected)
+        assert ledger[0]["accepted_prefix_len"] == 17
+    finally:
+        mpc.stop()

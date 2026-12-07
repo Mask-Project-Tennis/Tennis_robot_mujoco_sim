@@ -12,8 +12,6 @@ Task 3.9 起按 ``SimExecutionEnv`` 协议（见 protocols.py）而非 RM65Env
 
 from __future__ import annotations
 
-import time
-from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -33,13 +31,11 @@ from src.ilqt.components.execution_physics import (
     refresh_kinematic_queries,
 )
 from src.ilqt.robot_limits import RobotLimits
-from src.ilqt.run_control import cancellation_requested, deadline_reached
 from src.ilqt.step_context import ExecutionTarget
 from src.ilqt.tube_types import HittingTube, TubeConfig
 
 if TYPE_CHECKING:
     from src.ilqt.components.protocols import SimExecutionEnv
-    from src.ilqt.run_control import CancellationToken
 
 # 主动命中判定的拍面速度阈值 [m/s]（接触时拍速 > 该值为主动击球，
 # ≤ 为被动接触；V11 约定，R1D 复用同一阈值）
@@ -381,9 +377,9 @@ def _hold_control_for(
 ) -> np.ndarray:
     """等待/首次飞行保持控制律（唯一实现，供两条执行路径共用）。
 
-    R1-12：``wait_hold_control`` 与首次飞行 ``advance_ball`` 的保持律必须
-    同源，禁止复制同一 PD/裁剪公式；位置模式直接保持冻结的 ``q_hold``，
-    力矩模式使用同一 ``100*(q_ref-q) - 10*qdot`` 增益并裁剪到 ``ctrl_range``。
+    R1-12：本函数是等待/发球前保持律的唯一实现，禁止在调用方复制同一
+    PD/裁剪公式；位置模式直接保持冻结的 ``q_hold``，力矩模式使用同一
+    ``100*(q_ref-q) - 10*qdot`` 增益并裁剪到 ``ctrl_range``。
 
     Args:
         arm_state: 当前完整臂状态 ``[q, qdot]``，形状 ``(2*nq,)``。
@@ -594,8 +590,8 @@ class SimComponent:
         self.physical_hit_step: int = -1
 
         self._step_count: int = 0
-        # R1-P05：真实执行物理步索引（含首次规划飞球 advance_ball、主段
-        # execute；尾段由 post_hit 的物理视图推进）。与主循环计划
+        # R1-P05：真实执行物理步索引（含等待首计划的 execute_unplanned、
+        # 主段 execute；尾段由 post_hit 的物理视图推进）。与主循环计划
         # ``_step_count`` 分开：前者是安全窗口/预测事实的唯一步号来源，
         # 后者保留原主段 budget/index 语义。
         self._physical_step: int = 0
@@ -706,8 +702,8 @@ class SimComponent:
     def enable_timed_phase_contract(self) -> None:
         """启用 timed 阶段“滤波/执行同源事实”契约（默认关闭）。
 
-        仅显式 timing 回合在首输入交付完成后启用；旧 ``execute`` /
-        ``advance_ball`` / 旧装配路径不启用，保持逐字旧行为。
+        仅显式 timing 回合在首输入交付完成后启用；旧 ``execute`` / 旧装配
+        路径不启用，保持逐字旧行为。
         """
         self._timed_phase_contract = True
 
@@ -779,8 +775,8 @@ class SimComponent:
     def physical_step(self) -> int:
         """发球后已完成的绝对物理步数（R2-07 的唯一步号来源）。
 
-        包含等待首计划的 ``execute_unplanned`` 步与 ``advance_ball`` 飞球
-        步；与主控制逻辑 ``_step_count`` 分离，接触/预测事实一律使用本步号。
+        包含等待首计划的 ``execute_unplanned`` 步与主段 ``execute`` 步；
+        与主控制逻辑 ``_step_count`` 分离，接触/预测事实一律使用本步号。
 
         Returns:
             已完成物理步数（非负整数）。
@@ -915,9 +911,9 @@ class SimComponent:
     ) -> np.ndarray:
         """返回等待首计划/发球保持相位的受检前控制（默认主入口）。
 
-        与 :meth:`advance_ball` 的保持律同源（位置模式直接保持进入时冻结
-        的 ``q_hold``；力矩模式用同一 PD 增益与 ``ctrl_range`` 裁剪），
-        以便显式 timing 模式逐物理步复用同一控制知识而不复制公式。
+        保持律的唯一实现（位置模式直接保持传入的 ``q_hold``；力矩模式用
+        统一 PD 增益与 ``ctrl_range`` 裁剪），显式 timing 模式逐物理步复用
+        同一控制知识而不复制公式。
 
         Args:
             arm_state: 当前完整机械臂状态 ``[q, qdot]``，形状 (nx,)。
@@ -1348,7 +1344,7 @@ class SimComponent:
 
         # ---- history 记录（V11 2067-2069；六类统一在步末追加）----
         # X/U/ball_pos 与 ball_vel/tcp/tau 由 _record_step_histories 按固定
-        # 顺序一次追加（C-004：与 advance_ball 同口径同顺序）。
+        # 顺序一次追加（C-004：execute/execute_unplanned 同口径同顺序）。
 
         # ---- pos_error 记录（V11 2071-2073）----
         refresh_kinematic_queries(env)
@@ -1432,7 +1428,7 @@ class SimComponent:
 
         Args:
             exc: 记录/诊断环节抛出的原始异常。
-            source: 失败入口（``planned``/``unplanned``/``advance_ball``）。
+            source: 失败入口（``planned``/``unplanned``）。
             physical_step_index: 已推进物理步的绝对索引。
             history_lengths: 步前六类 history 长度快照。
         """
@@ -1455,11 +1451,11 @@ class SimComponent:
         ball_pos_new: np.ndarray,
         ball_vel_new: np.ndarray,
     ) -> None:
-        """追加一个物理步的六类 history（execute/advance_ball 共用）。
+        """追加一个物理步的六类 history（execute/execute_unplanned 共用）。
 
         顺序固定为 X / U / ball_pos / ball_vel / tcp_speed / tau，保证
-        ``execute`` 与 ``advance_ball``（含 post-hit 保持段）产出的 history
-        严格同帧对齐。仅记录，不参与任何控制或数值计算。
+        ``execute`` 与 ``execute_unplanned``（含 post-hit 保持段）产出的
+        history 严格同帧对齐。仅记录，不参与任何控制或数值计算。
 
         Args:
             x_new: 本物理步末臂状态 [q, qdot]，形状 (2n,)。
@@ -1646,126 +1642,6 @@ class SimComponent:
             "legacy_vs_physical_divergence": divergence,
             "contact_events": [event.to_dict() for event in self.contact_events],
         }
-
-    def advance_ball(
-        self,
-        elapsed_s: float,
-        *,
-        deadline_monotonic: float | None = None,
-        clock: Callable[[], float] = time.monotonic,
-        cancellation: CancellationToken | None = None,
-    ) -> int:
-        """不冻结时间实验（chat12 审稿 C1）：首次规划期间推进球物理。
-
-        用与击打后保持段相同的 PD 力矩保持**进入时**的臂位形（C-004：
-        ``q_hold`` 只在进入时取一次，不随每个子步的当前 q 漂移），推进
-        ``round(elapsed_s / dt)`` 步 ``env.step_full`` —— 球在首次规划
-        墙钟时间内继续飞行，计算延迟被计入任务时间。每个物理步按
-        ``execute`` 同口径同顺序追加六类 history（X / U / ball_pos /
-        ball_vel / tcp_speed / tau），主评估段的球/臂轨迹保持完整。
-
-        R2-04：本方法是执行链内部的多步循环，调用方可能传入**绝对**
-        ``time.monotonic()`` 截止时刻（由上层只折算一次、不重算预算）。
-        每个物理步**顶部**检查该截止时刻：到期即停止推进，保留此前已完成
-        步的六类 history 与返回计数，绝不在到期后额外推进一个物理步。默认
-        ``deadline_monotonic=None`` 时完全不读取 ``clock``，行为与旧实现
-        逐字一致。
-
-        R3-03：R2-05 的协作取消令牌此前只到 ``EpisodeRunner`` 边界，未进入
-        本方法的内部物理步循环，导致首次规划期间外部取消后仍会推进完全部
-        计划步。现在每个物理步**顶部先查取消、再查 deadline**（取消是外部
-        既成事实，优先于超时）：命中取消立即停止推进，保留此前已完成步的
-        六类 history 与返回计数，不再推进后续物理步。默认
-        ``cancellation=None`` 时逐字保持旧行为（不读取令牌）。
-
-        Args:
-            elapsed_s: 首次规划实际墙钟耗时（秒）。``<= 0`` 时不步进、
-                不记录并返回 ``0``（负值按零处理，不反向推进仿真时间）；
-                正值按 Python ``round``（half-to-even）折算步数，例如
-                ``round(2.5) == 2``、``round(3.5) == 4``。
-            deadline_monotonic: 绝对 ``time.monotonic()`` 截止时刻；``None``
-                表示不设期限，不读取 ``clock``。
-            clock: 单调时钟可调用对象（默认 ``time.monotonic``，测试可注入）。
-            cancellation: 协作取消令牌（``src.ilqt.run_control`` 协议）；
-                ``None`` 表示不接收取消信号。每个物理步顶部优先检查。
-
-        Returns:
-            实际推进的物理步数（``elapsed_s <= 0`` 时或首步前已到期时为 0；
-            到期/观测停止时少于计划步数，已完成步的记录保留）。
-        """
-        env = self._env
-        if elapsed_s <= 0.0:
-            return 0
-        n_steps = round(elapsed_s / self._dt)
-        if n_steps <= 0:
-            return 0
-        x_current = env.get_arm_state()
-        # C-004：保持目标在进入时冻结一次；后续子步不再重新取当前 q。
-        q_hold = np.asarray(x_current[: self._nq], dtype=np.float64).copy()
-        ctrl_range = env.control_range
-        observer = getattr(env, "contact_observer", None)
-        completed_steps = 0
-        for _ in range(n_steps):
-            # R3-03：取消优先于 deadline——外部取消是既成事实，不得因为同一步
-            # 恰好到期而继续推进；命中立即停止并保留已完成步的 history/计数。
-            if cancellation_requested(cancellation):
-                break
-            # R2-04：每个物理步顶部检查绝对 monotonic deadline；到期不再
-            # 推进（只保留已完成步），不重置调用方折算的预算。
-            if deadline_reached(deadline_monotonic, clock=clock):
-                break
-            # B3/S4：首次飞行期间的每步也是真实执行物理步，先声明相位
-            if observer is not None:
-                begin_phase = getattr(observer, "begin_phase", None)
-                if callable(begin_phase):
-                    begin_phase("first_plan_flight")
-            u_hold = _hold_control_for(
-                x_current,
-                q_hold=q_hold,
-                is_position_mode=bool(self._is_position_mode),
-                control_range=ctrl_range,
-            )
-            x_current, ball_pos_adv, ball_vel_adv = env.step_full(u_hold)
-            # R2-07：物理已推进事实先于可能抛错的记录固化。首飞等待期的
-            # 每步也是真实物理步：记录故障时保留物理计数、锁存截断证据，
-            # 不把已推进步算 0、不补成功 U/history。
-            physical_step_index = int(self._physical_step)
-            self._physical_step = physical_step_index + 1
-            history_lengths = self._history_lengths()
-            self._last_executed_facts = {
-                "control": np.asarray(u_hold, dtype=np.float64).copy(),
-                "arm_state": np.asarray(x_current, dtype=np.float64).copy(),
-                "ball_pos": np.asarray(ball_pos_adv, dtype=np.float64).copy(),
-                "ball_vel": np.asarray(ball_vel_adv, dtype=np.float64).copy(),
-                "phase": "first_plan_flight",
-                "control_source": "advance_ball",
-                "execution_kind": "advance_ball",
-                "physical_step_index": physical_step_index,
-                "physical_step_count": int(self._physical_step),
-                "logical_step": int(self._step_count),
-                "history_committed": False,
-            }
-            try:
-                # C-004：六类 history 与 execute 同口径同顺序（含 tcp/tau）；
-                # 球速度保持旧口径从环境重读，逐步记录与旧路径逐位一致。
-                self._record_step_histories(
-                    x_current, u_hold, ball_pos_adv, env.get_ball_vel(),
-                )
-            except BaseException as exc:
-                self._latch_record_error(
-                    exc,
-                    source="advance_ball",
-                    physical_step_index=physical_step_index,
-                    history_lengths=history_lengths,
-                )
-                self._rollback_step_histories(history_lengths)
-                raise
-            self._last_executed_facts["history_committed"] = True
-            completed_steps += 1
-            # B3/S4：已完成步记录保留；观测器一旦锁存停止原因立即截断后续步进
-            if observer is not None and getattr(observer, "stop_reason", None) is not None:
-                break
-        return completed_steps
 
     # ── 指标汇总 ─────────────────────────────────────────────────────────
 

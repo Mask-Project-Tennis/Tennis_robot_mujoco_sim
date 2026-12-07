@@ -65,6 +65,8 @@ class _FakeExecution:
     NQ = _NQ
     NU = _NU
     NX = _NX
+    # S1：普通 run 的球读取时域只消费显式模拟步长（不再反查环境）。
+    dt = 0.005
 
     def __init__(self) -> None:
         self.data = SimpleNamespace(
@@ -531,7 +533,6 @@ def test_recovery_added_emergency_brake_reaches_result_and_artifact(
     prep = _make_prep()
     # impl 评价分支读取的额外字段（直接 build_result 时不存在）。
     prep.hit_info = object()
-    prep.first_plan_flight_value = False
     prep.physics_snapshot = None
     prep.limits = SimpleNamespace(terminal_exempt_steps=0)
     safety = SimpleNamespace(k_hit_remaining=0, emergency_stop_count=0)
@@ -675,8 +676,9 @@ def test_recorder_frame_contract_accepts_physical_step_count(
 ) -> None:
     """MC-10：observed 等于「实际被记录的物理步数」E+P 时正常落盘一次。
 
-    首飞（advance_ball）与评价 recovery 保持步按设计不进记录器，所以基准
-    是 ``total_steps + post_hit_steps``，不是含初始帧的 ``X``/``U`` 长度。
+    等待首计划的无计划步（原首飞 ``advance_ball``，B2/S6 已退休）与评价
+    recovery 保持步按设计不进记录器，所以基准是
+    ``total_steps + post_hit_steps``，不是含初始帧的 ``X``/``U`` 长度。
     """
     dump = tmp_path / "episode.npz"
     recorder = _FakeRecorder(frames)

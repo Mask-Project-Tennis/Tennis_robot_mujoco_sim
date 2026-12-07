@@ -17,8 +17,8 @@
 1. ``mpc.step`` 返回后立即复查 deadline：到期则当步零执行（post_plan hook、
    安全滤波、execute 均不调用），``stop_reason="timeout"``，只在该分支写
    ``timed_out=True``；``done=True`` 的最后一步不能绕开该检查；
-2. 首次规划返回后、``advance_ball`` 前后同样复查 deadline，到期不推进球、
-   不执行任何步；
+2. 首次规划返回后的协作检查点 1 同样复查 deadline：到期不执行任何控制步；
+   首规划期间取消（取消已置位）走同一边界，为零执行并归 ``cancelled``；
 3. 规划失败（含首规划失败、中途失败、只暴露 ``planner_error`` 的旧控制器）
    不执行当步、不归 ``mpc_done``，``stop_reason="planner_error"`` 且
    ``metrics`` 追加 ``planning_failed=True``/``planner_error``；
@@ -29,9 +29,14 @@
 R2-04 返修（review-2-fix）追加覆盖：perception 后、pre_plan hook 后、
 post_plan hook 后、safety.filter 后、execute 后、post_exec hook 后六类新增
 协作检查点。到期即锁存并以 ``timeout`` 收尾；``execute`` 已完整返回的当步
-保留 ``step_count``/``safe_steps`` 真实计数（post_exec hook 不再运行）；
-签名支持 ``deadline_monotonic`` 的 ``advance_ball`` 收到同一绝对 deadline，
-旧式单参数实现保持原调用面不变。
+保留 ``step_count``/``safe_steps`` 真实计数（post_exec hook 不再运行）。
+
+B2/S6 迁移：首飞专属 ``advance_ball`` 多步推进已随 ``first_plan_flight``
+模式整体退休。原“advance_ball 收到同一绝对 deadline / 推进中越过 deadline”
+与“首次规划失败不得先推进首飞”两节点，其仍有效的安全事实（0 次 execute、
+``timed_out``/``stop_reason`` 终态、不补物理步/不伪造轨迹）由检查点 1 的
+普通 runner 用例覆盖；deadline 透传给已不存在的 ``advance_ball`` 与
+“支持 deadline 的 advance_ball 返回后截断”属于退休能力，不再保留专属节点。
 """
 
 from __future__ import annotations
@@ -45,10 +50,13 @@ import pytest
 from src.ilqt import episode_runner as episode_runner_module
 from src.ilqt.episode_runner import EpisodeRunner
 from src.ilqt.mpc_controller import MPCStepResult
+from src.ilqt.run_control import CancelToken
 from src.ilqt.step_context import ExecutionTarget
 from src.perception.types import BallEstimate
 
 _NU = 7
+#: S7：普通 run 在 n>0 的球读取需要显式物理步长（生产 SimComponent 的 dt）。
+_SIM_DT = 0.005
 
 _REAL_PERF_COUNTER = _real_time.perf_counter
 
@@ -127,20 +135,15 @@ class _Safety:
 
 
 class _Executor:
-    """记录 execute 调用；可选在 ``advance_ball`` 内推进假时钟。"""
+    """记录 execute 调用的最小执行器替身。
 
-    def __init__(
-        self,
-        clock: _Clock,
-        *,
-        advance_clock_to: float | None = None,
-    ) -> None:
+    B2/S6：``SimComponent.advance_ball`` 已随 ``first_plan_flight`` 模式退休，
+    本替身不再提供该方法；首规划返回后的 deadline/取消由 runner 检查点覆盖。
+    """
+
+    def __init__(self, clock: _Clock) -> None:
         self._clock = clock
-        self._advance_clock_to = advance_clock_to
-        # 供 runner 由步号换算球查询物理时刻（镜像生产 SimComponent 的 _env.dt）
-        self._env = SimpleNamespace(dt=0.005)
         self.executed: list[np.ndarray] = []
-        self.advance_calls: list[float] = []
         self.execution_stop_reason: str | None = None
 
     def get_arm_state(self) -> np.ndarray:
@@ -148,12 +151,6 @@ class _Executor:
 
     def execute(self, u_cmd: np.ndarray) -> None:
         self.executed.append(np.array(u_cmd, dtype=np.float64, copy=True))
-
-    def advance_ball(self, elapsed_s: float, *, deadline_monotonic: float | None = None, cancellation: object | None = None) -> int:
-        self.advance_calls.append(float(elapsed_s))
-        if self._advance_clock_to is not None:
-            self._clock.value = float(self._advance_clock_to)
-        return 0
 
 
 class _ScriptedMPC:
@@ -180,7 +177,15 @@ class _ScriptedMPC:
         if self._on_start is not None:
             self._on_start(self)
 
-    def step(self, ball_pos, ball_vel, arm_state, *, ball_estimate: object | None = None) -> MPCStepResult:
+    def step(
+        self,
+        ball_pos,
+        ball_vel,
+        arm_state,
+        *,
+        physical_step: int | None = None,
+        ball_estimate: object | None = None,
+    ) -> MPCStepResult:
         self.step_calls += 1
         if self._on_step is not None:
             self._on_step(self)
@@ -346,14 +351,18 @@ def test_non_done_step_after_deadline_is_not_executed(clock: _Clock) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 2. 首次规划返回后 / advance_ball 前后的 deadline 复查
+# 2. 首次规划返回后的 deadline / 取消协作检查点（检查点 1）
+#
+# B2/S6：原 ``advance_ball`` 推进中越过 deadline 的专属节点已退休
+# （``SimComponent.advance_ball`` 随首飞模式删除），其“到期不再执行任何控制
+# 步、不补物理步、不伪造轨迹”的有效事实由本检查点用例接替。
 # ---------------------------------------------------------------------------
 
 
-def test_first_plan_after_deadline_skips_advance_and_execution(
+def test_first_plan_after_deadline_skips_execution(
     clock: _Clock,
 ) -> None:
-    """首次规划本身越过 deadline：不推进首次飞行球、不执行任何步。"""
+    """首次规划本身越过 deadline：返回后立即锁存 timeout，不执行任何控制步。"""
 
     def _on_start(mpc: _ScriptedMPC) -> None:
         clock.value = 2.0
@@ -361,32 +370,43 @@ def test_first_plan_after_deadline_skips_advance_and_execution(
     mpc = _ScriptedMPC(on_start=_on_start)
     runner, executor, _ = _runner(mpc, clock=clock)
 
-    metrics = runner.run(max_steps=5, first_plan_flight=True, deadline_monotonic=1.0)
+    metrics = runner.run(max_steps=5, deadline_monotonic=1.0)
 
-    assert executor.advance_calls == []
+    # 不补物理步、不伪造轨迹：首规划耗尽即止，execute/safe 步均为 0。
     assert executor.executed == []
     assert metrics["stop_reason"] == "timeout"
     assert metrics["timed_out"] is True
     assert metrics["total_steps"] == 0
+    assert metrics["safe_steps"] == 0
     assert mpc.step_calls == 0
+    assert mpc.start_calls == 1
     assert mpc.stop_calls == 1
 
 
-def test_advance_ball_crossing_deadline_skips_execution(clock: _Clock) -> None:
-    """advance_ball 推进期间越过 deadline：不再执行任何控制步。"""
+def test_first_plan_after_cancel_skips_execution(clock: _Clock) -> None:
+    """首规划期间取消：返回后的检查点 1 命中取消，0 次 execute、0 次 mpc.step。"""
 
-    mpc = _ScriptedMPC()
-    executor = _Executor(clock, advance_clock_to=2.0)
-    runner, _, _ = _runner(mpc, clock=clock, executor=executor)
+    token = CancelToken()
 
-    metrics = runner.run(max_steps=5, first_plan_flight=True, deadline_monotonic=1.0)
+    def _on_start(mpc: _ScriptedMPC) -> None:
+        token.cancel()
 
-    assert executor.advance_calls  # 首次飞行推进确实发生了
+    mpc = _ScriptedMPC(on_start=_on_start)
+    runner, executor, safety = _runner(mpc, clock=clock)
+
+    metrics = runner.run(max_steps=5, cancellation=token)
+
+    # 取消是首规划期间发生的既成事实：不得再进入主循环执行控制。
     assert executor.executed == []
-    assert metrics["stop_reason"] == "timeout"
-    assert metrics["timed_out"] is True
+    assert safety.filter_calls == 0
+    assert metrics["stop_reason"] == "cancelled"
+    assert metrics["cancelled"] is True
+    assert "timed_out" not in metrics
     assert metrics["total_steps"] == 0
+    assert metrics["safe_steps"] == 0
     assert mpc.step_calls == 0
+    assert mpc.start_calls == 1
+    assert mpc.stop_calls == 1
 
 
 # ---------------------------------------------------------------------------
@@ -394,8 +414,8 @@ def test_advance_ball_crossing_deadline_skips_execution(clock: _Clock) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_first_plan_failure_blocks_advance_and_is_not_mpc_done(clock: _Clock) -> None:
-    """首规划失败：不推进球、不执行、stop_reason=planner_error。"""
+def test_first_plan_failure_is_not_mpc_done(clock: _Clock) -> None:
+    """首规划失败：不执行任何控制步、stop_reason=planner_error。"""
 
     def _on_start(mpc: _ScriptedMPC) -> None:
         mpc._done = True
@@ -405,10 +425,10 @@ def test_first_plan_failure_blocks_advance_and_is_not_mpc_done(clock: _Clock) ->
     mpc = _ScriptedMPC(on_start=_on_start)
     runner, executor, _ = _runner(mpc, clock=clock)
 
-    metrics = runner.run(max_steps=5, first_plan_flight=True, deadline_monotonic=None)
+    metrics = runner.run(max_steps=5)
 
-    assert executor.advance_calls == []
     assert executor.executed == []
+    assert mpc.step_calls == 0
     assert metrics["stop_reason"] == "planner_error"
     assert metrics["planning_failed"] is True
     assert metrics["planner_error"] == "first_plan_failed"
@@ -429,7 +449,8 @@ def test_mid_episode_planning_failure_step_is_not_executed(clock: _Clock) -> Non
     mpc = _ScriptedMPC(on_step=_on_step)
     runner, executor, safety = _runner(mpc, clock=clock)
 
-    metrics = runner.run(max_steps=5)
+    # S7：本用例会进入第 2 个物理边界，普通 run 显式声明执行环境步长。
+    metrics = runner.run(max_steps=5, simulation_dt=_SIM_DT)
 
     assert len(executor.executed) == 1
     assert safety.filter_calls == 1
@@ -529,7 +550,7 @@ def test_exception_cleanup_stops_once_and_skips_on_done(clock: _Clock) -> None:
 
 # ---------------------------------------------------------------------------
 # 5. R2-04：新增协作检查点全覆盖（perception/pre_plan/post_plan/filter/
-#    execute/post_exec 后）与 advance_ball deadline 透传
+#    execute/post_exec 后）
 # ---------------------------------------------------------------------------
 
 
@@ -589,33 +610,6 @@ class _ClockAdvancingExecutor(_Executor):
     def execute(self, u_cmd: np.ndarray) -> None:
         super().execute(u_cmd)
         self._clock.value = self._advance_to
-
-
-class _DeadlineAwareExecutor(_Executor):
-    """签名支持 ``deadline_monotonic`` 的执行器替身，记录透传值。"""
-
-    def __init__(
-        self,
-        clock: _Clock,
-        *,
-        advance_clock_to: float | None = None,
-    ) -> None:
-        super().__init__(clock, advance_clock_to=advance_clock_to)
-        self.advance_deadlines: list[float | None] = []
-
-    def advance_ball(
-        self,
-        elapsed_s: float,
-        *,
-        deadline_monotonic: float | None = None,
-        cancellation: object | None = None,
-    ) -> int:
-        """记录透传的绝对 deadline 后按父类推进假时钟。"""
-        del cancellation
-        self.advance_deadlines.append(deadline_monotonic)
-        return super().advance_ball(
-            elapsed_s, deadline_monotonic=deadline_monotonic
-        )
 
 
 def test_perception_after_deadline_skips_planning(clock: _Clock) -> None:
@@ -771,47 +765,4 @@ def test_post_exec_hook_after_deadline_keeps_step_counts(clock: _Clock) -> None:
     assert metrics["timed_out"] is True
     assert mpc.step_calls == 1
     assert safety.filter_calls == 1
-    assert mpc.stop_calls == 1
-
-
-def test_advance_ball_receives_absolute_deadline(clock: _Clock) -> None:
-    """签名支持 deadline 的执行器收到同一绝对 deadline（不重算预算）。"""
-    mpc = _ScriptedMPC()
-    executor = _DeadlineAwareExecutor(clock)
-    runner, _, _ = _runner(mpc, clock=clock, executor=executor)
-
-    metrics = runner.run(
-        max_steps=0,
-        first_plan_flight=True,
-        deadline_monotonic=5.0,
-    )
-
-    assert executor.advance_deadlines == [5.0]
-    assert executor.advance_calls  # 推进确实发生（墙钟折算值透传）
-    assert executor.executed == []
-    assert metrics["total_steps"] == 0
-    assert metrics["stop_reason"] == "max_steps"
-    assert "timed_out" not in metrics
-
-
-def test_advance_ball_supporting_deadline_still_truncates_on_return(
-    clock: _Clock,
-) -> None:
-    """支持 deadline 的 advance_ball 若仍越过截止：返回后复查并锁存 timeout。"""
-    mpc = _ScriptedMPC()
-    executor = _DeadlineAwareExecutor(clock, advance_clock_to=2.0)
-    runner, _, _ = _runner(mpc, clock=clock, executor=executor)
-
-    metrics = runner.run(
-        max_steps=5,
-        first_plan_flight=True,
-        deadline_monotonic=1.0,
-    )
-
-    assert executor.advance_deadlines == [1.0]
-    assert executor.executed == []
-    assert mpc.step_calls == 0
-    assert metrics["stop_reason"] == "timeout"
-    assert metrics["timed_out"] is True
-    assert metrics["total_steps"] == 0
     assert mpc.stop_calls == 1

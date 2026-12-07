@@ -83,8 +83,9 @@
 - `spec`：本次有效时序参数快照（W/D0/Di/policy）；
 - `release`：首响应可见时刻、结果（applied/ignored/error/unreachable/…）、可见时物理步、
   准备墙钟；
-- `requests` / `controls`：每请求的 submit/ready/apply/拒绝记录（来自延迟模式的请求日志），
-  每实际控制步的 `physical_step / phase / control_source / plan_id /
+- `requests` / `controls`：每请求的 submit/ready/apply/拒绝记录（按 `request_id`
+  合并延迟模式请求日志、MPC 接纳账本与首响应 0 号准备链快照；原始日志字段另见
+  `request_events`），每实际控制步的 `physical_step / phase / control_source / plan_id /
   accepted_buffer_index / runtime_s`；
 - `jt`：JT 累计步与最长连续段；`policy_stop_steps`；
 - `stop`：停止原因、观察是否完整、超时/取消/不安全；
@@ -133,6 +134,84 @@
 （`qualified` / `not_qualified` / `unknown`）。工程回合物理失败（未命中、停止）是
 科学结果，不通过调参挽救；也不把“未观察到的接触”写成“已证明未命中”。
 
+## 成本字段口径（延迟参数的输入来源）
+
+`TimingExperimentSpec` 的 `D0`/`Di` 是**实验显式注入的虚拟延迟**，不是测量值；
+延迟取值只能来自既有成本证据，且各字段来源与范围不同，不能混算：
+
+- `preparation_wall_s`：首响应准备的整段墙钟（准备链 + 首求解 + 结果准备，见
+  `src/sim/episode/assembly.py` 的 `prepare_initial_response` 计时），只作首响应
+  总准备成本证据。它**包含**首求解，不能与 `solve_wall_s`/`solver_wall_s` 或
+  `D0` 相加当作端到端延迟。
+- `DelayedReplanMode.request_log` 的 `solve_wall_s`（`wall_time_s` 是同一值的
+  兼容别名；见 `src/ilqt/strategies/replan_mode.py` 的 submit/consumed 事件）：
+  每个重规划请求中**只计 `_replan_fn` 实际求解**的墙钟；不含请求深拷贝、感知
+  采样、发布/安装与宿主调度。它只是“求解本身”的下界，不是请求从提交到可用的
+  全成本。
+- `timing_report.requests[*].solver_wall_s`（规范化逐请求报告字段，与上一条
+  `request_log.solve_wall_s` **不同来源、不可混同**）：它不是原始请求日志的
+  求解字段。0 号请求来自首响应准备链（候选 MPC 的首求解账本与
+  `InitialResponse.timing_snapshot()` 快照合并，见 `src/ilqt/mpc_controller.py`、
+  `src/sim/episode/assembly.py` 与 `src/sim/episode/execution.py`；只有真实调用
+  首求解并完成测量才非空，未调用为 `None`）；`applied` 请求由 MPC 接纳账本写入；
+  未被消费/未应用的请求可以为 `None`。不得用 0 补齐，也不得用一个来源反推另一个
+  来源的值；需要逐请求原始求解值时，读 `timing_report.request_events` 中同源
+  事件的 `solve_wall_s`。
+- `first_plan_ms`：普通路径 `EpisodeRunner.run` 的首规划**诊断**指标，计时区间
+  包围整个 `mpc.start`（`src/ilqt/episode_runner.py` 的 `t_first_plan` 区间）：
+  **包含** start 内部初始化、首求解以及首计划/活动缓冲安装；**不含**此前的感知
+  reset 与首次球读取，也**不含**随后的执行发布与恢复；未执行首规划（预取消/预到期）
+  时如实记 0。它不参与 timed 时序决策，也不能当作准备链或 solver 成本证据；
+  timed 路径使用上述 `preparation_wall_s`/`solve_wall_s`/`solver_wall_s` 证据。
+- 缺字段保持缺失（`None`），**不得填 0、猜测或由缺失值自动推导实验参数**；
+  旧产物可能只有 `first_plan_ms`，不得把它改名为首响应总成本，也不得由它反推
+  `D0`/`Di`。
+- 实测成本与显式注入延迟**不得重叠相加**：`ready_runtime_s = submitted_runtime_s + Di`
+  是注入的虚拟可见时刻，不是真实墙钟；报告分别保留实测成本与注入参数。
+
+最小示例（读取既有报告的成本字段，再显式填 `TimingExperimentSpec`）：
+
+```python
+from src.ilqt.plan_timing import TimingExperimentSpec
+from src.sim.v12_episode import run_v12_episode
+
+# 既有产物 payload：从 timing_report 读取成本字段（缺字段/旧产物为 None）。
+timing_report = report["timing_report"]
+release = timing_report["release"]
+preparation_s = release.get("preparation_wall_s")   # 整段准备+首求解实测（证据）
+first_row = next(
+    (
+        row
+        for row in timing_report["requests"]
+        if int(row.get("request_id", -1)) == 0
+    ),
+    None,
+)
+# 首响应整包快照字段；未调用首求解为 None，不得填 0，也不得反推 request_log。
+solver_s = None if first_row is None else first_row.get("solver_wall_s")
+
+# 缺成本证据时保持未知：不得自动填 0，也不得由未知值自动推导 D0/Di。
+if solver_s is None or preparation_s is None:
+    raise ValueError(
+        "该报告缺少 preparation_wall_s/solver_wall_s，成本未知；"
+        "禁止自动填 0 或由未知值推导延迟，请改用独立指定的实验值"
+    )
+
+# 实验者据 solver_s 的量级人为选定延迟档位（示例值）；注入延迟是独立指定量，
+# 不把 solver_s 换算成 D0，也不与实测成本相加。None 另有“永不交付”语义，
+# 不能拿缺失值顶替。
+first_response_delay_s = 0.2   # 独立指定；与实测成本无关
+replan_delay_cycle_s = (0.05, 0.1)  # 同上，独立指定
+timing = TimingExperimentSpec(
+    prepare_wait_s=0.0,
+    first_response_delay_s=first_response_delay_s,
+    replan_delay_cycle_s=replan_delay_cycle_s,
+    exhaustion_policy="jt",
+)
+result = run_v12_episode(config, evaluation_protocol=EvaluationProtocol(), timing=timing)
+assert result.timing_report["schema"] == "r1d_timing_v1"
+```
+
 ## 使用方式
 
 ```python
@@ -152,8 +231,11 @@ assert result.timing_report["schema"] == "r1d_timing_v1"
 组合限制（模型推进前拒绝）：
 
 - 仅 R1D 右臂；必须提供原 `evaluation_protocol`；
-- 禁止 `first_plan_flight=True`、真实 `async_mode=True`、`dump_trajectory`、
-  `physics_override`；`W=None` 时禁止 `D0=None`；
+- 禁止真实 `async_mode=True`、`dump_trajectory`、`physics_override`；`W=None` 时禁止
+  `D0=None`；
+- 首规划飞行（`first_plan_flight`）已在 B2/S6 退休，timed 模式不再需要该组合限制：
+  旧保存配置 `first_plan_flight=True` 会被显式拒绝，旧 Python/CLI 参数按正常参数
+  错误失败；复现旧首飞结果请使用固定基点 `394274ec8e836a94361df1259b8f20dc32c3995c`；
 - `timing=None` 时新参数完全不参与、旧行为与旧产物字节不变；
 - 左臂击球支持不恢复；RM65 旧回归保留。
 
@@ -177,4 +259,7 @@ assert result.timing_report["schema"] == "r1d_timing_v1"
 - 未接硬件、未接 DDS；不新增真机能力；
 - 不支持 RM65 新时序模式、不支持左臂击球；
 - 不改变原冻结权重/增益/物理/周期/求解预算/安全阈值；
-- 原评价协议下物理失败（未命中/停止）是允许的科学结果，工程验证不做命中调参。
+- 原评价协议下物理失败（未命中/停止）是允许的科学结果，工程验证不做命中调参；
+- 旧 `exp23_nofreeze` 首飞组合网格（RM65）已在 B2/S6 退休；新 timed 模式是另一
+  入口/口径，**不等价覆盖**旧 RM65 全部组合。历史数据/报告只读保留，复现旧首飞
+  行为请使用基点 `394274ec8e836a94361df1259b8f20dc32c3995c`。

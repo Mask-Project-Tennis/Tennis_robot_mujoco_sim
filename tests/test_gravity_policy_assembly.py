@@ -116,7 +116,8 @@ def test_real_async_worker_gets_independent_semantic_policy() -> None:
 
     mpc.set_execution_safety_factory(recording_factory)
     runner = assembly.runner
-    metrics = runner.run(max_steps=30)
+    # B1/S1 + B2/S7：真实异步回合显式声明执行环境步长（不再由 runner 反查）。
+    metrics = runner.run(max_steps=30, simulation_dt=float(prep.dt))
     assert metrics["total_steps"] >= 1
 
     # worker 线程真实启动后由工厂创建 facts；stop() 会清理 worker 字段，

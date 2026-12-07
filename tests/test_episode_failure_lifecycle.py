@@ -66,7 +66,9 @@ class _FakeMPC:
     def start(self, ball_pos: np.ndarray, ball_vel: np.ndarray, arm_state: np.ndarray, *, ball_estimate: object | None = None) -> None:
         self.started += 1
 
-    def step(self, ball_pos: np.ndarray, ball_vel: np.ndarray, arm_state: np.ndarray, *, ball_estimate: object | None = None) -> MPCStepResult:
+    def step(self, ball_pos: np.ndarray, ball_vel: np.ndarray, arm_state: np.ndarray, *, ball_estimate: object | None = None, physical_step: int | None = None) -> MPCStepResult:
+        # B2/S7：Runner 在明确仿真步长时显式传物理边界。
+        self.physical_steps = getattr(self, "physical_steps", []) + [physical_step]
         self.step_calls += 1
         if self.step_calls >= self._done_after:
             self._done = True
@@ -97,7 +99,7 @@ class _RaisingStepMPC(_FakeMPC):
         self._exc = exc
         self._stop_exc = stop_exc
 
-    def step(self, ball_pos: np.ndarray, ball_vel: np.ndarray, arm_state: np.ndarray, *, ball_estimate: object | None = None) -> MPCStepResult:
+    def step(self, ball_pos: np.ndarray, ball_vel: np.ndarray, arm_state: np.ndarray, *, ball_estimate: object | None = None, physical_step: int | None = None) -> MPCStepResult:
         raise self._exc
 
     def stop(self) -> None:
@@ -275,7 +277,8 @@ class TestRunnerDeadlineCheckpoints:
         calls = _install_clock(monkeypatch, [])
         runner, mpc, executor = _make_runner(mpc=_FakeMPC(done_after_steps=3))
 
-        metrics = runner.run(max_steps=10)
+        # B1/S1 + B2/S7：普通 run 需要显式执行环境步长来给 n>0 的球读取定时刻。
+        metrics = runner.run(max_steps=10, simulation_dt=0.005)
 
         assert calls == []
         assert runner.timed_out is False
@@ -640,12 +643,14 @@ class _ImplHarness:
         self.run_post_hit_calls = 0
         self.sentinel = object()
         self.prep = SimpleNamespace(
-            first_plan_flight_value=False,
             hit_info=object(),
             physics_snapshot=None,
             total_steps=7,
             limits=SimpleNamespace(terminal_exempt_steps=2),
-            execution=SimpleNamespace(get_arm_state=lambda: np.zeros(12)),
+            # B2/S7：impl 用显式执行步长构造普通 run 的时间输入。
+            execution=SimpleNamespace(
+                dt=0.005, get_arm_state=lambda: np.zeros(12)
+            ),
         )
         self.assembly = SimpleNamespace(
             safety=SimpleNamespace(k_hit_remaining=0, emergency_stop_count=None),
@@ -657,13 +662,13 @@ class _ImplHarness:
         self,
         *,
         max_steps: int,
-        first_plan_flight: bool,
         deadline_monotonic: float | None,
+        **kwargs: Any,
     ) -> dict[str, Any]:
         self.run_kwargs = {
             "max_steps": max_steps,
-            "first_plan_flight": first_plan_flight,
             "deadline_monotonic": deadline_monotonic,
+            **kwargs,
         }
         return {"timed_out": True, "total_steps": 0, "safe_steps": 0, "stop_reason": "timeout"}
 
@@ -726,7 +731,8 @@ class TestRunV12EpisodeImplDeadline:
 
         assert result is harness.sentinel
         assert harness.run_kwargs["max_steps"] == 5
-        assert harness.run_kwargs["first_plan_flight"] is False
+        # B2/S7：普通 run 现在显式声明执行环境步长，不再依赖私有反查。
+        assert harness.run_kwargs["simulation_dt"] == 0.005
         deadline = harness.run_kwargs["deadline_monotonic"]
         assert deadline is not None
         assert 20.0 <= deadline - time.monotonic() <= 31.0

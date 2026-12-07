@@ -945,7 +945,7 @@ class TestRealRunnerR3Fix:
                 self.start_estimates: list[object] = []
                 self.step_estimates: list[object] = []
                 self.done = False
-                self.config = types.SimpleNamespace(dt=DT)
+                # S1：真实入口只传 now_provider，不再向 MPC 反查 config.dt。
                 _RecordingMPC.instances.append(self)
 
             def start(

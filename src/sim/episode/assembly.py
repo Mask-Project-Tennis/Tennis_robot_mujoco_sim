@@ -1586,9 +1586,9 @@ def assemble_episode(
             recovery_window_state["epoch_reset"] = 1
         max_steps = int(recovery_window_state["max_steps"])
         remaining_main = max(0, max_steps - step)
-        # R1-P05：窗口的 physical_step 必须来自真实执行边界（含首飞
-        # advance_ball），不能沿用主循环计划步；主预算/剩余步仍按原
-        # ``ctx.step_count`` 语义计算（首飞不消耗主段 budget）。
+        # R1-P05：窗口的 physical_step 必须来自真实执行边界（含���待首
+        # 计划/策略停止的 execute_unplanned 步），不能沿用主循环计划步；
+        # 主预算/剩余步仍按原 ``ctx.step_count`` 语义计算。
         physical_step = step
         facts_fn = getattr(sim_component, "prediction_facts", None)
         if callable(facts_fn):

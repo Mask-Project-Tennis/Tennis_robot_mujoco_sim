@@ -28,7 +28,10 @@ import pytest
 
 from src.ilqt.async_replanner import PlanResult
 from src.ilqt.mpc_controller import MPCController
+from src.ilqt.plan_timing import PlanTiming, TimingExperimentSpec
 from src.ilqt.step_context import ExecutionTarget
+from src.ilqt.strategies.follow_through import PlannedFollowThrough
+from src.ilqt.strategy_config import StrategyConfig
 from src.perception.types import BallEstimate
 from src.sim.episode import preparation as preparation_module
 from src.sim.episode.assembly import (
@@ -1814,12 +1817,14 @@ def test_unsupported_timing_combinations_fail_before_step():
     )
     with pytest.raises(ValueError, match="async_mode"):
         run_v12_episode(async_config, timing=timing, evaluation_protocol=protocol)
-    with pytest.raises(ValueError, match="first_plan_flight"):
+    # B2/S6：首规划飞行已退休，旧 Python 参数按正常参数错误失败，
+    # 不再作为“不支持的 timing 组合”被生产校验接受/拒绝。
+    with pytest.raises(TypeError, match="first_plan_flight"):
         run_v12_episode(
             config,
             timing=timing,
             evaluation_protocol=protocol,
-            first_plan_flight=True,
+            first_plan_flight=True,  # type: ignore[call-arg]
         )
 
 
@@ -2703,3 +2708,459 @@ def test_r1_04_terminal_event_during_first_response_release_does_not_serve(
     assert payload["failure_reason"] == metrics["failure_reason"]
     assert payload["timed_out"] is metrics["timed_out"]
     assert payload["cancelled"] is metrics["cancelled"]
+
+
+# ──────────────────────────────────────────────────────────────────────
+# S3/S4：late first 安装与 timed 随挥消费边界（time-plan-handoff-v1）
+# ──────────────────────────────────────────────────────────────────────
+def _timed_experiment_spec() -> TimingExperimentSpec:
+    """显式 timing 的最小合法配置（零延迟循环，JT 耗尽策略）。"""
+    return TimingExperimentSpec(
+        prepare_wait_s=None,
+        first_response_delay_s=0.0,
+        replan_delay_cycle_s=(0.0,),
+        exhaustion_policy="jt",
+    )
+
+
+def _timed_install_result(
+    *, k_hit_new: int, length: int = 25, origin_step: int = 0,
+) -> PlanResult:
+    """构造可辨行号（首列 = 行号）且带 timing 事实的受控首结果。"""
+    u_buffer = np.zeros((length, _NU), dtype=np.float64)
+    u_buffer[:, 0] = np.arange(length, dtype=np.float64)
+    result = PlanResult(
+        U_buffer=u_buffer,
+        U_prev=np.zeros((3, _NU)),
+        U_mpc_full=u_buffer.copy(),
+        k_hit_new=int(k_hit_new),
+        p_hit_new=np.array([0.10, -0.20, 1.10]),
+        v_ball_hit_new=np.array([-1.0, 0.0, 0.0]),
+        n_des_new=np.array([0.0, 1.0, 0.0]),
+        request_step=int(origin_step),
+        nu=_NU,
+    )
+    result.timing = PlanTiming(
+        request_id=0,
+        submitted_runtime_s=0.0,
+        ready_runtime_s=0.0,
+        origin_step=int(origin_step),
+    )
+    return result
+
+
+def test_late_initial_install_is_not_aged_twice() -> None:
+    """S3：n=5 外部接纳后再 step(5)，余量只扣源延迟一次，本拍再扣一拍。"""
+    world = _make_world()
+    mpc, _ = _construct_mpc(world, near_threshold=80)
+    try:
+        mpc.configure_timed_mode(_timed_experiment_spec())
+        mpc.begin_deferred_start(world.p0_real, world.v0_real, world.x0)
+        mpc.activate_timed_serving(0.0)
+        # 真实 late-first 语义：回合已空转推进到边界 5，首结果此时才外部接纳。
+        for n in range(5):
+            mpc.step(
+                world.p0_real, world.v0_real, world.x0, physical_step=n,
+            )
+        assert mpc._step_count == 5
+        result = _timed_install_result(
+            k_hit_new=20, length=25, origin_step=0,
+        )
+        assert mpc.accept_timed_result(result, physical_step=5) == "applied"
+
+        # 源延迟 5 行在接纳时裁掉并扣一次：余量 15，安装缓冲从源第 5 行起。
+        assert mpc._k_hit == 15
+        np.testing.assert_array_equal(mpc._U_buffer, result.U_buffer[5:])
+        assert mpc._U_buffer.shape == (20, _NU)
+
+        step = mpc.step(
+            world.p0_real, world.v0_real, world.x0, physical_step=5,
+        )
+        # 本拍取安装缓冲第 0 行（源第 5 行），不是源第 0 行。
+        assert float(step.u_cmd[0]) == 5.0
+        assert step.accepted_buffer_index == 0
+        # 余量 15 → 14：只在本拍输出后再扣一拍，不重复扣源延迟。
+        assert step.k_hit == 14
+        assert step.execution_target is not None
+        assert step.execution_target.k_hit == 14
+    finally:
+        mpc.stop()
+
+
+def test_follow_uses_elapsed_step_and_keeps_target_window() -> None:
+    """S4：timed 随挥用 n-start 计算 follow_step；严格 is_done 与冻结窗口不变。"""
+    world = _make_world()
+    policy = PlannedFollowThrough(
+        follow_through_steps=4,
+        follow_trigger="planned",
+        dt=world.dt,
+        is_position_mode=world.is_position_mode,
+        NQ=world.planning.NQ,
+        NU=world.planning.NU,
+    )
+
+    def factory(env: Any, config: Any, **kwargs: Any) -> MPCController:
+        return MPCController(
+            env,
+            config,
+            strategies=StrategyConfig(follow_through=policy),
+            **kwargs,
+        )
+
+    mpc, _ = _construct_mpc(
+        world, near_threshold=80, mpc_controller_cls=factory,
+    )
+    try:
+        mpc.configure_timed_mode(_timed_experiment_spec())
+        mpc.begin_deferred_start(world.p0_real, world.v0_real, world.x0)
+        mpc.activate_timed_serving(0.0)
+        result = _timed_install_result(
+            k_hit_new=11, length=25, origin_step=0,
+        )
+        assert mpc.accept_timed_result(result, physical_step=0) == "applied"
+
+        # R1-fix R1-02：只调用真实发生的边界；11/12 被跳过，不产生控制选择。
+        steps: dict[int, Any] = {}
+        for n in (*range(11), 13):
+            steps[n] = mpc.step(
+                world.p0_real, world.v0_real, world.x0, physical_step=n,
+            )
+        assert sorted(steps) == [*range(11), 13]
+
+        # 随挥在 n=10 触发（k_hit 投影到 1），follow_step 按 n-start 计算：
+        # 13-10=3 来自绝对边界差，而非调用次数（跳过 11/12 后仍为 3）。
+        assert policy.follow_through_start == 10
+        assert steps[10].info.get("follow_step") == 0
+        assert steps[13].info.get("follow_step") == 3
+        assert steps[13].info.get("follow_step") == 13 - policy.follow_through_start
+        assert steps[13].phase == "follow_through"
+        # 已激活随挥后，执行目标窗口保持触发前冻结值（不按物理边界投影，
+        # 不因跳过 11/12 而变化）。
+        for n in (10, 13):
+            assert steps[n].execution_target is not None
+            assert steps[n].execution_target.k_hit == 1
+            np.testing.assert_array_equal(
+                steps[n].execution_target.p_hit,
+                np.array([0.10, -0.20, 1.10]),
+            )
+
+        # 原严格 is_done `>`：随挥内第 4 步仍执行，第 5 步才完成。
+        follow_step4 = mpc.step(
+            world.p0_real, world.v0_real, world.x0, physical_step=14,
+        )
+        assert follow_step4.phase == "follow_through"
+        assert follow_step4.info.get("follow_step") == 4
+        done_step = mpc.step(
+            world.p0_real, world.v0_real, world.x0, physical_step=15,
+        )
+        assert done_step.phase == "done"
+        assert done_step.info.get("timed_stop_reason") == "follow_through_done"
+    finally:
+        mpc.stop()
+
+
+# ── R1-fix R1-01：run_timed WAIT 路径的取消/截止已完成事实（真实 SimComponent） ──
+#
+# B2/S6 退休首飞的 ``SimComponent.advance_ball`` 后，原“首步内取消/截止恰一
+# 物理步、末步取消保留全部已完成步、取消优先且同一绝对 deadline 不续期”的
+# 精确验收改由唯一真实无计划入口承接：run_timed 等待首计划相位逐步调用
+# ``wait_hold_control`` → ``execute_unplanned(control_source="startup_hold")``。
+# 这里使用真实 ``SimComponent`` + 确定性半隐式欧拉环境（不播种 history），
+# 因此六类 history 的帧数就是真实已完成物理步数。
+
+
+class _WaitPathExecutor:
+    """包装真实 SimComponent：记录无计划执行，可按次数置位取消令牌。
+
+    仅转发执行端协议方法（``__getattr__``）；不复制物理实现、不伪造 history。
+    """
+
+    def __init__(
+        self,
+        component: Any,
+        *,
+        cancel_token: Any | None = None,
+        cancel_after: int | None = None,
+    ) -> None:
+        self._component = component
+        self._cancel_token = cancel_token
+        self._cancel_after = cancel_after
+        self.unplanned_calls: list[int] = []
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._component, name)
+
+    def execute_unplanned(
+        self,
+        u_cmd: np.ndarray,
+        *,
+        control_source: str,
+        physical_step: int,
+    ) -> None:
+        self._component.execute_unplanned(
+            u_cmd,
+            control_source=control_source,
+            physical_step=physical_step,
+        )
+        self.unplanned_calls.append(int(physical_step))
+        if (
+            self._cancel_token is not None
+            and self._cancel_after is not None
+            and len(self.unplanned_calls) >= int(self._cancel_after)
+        ):
+            self._cancel_token._cancelled = True
+
+
+def _wait_path_component() -> tuple[Any, Any]:
+    """构造真实 SimComponent 与半隐式欧拉环境（初态与速度均非零）。"""
+    from tests.test_sim_components import (
+        _HOLD_Q0,
+        _HOLD_QDOT0,
+        _integrating_component,
+        _IntegratingHoldEnv,
+    )
+
+    env = _IntegratingHoldEnv(_HOLD_Q0, _HOLD_QDOT0)
+    return env, _integrating_component(env)
+
+
+def _wait_timing(delay_s: float) -> Any:
+    """W 有限、首响应 D0 未可见的 timing spec（等待相位覆盖首步）。"""
+    from src.ilqt.plan_timing import TimingExperimentSpec
+
+    return TimingExperimentSpec(
+        prepare_wait_s=0.0,
+        first_response_delay_s=float(delay_s),
+        replan_delay_cycle_s=(0.0,),
+        exhaustion_policy="stop",
+    )
+
+
+def _run_wait_path(
+    executor: Any,
+    env: Any,
+    *,
+    cancellation: Any | None = None,
+    deadline_monotonic: float | None = None,
+) -> dict[str, Any]:
+    """经真实 run_timed WAIT 路径执行，返回 metrics。"""
+    runner, _executor, _safety = _make_timed_runner(executor=executor)
+    return runner.run_timed(
+        response=_TimedResponse(
+            release_runtime_s=float(env.dt) * 4,
+            mpc=_TimedFakeMpc(),
+        ),
+        timing=_wait_timing(float(env.dt) * 4),
+        serve_runtime_s=0.0,
+        observation_steps=10,
+        main_cutoff_step=40,
+        dt=float(env.dt),
+        deadline_monotonic=deadline_monotonic,
+        cancellation=cancellation,
+    )
+
+
+def _six_history_lengths(component: Any) -> list[int]:
+    """按设计合同顺序返回六类逐物理步 history 的帧数。"""
+    return [
+        len(component.X_history),
+        len(component.U_history),
+        len(component.ball_pos_history),
+        len(component.ball_vel_history),
+        len(component.tcp_speed_history),
+        len(component.tau_history),
+    ]
+
+
+def test_wait_hold_cancel_after_first_step_keeps_single_recorded_step() -> None:
+    """R1-01：首步内取消后恰一物理步、六类各一帧、无额外物理步。"""
+    env, component = _wait_path_component()
+    token = _TimedCancellation()
+    executor = _WaitPathExecutor(component, cancel_token=token, cancel_after=1)
+
+    metrics = _run_wait_path(executor, env, cancellation=token)
+
+    assert metrics["stop_reason"] == "cancelled"
+    assert metrics["total_steps"] == 1
+    assert executor.unplanned_calls == [0]
+    assert env.step_full_calls == 1
+    assert component.completed_execute_calls == 1
+    assert component.physical_step == 1
+    assert _six_history_lengths(component) == [1, 1, 1, 1, 1, 1]
+    assert len(component.distances_history) == 1
+    assert len(component.normal_align_history) == 1
+
+
+def test_wait_hold_cancel_before_run_advances_no_physics() -> None:
+    """R1-01：预取消零物理步、零执行、六类 history 为空。"""
+    env, component = _wait_path_component()
+    token = _TimedCancellation()
+    token._cancelled = True
+    executor = _WaitPathExecutor(component)
+
+    metrics = _run_wait_path(executor, env, cancellation=token)
+
+    assert metrics["stop_reason"] == "cancelled"
+    assert metrics["total_steps"] == 0
+    assert executor.unplanned_calls == []
+    assert env.step_full_calls == 0
+    assert component.completed_execute_calls == 0
+    assert component.physical_step == 0
+    assert _six_history_lengths(component) == [0, 0, 0, 0, 0, 0]
+
+
+def test_wait_hold_deadline_after_first_step_keeps_single_recorded_step(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R1-01：首步内绝对 deadline 到期后恰一物理步且 timeout 归因。"""
+    import src.ilqt.episode_runner as runner_module
+
+    env, component = _wait_path_component()
+    deadlines: list[float | None] = []
+
+    def _deadline_after_first_step(
+        deadline: float | None, *, clock: Any = None,
+    ) -> bool:
+        del clock
+        deadlines.append(deadline)
+        return env.step_full_calls >= 1
+
+    monkeypatch.setattr(
+        runner_module, "deadline_reached", _deadline_after_first_step
+    )
+    executor = _WaitPathExecutor(component)
+
+    metrics = _run_wait_path(
+        executor, env, deadline_monotonic=5.0,
+    )
+
+    assert metrics["stop_reason"] == "timeout"
+    assert metrics["total_steps"] == 1
+    assert executor.unplanned_calls == [0]
+    assert env.step_full_calls == 1
+    assert _six_history_lengths(component) == [1, 1, 1, 1, 1, 1]
+    # 同一绝对 deadline 在所有协作边界上不被重置。
+    assert deadlines
+    assert set(deadlines) == {5.0}
+
+
+def test_wait_hold_deadline_expired_before_serve_advances_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R1-01：进入前已到期零物理步、零执行、六类 history 为空。"""
+    import src.ilqt.episode_runner as runner_module
+
+    env, component = _wait_path_component()
+
+    def _deadline_always_expired(
+        deadline: float | None, *, clock: Any = None,
+    ) -> bool:
+        del deadline, clock
+        return True
+
+    monkeypatch.setattr(
+        runner_module, "deadline_reached", _deadline_always_expired
+    )
+    executor = _WaitPathExecutor(component)
+
+    metrics = _run_wait_path(executor, env, deadline_monotonic=0.0)
+
+    assert metrics["stop_reason"] == "timeout"
+    assert metrics["total_steps"] == 0
+    assert executor.unplanned_calls == []
+    assert env.step_full_calls == 0
+    assert _six_history_lengths(component) == [0, 0, 0, 0, 0, 0]
+
+
+def test_wait_hold_cancel_on_final_planned_step_keeps_all_four_steps() -> None:
+    """R1-01：末步取消保留全部已完成四步事实，不丢帧、不补步。"""
+    env, component = _wait_path_component()
+    token = _TimedCancellation()
+    # D0=4*dt：n=0..3 为等待步，第 4 次执行后取消尚未进入首计划接纳。
+    executor = _WaitPathExecutor(component, cancel_token=token, cancel_after=4)
+
+    metrics = _run_wait_path(executor, env, cancellation=token)
+
+    assert metrics["stop_reason"] == "cancelled"
+    assert metrics["total_steps"] == 4
+    assert executor.unplanned_calls == [0, 1, 2, 3]
+    assert env.step_full_calls == 4
+    assert component.completed_execute_calls == 4
+    assert _six_history_lengths(component) == [4, 4, 4, 4, 4, 4]
+
+
+def test_wait_hold_cancel_takes_priority_over_deadline_without_clock_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R1-01：取消置位时绝不读取 deadline 时钟（取消优先）。"""
+    import src.ilqt.episode_runner as runner_module
+
+    env, component = _wait_path_component()
+    token = _TimedCancellation()
+    token._cancelled = True
+    calls: list[float | None] = []
+
+    def _forbidden_deadline(
+        deadline: float | None, *, clock: Any = None,
+    ) -> bool:
+        del clock
+        calls.append(deadline)
+        raise AssertionError("取消优先：不应读取绝对 deadline")
+
+    monkeypatch.setattr(runner_module, "deadline_reached", _forbidden_deadline)
+    executor = _WaitPathExecutor(component)
+
+    metrics = _run_wait_path(executor, env, cancellation=token)
+
+    assert metrics["stop_reason"] == "cancelled"
+    assert metrics["total_steps"] == 0
+    assert calls == []
+    assert env.step_full_calls == 0
+
+
+def test_wait_hold_without_termination_keeps_all_wait_steps() -> None:
+    """R1-01：无取消/无 deadline 时等待相位仍逐物理步推进全部步。"""
+    env, component = _wait_path_component()
+    executor = _WaitPathExecutor(component)
+    runner, _executor, _safety = _make_timed_runner(executor=executor)
+
+    metrics = runner.run_timed(
+        response=_TimedResponse(
+            release_runtime_s=float(env.dt) * 4,
+            mpc=_TimedFakeMpc(),
+        ),
+        timing=_wait_timing(float(env.dt) * 4),
+        serve_runtime_s=0.0,
+        observation_steps=4,
+        main_cutoff_step=40,
+        dt=float(env.dt),
+    )
+
+    # 前四步全部是等待首计划的无计划步；观察窗口 T 满即正常结束。
+    assert metrics["total_steps"] == 4
+    assert executor.unplanned_calls == [0, 1, 2, 3]
+    assert env.step_full_calls == 4
+    assert component.completed_execute_calls == 4
+    assert _six_history_lengths(component) == [4, 4, 4, 4, 4, 4]
+
+
+def test_wait_hold_cancel_without_deadline_never_reads_clock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R1-01：deadline=None 时取消路径不读取单调时钟。"""
+    import src.ilqt.episode_runner as runner_module
+
+    env, component = _wait_path_component()
+    token = _TimedCancellation()
+    executor = _WaitPathExecutor(component, cancel_token=token, cancel_after=1)
+
+    def _forbidden_clock() -> float:
+        raise AssertionError("deadline=None 时不得读取单调时钟")
+
+    monkeypatch.setattr(runner_module.time, "monotonic", _forbidden_clock)
+
+    metrics = _run_wait_path(executor, env, cancellation=token)
+
+    assert metrics["stop_reason"] == "cancelled"
+    assert metrics["total_steps"] == 1
+    assert _six_history_lengths(component) == [1, 1, 1, 1, 1, 1]

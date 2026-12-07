@@ -639,13 +639,16 @@ class _ImplHarness:
         self.build_kwargs: dict[str, Any] = {}
         self.observer = _FakeEvaluationObserver()
         self.safety = SimpleNamespace(k_hit_remaining=0, emergency_stop_count=None)
+        # S6：首飞运行选项退休，prep 不再携带 first_plan_flight_value；
+        # S1：普通 run 的球读取时域使用显式 prep.execution.dt，不再反查环境。
         self.prep = SimpleNamespace(
-            first_plan_flight_value=False,
             hit_info=object(),
             physics_snapshot=None,
             total_steps=100,
             limits=SimpleNamespace(terminal_exempt_steps=2),
-            execution=SimpleNamespace(get_arm_state=lambda: np.zeros(12)),
+            execution=SimpleNamespace(
+                dt=0.005, get_arm_state=lambda: np.zeros(12),
+            ),
         )
         self.assembly = SimpleNamespace(
             safety=self.safety,
@@ -659,9 +662,10 @@ class _ImplHarness:
         self,
         *,
         max_steps: int,
-        first_plan_flight: bool,
         deadline_monotonic: float | None = None,
+        simulation_dt: float | None = None,
     ) -> dict[str, Any]:
+        del deadline_monotonic, simulation_dt
         self.run_max_steps = int(max_steps)
         return {
             "total_steps": 2,
