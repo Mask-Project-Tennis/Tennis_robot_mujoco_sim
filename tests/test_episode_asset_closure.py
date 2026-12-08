@@ -46,6 +46,8 @@ from src.ilqt.components.sim_component import (  # noqa: E402
     ContactEvent,
 )
 from src.sim import episode_artifacts as artifacts  # noqa: E402
+from src.sim.artifacts import dependencies as artifacts_dependencies
+from src.sim.artifacts import materialization
 from src.sim.v12_episode import V12EpisodeResult  # noqa: E402
 from src.sim.v12_robot_adapter import build_v12_robot  # noqa: E402
 from src.robot.model_factory import collect_model_dependencies  # noqa: E402
@@ -687,11 +689,16 @@ def test_tampered_after_verification_is_rejected_with_asset_id(
     _entry, fragment_copy = _dependency_entry(
         output_dir, role="arm_fragment", name="r1d_arm_left.xml"
     )
-    original = artifacts.resolve_verified_assets
+    # 直接 patch 真实物化消费者 materialization.resolve_verified_assets；
+    # 调用计数用于证明 patch 确实命中，而不是被其他错误误判通过。
+    original = materialization.resolve_verified_assets
+    hit_count = 0
 
     def sneaky(
         snapshot: dict[str, Any], project_root: Path, **kwargs: Any
     ) -> dict[str, Path]:
+        nonlocal hit_count
+        hit_count += 1
         resolved = original(snapshot, project_root, **kwargs)
         fragment_copy.write_text(
             fragment_copy.read_text(encoding="utf-8") + "\n<!-- tampered -->\n",
@@ -699,9 +706,12 @@ def test_tampered_after_verification_is_rejected_with_asset_id(
         )
         return resolved
 
-    monkeypatch.setattr(artifacts, "resolve_verified_assets", sneaky)
+    monkeypatch.setattr(materialization, "resolve_verified_assets", sneaky)
     with pytest.raises(ValueError, match=r"arm_fragment-[0-9a-f]{12}"):
         artifacts.build_replay_bundle(output_dir)
+    assert hit_count >= 1, (
+        "注入未命中真实消费者 materialization.resolve_verified_assets"
+    )
 
 
 def test_missing_dependency_reports_asset_id(
@@ -928,7 +938,10 @@ def test_derived_manifest_is_marked_weak_and_warns(
     ``test_v12_review_integration.py::test_strict_mode_rejects_r1d_result_without_manifest``
     覆盖，因此这里显式关闭严格模式，只验证 degraded 路径本身。
     """
-    monkeypatch.setattr(artifacts, "REQUIRE_RESULT_DEPENDENCY_MANIFEST", False)
+    # 开关的真实消费者是 dependencies，patch 必须打在定义它的实现模块上。
+    monkeypatch.setattr(
+        artifacts_dependencies, "REQUIRE_RESULT_DEPENDENCY_MANIFEST", False
+    )
     config = _parse_and_resolve(
         [
             "--robot-config",
@@ -974,7 +987,9 @@ def test_strict_mode_rejects_r1d_result_without_manifest(
             str(tmp_path / "r1d_strict"),
         ]
     )
-    monkeypatch.setattr(artifacts, "REQUIRE_RESULT_DEPENDENCY_MANIFEST", True)
+    monkeypatch.setattr(
+        artifacts_dependencies, "REQUIRE_RESULT_DEPENDENCY_MANIFEST", True
+    )
     with pytest.raises(ValueError, match="缺少装配依赖清单"):
         artifacts.write_episode_artifacts(
             _fabricate_r1d(config), tmp_path / "r1d_strict"

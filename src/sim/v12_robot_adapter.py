@@ -9,11 +9,13 @@
 等）与 monkeypatch 注入点继续使用；原模块的 13 个模块级私有 helper 也全部
 同对象重导出，保证旧命名空间 ``getattr``/延迟 import 兼容。
 
-兼容垫片（沿用仓库既有拆分惯例，见 ``src/sim/episode_artifacts.py``）：
+兼容垫片（本模块自身的本地约定，服务于历史 monkeypatch）：
 拆分前 ``tests/test_v12_runtime_restore.py`` 通过 monkeypatch 替换本模块的
 ``_DEFAULT_CONFIG_PATH``；拆分后真实读取点在 ``robot_adapters.rm65``。下面的
 ``_FacadeModule`` 把对旧 facade 的属性写入同步到定义该名字的新子模块，使旧
-patch 语义继续生效（teardown 恢复时同样同步），不承载任何业务逻辑。
+patch 语义继续生效（teardown 恢复时同样同步），不承载任何业务逻辑。该垫片是
+本模块的现行兼容行为，不属于 ``src/sim/episode_artifacts.py`` 已按用户批准
+退休的跨模块赋值广播（2026-12-08）范围。
 """
 
 from __future__ import annotations

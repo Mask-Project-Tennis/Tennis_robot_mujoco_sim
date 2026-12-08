@@ -58,7 +58,7 @@ progressive disclosure（渐进披露）、modularity（模块化）。这些是
 |---|---|---|
 | 根 `AGENTS.md` 812 行、内容重复 | 现 293 行（2026-11-26 `wc -l` 实测；2026-11-23 口径 259 行为旧值）；已建“任务→先读文档”路由与模块索引 | **已处理**；历史验收记录块仍较长，按“已失效不扩展”原则保留 |
 | 拆分为深子包后导航分散 | `src/README.md` + 各模块/子包 README + 12 组兼容 facade 已就位；2026-11-26 结构阶段将 `src/real` 按机体拆为 `src/real/rm65/`、`src/real/r1d/` 子包，并保留 `src/real/*` 的 28 条同对象 facade（`is` 同一对象转发，禁止第二份实现） | **已处理**：real 子包导航见 `src/real/README.md` 与各子包 README，契约由 `tests/test_real_package_contracts.py`、`tests/test_r1d_*` 守护；结构阶段的过程日志在 `.workflow`（不入库），不作为可追溯证据 |
-| 兼容 facade 只是属性转发垫片 | `src/sim/episode_artifacts.py` 用 `_FacadeModule`（`ModuleType` 子类）把属性读写同步到 11 个实现模块，服务历史 monkeypatch；只做转发 | **保留**：理由明确（旧路径第三方 monkeypatch/导入）；须保持“同一对象转发”测试，禁止第二份实现 |
+| 兼容 facade 只是属性转发垫片 | `src/sim/episode_artifacts.py` 的 `_FacadeModule` 赋值广播（把旧模块属性写入同步到 11 个实现模块）已按用户批准于 2026-12-08 退休；旧导入保留为同一对象重导出（`is` 相同、`__module__` 指向定义模块），给旧 facade 赋值只重绑旧模块自己的名字，不传播、不报错、不告警、无兼容开关/代理；外部打桩须改真实查找点 | **已处理（广播退休）**：理由是隐式跨模块写入耦合、无生产消费者、减少维护知识；“同一对象转发、禁止第二份实现”现行要求不变，旧导入与事务合同保留，由 `tests/test_artifact_import_contracts.py` 等守护 |
 | `serialization` 与 `dependencies` 逻辑双向依赖 | 现 `dependencies` 明确不反向依赖 `serialization`（模块注释 + 测试断言）；`serialization` 仍有函数内延迟导入 `dependencies._assets_section` | **已处理（A1 artifact 依赖方向）**；延迟导入保留以避免导入期环/副作用，由 `tests/test_artifact_dependency_direction.py` 守护 |
 | `_DiagnosticCollector` 集中执行/证据/判定/写盘；测试构造私有对象 | 证据快照/纯评估/写盘已拆分（`1a70ee2`；B1 后位于 `src/real/r1d/diagnostics/`，契约见该子包 README）；集成边界仍为私有类（`src/real/r1d/r1d_diagnostics.py:549`），`tests/test_r1d_diagnostics.py` 仍通过其私有状态构造 verdict | **部分处理/待验证**：拆分边界已文档化，集成边界是否重构待 S4–S6 验收判定落地后按风险决定；不为“看起来更模块化”做高风险拆分 |
 | `joint_test` 技术债未审查 | 2026-11-21 记录的负幅值/STEP 绕过预检与 SINE/STEP 指标问题已修复：`4e7d1ac`（J1 整组波形预检，新增 `src/joint_test/parameters.py` 与 `tests/test_joint_tracking_preflight.py` 等）与 `871afbf`（J2a 指标语义，改 `analyzer.py`/`types.py`/`plotter.py`/`experiment.py`，新增 `tests/test_joint_tracking_metrics.py` 等）；`src/joint_test/safety.py:204-226` 以真实跳变检查 STEP 幅值，`parameters.py:170-174` 要求幅值有限且 ≥0 | **已针对描述项修复**；原始 2 P1 + 5 P2 清单来自未入库 `docs/architecture/` 笔记，**无法逐项复核→原始债务清单待核实**，不据此宣称全部清债 |
@@ -107,8 +107,11 @@ progressive disclosure（渐进披露）、modularity（模块化）。这些是
   循环或导入期副作用，并必须注释理由。
 
 **合理例外（不机械判“高耦合”即错误）**：依赖注入装配工厂、共享契约/schema、
-`types`/聚合入口天然高耦合；facade 的属性转发是为兼容服务；这类结构应检查“是否
-只有一份实现、是否有测试锁定对象同一性”，而不是按耦合数字直接拆分。
+`types`/聚合入口天然高耦合；为旧导入保留的同对象兼容 facade（只重导出、不复制
+实现）同属兼容服务的合理形式；这类结构应检查“是否只有一份实现、是否有测试锁定
+对象同一性”，而不是按耦合数字直接拆分。属性读写广播不因“兼容”自动归入该例外：
+旧 facade 赋值隐式改写实现模块，会形成额外的跨模块写入耦合，只在具体批准范围内
+保留（`episode_artifacts` 的广播已按用户批准于 2026-12-08 退休，见 §4）。
 
 ## 8. 持续收敛与验收标准
 

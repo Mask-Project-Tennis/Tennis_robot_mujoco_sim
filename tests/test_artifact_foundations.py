@@ -7,7 +7,7 @@
 - 配置字典往返的 Path/ndarray/frozenset 语义与缺省/显式覆盖两种配置；
 - 非仓库 CWD 下的仓库根、显式 RM65 profile 与五角色路径解析；
 - 16 个迁移函数在定义模块/旧 serialization/旧 facade 三处为同一对象；
-- 旧 facade patch 能到达基础模块的真实消费者，且撤销后恢复原值。
+- 真实查找点 patch 能到达基础模块消费者，且撤销后恢复原值。
 
 测试只做行为与契约断言，不把迁移后的实现与旧实现互相当作数值 oracle。
 """
@@ -276,21 +276,18 @@ def test_moved_exports_are_identical() -> None:
         assert definition.__module__ == module.__name__
         assert module.__name__ == f"src.sim.artifacts.{module_name}"
 
-    for module in modules.values():
-        assert module in legacy._ARTIFACT_MODULES
-
     from src.sim import artifacts as artifacts_package
 
     assert artifacts_package.config_from_dict is modules["config_codec"].config_from_dict
     assert artifacts_package.config_to_dict is modules["config_codec"].config_to_dict
 
 
-def test_facade_patch_reaches_foundations_and_restores(
+def test_foundation_consumer_patches_restore_behavior(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """facade patch 到达基础模块真实消费者，撤销后恢复原值与真实摘要。"""
+    """直接 patch 真实查找点：消费者行为生效，撤销后恢复原值与真实摘要。"""
     from src.sim import episode_artifacts as legacy
-    from src.sim.artifacts import encoding
+    from src.sim.artifacts import dependencies, encoding
     from src.sim.artifacts.types import EOL_NORMALIZED_ROLES
 
     role = EOL_NORMALIZED_ROLES[0]
@@ -309,7 +306,7 @@ def test_facade_patch_reaches_foundations_and_restores(
         return "sentinel-digest"
 
     with pytest.MonkeyPatch.context() as patched:
-        patched.setattr(legacy, "_sha256_bytes", _fake_sha256_bytes)
+        patched.setattr(encoding, "_sha256_bytes", _fake_sha256_bytes)
         assert legacy._role_file_digest(sample, role) == "sentinel-digest"
         assert seen_payloads == [normalized]
     assert legacy._role_file_digest(sample, role) == expected_digest
@@ -323,7 +320,7 @@ def test_facade_patch_reaches_foundations_and_restores(
 
     replacement_root = tmp_path / "replacement-root"
     with pytest.MonkeyPatch.context() as patched:
-        patched.setattr(legacy, "_repo_root", lambda: replacement_root)
+        patched.setattr(dependencies, "_repo_root", lambda: replacement_root)
         assert legacy._snapshot_relative_path(source) == (
             Path("external") / source.name
         )

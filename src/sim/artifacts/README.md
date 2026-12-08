@@ -128,25 +128,37 @@ import 图必须无环，由 `tests/test_artifact_dependency_direction.py` 静�
 7. **facade 与 `__all__`**：旧模块原本没有 `__all__`，facade 也不定义；
    所有旧可见名（含测试直接使用的私有名）均显式 `as` 重导出。
    `src.sim.artifacts.__init__` 只暴露稳定入口，不做 MuJoCo 等重型 import；
-   B2 起 facade 同时转发受控读取符号（`ArtifactReadSession`、
+   B2 起 facade 同时同对象重导出受控读取符号（`ArtifactReadSession`、
    `ArtifactReadView`、`artifact_read_session`、`load_artifact_view`）。
-8. **可变属性 patch 兼容垫片**：既有测试会
-   `monkeypatch.setattr(artifacts, "resolve_verified_assets", ...)` 或替换
-   `REQUIRE_RESULT_DEPENDENCY_MANIFEST` 后调用 facade 入口。拆分后实现读取
-   各子模块的模块全局，因此 facade 末尾安装一个 `ModuleType` 子类，把对
-   facade 的属性写入同步到定义该名字的子模块（teardown 恢复原值同样同步），
-   保持旧 patch 语义。该垫片只做属性转发、不承载逻辑；转发目标模块列表
-   `_ARTIFACT_MODULES` 共 11 个：`types`、`encoding`、`config_codec`、
-   `source_paths`、`serialization`、`dependencies`、`snapshot`、
-   `validation`、`materialization`、`replay`、`transaction`（B2 起纳入：
-   事务/读取会话名由 facade 转发到 `transaction`，patch facade 的
-   `load_artifact_view` 等名字会同步到定义模块；但锁文件/`.artifact_incomplete`
-   标记是跨进程状态，不能靠 patch facade 伪造）。同时 facade 保留
-   `tempfile` 别名（既有测试通过 `artifacts.tempfile` 打桩 `mkdtemp`）。
-   内部消费者入口 `consumer_io` 不注册到 `_ARTIFACT_MODULES`、也不导出到
-   包 `__init__`/facade（`scripts/` 需直接从
-   `src.sim.artifacts.consumer_io` 导入；契约测试断言 facade 上没有
-   `open_consumer_artifacts`）。
+8. **旧导入与赋值语义（2026-12-08 广播退休）**：旧模块
+   `src.sim.episode_artifacts` 只保留同对象重导出与既有 `logging`/`tempfile`
+   设置——`from src.sim.episode_artifacts import ...` 与旧模块调用仍可用，
+   对象与实现模块 `is` 相同、`__module__` 指向定义模块，签名/错误/
+   产物格式不变；
+   旧导入不等于所有模块名保持动态绑定，也不再作为新代码入口。给旧 facade
+   属性赋值只重绑旧模块自己的名字：不再传播到定义/消费模块，不报错、不告警、
+   无兼容开关/代理。外部打桩必须改真实查找点（`from ... import ...` 会建立
+   独立名字绑定，只 patch 定义模块也可能错过消费路径，按消费点定位）：
+   - `resolve_verified_assets` 消费于 `materialization.py`（回放 bundle
+     物化），patch `src.sim.artifacts.materialization.resolve_verified_assets`；
+   - `REQUIRE_RESULT_DEPENDENCY_MANIFEST` 由 `dependencies.py` 读取（依赖
+     清单严格/弱证据分支），patch
+     `src.sim.artifacts.dependencies.REQUIRE_RESULT_DEPENDENCY_MANIFEST`；
+   - `_sha256_bytes` 定义于 `encoding.py` 且被同模块 `_role_file_digest`
+     直接调用；摘要哨兵场景 patch `src.sim.artifacts.encoding._sha256_bytes`
+     （其他模块若以 `from ... import` 自行绑定，须按各自查找点 patch）；
+   - `_repo_root` 定义于 `source_paths.py`，`_snapshot_relative_path` 的
+     消费者在 `dependencies.py`（模块级 `from ... import` 绑定），patch
+     `src.sim.artifacts.dependencies._repo_root`。
+   迁移时先定位真实查找点；不要用通用遍历广播或假实现补错误的 patch 位置。
+   其中 `tempfile` 别名（`tests/test_episode_replay_sources.py` 经
+   `artifacts.tempfile.mkdtemp` 打桩）指向同一个标准库模块对象，修改其
+   属性属于共享对象引用语义，不是 facade 属性赋值广播；不为深层隔离引入
+   复制/代理。transaction 的锁文件/`.artifact_incomplete` 标记是跨进程状态，
+   不能靠 patch facade 伪造，读取/发布拒绝语义仍由 `transaction.py` 合同承担。
+   内部消费者入口 `consumer_io` 仍不导出到包 `__init__`/facade（`scripts/`
+   需直接从 `src.sim.artifacts.consumer_io` 导入；契约测试断言 facade 上
+   没有 `open_consumer_artifacts`）。
 9. **ruff 说明**：生成文件顶层声明 `# ruff: noqa: I001, PLC0414, UP035`
    —— 契约 §6 要求 `import X as X` 显式重导出，isort 会将其拆成每名一条
    或建议删除别名；`typing` 导入保持原文件风格。另有 3 处拆分前旧代码
@@ -731,7 +743,8 @@ B2 提交事务/受控读取验收（六文件；plan §8 命令）：
 - `tests/test_episode_asset_closure.py`：依赖闭包自包含与资产来源校验
   （外部资产移动/删除后仍用哈希匹配的字节、legacy 无依赖清单分支等）。
 - `tests/test_artifact_import_contracts.py`：公开签名/常量/导出契约（含
-  `EpisodeArtifacts.generation_id` 默认字段）。
+  `EpisodeArtifacts.generation_id` 默认字段），以及 facade 赋值只重绑自身、
+  退出后恢复的边界检查。
 - `tests/test_artifact_dependency_direction.py`：AST 校验实现模块运行期
   import 无环（含 `transaction`）、基础模块不反向依赖、函数内/相对/动态
   字面量/`TYPE_CHECKING` 分支扫描，以及独立子进程导入顺序。
@@ -748,7 +761,8 @@ python -m pytest -q \
 ```
 
 - `tests/test_artifact_foundations.py`：16 个迁移函数的行为、签名、
-  `__module__`、三处同对象导出、facade patch 转发/撤销、跨 CWD 路径。
+  `__module__`、三处同对象导出、真实消费者 patch 命中与撤销恢复（不再经
+  旧 facade 赋值传播）、跨 CWD 路径。
 
 回归基线：B2 改造前六个既有产物测试文件为 `153 passed`（记录见 B2 交付
 证据，不入库）；B2 验收要求上述事务测试全绿且既有六文件无新增失败。证据

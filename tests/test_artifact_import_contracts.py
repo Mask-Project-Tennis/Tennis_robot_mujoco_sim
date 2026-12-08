@@ -35,12 +35,9 @@ import src.sim.artifacts.config_codec as artifacts_config_codec
 import src.sim.artifacts.dependencies as artifacts_dependencies
 import src.sim.artifacts.encoding as artifacts_encoding
 import src.sim.artifacts.materialization as artifacts_materialization
-import src.sim.artifacts.replay as artifacts_replay
 import src.sim.artifacts.serialization as artifacts_serialization
-import src.sim.artifacts.snapshot as artifacts_snapshot
 import src.sim.artifacts.source_paths as artifacts_source_paths
 import src.sim.artifacts.transaction as artifacts_transaction
-import src.sim.artifacts.types as artifacts_types
 import src.sim.artifacts.validation as artifacts_validation
 from src.sim import episode_artifacts as legacy
 from src.sim.configuration.resolution import resolve_v12_config
@@ -103,23 +100,6 @@ _MOVED_FOUNDATION_FUNCTIONS: tuple[tuple[Any, tuple[str, ...]], ...] = (
             "_role_paths_from_payload",
         ),
     ),
-)
-
-# facade 的 _ARTIFACT_MODULES 必须覆盖全部实现模块（含 B2 transaction）。
-# ``consumer_io`` 是子包内部模块（不导出到包/facade），只由依赖方向检查纳管，
-# 因此不在此集合中；长度断言由该集合推导，不固定计数。
-_EXPECTED_FACADE_ARTIFACT_MODULES: tuple[Any, ...] = (
-    artifacts_types,
-    artifacts_encoding,
-    artifacts_config_codec,
-    artifacts_source_paths,
-    artifacts_serialization,
-    artifacts_dependencies,
-    artifacts_snapshot,
-    artifacts_validation,
-    artifacts_materialization,
-    artifacts_replay,
-    artifacts_transaction,
 )
 
 # B2 事务 API：facade/包入口与 ``transaction`` 定义模块必须同一对象。
@@ -262,8 +242,53 @@ def test_facade_reexports_same_objects() -> None:
     assert legacy.build_replay_bundle.__module__ == "src.sim.artifacts.replay"
     # 原模块没有 __all__，facade 也不应新增。
     assert not hasattr(legacy, "__all__")
+    # consumer_io 是内部模块：既不进入旧 facade，也不进入包公开入口。
+    assert not hasattr(legacy, "open_consumer_artifacts")
+    assert not hasattr(artifacts_pkg, "open_consumer_artifacts")
     # 仓库根：artifacts/serialization.py 必须用 parents[3]。
     assert legacy._repo_root() == ROOT
+
+
+def test_facade_assignment_is_local_and_restores(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """旧 facade 的属性赋值只重绑自身，不传播到实现模块；退出后恢复。
+
+    兼容 facade 只保留同对象重导出：``legacy._sha256_bytes`` 与定义模块是同一
+    对象，但对 ``legacy`` 的属性赋值是普通 Python 模块赋值，只改变 facade 自己
+    的名字绑定；``encoding``/``serialization``/``transaction`` 的模块全局不受
+    影响。退出 ``monkeypatch.context()`` 后 facade 名字恢复原对象，消费模块始终
+    保持原绑定。
+    """
+    original_sha256_bytes = legacy._sha256_bytes
+    original_load_artifact_view = legacy.load_artifact_view
+    assert original_sha256_bytes is artifacts_encoding._sha256_bytes
+    assert original_sha256_bytes is artifacts_serialization._sha256_bytes
+    assert original_load_artifact_view is artifacts_transaction.load_artifact_view
+
+    def sentinel_sha256_bytes(data: bytes) -> str:
+        """测试哨兵：不参与真实摘要，仅用于标识 facade 局部重绑。"""
+        return "sentinel-sha256-bytes"
+
+    def sentinel_load_artifact_view(target_dir: Path) -> str:
+        """测试哨兵：不参与真实读取，仅用于标识 facade 局部重绑。"""
+        return "sentinel-artifact-view"
+
+    with monkeypatch.context() as patched:
+        patched.setattr(legacy, "_sha256_bytes", sentinel_sha256_bytes)
+        assert legacy._sha256_bytes is sentinel_sha256_bytes
+        assert artifacts_encoding._sha256_bytes is original_sha256_bytes
+        assert artifacts_serialization._sha256_bytes is original_sha256_bytes
+
+        patched.setattr(legacy, "load_artifact_view", sentinel_load_artifact_view)
+        assert legacy.load_artifact_view is sentinel_load_artifact_view
+        assert artifacts_transaction.load_artifact_view is original_load_artifact_view
+
+    assert legacy._sha256_bytes is original_sha256_bytes
+    assert legacy.load_artifact_view is original_load_artifact_view
+    assert artifacts_encoding._sha256_bytes is original_sha256_bytes
+    assert artifacts_serialization._sha256_bytes is original_sha256_bytes
+    assert artifacts_transaction.load_artifact_view is original_load_artifact_view
 
 
 def test_config_roundtrip_and_constants() -> None:
@@ -418,12 +443,12 @@ def test_package_import_does_not_pull_legacy_or_execution() -> None:
 
 
 def test_source_structure() -> None:
-    """facade 只做重导出；artifacts 包不反向依赖旧模块/执行层。"""
+    """facade 只做重导出（无广播垫片）；artifacts 包不反向依赖旧模块/执行层。"""
     facade_path = ROOT / "src" / "sim" / "episode_artifacts.py"
     facade_source = facade_path.read_text(encoding="utf-8")
     assert len(facade_source.splitlines()) < 250
     facade_tree = ast.parse(facade_source)
-    # facade 只能保留模块级重导出与一个属性转发垫片类，不得承载业务函数。
+    # facade 只保留模块级重导出，不得定义任何函数或类（含属性转发垫片）。
     assert not any(
         isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
         for node in facade_tree.body
@@ -431,7 +456,7 @@ def test_source_structure() -> None:
     facade_classes = {
         node.name for node in facade_tree.body if isinstance(node, ast.ClassDef)
     }
-    assert facade_classes <= {"_FacadeModule"}, facade_classes
+    assert facade_classes == set(), facade_classes
     for node in ast.walk(facade_tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
@@ -439,8 +464,6 @@ def test_source_structure() -> None:
                     "__future__",
                     "logging",
                     "tempfile",
-                    "sys",
-                    "types",
                 }, alias.name
         elif isinstance(node, ast.ImportFrom):
             module = node.module or ""
@@ -497,55 +520,3 @@ def test_foundation_reexports_same_objects() -> None:
     assert legacy.config_to_dict is artifacts_config_codec.config_to_dict
     assert artifacts_pkg.config_from_dict is artifacts_config_codec.config_from_dict
     assert artifacts_pkg.config_to_dict is artifacts_config_codec.config_to_dict
-
-
-def test_facade_artifact_modules_and_patch_forwarding(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """facade 的 _ARTIFACT_MODULES 覆盖全部实现模块，属性 patch 转发且撤销后恢复。"""
-    module_objects = tuple(legacy._ARTIFACT_MODULES)
-    expected_modules = _EXPECTED_FACADE_ARTIFACT_MODULES
-    assert set(module_objects) == set(expected_modules), [
-        module.__name__ for module in module_objects
-    ]
-    # 长度由期望集合推导（不固定计数），同时排除重复注册。
-    assert len(module_objects) == len(expected_modules), [
-        module.__name__ for module in module_objects
-    ]
-    # consumer_io 是内部模块：不导出到 facade，也不注册转发。
-    assert all(
-        module.__name__ != "src.sim.artifacts.consumer_io" for module in module_objects
-    )
-
-    original = legacy._sha256_bytes
-    assert original is artifacts_encoding._sha256_bytes
-    assert original is artifacts_serialization._sha256_bytes
-
-    def fake_sha256_bytes(data: bytes) -> str:
-        """测试替身：返回固定哨兵值。"""
-        return "sentinel"
-
-    monkeypatch.setattr(legacy, "_sha256_bytes", fake_sha256_bytes)
-    assert artifacts_encoding._sha256_bytes is fake_sha256_bytes
-    assert artifacts_serialization._sha256_bytes is fake_sha256_bytes
-
-    monkeypatch.undo()
-    assert artifacts_encoding._sha256_bytes is original
-    assert artifacts_serialization._sha256_bytes is original
-    assert legacy._sha256_bytes is original
-
-    # B2 事务 API：patch facade 的事务入口同样必须转发到 transaction 模块。
-    original_view = legacy.load_artifact_view
-    assert original_view is artifacts_transaction.load_artifact_view
-
-    def fake_load_artifact_view(target_dir: Path) -> str:
-        """测试替身：返回固定哨兵值。"""
-        return "sentinel-view"
-
-    monkeypatch.setattr(legacy, "load_artifact_view", fake_load_artifact_view)
-    assert artifacts_transaction.load_artifact_view is fake_load_artifact_view
-    assert legacy.load_artifact_view is fake_load_artifact_view
-
-    monkeypatch.undo()
-    assert artifacts_transaction.load_artifact_view is original_view
-    assert legacy.load_artifact_view is original_view
