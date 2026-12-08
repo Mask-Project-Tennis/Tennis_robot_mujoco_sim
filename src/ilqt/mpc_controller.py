@@ -15,8 +15,7 @@ import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, ClassVar, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 
@@ -775,19 +774,19 @@ class MPCController:
         """把活动计划的行号与剩余击球量投影到当前物理边界 n。
 
         行号 = ``n - _active_buffer_start_step``，饱和在缓冲长度；剩余量 =
-        ``max(0, _active_hit_step - n)``。安装锚点缺失时（旧测试替身手动写
-        ``_U_buffer``/``_k_hit`` 的路径）不做投影，保留原字段语义。
+        ``max(0, _active_hit_step - n)``。未接纳任何计划（安装锚点合法为
+        ``None``）时不做投影，也不按调用次数扣龄。
 
         Args:
             physical_step: 本控制边界对应的发球后绝对物理步 n。
         """
-        start = getattr(self, "_active_buffer_start_step", None)
+        start = self._active_buffer_start_step
         if start is None:
             return
         n = int(physical_step)
         row = n - int(start)
         self._buffer_idx = min(max(0, row), len(self._U_buffer))
-        hit_step = getattr(self, "_active_hit_step", None)
+        hit_step = self._active_hit_step
         if hit_step is not None:
             self._k_hit = max(0, int(hit_step) - n)
 
@@ -798,15 +797,14 @@ class MPCController:
     def _advance_hit_after_boundary(self, physical_step: int) -> None:
         """产出本拍控制后更新剩余击球量（原返回边界语义的投影）。
 
-        有安装锚点时取 ``max(0, _active_hit_step - (n+1))``；旧测试替身没有
-        锚点字段时保持原“每调用减 1”的兼容语义。
+        有安装锚点时取 ``max(0, _active_hit_step - (n+1))``；未安装计划
+        （合法 ``None``）时不做投影，也不再按调用次数扣龄。
 
         Args:
             physical_step: 本控制边界对应的发球后绝对物理步 n。
         """
-        hit_step = getattr(self, "_active_hit_step", None)
+        hit_step = self._active_hit_step
         if hit_step is None:
-            self._k_hit = max(0, int(self._k_hit) - 1)
             return
         self._k_hit = max(0, int(hit_step) - (int(physical_step) + 1))
 
@@ -856,57 +854,6 @@ class MPCController:
             **injection,
         )
 
-    # ── 兼容性：测试替身以 object.__new__ 构造，未跑 __init__ ──
-    # 既有单元测试只注入 apply/terminal 路径所需字段；T8 新增的证据与
-    # 生命周期状态必须有惰性缺省值，否则既有测试会因缺少私有属性而失败。
-    # 真实实例的 __init__ 会显式赋值，__getattr__ 只在属性确实不存在时生效。
-    _LAZY_DEFAULTS: ClassVar[dict[str, Any]] = {
-        "_objective_evidence": None,
-        "_plan_id_counter": 0,
-        "_active_plan_id": None,
-        "_active_plan_control_source": "unknown",
-        # S3：测试替身未注入安装锚点；缺失时投影退化（保留手动字段语义）。
-        "_active_buffer_start_step": None,
-        "_active_hit_step": None,
-        "_last_plan_outcome": "ok",
-        "_last_plan_far_policy": "jt",
-        "_last_plan_solver_step_policy": "line_search",
-        "_last_plan_objective_id": "",
-        "_last_plan_formula_version": "",
-        # B1/T2：既有测试替身不注入热启动字段，缺省视为“无来源”。
-        "_warm_start_source": None,
-        "_warm_start_installed_step": None,
-        # I1：测试替身未注入执行安全回调；缺省视为无（生产组装会显式注入）。
-        "_execution_candidate_validator": None,
-        "_execution_safety_factory": None,
-        "_execution_candidate_initializer": None,
-        # S3：显式 timing 实验模式的回合级字段缺省值（旧路径从不读写）。
-        "_timing_spec": None,
-        "_timed_served": False,
-        "_timed_clock": 0.0,
-        "_timed_release_runtime_s": 0.0,
-        "_timed_deadline_step": 0,
-        "_timed_main_cutoff_step": 0,
-        "_timed_last_submit_step": None,
-        "_timed_stop_reason": None,
-        "_timed_awaiting_first": False,
-        "_timed_first_response_pending": False,
-        "_timed_has_accepted_plan": False,
-        "_timed_jt_active": False,
-        "_timed_generation": 0,
-        "_timed_applied_request_ids": frozenset(),
-        "_timed_request_outcomes": MappingProxyType({}),
-        "_deferred_ball_vel": None,
-    }
-
-    def __getattr__(self, name: str) -> Any:
-        """为未初始化实例提供 T8 字段的只读缺省值（不掩盖其他属性错误）。"""
-        defaults = type(self)._LAZY_DEFAULTS
-        if name in defaults:
-            return defaults[name]
-        raise AttributeError(
-            f"{type(self).__name__!s} 对象没有属性 {name!r}"
-        )
 
     def _objective_injection(self) -> dict[str, Any]:
         """构造 do_replan 的目标注入关键字（无注入时返回空以保持兼容）。"""
@@ -3108,41 +3055,19 @@ class MPCController:
         if candidate is None:
             candidate = getattr(result, "U_buffer", None)
         if candidate is None:
-            return np.zeros((0, self._warm_start_nu()), dtype=np.float64)
+            return np.zeros((0, self._NU), dtype=np.float64)
         controls = np.asarray(candidate, dtype=np.float64)
         if controls.ndim != 2:
             raise ValueError(
                 "安装控制序列必须是二维数组，实际 shape="
                 f"{controls.shape}"
             )
-        if controls.size > 0 and controls.shape[1] != self._warm_start_nu():
+        if controls.size > 0 and controls.shape[1] != self._NU:
             raise ValueError(
                 "安装控制序列列数应为 NU="
-                f"{self._warm_start_nu()}，实际 {controls.shape[1]}"
+                f"{self._NU}，实际 {controls.shape[1]}"
             )
         return controls
-
-    def _warm_start_nu(self) -> int:
-        """控制维数（兼容 ``object.__new__`` 测试替身未注入 ``_NU`` 的情形）。
-
-        Returns:
-            控制维数；优先 ``_NU``，其次缓冲/来源列数，再次环境 NU，最后 6。
-        """
-        nu = getattr(self, "_NU", None)
-        if nu is not None:
-            return int(nu)
-        for attr in ("_U_buffer", "_U_prev"):
-            value = getattr(self, attr, None)
-            if (
-                isinstance(value, np.ndarray)
-                and value.ndim == 2 and value.shape[1] > 0
-            ):
-                return int(value.shape[1])
-        env = getattr(self, "_env", None)
-        env_nu = getattr(env, "NU", None) if env is not None else None
-        if env_nu is not None:
-            return int(env_nu)
-        return 6
 
     def _install_warm_start_source(
         self, result: Any, step: int, *, source_kind: str,
@@ -3199,7 +3124,7 @@ class MPCController:
         """
         source = self._warm_start_source
         if source is None:
-            return np.zeros((0, self._warm_start_nu()), dtype=np.float64)
+            return np.zeros((0, self._NU), dtype=np.float64)
         return source.remaining(
             step=int(step), generation=self._replanner_generation(),
         )

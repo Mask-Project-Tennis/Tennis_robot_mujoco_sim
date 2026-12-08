@@ -26,9 +26,11 @@
   planner_error。
 
 测试纪律：
-- 使用真实 ``MPCController``（``object.__new__`` 轻量夹具，与
-  ``tests/test_async_plan_generation.py`` 相同建法）与真实 ``EpisodeRunner``；
-  ``run_timed`` 主循环真实走通，不 mock 被测语义。
+- 控制器一律“真实 R1D 右臂 7/7 World + 生产 MPCConfig/RobotLimits +
+  正常 ``MPCController`` 构造”，每个用例独立构造 ``EpisodeWorld``/planning
+  （不跨用例缓存共享可变仿真环境），timed 场景走生产 ``configure_timed_mode`` /
+  ``begin_deferred_start`` / ``activate_timed_serving`` / ``accept_timed_result``
+  路径；不复制控制器私有默认字段表，也不使用 ``object.__new__`` 构造。
 - 需要首响应整包时使用真实 ``InitialResponse``；不直接调用
   ``MPCController._timed_step`` 绕过公共 ``step`` 接口。
 - 执行/感知/安全侧使用可观测替身（记录调用与物理步），与
@@ -41,7 +43,6 @@
 from __future__ import annotations
 
 import argparse
-import copy
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -55,8 +56,7 @@ from src.ilqt.mpc_controller import MPCController
 from src.ilqt.plan_timing import PlanTiming, TimingExperimentSpec
 from src.ilqt.run_control import CancelToken
 from src.ilqt.step_context import ExecutionTarget
-from src.ilqt.strategies.replan_mode import DelayedReplanMode
-from src.ilqt.tube_types import ReplanState
+from src.ilqt.strategy_config import StrategyConfig
 from src.perception.types import BallEstimate
 from src.sim.episode import assembly as assembly_module
 from src.sim.episode.assembly import (
@@ -69,6 +69,12 @@ from src.sim.episode.execution import run_v12_episode_impl
 from src.sim.episode.preparation import prepare_episode_world
 from src.sim.episode_runtime import UNSET
 from src.sim.v12_config import resolve_v12_config
+from tests.helpers.mpc_controller import (
+    begin_timed,
+    configure_timed,
+    make_r1d_right_mpc,
+    prepare_r1d_right_world,
+)
 
 # R1D 单侧 7 自由度：控制维数与关节维数一致（7，不像 RM65 的 6）。
 _NQ = 7
@@ -94,30 +100,21 @@ def _make_r1d_config() -> Any:
 
 
 # ──────────────────────────────────────────────────────────────────────
-# 真实 MPCController 轻量夹具（object.__new__，与既有 async 测试同建法）
+# timed 场景构造：真实 R1D 右臂 7/7 规划世界 + 生产装配 + 正常构造
 # ──────────────────────────────────────────────────────────────────────
 
+def _r1d_timed_world() -> Any:
+    """为单个 timed 场景用例构建独立的 R1D 右臂真实 World。
 
-class _FakeKinematicsEnv:
-    """只提供 ``_refine_preserving_live_env`` 需要的运动学接口。"""
+    每次调用都走生产 :func:`tests.helpers.mpc_controller.prepare_r1d_right_world`
+    入口并返回全新的 ``EpisodeWorld``/planning 实例；不在用例之间缓存或复用
+    可变仿真环境，避免 ``_jt_control``/控制投影改写臂位后造成顺序耦合。
 
-    def __init__(self) -> None:
-        self.NQ = _NQ
-        self.NU = _NU
-        self.NV = _NQ
-        self.NX = 2 * _NQ
-        self.dt = _DT
-        self.control_range = np.tile(np.array([[-10.0, 10.0]]), (_NU, 1))
-        self._arm = np.zeros(2 * _NQ)
-
-    def set_arm_state(self, arm: np.ndarray) -> None:
-        self._arm = np.asarray(arm, dtype=float).copy()
-
-    def get_ee_pos(self) -> np.ndarray:
-        return np.zeros(3)
-
-    def get_ee_jacp(self) -> np.ndarray:
-        return np.zeros((3, _NQ))
+    Returns:
+        :func:`tests.helpers.mpc_controller.prepare_r1d_right_world` 返回的
+        生产 ``EpisodeWorld``（planning/limits/bundle/p0_real 等齐全）。
+    """
+    return prepare_r1d_right_world()
 
 
 def _make_follow_through_stub(*, should_trigger: bool = False) -> SimpleNamespace:
@@ -130,38 +127,6 @@ def _make_follow_through_stub(*, should_trigger: bool = False) -> SimpleNamespac
         is_done=lambda k_hit, ctx: True,
         reset=lambda: None,
     )
-
-
-def _make_controller(*, generation: int = 1, replan_interval: int = 5) -> MPCController:
-    """构造真实 ``MPCController``（跳过重型 __init__，只填纯决策字段）。"""
-    controller = object.__new__(MPCController)
-    controller._replanner = SimpleNamespace(generation=generation)
-    controller._config = SimpleNamespace(
-        replan_interval=replan_interval,
-        total_horizon=100,
-        far_threshold=60,
-        is_position_mode=True,
-    )
-    controller._replan_state = ReplanState()
-    controller._planning_failed = False
-    controller._planning_error = None
-    controller._last_plan_outcome = "ok"
-    controller._done = False
-    controller._ball_unreachable = False
-    controller._U_buffer = np.zeros((0, _NU))
-    controller._buffer_idx = 0
-    controller._k_hit = 42
-    controller._p_hit = np.zeros(3)
-    controller._v_ball_hit = np.zeros(3)
-    controller._n_des = np.zeros(3)
-    controller._U_prev = np.zeros((0, _NU))
-    controller._async_prefix_len = 0
-    controller._async_short_prefix = False
-    controller._last_applied_generation = 0
-    controller._refine_suggestion = None
-    controller._x_current = np.zeros(2 * _NQ)
-    controller._env = SimpleNamespace(set_ball_state=lambda *a, **k: None)
-    return controller
 
 
 def _timed_result(
@@ -209,77 +174,98 @@ def _make_timed_controller(
     *,
     replan_interval: int = 5,
     total_horizon: int = 100,
-    dt: float = _DT,
     exhaustion_policy: str = "jt",
     delays: tuple[float, ...] = (0.0,),
     replan_fn: Any = None,
-    submitted: list[Any] | None = None,
     follow_through: SimpleNamespace | None = None,
 ) -> MPCController:
-    """构造已进入 timed 模式的真实 ``MPCController``（纯决策字段 + 手动 replay mode）。"""
-    controller = _make_controller(
-        generation=0, replan_interval=replan_interval
+    """构造已进入 timed 模式的真实 R1D 右臂 ``MPCController``。
+
+    正常构造链路：真实 ``EpisodeWorld`` → 生产 ``_build_mpc_config`` 装配 →
+    ``MPCController(...)`` → ``configure_timed_mode`` →
+    ``begin_deferred_start``。只有策略实现与昂贵规划求解边界是测试替身：
+    随挥/阶段沿用本文件旧场景的语义替身（``StrategyConfig`` 公开注入）；
+    周期重规划通过替换 ``_sync_replan_fn``（求解边界）返回受控结果，候选
+    接纳/投影/停止/随挥切换仍走生产 ``_timed_step`` 路径。
+
+    Args:
+        replan_interval: 周期重规划间隔（物理步）。
+        total_horizon: 原规划期限与主控制截止（物理步）。
+        exhaustion_policy: 预算耗尽停止策略（``"jt"`` 或 ``"stop"``）。
+        delays: 逐次成功重规划的虚拟延迟周期（秒）。
+        replan_fn: 周期重规划求解替身；None 时返回默认可接纳计划。
+        follow_through: 随挥策略替身；None 时使用不触发的默认替身。
+
+    Returns:
+        已配置并完成 ``begin_deferred_start`` 的真实控制器；直接调用
+        ``controller.step`` 的用例需自行 ``activate_timed_serving``，
+        交给 ``InitialResponse``/``run_timed`` 的用例由 runner 激活。
+    """
+    world = _r1d_timed_world()
+    strategies = StrategyConfig(
+        follow_through=follow_through or _make_follow_through_stub(),
+        # 旧场景固定按 near 断言控制相位；显式注入保持同一断言语义。
+        phase_schedule=SimpleNamespace(classify=lambda k_hit: "near"),
     )
-    controller._config = SimpleNamespace(
-        replan_interval=replan_interval,
+    controller, _config = make_r1d_right_mpc(
+        world,
         total_horizon=total_horizon,
-        far_threshold=60,
-        is_position_mode=True,
-        dt=dt,
-        async_mode=False,
+        replan_interval=replan_interval,
+        strategies=strategies,
     )
-    controller._NQ = _NQ
-    controller._NU = _NU
-    controller._env = _FakeKinematicsEnv()
-    controller._v_hit_desired = np.array([0.0, -1.8, 0.4])
-    controller._d_hat = np.array([0.0, -1.0, 0.3])
-    controller._d_follow = np.array([0.0, -1.0, 0.3])
-    controller._replanner = None
-    controller._phase_schedule = SimpleNamespace(classify=lambda k_hit: "near")
-    controller._episode_started = True
-    controller._deferred_ball_vel = np.zeros(3)
-    controller._timing_spec = TimingExperimentSpec(
-        prepare_wait_s=None,
-        first_response_delay_s=0.0,
-        replan_delay_cycle_s=tuple(delays),
-        exhaustion_policy=exhaustion_policy,
-    )
-    controller._timed_generation = 0
-    controller._timed_served = False
-    controller._timed_has_accepted_plan = False
-    controller._timed_stop_reason = None
-    controller._timed_awaiting_first = False
-    controller._timed_first_response_pending = False
-    controller._timed_release_runtime_s = 0.0
-    controller._timed_clock = 0.0
-    controller._timed_deadline_step = total_horizon
-    controller._timed_main_cutoff_step = total_horizon
-    controller._timed_last_submit_step = None
-    controller._timed_jt_active = False
-    controller._mpc_horizon = total_horizon
-    controller._refine_preserving_live_env = lambda **kwargs: SimpleNamespace(
-        p_hit=np.zeros(3), k_hit=0, log="", applied=False
-    )
-    controller._follow_through = follow_through or _make_follow_through_stub()
-    requests = submitted if submitted is not None else []
 
     def _default_replan(request: PlanRequest) -> PlanResult:
         return _timed_result(
             request_step=request.step, generation=request.generation
         )
 
-    def _recording_replan(request: PlanRequest) -> PlanResult:
-        requests.append(copy.deepcopy(request))
-        runner = replan_fn or _default_replan
-        return runner(request)
+    solver_boundary = replan_fn or _default_replan
 
-    controller._submitted_requests = requests
-    # R1-05：首响应由回合宿主持有并占用 request_id=0，本模式首个重提从 1 起。
-    controller._replan_mode = DelayedReplanMode(
-        _recording_replan, tuple(delays), start_runtime_s=0.0,
-        next_request_id=1,
+    def _controlled_replan(request: PlanRequest) -> PlanResult:
+        return solver_boundary(request)
+
+    # 只替换昂贵求解边界（与 tests.helpers 的受控 do_replan 同一意图）：
+    # DelayedReplanMode 以该闭包构建，请求号/可见时刻/接纳仍由生产路径负责。
+    controller._sync_replan_fn = _controlled_replan  # type: ignore[method-assign]
+    configure_timed(
+        controller, delays=delays, exhaustion_policy=exhaustion_policy
+    )
+    begin_timed(
+        controller,
+        world.p0_real,
+        world.v0_real,
+        world.planning.get_arm_state(),
     )
     return controller
+
+
+def test_r1d_timed_world_is_isolated_per_case() -> None:
+    """R1-01：每个 timed 场景用例必须持有独立 World/planning，不共享可变环境。"""
+    first = _make_timed_controller()
+    second = _make_timed_controller()
+    try:
+        assert first._env is not second._env, (
+            "R1-01（review R1-01 / plan.md §S1）：不同 timed 用例不得共享同一"
+            "可变 planning 环境。"
+        )
+        assert np.array_equal(
+            first._env.get_arm_state(), second._env.get_arm_state()
+        ), "R1-01：独立 World 应从同一初态臂位开始。"
+        second_arm_before = np.asarray(
+            second._env.get_arm_state(), dtype=float
+        ).copy()
+        first._env.set_arm_state(
+            np.asarray(first._env.get_arm_state(), dtype=float) + 0.1
+        )
+        assert np.array_equal(
+            second._env.get_arm_state(), second_arm_before
+        ), (
+            "R1-01：一个用例改写自身 planning 臂位，不得泄漏到另一用例的"
+            "独立环境。"
+        )
+    finally:
+        first.stop()
+        second.stop()
 
 
 def _arm_state() -> np.ndarray:
@@ -1382,21 +1368,17 @@ def test_duplicate_accept_does_not_reinstall() -> None:
 
 def test_request_ids_unique_and_reserved_first_response() -> None:
     """同回合 request_id 从 0 起唯一递增；首响应占 0，重规划从 1 起（R1-05）。"""
-    controller = _make_timed_controller(total_horizon=100)
-    controller._episode_started = False
-    controller._sync_replan_fn = lambda request: _timed_result(
-        request_step=request.step,
-        generation=request.generation,
-        length=20,
-        k_hit_new=15,
-    )
-    spec = TimingExperimentSpec(
-        prepare_wait_s=0.0,
-        first_response_delay_s=0.0,
-        replan_delay_cycle_s=(0.0,),
+    controller = _make_timed_controller(
+        total_horizon=100,
         exhaustion_policy="stop",
+        delays=(0.0,),
+        replan_fn=lambda request: _timed_result(
+            request_step=request.step,
+            generation=request.generation,
+            length=20,
+            k_hit_new=15,
+        ),
     )
-    controller.configure_timed_mode(spec)
     controller.activate_timed_serving(0.0, physical_step=0)
     first = _timed_result(length=20, k_hit_new=15)
     assert (

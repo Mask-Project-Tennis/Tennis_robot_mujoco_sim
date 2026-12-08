@@ -42,6 +42,14 @@ from src.real.runner_factory import (
     build_robot_limits,
     build_solver,
 )
+from tests.helpers.mpc_controller import (
+    BALL_POS,
+    BALL_VEL,
+    build_mpc_config,
+    build_rm65_env,
+    install_controlled_replan,
+    make_mpc,
+)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 _CFG = RealRobotConfig()
@@ -568,11 +576,13 @@ def test_async_worker_error_result_carries_ball_provenance() -> None:
     assert result.ball_source == "extrapolated"
 
 
-def test_controller_records_ball_provenance_for_async_results() -> None:
-    """R3-02：async 结果经 controller 记录时 attempt/accepted 均带四溯源标量。"""
+def test_controller_records_ball_provenance_for_async_results(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R3-02：async 结果经正常构造 controller 记录时 attempt/accepted 均带四溯源标量。"""
     from src.ilqt.objectives.reporting import ObjectiveEvidenceRecorder
 
-    env = _build_env()
+    env = build_rm65_env()
     planner = _make_planner(env, _RaisingReplan())
     planner.start()
     try:
@@ -585,13 +595,8 @@ def test_controller_records_ball_provenance_for_async_results() -> None:
         planner.stop()
     assert error_result is not None
 
-    recorder = ObjectiveEvidenceRecorder()
-    # 测试替身不经 __init__：只注入记录所需状态（_record_plan_attempt/
-    # _accept_plan 均对未初始化字段做惰性兜底）。
-    controller = MPCController.__new__(MPCController)
-    controller._objective_evidence = recorder
-    attempt_plan_id = controller._record_plan_attempt(error_result, 7)
-
+    # 受控首计划只替换昂贵求解边界：控制序列/溯源标量由测试给定，真实
+    # 安装（写 _U_buffer）与 attempt/accepted 证据仍由生产 start 路径完成。
     success = PlanResult(
         nu=int(env.NU),
         k_hit_new=50,
@@ -599,32 +604,45 @@ def test_controller_records_ball_provenance_for_async_results() -> None:
         request_step=8,
     )
     _tag_provenance(success)
-    controller._U_buffer = success.U_buffer.copy()
-    accepted_plan_id = controller._record_plan_attempt(success, 8)
-    controller._accept_plan(
-        success,
-        8,
-        plan_id=accepted_plan_id,
-        accepted_prefix_len=len(controller._U_buffer),
-        source_offset=0,
-    )
+    install_controlled_replan(monkeypatch, success)
 
-    snapshot = recorder.snapshot()
-    attempts = snapshot["plan_attempts"]
-    assert [record["plan_id"] for record in attempts] == [
-        attempt_plan_id,
-        accepted_plan_id,
-    ]
-    for record in attempts:
-        assert tuple(record["ball_sample_id"]) == (4, 19)
-        assert record["ball_observed_at"] == pytest.approx(0.1)
-        assert record["ball_state_at"] == pytest.approx(0.2)
-        assert record["ball_source"] == "extrapolated"
+    recorder = ObjectiveEvidenceRecorder()
+    # 正常构造：状态/证据字段全部来自 __init__，不再需要测试替身补默认值。
+    controller = make_mpc(env, build_mpc_config(), objective_evidence=recorder)
+    try:
+        # worker 异常结果：控制器已完整构造，本方法只登记已观察到的规划事实。
+        attempt_plan_id = controller._record_plan_attempt(error_result, 7)
+        # 首计划尝试 + 接纳走生产安装路径（真实写入 buffer 并登记证据）。
+        controller.start(BALL_POS, BALL_VEL, env.get_arm_state())
 
-    accepted = snapshot["accepted_plans"]
-    assert len(accepted) == 1
-    assert accepted[0]["plan_id"] == accepted_plan_id
-    assert tuple(accepted[0]["ball_sample_id"]) == (4, 19)
-    assert accepted[0]["ball_observed_at"] == pytest.approx(0.1)
-    assert accepted[0]["ball_state_at"] == pytest.approx(0.2)
-    assert accepted[0]["ball_source"] == "extrapolated"
+        snapshot = recorder.snapshot()
+        attempts = snapshot["plan_attempts"]
+        accepted = snapshot["accepted_plans"]
+        # 原断言“attempt 两条、accepted 一条”：worker 失败一次 + start 首计划一次。
+        assert len(attempts) == 2
+        assert len(accepted) == 1
+
+        first_attempt_plan_id = attempts[0]["plan_id"]
+        second_attempt_plan_id = attempts[1]["plan_id"]
+        accepted_plan_id = accepted[0]["plan_id"]
+        # plan_id 顺序：先登记的 worker 失败尝试在前、首计划在后；生产首计划的
+        # attempt 与 accepted 共用同一 plan_id（同一次真实安装事实）。
+        assert first_attempt_plan_id == attempt_plan_id
+        assert second_attempt_plan_id == accepted_plan_id
+        assert first_attempt_plan_id != second_attempt_plan_id
+        # accepted 只登记真实安装的成功计划（worker 失败结果不被接受）。
+        assert accepted[0]["outcome"] == "ok"
+
+        for record in attempts:
+            assert tuple(record["ball_sample_id"]) == (4, 19)
+            assert record["ball_observed_at"] == pytest.approx(0.1)
+            assert record["ball_state_at"] == pytest.approx(0.2)
+            assert record["ball_source"] == "extrapolated"
+
+        # accepted 记录与安装来源 result 同源，携带同一份四溯源标量。
+        assert tuple(accepted[0]["ball_sample_id"]) == (4, 19)
+        assert accepted[0]["ball_observed_at"] == pytest.approx(0.1)
+        assert accepted[0]["ball_state_at"] == pytest.approx(0.2)
+        assert accepted[0]["ball_source"] == "extrapolated"
+    finally:
+        controller.stop()

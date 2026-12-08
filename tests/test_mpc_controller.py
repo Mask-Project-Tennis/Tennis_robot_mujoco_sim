@@ -6,9 +6,8 @@
 
 from __future__ import annotations
 
-import copy
 import types
-from typing import Any, Literal
+from typing import Any
 
 import numpy as np
 import pytest
@@ -16,50 +15,32 @@ import pytest
 from src.ilqt.async_replanner import PlanResult
 from src.ilqt.episode_runner import EpisodeRunner
 from src.ilqt.mpc_controller import MPCConfig, MPCController, MPCStepResult
-from src.ilqt.plan_timing import PlanTiming, TimingExperimentSpec
-from src.ilqt.planning_env import PlanningEnv
 from src.ilqt.step_context import ExecutionTarget
 from src.ilqt.strategies.follow_through import FollowContext, PlannedFollowThrough
 from src.ilqt.strategy_config import StrategyConfig
 from src.perception.types import BallEstimate
-from src.real.config import RealRobotConfig
-from src.real.runner_factory import (
-    DT,
-    INIT_Q,
-    INIT_Q_LEFT,
-    KD,
-    KP,
-    build_robot_limits,
+from src.real.runner_factory import DT, build_robot_limits
+from tests.helpers.mpc_controller import (
+    BALL_POS as _BALL_POS,
 )
-
-_CFG = RealRobotConfig()
-
-
-def _build_env() -> PlanningEnv:
-    """构建位置模式 PlanningEnv（左臂维持零位）。"""
-    env = PlanningEnv(dt=DT)
-    env.init_q_left = INIT_Q_LEFT.copy()
-    env.configure_actuator_mode("position", kp=KP, kd=KD)
-    env.configure_feedforward(True)
-    env.reset(INIT_Q)
-    env.data.qpos[env.NQ : env.NQ + env.LEFT_ARM_NQ] = env.init_q_left
-    env.update_kinematics()
-    return env
-
-
-def _build_config() -> MPCConfig:
-    """构建测试用 MPCConfig（短 horizon 加速测试）。"""
-    return MPCConfig(
-        is_position_mode=True,
-        dt=DT,
-        total_horizon=200,
-        fixed_horizon=60,
-        replan_interval=20,
-        max_iter_per_plan=3,
-        first_plan_iters=5,
-        near_plan_iters=2,
-        near_threshold=80,
-    )
+from tests.helpers.mpc_controller import (
+    BALL_VEL as _BALL_VEL,
+)
+from tests.helpers.mpc_controller import (
+    REAL_ROBOT_CONFIG as _CFG,
+)
+from tests.helpers.mpc_controller import (
+    build_mpc_config as _build_config,
+)
+from tests.helpers.mpc_controller import (
+    build_rm65_env as _build_env,
+)
+from tests.helpers.mpc_controller import (
+    make_ordinary_mpc as _make_ordinary_mpc,
+)
+from tests.helpers.mpc_controller import (
+    make_timed_mpc as _make_timed_mpc,
+)
 
 
 class TestMPCControllerSmoke:
@@ -1063,116 +1044,6 @@ class TestExecutionTargetContract:
 # ──────────────────────────────────────────────────────────────────────
 # S3/S4：显式物理边界、活动计划消费锚点与缺拍周期（time-plan-handoff-v1）
 # ──────────────────────────────────────────────────────────────────────
-_BALL_POS = np.array([0.0, -1.5, 1.8])
-_BALL_VEL = np.array([0.0, 2.0, 1.0])
-
-
-def _controlled_replan(
-    monkeypatch: pytest.MonkeyPatch,
-    plan: PlanResult | list[PlanResult],
-    *,
-    submitted: list[int] | None = None,
-) -> None:
-    """用受控 PlanResult 队列替换 ``do_replan``，可选记录每次提交的物理步。
-
-    传入单个 PlanResult 时每次都返回同一计划（旧节点语义）；传入列表时按序
-    消费、队尾重复，用于构造“边界 k 可见新候选”等跨计划场景。
-    """
-    queue = [plan] if isinstance(plan, PlanResult) else list(plan)
-    assert queue, "受控规划结果队列不得为空"
-
-    def fake_do_replan(
-        request: Any,
-        env_plan: Any,
-        state: Any,
-        cfg: Any,
-        robot_limits: Any,
-        solver: Any,
-        **objective_injection: Any,
-    ) -> PlanResult:
-        del env_plan, state, cfg, robot_limits, solver, objective_injection
-        if submitted is not None:
-            submitted.append(int(request.step))
-        result = copy.deepcopy(queue[0] if len(queue) == 1 else queue.pop(0))
-        result.request_step = int(request.step)
-        return result
-
-    monkeypatch.setattr("src.ilqt.mpc_controller.do_replan", fake_do_replan)
-
-
-def _make_ordinary_mpc(
-    monkeypatch: pytest.MonkeyPatch,
-    plan: PlanResult,
-    *,
-    replan_interval: int = 200,
-    submitted: list[int] | None = None,
-) -> tuple[MPCController, np.ndarray]:
-    """构造并 start 真实 MPC；禁用随挥，可选禁用/记录周期重规划。"""
-    env = _build_env()
-    config = _build_config()
-    config.replan_interval = int(replan_interval)
-    config.no_follow_through = True
-    _controlled_replan(monkeypatch, plan, submitted=submitted)
-    mpc = MPCController(env, config, robot_limits=build_robot_limits(env, _CFG))
-    arm_state = env.get_arm_state()
-    mpc.start(_BALL_POS, _BALL_VEL, arm_state)
-    return mpc, arm_state
-
-
-def _make_timed_mpc(
-    monkeypatch: pytest.MonkeyPatch,
-    plan: PlanResult,
-    *,
-    replan_interval: int = 20,
-    delays: tuple[float, ...] = (0.0,),
-    submitted: list[int] | None = None,
-    exhaustion_policy: Literal["jt", "stop"] = "jt",
-    no_follow_through: bool = True,
-    strategies: StrategyConfig | None = None,
-    main_cutoff_step: int | None = None,
-    replan_plans: list[PlanResult] | None = None,
-) -> tuple[MPCController, np.ndarray]:
-    """构造已接纳受控首结果（origin_step=0）的真实 timed MPC。
-
-    默认参数保持旧节点语义（jt 耗尽策略、禁用随挥）；可选参数用于 S4 缺拍/
-    耗尽/同边界候选/随挥触发验收。``replan_plans`` 指定后续提交返回的计划队列
-    （缺省时与首计划相同）；``main_cutoff_step`` 传给发球激活，缺省按
-    ``total_horizon``。
-    """
-    env = _build_env()
-    config = _build_config()
-    config.replan_interval = int(replan_interval)
-    config.no_follow_through = bool(no_follow_through)
-    _controlled_replan(
-        monkeypatch,
-        plan if replan_plans is None else replan_plans,
-        submitted=submitted,
-    )
-    mpc = MPCController(
-        env, config, robot_limits=build_robot_limits(env, _CFG),
-        strategies=strategies,
-    )
-    arm_state = env.get_arm_state()
-    mpc.configure_timed_mode(
-        TimingExperimentSpec(
-            prepare_wait_s=None,
-            first_response_delay_s=0.0,
-            replan_delay_cycle_s=tuple(delays),
-            exhaustion_policy=exhaustion_policy,
-        )
-    )
-    mpc.begin_deferred_start(_BALL_POS, _BALL_VEL, arm_state)
-    mpc.activate_timed_serving(0.0, main_cutoff_step=main_cutoff_step)
-    accepted = copy.deepcopy(plan)
-    accepted.timing = PlanTiming(
-        request_id=0,
-        submitted_runtime_s=0.0,
-        ready_runtime_s=0.0,
-        origin_step=0,
-    )
-    assert mpc.accept_timed_result(accepted, physical_step=0) == "applied"
-    return mpc, arm_state
-
 
 def test_active_plan_skips_elapsed_rows(
     monkeypatch: pytest.MonkeyPatch,

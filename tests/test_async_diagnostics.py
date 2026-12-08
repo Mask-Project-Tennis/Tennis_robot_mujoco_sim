@@ -10,28 +10,48 @@
   duck-type 调用 ``recorder.record_diagnostic`` 一次，worker 永不写 recorder；
 - reset 清空诊断记录，快照不泄漏活动 numpy 数组。
 
+构造纪律（S2 迁移）：controller 侧用例一律正常构造真实 RM65
+``PlanningEnv`` + 生产 ``MPCConfig``/``RobotLimits`` 的 ``MPCController``，
+活动计划状态由生产 ``start`` 安装路径建立；只用受控 ``do_replan`` 替换昂贵
+求解边界，不复制控制器私有默认字段。需要 worker 快照参与合并的用例显式
+注入测试自建的 worker 合同夹具（``AsyncReplanner``），不伪造 controller
+构造期状态。
+
 全部为快速单元级用例：worker 用事件屏障 + join 确定性同步，不使用 sleep
 轮询；自建后台线程在 finally 中释放。
 """
 
 from __future__ import annotations
 
+import copy
 import threading
 from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
+import pytest
 
 from src.ilqt.async_replanner import AsyncReplanner, PlanRequest, PlanResult
-from src.ilqt.mpc_controller import MPCController
-from src.ilqt.tube_types import ReplanState
+from src.ilqt.mpc_controller import MPCConfig, MPCController
+from tests.helpers.mpc_controller import (
+    build_mpc_config,
+    build_rm65_env,
+    make_mpc,
+    make_ordinary_mpc,
+)
 
 _NU = 6
+# ``_NQ`` 只服务本文件 worker 合同夹具的假环境/假请求（NQ=7），
+# 真实 RM65 controller 的状态维度由 ``env.NX``/``get_arm_state()`` 决定。
 _NQ = 7
+
+# 旧诊断场景的 horizon / far 阈值（保留原场景值，不改变节点语义）。
+_SCENARIO_TOTAL_HORIZON = 100
+_SCENARIO_FAR_THRESHOLD = 60
 
 
 # ──────────────────────────────────────────────────────────────────────
-# 公共构造辅助（与 test_async_plan_generation.py 的替身保持同构）
+# 公共构造辅助
 # ──────────────────────────────────────────────────────────────────────
 def _make_request(step: int = 0, *, k_hit_current: int = 100) -> PlanRequest:
     """构造最小合法 PlanRequest（nu=6，全部数组为有限值）。"""
@@ -49,40 +69,64 @@ def _make_request(step: int = 0, *, k_hit_current: int = 100) -> PlanRequest:
     )
 
 
-def _make_controller(
-    *,
-    replan_interval: int = 5,
-    replanner: Any | None = None,
-) -> MPCController:
-    """用 ``object.__new__`` 构造只带 apply / 诊断路径依赖的控制器替身。"""
-    controller = object.__new__(MPCController)
-    controller._replanner = replanner if replanner is not None else SimpleNamespace(generation=1)
-    controller._config = SimpleNamespace(
-        replan_interval=replan_interval,
-        total_horizon=100,
-        far_threshold=60,
-        is_position_mode=True,
+def _scenario_config() -> MPCConfig:
+    """生产 ``MPCConfig``（保留旧诊断场景的 100 步 horizon / far 阈值）。"""
+    return build_mpc_config(
+        total_horizon=_SCENARIO_TOTAL_HORIZON,
+        far_threshold=_SCENARIO_FAR_THRESHOLD,
     )
-    controller._replan_state = ReplanState()
-    controller._planning_failed = False
-    controller._planning_error = None
-    controller._last_plan_outcome = "ok"
-    controller._done = False
-    controller._ball_unreachable = False
-    controller._U_buffer = np.zeros((0, _NU))
-    controller._buffer_idx = 0
-    controller._k_hit = 42
-    controller._p_hit = np.zeros(3)
-    controller._v_ball_hit = np.zeros(3)
-    controller._n_des = np.zeros(3)
-    controller._U_prev = np.zeros((0, _NU))
-    controller._async_prefix_len = 0
-    controller._async_short_prefix = False
-    controller._last_applied_generation = 0
-    controller._refine_suggestion = None
-    controller._x_current = np.zeros(2 * _NQ)
-    controller._env = SimpleNamespace(set_ball_state=lambda *args, **kwargs: None)
+
+
+def _installed_plan(
+    *,
+    k_hit_new: int = 42,
+    row_value: float = 0.5,
+    buffer_len: int = 10,
+) -> PlanResult:
+    """构造可由生产安装路径真实接纳的首计划（``U_buffer`` 行值可辨识）。"""
+    return PlanResult(
+        U_buffer=np.full((buffer_len, _NU), float(row_value), dtype=np.float64),
+        U_prev=np.zeros((0, _NU), dtype=np.float64),
+        k_hit_new=int(k_hit_new),
+        p_hit_new=np.array([0.4, 0.2, 0.8], dtype=np.float64),
+        v_ball_hit_new=np.zeros(3, dtype=np.float64),
+        n_des_new=np.array([0.0, 1.0, 0.0], dtype=np.float64),
+        nu=_NU,
+    )
+
+
+def _make_running_controller(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    plan: PlanResult | None = None,
+    objective_evidence: Any | None = None,
+) -> MPCController:
+    """正常构造并 ``start`` 真实 RM65 MPC（活动计划来自生产首计划安装）。
+
+    首计划求解用受控 ``do_replan`` 替换（只替换昂贵求解边界）；
+    ``_install_first_plan`` / ``_accept_plan`` 等安装、诊断与证据写入均走
+    生产代码，``_U_buffer`` / ``_k_hit`` / 活动锚点因此是真实安装事实。
+    """
+    controller, _arm_state = make_ordinary_mpc(
+        monkeypatch,
+        _installed_plan() if plan is None else plan,
+        replan_interval=5,
+        config=_scenario_config(),
+        objective_evidence=objective_evidence,
+    )
     return controller
+
+
+def _make_idle_controller(
+    *,
+    objective_evidence: Any | None = None,
+) -> MPCController:
+    """正常构造真实 RM65 MPC 但不 ``start``（只走 stop / 快照路径）。"""
+    return make_mpc(
+        build_rm65_env(),
+        _scenario_config(),
+        objective_evidence=objective_evidence,
+    )
 
 
 class _FakeEnv:
@@ -101,7 +145,7 @@ class _FakePlanningEnv:
 
 
 def _make_replanner(replan_fn: Any) -> AsyncReplanner:
-    """构造带工厂、不接触 MuJoCo 的 AsyncReplanner。"""
+    """构造带工厂、不接触 MuJoCo 的 AsyncReplanner（worker 合同夹具）。"""
     return AsyncReplanner(
         _FakeEnv(),
         replan_fn,
@@ -110,6 +154,20 @@ def _make_replanner(replan_fn: Any) -> AsyncReplanner:
         solver=None,
         planning_env_factory=_FakePlanningEnv,
     )
+
+
+def _make_started_replanner(replan_fn: Any | None = None) -> AsyncReplanner:
+    """构造并启动 worker 合同 replanner（generation=1；不提交请求）。"""
+    if replan_fn is None:
+
+        def _default_replan(*args: Any, **kwargs: Any) -> PlanResult:
+            return PlanResult()
+
+        replanner = _make_replanner(_default_replan)
+    else:
+        replanner = _make_replanner(replan_fn)
+    replanner.start()
+    return replanner
 
 
 class _CapturingRecorder:
@@ -130,6 +188,13 @@ class _CapturingRecorder:
     def record_diagnostic(self, record: dict[str, object]) -> None:
         self.diagnostics.append(dict(record))
         self.diagnostic_thread_ids.append(threading.get_ident())
+
+    def clear(self) -> None:
+        """清空已记录事件（用于只统计 setup 之后阶段的证据写入）。"""
+        self.attempts.clear()
+        self.accepted.clear()
+        self.diagnostics.clear()
+        self.diagnostic_thread_ids.clear()
 
 
 def _walk_json_scalars(value: object) -> None:
@@ -266,38 +331,49 @@ class TestAsyncReplannerDiagnosticSnapshot:
             second.release.set()
             replanner.stop()
 
-    def test_worker_does_not_write_recorder(self) -> None:
+    def test_worker_does_not_write_recorder(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """worker 只写自身快照；recorder 仅由主线程在真实安装后写入。"""
         recorder = _CapturingRecorder()
+        controller = _make_running_controller(
+            monkeypatch, objective_evidence=recorder,
+        )
+        # 首计划安装由生产 _install_first_plan/_accept_plan 写入 attempt/accepted；
+        # 这里只统计 worker 与后续异步安装阶段的证据写入。
+        recorder.clear()
         planner = _ImmediatePlanner(
             lambda: PlanResult(
                 request_step=-1, k_hit_new=30, U_mpc_full=np.ones((10, _NU)),
             )
         )
         replanner = _make_replanner(planner)
-        controller = _make_controller(replanner=replanner)
-        controller._objective_evidence = recorder
+        monkeypatch.setattr(controller, "_replanner", replanner)
         try:
-            replanner.start()
-            assert replanner.submit(_make_request(step=0)) is True
-            assert planner.entered.wait(2.0) is True
-            planner.release.set()
-            replanner.stop()
+            try:
+                replanner.start()
+                assert replanner.submit(_make_request(step=0)) is True
+                assert planner.entered.wait(2.0) is True
+                planner.release.set()
+                replanner.stop()
+            finally:
+                planner.release.set()
+                replanner.stop()
+
+            # worker 已结束：它从未写 recorder，丢弃/发布只留在自身快照。
+            assert recorder.attempts == []
+            assert recorder.accepted == []
+            assert recorder.diagnostics == []
+
+            result = replanner.apply_new_plan()
+            assert result is not None
+            assert controller._apply_async_result(result, step=0) == "applied"
+            # 只有主线程在真正安装缓冲后才写 attempt / accepted。
+            assert len(recorder.attempts) == 1
+            assert len(recorder.accepted) == 1
+            assert recorder.accepted[0]["source_offset"] == 0
         finally:
-            planner.release.set()
-            replanner.stop()
-
-        # worker 已结束：它从未写 recorder，丢弃/发布只留在自身快照。
-        assert recorder.attempts == []
-        assert recorder.accepted == []
-        assert recorder.diagnostics == []
-
-        result = replanner.apply_new_plan()
-        assert result is not None
-        assert controller._apply_async_result(result, step=0) == "applied"
-        # 只有主线程在真正安装缓冲后才写 attempt / accepted。
-        assert len(recorder.attempts) == 1
-        assert len(recorder.accepted) == 1
-        assert recorder.accepted[0]["source_offset"] == 0
+            controller.stop()
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -306,115 +382,143 @@ class TestAsyncReplannerDiagnosticSnapshot:
 class TestControllerRejectionDiagnostics:
     """controller 拒收结果必须留下结构化原因，且不污染 accepted。"""
 
-    def test_rejections_recorded_by_reason_without_polluting_accepted(self) -> None:
-        controller = _make_controller(replan_interval=5)
+    def test_rejections_recorded_by_reason_without_polluting_accepted(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
         recorder = _CapturingRecorder()
-        controller._objective_evidence = recorder
-        buffer_before = np.full((10, _NU), 0.5)
-        controller._U_buffer = buffer_before.copy()
-
-        cases: list[tuple[PlanResult, int, str]] = [
-            # 代际不匹配：controller 当前 generation=1，结果 generation=0。
-            (PlanResult(request_step=0, k_hit_new=10, generation=0, U_mpc_full=np.ones((10, _NU))), 0, "generation"),
-            (PlanResult(request_step=-1, k_hit_new=10, generation=1), 0, "request_step"),
-            (PlanResult(request_step=9, k_hit_new=30, generation=1, U_mpc_full=np.ones((10, _NU))), 4, "negative_elapsed"),
-            (PlanResult(request_step=0, k_hit_new=40, generation=1, U_mpc_full=np.ones((5, _NU))), 5, "overrun"),
-            (PlanResult(request_step=0, k_hit_new=3, generation=1, U_mpc_full=np.ones((10, _NU))), 3, "k_hit"),
-            # degraded：solver 序列 10 行不可安装，JT 源只有 2 行 → elapsed=2 越界。
-            (
-                PlanResult(
-                    request_step=0,
-                    k_hit_new=30,
-                    generation=1,
-                    solver_ok=False,
-                    U_mpc_full=np.ones((10, _NU)),
-                    U_buffer=np.ones((2, _NU)),
-                    control_origin="jt",
-                ),
-                2,
-                "overrun",
-            ),
-        ]
-        for result, step, _expected in cases:
-            assert controller._apply_async_result(result, step) == "ignored"
-
-        # 拒绝不得改写安装状态、不得写 attempt/accepted。
-        assert np.array_equal(controller._U_buffer, buffer_before)
+        plan = _installed_plan(k_hit_new=42, row_value=0.5, buffer_len=10)
+        controller = _make_running_controller(
+            monkeypatch, plan=plan, objective_evidence=recorder,
+        )
+        # 活动状态来自生产首计划安装（_install_first_plan → _accept_plan）：
+        # 已安装缓冲与击球步都是真实安装事实，不是手工伪造字段。
+        buffer_before = controller._U_buffer.copy()
+        assert np.array_equal(buffer_before, np.full((10, _NU), 0.5))
         assert controller._k_hit == 42
         assert controller._async_prefix_len == 0
-        assert recorder.attempts == []
-        assert recorder.accepted == []
+        # 首计划安装已写 attempt/accepted：此后只统计拒收阶段的证据写入。
+        recorder.clear()
+        replanner = _make_started_replanner()
+        monkeypatch.setattr(controller, "_replanner", replanner)
+        try:
+            cases: list[tuple[PlanResult, int, str]] = [
+                # 代际不匹配：controller 当前 generation=1，结果 generation=0。
+                (PlanResult(request_step=0, k_hit_new=10, generation=0, U_mpc_full=np.ones((10, _NU))), 0, "generation"),
+                (PlanResult(request_step=-1, k_hit_new=10, generation=1), 0, "request_step"),
+                (PlanResult(request_step=9, k_hit_new=30, generation=1, U_mpc_full=np.ones((10, _NU))), 4, "negative_elapsed"),
+                (PlanResult(request_step=0, k_hit_new=40, generation=1, U_mpc_full=np.ones((5, _NU))), 5, "overrun"),
+                (PlanResult(request_step=0, k_hit_new=3, generation=1, U_mpc_full=np.ones((10, _NU))), 3, "k_hit"),
+                # degraded：solver 序列 10 行不可安装，JT 源只有 2 行 → elapsed=2 越界。
+                (
+                    PlanResult(
+                        request_step=0,
+                        k_hit_new=30,
+                        generation=1,
+                        solver_ok=False,
+                        U_mpc_full=np.ones((10, _NU)),
+                        U_buffer=np.ones((2, _NU)),
+                        control_origin="jt",
+                    ),
+                    2,
+                    "overrun",
+                ),
+            ]
+            for result, step, _expected in cases:
+                assert controller._apply_async_result(result, step) == "ignored"
 
-        snapshot = controller.diagnostic_snapshot()
-        assert snapshot["schema_version"] == 1
-        assert snapshot["generation"] == 1
-        controller_part = snapshot["controller"]
-        assert controller_part["accepted_plans"] == 0
-        assert controller_part["rejected"] == len(cases)
-        assert controller_part["rejected_by_reason"] == {
-            "generation": 1,
-            "request_step": 1,
-            "negative_elapsed": 1,
-            "overrun": 2,
-            "k_hit": 1,
-        }
-        records = controller_part["rejection_records"]
-        assert isinstance(records, list) and len(records) == len(cases)
-        assert [record["reason"] for record in records] == [case[2] for case in cases]
-        degraded = records[-1]
-        assert degraded["source"] == "fallback"
-        assert degraded["source_len"] == 2
-        assert degraded["elapsed"] == 2
-        _walk_json_scalars(snapshot)
-        assert _contains_ndarray(snapshot) is False
+            # 拒绝不得改写安装状态、不得写 attempt/accepted。
+            assert np.array_equal(controller._U_buffer, buffer_before)
+            assert controller._k_hit == 42
+            assert controller._async_prefix_len == 0
+            assert recorder.attempts == []
+            assert recorder.accepted == []
 
-        # 冻结深拷贝：修改返回值不影响后续快照。
-        snapshot["controller"]["rejected"] = 999
-        records[0]["reason"] = "tampered"
-        fresh = controller.diagnostic_snapshot()
-        assert fresh["controller"]["rejected"] == len(cases)
-        assert fresh["controller"]["rejection_records"][0]["reason"] == "generation"
+            snapshot = controller.diagnostic_snapshot()
+            assert snapshot["schema_version"] == 1
+            assert snapshot["generation"] == 1
+            controller_part = snapshot["controller"]
+            # 首计划真实安装计入 accepted_plans；6 次拒收不增加该计数。
+            assert controller_part["accepted_plans"] == 1
+            assert controller_part["rejected"] == len(cases)
+            assert controller_part["rejected_by_reason"] == {
+                "generation": 1,
+                "request_step": 1,
+                "negative_elapsed": 1,
+                "overrun": 2,
+                "k_hit": 1,
+            }
+            records = controller_part["rejection_records"]
+            assert isinstance(records, list) and len(records) == len(cases)
+            assert [record["reason"] for record in records] == [case[2] for case in cases]
+            degraded = records[-1]
+            assert degraded["source"] == "fallback"
+            assert degraded["source_len"] == 2
+            assert degraded["elapsed"] == 2
+            _walk_json_scalars(snapshot)
+            assert _contains_ndarray(snapshot) is False
 
-    def test_real_worker_flow_reconciles_requested_completed_accepted(self) -> None:
+            # 冻结深拷贝：修改返回值不影响后续快照。
+            snapshot["controller"]["rejected"] = 999
+            records[0]["reason"] = "tampered"
+            fresh = controller.diagnostic_snapshot()
+            assert fresh["controller"]["rejected"] == len(cases)
+            assert fresh["controller"]["rejection_records"][0]["reason"] == "generation"
+        finally:
+            controller.stop()
+
+    def test_real_worker_flow_reconciles_requested_completed_accepted(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        recorder = _CapturingRecorder()
+        controller = _make_running_controller(
+            monkeypatch, objective_evidence=recorder,
+        )
+        # 只统计 worker/异步阶段：首计划安装证据不属于本节点断言。
+        recorder.clear()
         planner = _ImmediatePlanner(
             lambda: PlanResult(
                 request_step=-1, k_hit_new=30, U_mpc_full=np.ones((10, _NU)),
             )
         )
         replanner = _make_replanner(planner)
-        controller = _make_controller(replanner=replanner)
-        recorder = _CapturingRecorder()
-        controller._objective_evidence = recorder
+        monkeypatch.setattr(controller, "_replanner", replanner)
         try:
-            replanner.start()
-            assert replanner.submit(_make_request(step=0)) is True
-            assert planner.entered.wait(2.0) is True
-            planner.release.set()
-            replanner.stop()
+            try:
+                replanner.start()
+                assert replanner.submit(_make_request(step=0)) is True
+                assert planner.entered.wait(2.0) is True
+                planner.release.set()
+                replanner.stop()
+            finally:
+                planner.release.set()
+                replanner.stop()
+
+            assert replanner.diagnostic_snapshot()["published"] == 1
+            result = replanner.apply_new_plan()
+            assert result is not None
+            # 模拟主线程消费前又开了新一代：结果成为迟到/跨代结果。
+            replanner._epoch = replanner.generation + 1
+            assert controller._apply_async_result(result, step=0) == "ignored"
+
+            snapshot = controller.diagnostic_snapshot()
+            worker = snapshot["worker"]
+            assert worker["requested"] == 1
+            assert worker["published"] == 1
+            assert worker["consumed"] == 1
+            assert worker["discarded"] == 0
+            controller_part = snapshot["controller"]
+            # 首计划真实安装计数 1；迟到的异步结果不增加。
+            assert controller_part["accepted_plans"] == 1
+            assert controller_part["rejected_by_reason"] == {"generation": 1}
+            # 请求/完成/接受差异可被诊断解释：本节点异步请求 1 =
+            # 本次 accepted 0 + rejected 1（首计划安装计数另行计入）。
+            assert recorder.accepted == []
         finally:
-            planner.release.set()
-            replanner.stop()
+            controller.stop()
 
-        assert replanner.diagnostic_snapshot()["published"] == 1
-        result = replanner.apply_new_plan()
-        assert result is not None
-        # 模拟主线程消费前又开了新一代：结果成为迟到/跨代结果。
-        replanner._epoch = replanner.generation + 1
-        assert controller._apply_async_result(result, step=0) == "ignored"
-
-        snapshot = controller.diagnostic_snapshot()
-        worker = snapshot["worker"]
-        assert worker["requested"] == 1
-        assert worker["published"] == 1
-        assert worker["consumed"] == 1
-        assert worker["discarded"] == 0
-        controller_part = snapshot["controller"]
-        assert controller_part["accepted_plans"] == 0
-        assert controller_part["rejected_by_reason"] == {"generation": 1}
-        # 请求/完成/接受差异可被诊断解释：requests 1 = accepted 0 + rejected 1。
-        assert recorder.accepted == []
-
-    def test_accepted_plan_counted_and_worker_snapshot_merged(self) -> None:
+    def test_accepted_plan_counted_and_worker_snapshot_merged(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
         worker_snapshot = {
             "schema_version": 1,
             "generation": 1,
@@ -425,28 +529,40 @@ class TestControllerRejectionDiagnostics:
             "discarded_by_reason": {"generation": 1},
             "discard_records": [],
         }
-        controller = _make_controller()
-        controller._replanner = SimpleNamespace(
-            generation=1, diagnostic_snapshot=lambda: dict(worker_snapshot),
-        )
         recorder = _CapturingRecorder()
-        controller._objective_evidence = recorder
-        result = PlanResult(
-            request_step=0, k_hit_new=30, generation=1, U_mpc_full=np.ones((10, _NU)),
+        controller = _make_running_controller(
+            monkeypatch, objective_evidence=recorder,
         )
-        assert controller._apply_async_result(result, step=0) == "applied"
-        assert len(recorder.accepted) == 1
+        recorder.clear()
+        # worker 合同夹具：真实 AsyncReplanner 实例 + 固定快照（合并语义在
+        # controller 侧，worker 自身快照已由 R1-E8a 单独覆盖）。
+        replanner = _make_started_replanner()
+        monkeypatch.setattr(
+            replanner,
+            "diagnostic_snapshot",
+            lambda: copy.deepcopy(worker_snapshot),
+        )
+        monkeypatch.setattr(controller, "_replanner", replanner)
+        try:
+            result = PlanResult(
+                request_step=0, k_hit_new=30, generation=1, U_mpc_full=np.ones((10, _NU)),
+            )
+            assert controller._apply_async_result(result, step=0) == "applied"
+            assert len(recorder.accepted) == 1
 
-        snapshot = controller.diagnostic_snapshot()
-        assert snapshot["controller"]["accepted_plans"] == 1
-        assert snapshot["controller"]["rejected"] == 0
-        assert snapshot["worker"]["requested"] == 3
-        # worker 段与 controller 段相互隔离（深拷贝）。
-        snapshot["worker"]["requested"] = 999
-        snapshot["controller"]["accepted_plans"] = 999
-        fresh = controller.diagnostic_snapshot()
-        assert fresh["worker"]["requested"] == 3
-        assert fresh["controller"]["accepted_plans"] == 1
+            snapshot = controller.diagnostic_snapshot()
+            # 首计划安装 1 + 本次异步接受 1。
+            assert snapshot["controller"]["accepted_plans"] == 2
+            assert snapshot["controller"]["rejected"] == 0
+            assert snapshot["worker"]["requested"] == 3
+            # worker 段与 controller 段相互隔离（深拷贝）。
+            snapshot["worker"]["requested"] = 999
+            snapshot["controller"]["accepted_plans"] = 999
+            fresh = controller.diagnostic_snapshot()
+            assert fresh["worker"]["requested"] == 3
+            assert fresh["controller"]["accepted_plans"] == 2
+        finally:
+            controller.stop()
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -456,35 +572,39 @@ class TestFinalizeDiagnosticsContract:
     """stop() 冻结诊断并只由主线程写 record_diagnostic。"""
 
     def test_stop_freezes_diagnostics_and_writes_recorder_once(self) -> None:
-        replanner = _make_replanner(lambda *args, **kwargs: PlanResult())
-        controller = _make_controller(replanner=replanner)
         recorder = _CapturingRecorder()
-        controller._objective_evidence = recorder
-        controller.stop()
+        controller = _make_idle_controller(objective_evidence=recorder)
+        try:
+            controller.stop()
 
-        assert len(recorder.diagnostics) == 1
-        assert recorder.diagnostic_thread_ids == [threading.get_ident()]
-        frozen = controller.last_diagnostic_snapshot
-        assert frozen is not None
-        assert frozen["schema_version"] == 1
-        assert "worker" in frozen and "controller" in frozen
-        # 只读属性返回独立副本。
-        frozen["controller"]["rejected"] = 123
-        assert controller.last_diagnostic_snapshot["controller"]["rejected"] == 0
-        assert recorder.diagnostics[0]["controller"]["rejected"] == 0
-        # stop 幂等：重复收尾不再重复写 recorder。
-        controller.stop()
-        assert len(recorder.diagnostics) == 1
+            assert len(recorder.diagnostics) == 1
+            assert recorder.diagnostic_thread_ids == [threading.get_ident()]
+            frozen = controller.last_diagnostic_snapshot
+            assert frozen is not None
+            assert frozen["schema_version"] == 1
+            assert "worker" in frozen and "controller" in frozen
+            # 只读属性返回独立副本。
+            frozen["controller"]["rejected"] = 123
+            assert controller.last_diagnostic_snapshot["controller"]["rejected"] == 0
+            assert recorder.diagnostics[0]["controller"]["rejected"] == 0
+            # stop 幂等：重复收尾不再重复写 recorder。
+            controller.stop()
+            assert len(recorder.diagnostics) == 1
+        finally:
+            controller.stop()
 
     def test_stop_without_record_diagnostic_method_is_safe(self) -> None:
-        replanner = SimpleNamespace(generation=1, stop=lambda: None)
-        controller = _make_controller(replanner=replanner)
-        controller._objective_evidence = SimpleNamespace(
+        old_recorder = SimpleNamespace(
             record_plan_attempt=lambda record: None,
             accept_plan=lambda record: None,
         )
-        controller.stop()  # 旧 recorder 没有 record_diagnostic：不得抛异常
-        assert controller.last_diagnostic_snapshot is not None
+        controller = _make_idle_controller(objective_evidence=old_recorder)
+        try:
+            # 旧 recorder 没有 record_diagnostic：不得抛异常。
+            controller.stop()
+            assert controller.last_diagnostic_snapshot is not None
+        finally:
+            controller.stop()
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -493,27 +613,36 @@ class TestFinalizeDiagnosticsContract:
 class TestDiagnosticsResetIsolation:
     """reset 后 controller 侧诊断记录与冻结快照都必须清空。"""
 
-    def test_reset_clears_controller_diagnostics(self) -> None:
-        controller = _make_controller(replan_interval=5)
+    def test_reset_clears_controller_diagnostics(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
         recorder = _CapturingRecorder()
-        controller._objective_evidence = recorder
-        rejected = PlanResult(request_step=-1, k_hit_new=10, generation=1)
-        assert controller._apply_async_result(rejected, step=0) == "ignored"
-        accepted = PlanResult(
-            request_step=0, k_hit_new=30, generation=1, U_mpc_full=np.ones((10, _NU)),
+        controller = _make_running_controller(
+            monkeypatch, objective_evidence=recorder,
         )
-        assert controller._apply_async_result(accepted, step=0) == "applied"
-        controller.stop()
-        snapshot = controller.diagnostic_snapshot()
-        assert snapshot["controller"]["rejected"] == 1
-        assert snapshot["controller"]["accepted_plans"] == 1
-        assert controller.last_diagnostic_snapshot is not None
+        replanner = _make_started_replanner()
+        monkeypatch.setattr(controller, "_replanner", replanner)
+        try:
+            rejected = PlanResult(request_step=-1, k_hit_new=10, generation=1)
+            assert controller._apply_async_result(rejected, step=0) == "ignored"
+            accepted = PlanResult(
+                request_step=0, k_hit_new=30, generation=1, U_mpc_full=np.ones((10, _NU)),
+            )
+            assert controller._apply_async_result(accepted, step=0) == "applied"
+            controller.stop()
+            snapshot = controller.diagnostic_snapshot()
+            assert snapshot["controller"]["rejected"] == 1
+            # 首计划真实安装 1 + 本次异步接受 1。
+            assert snapshot["controller"]["accepted_plans"] == 2
+            assert controller.last_diagnostic_snapshot is not None
 
-        controller._reset_async_diagnostics()
+            controller._reset_async_diagnostics()
 
-        fresh = controller.diagnostic_snapshot()
-        assert fresh["controller"]["rejected"] == 0
-        assert fresh["controller"]["accepted_plans"] == 0
-        assert fresh["controller"]["rejected_by_reason"] == {}
-        assert fresh["controller"]["rejection_records"] == []
-        assert controller.last_diagnostic_snapshot is None
+            fresh = controller.diagnostic_snapshot()
+            assert fresh["controller"]["rejected"] == 0
+            assert fresh["controller"]["accepted_plans"] == 0
+            assert fresh["controller"]["rejected_by_reason"] == {}
+            assert fresh["controller"]["rejection_records"] == []
+            assert controller.last_diagnostic_snapshot is None
+        finally:
+            replanner.stop()
