@@ -9,6 +9,9 @@
   ``install_initial_hitting_tube`` 交付一次（显式 ``None`` 也计一次），
   重复安装被拒绝；
 - 旧 ``prepare_episode``（timing=None）仍只准备一次目标工厂/冻结输入。
+- S2：timed 观察相位与观察事实只经执行器公开入口（``begin_execution_phase``/
+  ``begin_recovery_phase``/``get_observation_facts``）消费；替身显式实现公开
+  接口，私有 ``_env``/``contact_observer`` 穿透由 RED 用例锁定。
 
 测试用真实 R1D 世界模型构建 World（模型只读加载），但首计划求解与目标准备
 在纯接口用例中用注入替身替代，避免依赖重量级求解；安装/裁剪语义用真实
@@ -701,6 +704,11 @@ class _TimedFakeExecutor:
             "events": [],
             "physical_hit_type": None,
         }
+        # S2：观察相位/事实只经公开入口消费；替身显式实现并记录调用，
+        # 用于断言 runner 不再穿透 _env/contact_observer。
+        self.phase_calls: list[tuple[str, bool | None]] = []
+        self.fact_reads = 0
+        self.observation_facts: dict[str, bool] = {}
 
     def install_initial_hitting_tube(self, tube: object) -> None:
         """记录 timed 首输入交付（显式 None 也计一次真实交付）。"""
@@ -733,6 +741,21 @@ class _TimedFakeExecutor:
     @property
     def execution_stop_reason(self) -> str | None:
         return None
+
+    # S2：公开观察接口（runner 只消费这三项，不再定位 _env/观察器）。
+    def begin_execution_phase(self, *, timed_serving: bool = False) -> None:
+        """记录公开执行相位入口（timed_serving 由 runner 显式声明）。"""
+        self.phase_calls.append(("execution", bool(timed_serving)))
+
+    def begin_recovery_phase(self) -> bool:
+        """记录公开恢复相位入口；返回是否真实推进（替身恒推进 True）。"""
+        self.phase_calls.append(("recovery", None))
+        return True
+
+    def get_observation_facts(self) -> dict[str, bool]:
+        """返回只读观察事实副本（默认无观察器 → 空字典，不新增键）。"""
+        self.fact_reads += 1
+        return dict(self.observation_facts)
 
     def execute(self, u: np.ndarray) -> None:
         self._record("planned")
@@ -1905,6 +1928,313 @@ def test_initial_response_not_visible_before_release_runtime():
     assert executor.calls[0]["source"] == "startup_hold"
     assert all(call["source"] == "planned" for call in executor.calls[1:])
     assert mpc.accepted_steps == [1]
+
+
+class _PublicObservationExecutor(_TimedFakeExecutor):
+    """S2 公开观察边界替身：只公开接口；私有 ``_env`` 访问即记录并报错。
+
+    旧 runner 通过 ``_env.contact_observer`` 推进观察相位、补查初态事实并
+    读取采样完整性；本替身把该私有字段变成显式失败点，使“只经公开入口
+    消费观察事实”的合同可以被真实 RED 验证。
+    """
+
+    def __init__(self, *, initial_stop_reason: str | None = None) -> None:
+        super().__init__()
+        self._stop_reason = initial_stop_reason
+        self.private_accesses: list[str] = []
+        self.on_done_called = False
+        self.facts_read_after_done: bool | None = None
+
+    @property
+    def _env(self) -> object:
+        """记录并拒绝执行器私有环境访问（公开观察边界合同）。"""
+        self.private_accesses.append("_env")
+        raise AttributeError(
+            "timed runner 不得读取执行器私有 _env（应走公开观察接口）"
+        )
+
+    @property
+    def execution_stop_reason(self) -> str | None:
+        """返回构造时锁存的执行侧停止原因（替身不读真实环境）。"""
+        return self._stop_reason
+
+    def get_observation_facts(self) -> dict[str, bool]:
+        """返回父替身事实字典，并记录是否在 ``on_done`` 之后读取。"""
+        self.facts_read_after_done = bool(self.on_done_called)
+        return super().get_observation_facts()
+
+
+class _LatchingPublicObservationExecutor(_PublicObservationExecutor):
+    """首帧真实执行后锁存执行侧禁止接触（验证 execute 后检查未删除）。"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._latch_armed = True
+
+    def _record(self, source: str) -> None:
+        super()._record(source)
+        if self._latch_armed:
+            self._latch_armed = False
+            self._stop_reason = "observed_forbidden_contact"
+
+
+def test_timed_runner_uses_public_observation_boundary() -> None:
+    """S2：timed 回合只经公开入口声明相位/读取事实，不穿透私有环境。
+
+    覆盖旧实现的三处穿透：served 后与制动观察入口的相位推进、初始/执行后
+    停止事实读取、on_done 之后的观察事实写 metrics。旧实现会在 ``_env``
+    留下 private_accesses，并使 phase_calls/facts 断言失败。
+    """
+    # 场景 A：发球 → 策略停止 → 制动观察（execution+recovery 相位）→
+    # on_done 之后读取事实并写入两个既有 metrics 键。
+    executor = _PublicObservationExecutor()
+    executor.observation_facts = {
+        "sampling_complete": True,
+        "initial_forbidden_contact": False,
+    }
+    done: list[object] = []
+
+    def _mark_done(view: object) -> None:
+        done.append(view)
+        executor.on_done_called = True
+
+    runner, _executor, _safety = _make_timed_runner(
+        executor=executor, on_done_hooks=[_mark_done]
+    )
+    metrics = runner.run_timed(
+        response=_TimedResponse(
+            release_runtime_s=0.0,
+            mpc=_TimedFakeMpc(stop_at=1, stop_reason="plan_exhausted"),
+        ),
+        timing=_timed_spec(),
+        serve_runtime_s=0.0,
+        observation_steps=4,
+        main_cutoff_step=40,
+        dt=0.1,
+    )
+    assert metrics["served"] is True
+    assert [call["source"] for call in executor.calls] == [
+        "planned",
+        "policy_stop",
+        "policy_stop",
+        "policy_stop",
+    ]
+    assert metrics["stop_reason"] == "plan_exhausted"
+    assert metrics["observation_complete"] is True
+    # 相位只经公开入口声明：发球后 execution，制动观察再声明 execution →
+    # recovery（同相重复合法，单调性由执行端保证）。
+    assert executor.phase_calls == [
+        ("execution", True),
+        ("execution", True),
+        ("recovery", None),
+    ]
+    # on_done 之后才读取事实；两个既有键按已知值写入（键集合不变）。
+    assert len(done) == 1
+    assert executor.fact_reads == 1
+    assert executor.facts_read_after_done is True
+    assert metrics["sampling_complete"] is True
+    assert metrics["initial_forbidden_contact"] is False
+    assert executor.private_accesses == []
+
+    # 场景 B：装配阶段已锁存初始禁止接触 → 未发球、零执行；停止原因直接
+    # 来自 execution_stop_reason（不再二次补查观察器初态标志）。
+    initial_executor = _PublicObservationExecutor(
+        initial_stop_reason="observed_forbidden_contact"
+    )
+    initial_executor.observation_facts = {
+        "initial_forbidden_contact": True,
+    }
+    initial_runner, _executor_b, _safety_b = _make_timed_runner(
+        executor=initial_executor
+    )
+    initial_metrics = initial_runner.run_timed(
+        response=_TimedResponse(release_runtime_s=0.0, mpc=None),
+        timing=_timed_spec(),
+        serve_runtime_s=0.0,
+        observation_steps=4,
+        main_cutoff_step=40,
+        dt=0.1,
+    )
+    assert initial_metrics["served"] is False
+    assert initial_metrics["total_steps"] == 0
+    assert initial_metrics["stop_reason"] == "execution_stop"
+    assert (
+        initial_metrics["execution_stop_reason"]
+        == "observed_forbidden_contact"
+    )
+    assert initial_executor.calls == []
+    assert initial_metrics["initial_forbidden_contact"] is True
+    assert initial_executor.private_accesses == []
+
+    # 场景 C：执行后锁存 → 该步计 total 不计 safe；execute 后检查保留。
+    latching_executor = _LatchingPublicObservationExecutor()
+    latching_runner, _executor_c, _safety_c = _make_timed_runner(
+        executor=latching_executor
+    )
+    latching_metrics = latching_runner.run_timed(
+        response=_TimedResponse(
+            release_runtime_s=0.0, mpc=_TimedFakeMpc()
+        ),
+        timing=_timed_spec(),
+        serve_runtime_s=0.0,
+        observation_steps=4,
+        main_cutoff_step=40,
+        dt=0.1,
+    )
+    assert latching_metrics["served"] is True
+    assert latching_metrics["total_steps"] == 1
+    assert latching_metrics["safe_steps"] == 0
+    assert latching_metrics["stop_reason"] == "execution_stop"
+    assert (
+        latching_metrics["execution_stop_reason"]
+        == "observed_forbidden_contact"
+    )
+    assert len(latching_executor.calls) == 1
+    assert latching_executor.private_accesses == []
+
+
+@pytest.mark.parametrize(
+    ("facts", "expected"),
+    (
+        pytest.param(None, {}, id="no_observer"),
+        pytest.param(
+            {"sampling_complete": False},
+            {"sampling_complete": False},
+            id="single_known_false",
+        ),
+        pytest.param(
+            {
+                "sampling_complete": False,
+                "initial_forbidden_contact": False,
+            },
+            {
+                "sampling_complete": False,
+                "initial_forbidden_contact": False,
+            },
+            id="known_pair_false",
+        ),
+    ),
+)
+def test_timed_runner_observation_fact_key_matrix(
+    facts: dict[str, bool] | None,
+    expected: dict[str, bool],
+) -> None:
+    """S2：无观察器/单字段 False/双字段 False 时键存在性与原输出口径一致。
+
+    ``no_observer`` 用合同完整、无观察器的 timed 替身（事实查询返回空
+    dict），对应真实组件无观察器时的 no-op/空字典；不以“缺少 timed 合同
+    方法”的旧执行器建模，也不重复同一空字典替身的参数场景。
+    """
+    if facts is None:
+        executor: _PublicObservationExecutor = _PublicObservationExecutor()
+    else:
+        executor = _PublicObservationExecutor()
+        executor.observation_facts = dict(facts)
+    runner, _executor, _safety = _make_timed_runner(executor=executor)
+    metrics = runner.run_timed(
+        response=_TimedResponse(
+            release_runtime_s=0.0, mpc=_TimedFakeMpc()
+        ),
+        timing=_timed_spec(),
+        serve_runtime_s=0.0,
+        observation_steps=2,
+        main_cutoff_step=40,
+        dt=0.1,
+    )
+    for key in ("sampling_complete", "initial_forbidden_contact"):
+        assert (key in metrics) is (key in expected), (
+            f"{key} 存在性与原输出键矩阵不一致：facts={facts!r}，"
+            f"expected={expected!r}"
+        )
+        if key in expected:
+            assert metrics[key] is expected[key], (
+                f"{key} 值应为 {expected[key]!r}，实际 {metrics[key]!r}"
+            )
+    assert executor.fact_reads == 1
+    assert executor.private_accesses == []
+
+
+def test_real_initial_contact_stops_timed_before_serving() -> None:
+    """S2：真实 R1D 初态禁止接触经真实 SimComponent 阻止 timed 发球。
+
+    最小夹具组合：真实 ``EpisodeWorld``（``prepare_episode_world``）→ 在预测
+    发起前把右肩 pitch 关节折入机身，使初始位形真实接触配置的
+    ``protected_contacts`` → 真实 ``build_episode_contact_observer`` 挂接 →
+    真实 ``check_initial``（真实 ``mj_forward`` 扫描）→ 真实
+    ``SimComponent.execution_stop_reason`` → ``run_timed``。不伪造执行侧
+    停止原因，也不直接手写观察相位。
+    """
+    import mujoco
+
+    from src.ilqt.components.sim_component import SimComponent
+    from src.ilqt.episode_runner import EpisodeRunner
+    from src.sim.episode.assembly import build_episode_contact_observer
+
+    world = _make_world()
+    env = world.execution
+    model = env.model
+    joint_id = int(
+        mujoco.mj_name2id(
+            model,
+            mujoco.mjtObj.mjOBJ_JOINT,
+            "right_shoulder_pitch_joint",
+        )
+    )
+    assert joint_id >= 0
+    # 预测发起前的初始位形接触：右肩 pitch 折入机身（真实几何接触，非伪造）。
+    env.data.qpos[int(model.jnt_qposadr[joint_id])] = np.pi / 2
+    observer = build_episode_contact_observer(
+        SimpleNamespace(
+            robot_id=world.robot_id,
+            bundle=world.bundle,
+            execution=env,
+        )
+    )
+    env.set_contact_observer(observer)
+    assert observer.check_initial(np.array(env.data.qpos, copy=True)) is True
+    component = SimComponent(
+        env=env,
+        robot_limits=world.limits,
+        init_q=world.init_q,
+        is_position_mode=world.is_position_mode,
+        hard_x_body_ids=[],
+        initial_hitting_tube=None,
+        tube_cfg=world.tube_cfg,
+        dt=world.dt,
+        active_dof_indices=world.bundle.active_dof_indices,
+    )
+    assert component.execution_stop_reason == "observed_forbidden_contact"
+    done: list[str] = []
+    runner = EpisodeRunner(
+        mpc=None,
+        perception=_TimedFakePerception(),
+        safety=_TimedFakeSafety(),
+        executor=component,
+        on_done_hooks=[lambda _view: done.append("done")],
+    )
+    time_before = float(env.data.time)
+    steps_before = int(component.completed_execute_count)
+    metrics = runner.run_timed(
+        response=_TimedResponse(release_runtime_s=0.0, mpc=None),
+        timing=_timed_spec(),
+        serve_runtime_s=0.0,
+        observation_steps=4,
+        main_cutoff_step=40,
+        dt=0.1,
+    )
+    assert done == ["done"]
+    # 未发球、停止原因来自真实执行端、初态事实按原键写入。
+    assert metrics["served"] is False
+    assert metrics["total_steps"] == 0
+    assert metrics["safe_steps"] == 0
+    assert metrics["stop_reason"] == "execution_stop"
+    assert metrics["execution_stop_reason"] == "observed_forbidden_contact"
+    assert metrics["initial_forbidden_contact"] is True
+    # 发球后零 execute：真实执行端从未推进物理时刻/物理步。
+    assert steps_before == 0
+    assert component.completed_execute_count == 0
+    assert observer.executed_physical_steps == 0
+    assert float(env.data.time) == time_before
 
 
 def test_timed_report_preserves_planning_stop_and_separates_execution_stop() -> None:

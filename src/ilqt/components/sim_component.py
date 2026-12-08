@@ -12,6 +12,7 @@ Task 3.9 起按 ``SimExecutionEnv`` 协议（见 protocols.py）而非 RM65Env
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -36,6 +37,8 @@ from src.ilqt.tube_types import HittingTube, TubeConfig
 
 if TYPE_CHECKING:
     from src.ilqt.components.protocols import SimExecutionEnv
+
+logger = logging.getLogger(__name__)
 
 # 主动命中判定的拍面速度阈值 [m/s]（接触时拍速 > 该值为主动击球，
 # ≤ 为被动接触；V11 约定，R1D 复用同一阈值）
@@ -857,6 +860,35 @@ class SimComponent:
                 return observed
         return self._execution_stop_reason
 
+    def get_observation_facts(self) -> dict[str, bool]:
+        """只读当下已知观测事实的独立标量副本（未知键省略）。
+
+        执行侧只暴露两个已由接触观察器维护的标量事实：
+
+        * ``sampling_complete``：采样覆盖是否可判定完整；
+        * ``initial_forbidden_contact``：初始位形是否已存在禁止接触。
+
+        仅当观察器已挂接且对应事实已知时写入键；已知 ``False`` 必须保留，
+        未检查/未知（``None``）或不适用的键省略（不使用 ``bool(None)``
+        伪造假值）。每次调用返回新字典、读取当下值：不推进物理、不采样、
+        不调用 :meth:`ContactObservation.finalize`、不缓存，调用方修改自己
+        的返回值不影响观察器或后续查询。
+
+        Returns:
+            观测事实字典；无观察器时为空字典。
+        """
+        observer = getattr(self._env, "contact_observer", None)
+        if observer is None:
+            return {}
+        facts: dict[str, bool] = {}
+        sampling_complete = getattr(observer, "sampling_complete", None)
+        if sampling_complete is not None:
+            facts["sampling_complete"] = bool(sampling_complete)
+        initial_contact = getattr(observer, "initial_forbidden_contact", None)
+        if initial_contact is not None:
+            facts["initial_forbidden_contact"] = bool(initial_contact)
+        return facts
+
     def check_x_wall_stop(self) -> str | None:
         """POST-step 补查 X 平面墙并锁存执行层停止原因（C-003/C-008）。
 
@@ -965,14 +997,67 @@ class SimComponent:
         ctrl_range = np.asarray(self._env.control_range, dtype=np.float64)
         return np.clip(u_brake, ctrl_range[:, 0], ctrl_range[:, 1])
 
+    # ── 执行侧观察相位与只读事实（S1：观察边界收拢）───────────────────
+    #
+    # 编排层只发“进入哪个观察相位”的窄指令，执行端维护落实方式；调用方不再
+    # 通过执行环境私有属性寻找 contact_observer。观察器可选：旧执行环境/
+    # 基本执行器没有该能力时相位入口安全 no-op，事实查询返回空字典。
+
+    def begin_execution_phase(self, *, timed_serving: bool = False) -> None:
+        """声明进入执行观察相位（幂等、只向前；无观察器时 no-op）。
+
+        普通路径由主执行步在首次真实执行前调用：仅当观察器仍处
+        ``None``/``initial``/``first_plan_flight`` 时前进到 ``execution``，
+        已进入执行之后不重复声明、不回退。
+
+        ``timed_serving`` 仅供 timed 路径在其既有位置调用：保留原
+        ``first_plan_flight → execution`` 的尝试顺序，观察器已处更后相位时
+        由 ``ValueError`` 跳过（相位只允许向前）。
+
+        Args:
+            timed_serving: 是否按 timed 路径的既有尝试顺序推进；默认
+                ``False`` 表示普通主段入口。
+        """
+        observer = getattr(self._env, "contact_observer", None)
+        if observer is None:
+            return
+        begin_phase = getattr(observer, "begin_phase", None)
+        if not callable(begin_phase):
+            return
+        if timed_serving:
+            try:
+                begin_phase("first_plan_flight")
+                begin_phase("execution")
+            except ValueError:
+                # 相位只允许向前推进；已处于 execution 之后时保持现状。
+                logger.debug("timed 回合观测相位推进跳过（已处于执行相位之后）")
+            return
+        current = getattr(observer, "phase", None)
+        if current in (None, "initial", "first_plan_flight"):
+            begin_phase("execution")
+
+    def begin_post_hit_phase(self) -> None:
+        """声明进入击球后保持观察相位（同相重复合法；无观察器时 no-op）。
+
+        调用方必须在原门禁通过、读取入口臂状态之后、进入保持步循环之前
+        调用本入口；错误传播保持原样（回退等真实非法相位不得被吞掉）。
+        """
+        observer = getattr(self._env, "contact_observer", None)
+        if observer is None:
+            return
+        begin_phase = getattr(observer, "begin_phase", None)
+        if not callable(begin_phase):
+            return
+        begin_phase("post_hit")
+
     def begin_recovery_phase(self) -> bool:
         """把接触观察器单调推进到 ``recovery`` 相位（R2-07 制动观察）。
 
         策略停止后的制动观察阶段由 runner 调用本入口：观察器只允许向前
-        推进，本方法在需要时先经过 ``execution`` 再到 ``recovery``，绝不
-        回退到 ``execution``。已在 ``recovery`` 时幂等返回 ``False``；旧
-        执行环境没有 ``contact_observer``（未挂接观察器）时安全 no-op 返回
-        ``False``，不新增执行环境必须接口。
+        推进，本方法在需要时经普通执行入口先到 ``execution`` 再到
+        ``recovery``，绝不回退到 ``execution``。已在 ``recovery`` 时幂等
+        返回 ``False``；旧执行环境没有 ``contact_observer``（未挂接观察器）
+        时安全 no-op 返回 ``False``，不新增执行环境必须接口。
 
         Returns:
             本次调用是否真正推进了观察相位。
@@ -986,10 +1071,9 @@ class SimComponent:
         current = getattr(observer, "phase", None)
         if current == "recovery":
             return False
-        # first_plan_flight→execution→recovery：若尚未声明 execution，先补
-        # 一次向前推进，避免跨相位跳跃掩盖“主执行阶段已发生”的事实。
-        if current in (None, "initial", "first_plan_flight"):
-            begin_phase("execution")
+        # first_plan_flight→execution→recovery：复用普通执行入口消除
+        # 早期相位集合的重复判断，避免跨相位跳跃掩盖“执行阶段已发生”。
+        self.begin_execution_phase()
         begin_phase("recovery")
         return True
 
@@ -1129,17 +1213,9 @@ class SimComponent:
         # ``initial`` 相位由装配阶段的 ``check_initial`` 隐含设置；即使本回合
         # 未执行 first_plan_flight 直接步进，首个 execute 也必须从 initial
         # 前进到 execution（否则真实回合相位停在 initial 被判不完整）。
+        # S1：早期相位集合知识只在执行组件的窄入口维护，不在调用点重复。
         if advance_observer_phase:
-            observer = getattr(env, "contact_observer", None)
-            if observer is not None:
-                begin_phase = getattr(observer, "begin_phase", None)
-                observer_phase = getattr(observer, "phase", None)
-                if callable(begin_phase) and observer_phase in (
-                    None,
-                    "initial",
-                    "first_plan_flight",
-                ):
-                    begin_phase("execution")
+            self.begin_execution_phase()
 
         # ---- PRE-step 诊断（V11 1428-1471）----
         refresh_kinematic_queries(env)

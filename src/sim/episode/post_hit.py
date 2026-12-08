@@ -545,8 +545,9 @@ def _run_post_hit_hold(
     ``SimComponent._record_step_histories``（C-004：六类同序），只有四类
     legacy history 的测试替身保持旧 append 顺序。
 
-    B3/S4：进入前声明 ``post_hit`` 相位；每步 ``step_full`` 后按原顺序
-    append history/recorder，再检查执行环境 ``contact_observer.stop_reason``，
+    B3/S4：进入前经执行组件公开入口声明 ``post_hit`` 相位；每步 ``step_full``
+    后按原顺序 append history/recorder，再读取执行组件公开的
+    ``execution_stop_reason``（已合并禁止接触/观测故障等观察停止原因），
     非 ``None`` 立即 break 并返回实际完成步数（已完成步证据保留，不补测）。
 
     R1-08/R2-04：``deadline_monotonic`` 是**绝对 monotonic 截止时刻**；每个
@@ -591,11 +592,11 @@ def _run_post_hit_hold(
 
     # B3/S4：击打后保持段同样属于真实执行物理步，进入前先声明 post_hit 相位
     # （begin_phase 幂等且只能向前；recovery 相位由 recovery 侧另行设置）。
-    observer = getattr(execution, "contact_observer", None)
-    if observer is not None:
-        begin_phase = getattr(observer, "begin_phase", None)
-        if callable(begin_phase):
-            begin_phase("post_hit")
+    # S3：只经执行组件公开入口声明；观察器是可选能力，基本执行器/历史替身
+    # 没有该公开入口时安全 no-op，不再读取执行环境的观察器内部属性。
+    begin_post_hit_phase = getattr(sim_component, "begin_post_hit_phase", None)
+    if callable(begin_post_hit_phase):
+        begin_post_hit_phase()
 
     effective_clock = time.monotonic if clock is None else clock
     completed_steps = 0
@@ -790,10 +791,11 @@ def _run_post_hit_hold(
         check_x_wall_stop = getattr(sim_component, "check_x_wall_stop", None)
         if callable(check_x_wall_stop):
             check_x_wall_stop()
-        # B3/S4：已完成步的 history/recorder 记录保留；观测器一旦锁存停止原因
-        # 立即截断后续未滤波控制步进，并把实际完成步数返回给编排层。
-        # R3-04：执行组件锁存的执行侧安全停止原因优先于 observor 检查：先记录
-        # 安全事实并补查同一边界的取消/超时事实（允许并存），再立即停止。
+        # B3/S4：已完成步的 history/recorder 记录保留；执行组件公开的
+        # ``execution_stop_reason`` 一旦锁存（已合并禁止接触/观测故障等观察
+        # 停止原因），立即截断后续未滤波控制步进，并把实际完成步数返回给编排层。
+        # R3-04：先记录安全事实并补查同一边界的取消/超时事实（允许并存），
+        # 再立即停止。
         execution_stop_reason = _execution_stop_reason_of(sim_component)
         if execution_stop_reason is not None:
             if execution_stop_flag is not None:
@@ -810,8 +812,6 @@ def _run_post_hit_hold(
                 _flag_terminal_fact(
                     fact, timed_out_flag, cancelled_flag, completed_steps
                 )
-            break
-        if observer is not None and getattr(observer, "stop_reason", None) is not None:
             break
         if observation_error is not None:
             # 观测失败：本步已完成 recorder/history/X 墙锁存，停止新增步。

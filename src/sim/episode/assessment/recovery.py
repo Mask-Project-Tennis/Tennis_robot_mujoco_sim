@@ -574,21 +574,12 @@ def run_recovery_hold(
     # B3/S2：恢复保持段同样由真实 ``step_full`` 物理步组成，进入循环前声明
     # ``recovery`` 相位（``begin_phase`` 幂等且只能向前；无观察器的 RM65/
     # 测试替身走宽容 no-op）。否则该段事件会被误记为上一相位，相位证据不全。
-    # R2-07：优先走执行组件的相位推进入口（幂等且只向前：
-    # first_plan_flight → execution → recovery），不绕过组件直接改观察器；
-    # 旧测试替身/未接组件的环境回退到观察器 ``begin_phase``（无观察器
-    # 或方法缺失时为安全 no-op）。
-    begin_component_phase = getattr(sim_component, "begin_recovery_phase", None)
-    if callable(begin_component_phase):
-        begin_component_phase()
-    else:
-        recovery_observer = getattr(assembly, "contact_observer", None)
-        if recovery_observer is None:
-            recovery_observer = getattr(execution, "contact_observer", None)
-        if recovery_observer is not None:
-            begin_recovery_phase = getattr(recovery_observer, "begin_phase", None)
-            if callable(begin_recovery_phase):
-                begin_recovery_phase("recovery")
+    # S3：只经执行组件的公开相位入口推进（幂等且只向前：
+    # first_plan_flight → execution → recovery）；没有该公开观察能力的基本
+    # 替身安全 no-op，不再经 assembly/execution 寻找观察器实现。
+    begin_recovery_phase = getattr(sim_component, "begin_recovery_phase", None)
+    if callable(begin_recovery_phase):
+        begin_recovery_phase()
     steps = 0
     end = start
 

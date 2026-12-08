@@ -629,46 +629,20 @@ class EpisodeRunner:
         """把执行器视图收紧为 timed 扩展接口（仅 run_timed 内部使用）。"""
         return cast("TimedExecutorComponent", self._executor)
 
-    def _timed_begin_observation_phases(self) -> None:
-        """把接触观测器从 ``initial`` 推进到执行相位。
-
-        旧路径由 ``SimComponent.execute`` 自动推进相位；
-        timed 分支用 ``execute_unplanned`` 执行无计划物理步，不会触发相位推进，
-        若不显式推进，观察器会因“只有 initial 相位却已有执行物理步”判为
-        证据不完整（fail-closed）。本 helper 允许同相重复调用。
-        """
-        env = getattr(self._executor, "_env", None)
-        observer = getattr(env, "contact_observer", None)
-        begin_phase = getattr(observer, "begin_phase", None)
-        if not callable(begin_phase):
-            return
-        try:
-            begin_phase("first_plan_flight")
-            begin_phase("execution")
-        except ValueError:
-            # 相位只允许向前推进；已处于 execution 之后时保持现状。
-            logger.debug("timed 回合观测相位推进跳过（已处于执行相位之后）")
-
     def _timed_safety_stop(self) -> str | None:
         """读取执行侧硬安全锁存（含装配阶段已经确定的初始禁止接触）。
 
         旧 ``run`` 的每步执行后都会查 ``executor.execution_stop_reason``；
-        timed 模式在 WAIT/ACTIVE/制动三条路径都必须以同一事实为先（R1-07）：
-        初始禁止接触在执行器装配时已写入观察器，不得因为“还没有执行步”
-        而被忽略。
+        timed 模式在 WAIT/ACTIVE/制动三条路径都必须以同一事实为先（R1-07）。
+        S2：初始禁止接触由执行端并入 ``execution_stop_reason``（真实
+        ``SimComponent`` 合并观察器停止原因），编排层不再二次读取观察器
+        初态标志，也不定位执行器私有环境。
 
         Returns:
             结构化停止原因；无停止事实返回 ``None``。
         """
         reason = getattr(self._executor, "execution_stop_reason", None)
-        if reason is not None:
-            return str(reason)
-        env = getattr(self._executor, "_env", None)
-        observer = getattr(env, "contact_observer", None)
-        initial = getattr(observer, "initial_forbidden_contact", None)
-        if initial is True:
-            return "observed_forbidden_contact"
-        return None
+        return None if reason is None else str(reason)
 
     def _timed_attach_controller(self, mpc: Any, package: Any = None) -> None:
         """把候选控制器接入编排状态，并交付首输入 Tube 数据（仅首响应接纳后）。
@@ -932,7 +906,7 @@ class EpisodeRunner:
         每个物理边界的 observe/query 都使用同一次读数；仿真/真值路径
         ``now_provider`` 为 ``None``，沿用发球基准 + 物理步号的时域换算。
         S1：物理步长只来自普通 ``run`` 显式声明的 ``simulation_dt``（只声明
-        现有执行环境步长），不再从执行器 ``_env`` 或 MPC ``config_dt``/
+        现有执行环境步长），不再从执行器环境私有字段或 MPC ``config_dt``/
         ``config`` 反查；首边界 n=0 不需要步长，因此伪执行器/取消早退用例
         仍能先完成首读再走既有终态。
 
@@ -1046,25 +1020,13 @@ class EpisodeRunner:
         """
         from types import SimpleNamespace
 
-        self._timed_begin_observation_phases()
+        # S2：timed 无计划执行步的观察相位直接经 timed 扩展接口声明；
+        # 无观察器的真实组件在入口内部 no-op，编排层不再定位观察器私有字段。
+        timed_executor = self._timed_executor()
+        timed_executor.begin_execution_phase(timed_serving=True)
         # R2-07：优先走执行器暴露的单调相位入口，避免从
-        # first_plan_flight 直接跨相到 recovery；旧执行器回退到观察器入口。
-        advance_recovery = getattr(
-            self._executor, "begin_recovery_phase", None
-        )
-        if callable(advance_recovery):
-            advance_recovery()
-        else:
-            env = getattr(self._executor, "_env", None)
-            observer = getattr(env, "contact_observer", None)
-            begin_phase = getattr(observer, "begin_phase", None)
-            if callable(begin_phase):
-                try:
-                    begin_phase("recovery")
-                except ValueError:
-                    logger.debug(
-                        "timed 制动观察进入 recovery 相位跳过（相位已在前）"
-                    )
+        # first_plan_flight 直接跨相到 recovery。
+        timed_executor.begin_recovery_phase()
         metrics = hook_metrics if hook_metrics is not None else {}
         step_count = int(start_step)
         safe_steps = 0
@@ -1479,7 +1441,11 @@ class EpisodeRunner:
 
             if stop_reason is None and serve_at is not None:
                 served = True
-                self._timed_begin_observation_phases()
+                # S2：timed 执行相位直接经 timed 扩展接口声明；无观察器
+                # 由真实组件入口内部 no-op，编排层不再定位观察器私有字段。
+                self._timed_executor().begin_execution_phase(
+                    timed_serving=True
+                )
                 if timed_activated is False and self._mpc is not None:
                     activate = getattr(self._mpc, "activate_timed_serving", None)
                     if not callable(activate):
@@ -2085,13 +2051,14 @@ class EpisodeRunner:
             metrics["timing_initial_estimate"] = estimate_facts
         if execution_stop_reason is not None:
             metrics["execution_stop_reason"] = str(execution_stop_reason)
-        observer = getattr(
-            getattr(self._executor, "_env", None), "contact_observer", None,
-        )
-        sampling_complete = getattr(observer, "sampling_complete", None)
+        # S2：观察事实只经 timed 扩展接口的只读查询消费；两个既有键只在
+        # 执行端给出已知值时写入（无观察器返回空 dict 不新增键，已知
+        # False 保留）。
+        observation_facts = self._timed_executor().get_observation_facts()
+        sampling_complete = observation_facts.get("sampling_complete")
         if sampling_complete is not None:
             metrics["sampling_complete"] = bool(sampling_complete)
-        initial_contact = getattr(observer, "initial_forbidden_contact", None)
+        initial_contact = observation_facts.get("initial_forbidden_contact")
         if initial_contact is not None:
             metrics["initial_forbidden_contact"] = bool(initial_contact)
         timed_events: dict[str, object] = {

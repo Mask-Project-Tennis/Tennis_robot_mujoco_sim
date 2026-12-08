@@ -36,6 +36,10 @@
 - 执行/感知/安全侧使用可观测替身（记录调用与物理步），与
   ``tests/test_timed_episode.py`` 的 fake execution env 模式一致；真实
   R1D World 仅用于 R1-01/R1-08 的端到端场景。
+- S2：timed 观察相位与观察事实只经执行器公开入口
+  （``begin_execution_phase``/``begin_recovery_phase``/
+  ``get_observation_facts``）消费；``_FakeExecutor`` 显式实现这些入口，
+  runner 不再穿透执行器私有 ``_env``/``contact_observer``。
 - RED 基线：本文件在 c896bed（R1 修复前）上应真实失败；失败信息中写明
   “期望语义来自 plan.md §X / review R1-YY”。
 """
@@ -359,11 +363,30 @@ class _FakeExecutor:
             "events": [],
             "physical_hit_type": None,
         }
+        # S2：观察相位/事实只经执行器公开入口消费；替身显式实现并记录，
+        # 使 runner 不再需要定位 _env/contact_observer。
+        self.phase_calls: list[tuple[str, bool | None]] = []
+        self.fact_reads = 0
+        self.observation_facts: dict[str, bool] = {}
 
     # ---- 执行器公开接口 ----
     @property
     def execution_stop_reason(self) -> str | None:
         return self._stop_reason
+
+    def begin_execution_phase(self, *, timed_serving: bool = False) -> None:
+        """记录公开执行相位入口（timed_serving 由 runner 显式声明）。"""
+        self.phase_calls.append(("execution", bool(timed_serving)))
+
+    def begin_recovery_phase(self) -> bool:
+        """记录公开恢复相位入口；返回是否真实推进（替身恒推进 True）。"""
+        self.phase_calls.append(("recovery", None))
+        return True
+
+    def get_observation_facts(self) -> dict[str, bool]:
+        """返回只读观察事实副本（默认无观察器 → 空字典，不新增键）。"""
+        self.fact_reads += 1
+        return dict(self.observation_facts)
 
     def get_arm_state(self) -> np.ndarray:
         return np.concatenate([np.full(_NU, 0.5), np.zeros(_NU)])

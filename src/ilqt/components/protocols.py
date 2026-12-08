@@ -82,6 +82,11 @@ class TimedExecutorComponent(ExecutorComponent, Protocol):
 
     旧执行器不必实现这些方法；只有显式 timing 实验模式的回合编排
     （``EpisodeRunner.run_timed``）会把执行器视为该扩展接口使用。
+
+    本接口同时声明执行侧观察相位与只读事实：编排层只发“进入哪个相位”的
+    窄指令、只读执行端给出的事实，不再通过执行环境私有属性寻找观察器。
+    相位入口在无观察器环境中安全 no-op；事实查询返回已知标量的新字典，
+    不采样、不 finalize、不缓存。
     """
 
     def execute_unplanned(
@@ -107,6 +112,33 @@ class TimedExecutorComponent(ExecutorComponent, Protocol):
         self, arm_state: NDArray[np.floating]
     ) -> NDArray[np.floating]:
         """返回既有制动控制律（含重力前馈与原始控制盒裁剪）。"""
+        ...
+
+    def begin_execution_phase(self, *, timed_serving: bool = False) -> None:
+        """声明进入执行观察相位（幂等、只向前；无观察器时 no-op）。
+
+        ``timed_serving`` 仅供 timed 路径按其既有顺序尝试
+        ``first_plan_flight → execution``；普通路径只从初始相位前进到
+        ``execution``，已处执行之后不回退、不重复声明。
+        """
+        ...
+
+    def begin_recovery_phase(self) -> bool:
+        """声明进入恢复观察相位（必要时先经 ``execution``）。
+
+        Returns:
+            本次调用是否真正向前推进了观察相位；无观察器或已处
+            ``recovery`` 时返回 ``False``。
+        """
+        ...
+
+    def get_observation_facts(self) -> dict[str, bool]:
+        """只读当下已知观测事实的独立标量副本（未知键省略）。
+
+        仅在观察器已挂接时返回 ``sampling_complete`` /
+        ``initial_forbidden_contact`` 的已知值；不推进物理、不采样、
+        不调用 ``finalize``、不缓存结果，调用方修改返回值不影响观察器。
+        """
         ...
 
 

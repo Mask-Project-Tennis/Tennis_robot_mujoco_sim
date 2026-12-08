@@ -81,7 +81,6 @@ class _FakePostHitExecution:
             )
         )
         self.step_calls = 0
-        self.contact_observer = None
 
     def get_arm_state(self) -> np.ndarray:
         return np.zeros(14, dtype=np.float64)
@@ -598,6 +597,181 @@ def test_recovery_deadline_expiring_on_last_execute_is_latched() -> None:
     assert execution.execute_calls == 1
     assert run_metrics["timed_out"] is True
     assert run_metrics["stop_reason"] == "timeout"
+
+
+class _PhaseRecordingSimComponent(_FakeHistoryHost):
+    """显式实现公开观察相位入口的 sim_component 替身（S3 收口后只走公开接口）。
+
+    S3 起生产代码不再读取执行环境的 ``contact_observer``，相位声明只经执行
+    组件的公开入口；本替身记录声明，用于区分“门禁跳过无声明”与“进入尾段后
+    首步前到期仍保留声明”两种终态。
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.phases: list[str] = []
+
+    def begin_post_hit_phase(self) -> None:
+        """公开相位入口：声明进入 ``post_hit`` 相位。"""
+        self.phases.append("post_hit")
+
+    def begin_recovery_phase(self) -> bool:
+        """公开相位入口：声明进入 ``recovery`` 相位。"""
+        self.phases.append("recovery")
+        return True
+
+
+def _run_post_hit_tail(
+    *,
+    run_metrics: dict[str, Any],
+    deadline_monotonic: float | None = None,
+    clock: Any = None,
+) -> tuple[list[str], _FakePostHitExecution, tuple[int, str | None]]:
+    """运行 post_hit 尾段单场景，返回相位声明、执行替身与阶段结果。"""
+    execution = _FakePostHitExecution()
+    sim_component = _PhaseRecordingSimComponent()
+    result = post_hit._apply_post_hit_phase(
+        run_metrics=run_metrics,
+        execution=execution,
+        sim_component=sim_component,
+        is_position_mode=True,
+        dt=0.005,
+        total_horizon=10,
+        follow_through_steps=5,
+        recorder=None,
+        ball_unreachable=False,
+        deadline_monotonic=deadline_monotonic,
+        clock=clock,
+        safety=_PASS_THROUGH_SAFETY,
+    )
+    return sim_component.phases, execution, result
+
+
+def _run_recovery_tail(
+    *,
+    run_metrics: dict[str, Any],
+    deadline_monotonic: float | None = None,
+    clock: Any = None,
+) -> tuple[list[str], _RecoveryExecution, _RecoverySafety, RecoveryOutcome]:
+    """运行 recovery 尾段单场景，返回相位声明、执行/安全替身与结果。"""
+    execution = _RecoveryExecution()
+    safety = _RecoverySafety()
+    sim_component = _PhaseRecordingSimComponent()
+    prep = SimpleNamespace(is_position_mode=True, execution=execution)
+    assembly = SimpleNamespace(
+        mpc=SimpleNamespace(ball_unreachable=False),
+        safety=safety,
+        sim_component=sim_component,
+    )
+    outcome = run_recovery_hold(
+        prep=prep,
+        assembly=assembly,
+        protocol=_recovery_protocol(),
+        run_metrics=run_metrics,
+        deadline_monotonic=deadline_monotonic,
+        clock=clock,
+    )
+    return sim_component.phases, execution, safety, outcome
+
+
+@pytest.mark.parametrize("phase", ["post_hit", "recovery"])
+def test_tail_phase_declaration_respects_gate_and_first_step_deadline(
+    phase: str,
+) -> None:
+    """尾段相位声明只发生在原门禁通过后；首步前到期保留声明且零新增物理步。
+
+    两种终态必须区分（plan Review Focus / verification V3）：
+
+    1. 原门禁直接跳过：不得声明任何尾段观察相位，零物理步，不新增终态事实键；
+    2. 门禁通过、已进入尾段但首个物理步之前命中软 deadline：相位声明保留
+       （该段事件仍记入正确相位），仍零新增物理步，终态事实按既有通道写回
+       （``timed_out``/``stop_reason=timeout``）。
+
+    两条路径都保持停止步/字典键/安全证据事实不变：不写
+    ``execution_stop_reason``/``safety_stop_count``，不伪造安全停止。
+    """
+    if phase == "post_hit":
+        # 场景 1：原门禁直接跳过（unsafe 不在允许进入尾段的停止原因内）。
+        gate_metrics: dict[str, Any] = {"stop_reason": "unsafe", "unsafe": True}
+        phases, execution, (steps, skipped) = _run_post_hit_tail(
+            run_metrics=gate_metrics
+        )
+        assert phases == []
+        assert execution.step_calls == 0
+        assert (steps, skipped) == (0, "unsafe")
+        assert set(gate_metrics) == {"stop_reason", "unsafe"}
+
+        # 场景 2：门禁通过、进入尾段后、首个物理步之前命中软 deadline。
+        tail_metrics: dict[str, Any] = {
+            "stop_reason": "mpc_done",
+            "unsafe": False,
+        }
+        phases, execution, (steps, skipped) = _run_post_hit_tail(
+            run_metrics=tail_metrics,
+            deadline_monotonic=1.0,
+            clock=_sequence_clock([0.5, 2.0]),
+        )
+        assert phases == ["post_hit"]
+        assert execution.step_calls == 0
+        assert (steps, skipped) == (0, None)
+        assert tail_metrics["timed_out"] is True
+        assert tail_metrics["stop_reason"] == "timeout"
+        assert set(tail_metrics) == {"stop_reason", "unsafe", "timed_out"}
+    else:
+        # 场景 1：原门禁直接跳过（主段非正常停止，尚未进入恢复段）。
+        gate_metrics = {
+            "total_steps": 4,
+            "safe_steps": 4,
+            "stop_reason": "no_ball",
+            "unsafe": False,
+        }
+        phases, execution, safety, outcome = _run_recovery_tail(
+            run_metrics=gate_metrics
+        )
+        assert phases == []
+        assert execution.execute_calls == 0
+        assert safety.filter_calls == 0
+        assert outcome.failed is True
+        assert outcome.failure_reason == "main_stop_no_ball"
+        assert outcome.steps == 0
+        assert set(gate_metrics) == {
+            "total_steps",
+            "safe_steps",
+            "stop_reason",
+            "unsafe",
+        }
+
+        # 场景 2：门禁通过、进入恢复段后、首个物理步之前命中软 deadline。
+        tail_metrics = {
+            "total_steps": 4,
+            "safe_steps": 4,
+            "mpc_done": True,
+            "stop_reason": "mpc_done",
+            "unsafe": False,
+        }
+        phases, execution, safety, outcome = _run_recovery_tail(
+            run_metrics=tail_metrics,
+            deadline_monotonic=1.0,
+            clock=_sequence_clock([0.5, 2.0]),
+        )
+        assert phases == ["recovery"]
+        assert execution.execute_calls == 0
+        assert safety.filter_calls == 0
+        assert outcome.failed is True
+        assert outcome.failure_reason == RECOVERY_TIMED_OUT_REASON
+        assert outcome.steps == 0
+        assert outcome.end_step == 4
+        assert tail_metrics["timed_out"] is True
+        assert tail_metrics["stop_reason"] == "timeout"
+        assert tail_metrics["recovery_terminal_fact"] == "timed_out"
+        assert tail_metrics["recovery_steps"] == 0
+        assert tail_metrics["recovery_failed"] is True
+
+    # 两条路径都不得伪造执行侧安全证据（停止步数/键集合保持既有语义）。
+    assert "execution_stop_reason" not in gate_metrics
+    assert "execution_stop_reason" not in tail_metrics
+    assert "safety_stop_count" not in gate_metrics
+    assert "safety_stop_count" not in tail_metrics
 
 
 # ---------------------------------------------------------------------------

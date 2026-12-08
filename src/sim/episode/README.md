@@ -199,7 +199,8 @@ B1 撤掉执行组件对 `MPCController` 的对象依赖：`SimComponent.__init_
   `first_plan_flight_value`、专属补飞分支、`SimComponent.advance_ball` 与
   `exp23_nofreeze` 当前注册均已退出；旧保存配置缺省/`None`/严格 `False` 规范化移除，
   `True`/映射/其他结构显式拒绝，旧 Python/CLI 参数按正常参数错误失败。证据相位名
-  `first_plan_flight` 仍由 timed 路径显式声明，保留在观察相位序列中。
+  `first_plan_flight` 仍由 timed 路径经执行组件
+  `begin_execution_phase(timed_serving=True)` 显式声明，保留在观察相位序列中。
 - **首响应候选所有权（R2-04 / S1–S3 修订）**：`InitialResponse` 在交付前是候选
   控制器的唯一所有者：`release()` 只交付准备事实，`applied`/`ignored` 之后由调用方
   经 `take_controller()` 一次性接管（只有 `applied` 才绑定/激活），`error`/
@@ -353,7 +354,25 @@ B1 撤掉执行组件对 `MPCController` 的对象依赖：`SimComponent.__init_
   对距离。不额外物理步、不改 `qpos/qvel/ctrl/qfrc_*`、不碰球拍掩码与 warm-start；
   规划 scratch 数据不接入。初始位形用 `check_initial` 单列（不计
   `executed_physical_steps`），相位顺序 `first_plan_flight → execution →
-  post_hit → recovery`（`begin_phase` 幂等且禁止回退）。
+  post_hit → recovery`（`begin_phase` 幂等且禁止回退；相位推进统一经执行组件
+  公开入口声明，见下条）。
+- **观察边界单一入口（B1/S1–S3）**：接触观察器的相位推进与已知事实读取只经执行
+  组件公开接口，编排/尾段调用方不再通过 `contact_observer` 或 `executor._env`
+  私有寻址：
+  - 相位：Runner 普通主执行段与 post_hit/recovery 之外的 timed 位置经
+    `begin_execution_phase(*, timed_serving=False)`（timed `first_plan_flight→
+    execution`）；`post_hit._run_post_hit_hold` 在原门禁之后、保持步循环之前经
+    `begin_post_hit_phase()`；恢复保持段在原门禁之后经 `begin_recovery_phase()`
+    （必要时先经普通 execution 入口）。无公开观察能力的旧替身在调用方安全 no-op，
+    需要观察证据的替身显式提供方法，不退回查观察器。
+  - 事实：`execution_stop_reason` 保持原优先级（观察器停止原因优先，其次执行层
+    锁存）；timed 清理与 on_done 之后经 `get_observation_facts()` 读取已知标量，
+    只写既有 `sampling_complete` / `initial_forbidden_contact` 两个 metrics 键，
+    不缓存、不采样、不提前 finalize。
+  - 尾段流程保留：post_hit 的 X 墙补查、观测异常记录、记录/回退次序，以及
+    post_hit/recovery 的 deadline、取消、错误优先级与停止步计数均不变；
+    `ContactObservation.finalize()` 仍由 `execution.py` 在回合末独立调用，
+    不并入任一相位入口。
 - **覆盖范围**：`ProfileSimEnv.step`（`execute`/`execute_unplanned`）、
   `post_hit._run_post_hit_hold` 的直接 `step_full`（每步先经
   `assembly.safety.filter`，预测拒绝即停且不补步）、`run_recovery_hold` 内

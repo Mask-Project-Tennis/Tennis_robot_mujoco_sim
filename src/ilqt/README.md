@@ -235,12 +235,24 @@ B1 撤掉执行端对 `MPCController` 对象的依赖，把“本步用哪个击
   busy 不积压；原缓冲耗尽/短前缀、首 async 门禁、随挥严格 `>` 与 timed 绝对
   cutoff/last_submit 顺序保持不变。普通仿真 Runner 只在明确 `simulation_dt` 且
   `now_provider is None` 时向 MPC 传当前物理边界 `submitted_physical_step`。
-- **首规划飞行退休（B2/S6）**：`first_plan_flight` 的 Python/CLI 参数、内部
+- **执行端观察边界（B1/S1–S3）**：接触观察器的**相位推进**与**已知事实读取**只经
+  执行组件公开接口：`begin_execution_phase(*, timed_serving=False)`（普通主执行段或
+  timed 的 `first_plan_flight→execution` 尝试）、`begin_post_hit_phase()`（击球后保持段）、
+  `begin_recovery_phase() -> bool`（恢复/制动观察段，必要时复用普通 execution 入口），
+  以及只读 `get_observation_facts()`（仅返回已知的 `sampling_complete` /
+  `initial_forbidden_contact` 标量，未知键省略、已知 `False` 保留、每次新字典）。
+  观察器仍由装配层挂接到执行环境、由执行组件内部维护；调用方（Runner/post_hit/
+  recovery）不再寻址 `contact_observer` 或 `executor._env` 解释接触事实。
+  `execution_stop_reason` 保持原优先级：观察器停止原因优先、其次执行层锁存
+  （如 `x_wall_violation`）。`TimedExecutorComponent` 声明 timed 侧相位/事实能力，
+  基本 `ExecutorComponent` 不强制；无观察器的旧执行环境上相位入口安全 no-op、
+  事实查询返回空字典。
+- **首计划飞行退休（B2/S6）**：`first_plan_flight` 的 Python/CLI 参数、内部
   `first_plan_flight_value`、专属补飞分支、`SimComponent.advance_ball` 与
   `exp23_nofreeze` 当前注册均已退出。旧保存配置中缺省/`None`/严格 `False` 会被
   规范化移除，`True`/映射/其他结构显式拒绝；旧 Python/CLI 参数按正常参数错误失败。
-  `first_plan_flight` 仅作为**证据相位名**保留（timed 路径 `_timed_begin_observation_phases`
-  仍显式 `begin_phase("first_plan_flight")`），不是可执行模式。
+  `first_plan_flight` 仅作为**证据相位名**保留，由执行组件 `begin_execution_phase(
+  timed_serving=True)` 在 timed 路径声明，不是可执行模式。
 - **首 Tube**：普通路径仍在构造时传 `initial_hitting_tube`；timed 路径先以 `None` 构造，
   首响应被接纳后经 `install_initial_hitting_tube(tube)` 一次性安装（ignored 不安装；
   首次显式 `None` 也计一次交付；重复安装或构造已提供非空 Tube 时覆盖会 `RuntimeError`），

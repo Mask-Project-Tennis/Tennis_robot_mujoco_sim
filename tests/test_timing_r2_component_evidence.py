@@ -801,3 +801,195 @@ def test_runner_execution_merges_six_histories_and_advances_phase_once() -> None
     # 首次 execute 把观测相位从 initial 推进到 execution；第二次不重复声明。
     assert observer.phase == "execution"
     assert observer.calls == ["execution"]
+
+
+# ── S1：执行组件承接观察相位入口与只读事实 ─────────────────────────────
+# 原 Runner/recovery/post_hit 各自寻找 ``contact_observer`` 的私有知识收拢到
+# 执行组件；本节先钉住新窄入口的行为矩阵（相位顺序、回退错误传播、事实字典
+# 的新鲜度/隔离性与只读无副作用）。
+
+
+class _FactsObserver(_PhaseObserver):
+    """带采样事实的观察器替身：属性读取计数，finalize 一律视为违约。
+
+    ``sampling_complete`` / ``initial_forbidden_contact`` 用 property 实现，
+    以便断言事实查询只读当下标量、不调用 ``finalize``/不缓存结果。
+    """
+
+    def __init__(
+        self,
+        *,
+        sampling_complete: bool | None = True,
+        initial_forbidden_contact: bool | None = None,
+        phase: str | None = None,
+    ) -> None:
+        super().__init__(phase)
+        self._sampling_complete = sampling_complete
+        self._initial_forbidden_contact = initial_forbidden_contact
+        self.reads: dict[str, int] = {
+            "sampling_complete": 0,
+            "initial_forbidden_contact": 0,
+        }
+
+    @property
+    def sampling_complete(self) -> bool | None:
+        """返回采样完整性事实读取计数后的当前值。"""
+        self.reads["sampling_complete"] += 1
+        return self._sampling_complete
+
+    @property
+    def initial_forbidden_contact(self) -> bool | None:
+        """返回初始禁止接触事实读取计数后的当前值。"""
+        self.reads["initial_forbidden_contact"] += 1
+        return self._initial_forbidden_contact
+
+    def finalize(self, *args: object, **kwargs: object) -> dict[str, object]:
+        """拒绝被调用：事实查询不得触发 finalize。"""
+        raise AssertionError("get_observation_facts 不得调用 finalize")
+
+
+def test_execution_observation_entry_modes_keep_phase_order() -> None:
+    """普通/timed 执行入口保持原相位推进顺序，且不吞真实回退错误。"""
+    # 普通入口：仅从 None/initial/first_plan_flight 前进到 execution。
+    for start in (None, "initial", "first_plan_flight"):
+        env = _ContactEnv()
+        observer = _PhaseObserver(start)
+        env.contact_observer = observer
+        sim = _component(env)
+
+        sim.begin_execution_phase()
+
+        assert observer.phase == "execution", start
+        assert observer.calls == ["execution"], start
+
+    # 普通入口：已处 execution/post_hit/recovery 时跳过，不声明也不回退。
+    for start in ("execution", "post_hit", "recovery"):
+        env = _ContactEnv()
+        observer = _PhaseObserver(start)
+        env.contact_observer = observer
+        sim = _component(env)
+
+        sim.begin_execution_phase()
+
+        assert observer.phase == start, start
+        assert observer.calls == [], start
+
+    # timed 入口：保留原 first_plan_flight→execution 尝试顺序（同相也可再声明）。
+    for start in (None, "first_plan_flight"):
+        env = _ContactEnv()
+        observer = _PhaseObserver(start)
+        env.contact_observer = observer
+        sim = _component(env)
+
+        sim.begin_execution_phase(timed_serving=True)
+
+        assert observer.phase == "execution", start
+        assert observer.calls == ["first_plan_flight", "execution"], start
+
+    # timed 入口：已处于 execution 之后时由 ValueError 跳过（不报错、不回退）。
+    for start in ("execution", "post_hit", "recovery"):
+        env = _ContactEnv()
+        observer = _PhaseObserver(start)
+        env.contact_observer = observer
+        sim = _component(env)
+
+        sim.begin_execution_phase(timed_serving=True)
+
+        assert observer.phase == start, start
+        assert observer.calls == [], start
+
+    # 无观察器执行环境：两种入口都安全 no-op（不新增环境必需接口）。
+    env = _ContactEnv()
+    sim = _component(env)
+    sim.begin_execution_phase()
+    sim.begin_execution_phase(timed_serving=True)
+    assert getattr(env, "contact_observer", None) is None
+
+
+def test_post_hit_phase_rejects_backward_transition() -> None:
+    """post_hit 入口同相重复合法，回退 ValueError 原样传播；无观察器 no-op。"""
+    env = _ContactEnv()
+    observer = _PhaseObserver("execution")
+    env.contact_observer = observer
+    sim = _component(env)
+
+    sim.begin_post_hit_phase()
+    assert observer.phase == "post_hit"
+    assert observer.calls == ["post_hit"]
+    # 同相重复声明合法（与 ContactObservation.begin_phase 语义一致）。
+    sim.begin_post_hit_phase()
+    assert observer.calls == ["post_hit", "post_hit"]
+
+    # 已进入 recovery 后再声明 post_hit 是真实回退：错误必须原样传播。
+    env_back = _ContactEnv()
+    observer_back = _PhaseObserver("recovery")
+    env_back.contact_observer = observer_back
+    sim_back = _component(env_back)
+    with pytest.raises(ValueError, match="不允许回退"):
+        sim_back.begin_post_hit_phase()
+    assert observer_back.phase == "recovery"
+    assert observer_back.calls == []
+
+    # 无观察器：安全 no-op。
+    _component(_ContactEnv()).begin_post_hit_phase()
+
+
+def test_observation_facts_are_fresh_and_detached() -> None:
+    """事实查询只读当下标量：新字典、不缓存、未知省略、已知 False 保留。"""
+    env = _ContactEnv()
+    observer = _FactsObserver(
+        sampling_complete=False,
+        initial_forbidden_contact=False,
+    )
+    env.contact_observer = observer
+    sim = _component(env)
+    physical_before = sim.physical_step
+    attempts_before = sim.execute_attempts
+
+    first = sim.get_observation_facts()
+    assert first == {
+        "sampling_complete": False,
+        "initial_forbidden_contact": False,
+    }
+    # 已知 False 必须保留（不能按布尔假值省略）。
+    assert first["sampling_complete"] is False
+    assert first["initial_forbidden_contact"] is False
+
+    # 调用方可自由修改自己的副本，不得影响观察器或下一次查询。
+    first["sampling_complete"] = True
+    first["injected"] = True
+    second = sim.get_observation_facts()
+    assert first is not second
+    assert second == {
+        "sampling_complete": False,
+        "initial_forbidden_contact": False,
+    }
+    assert observer._sampling_complete is False
+    assert observer._initial_forbidden_contact is False
+
+    # 后续查询读当下值：第一次结果不随内部变化（旧结果保持旧值）。
+    observer._sampling_complete = True
+    third = sim.get_observation_facts()
+    assert third == {
+        "sampling_complete": True,
+        "initial_forbidden_contact": False,
+    }
+    assert first["sampling_complete"] is True  # 仅因调用方自己改过，仍与 second 隔离
+    assert second["sampling_complete"] is False
+
+    # 只读：不推进物理步、不进入 execute、不调用 finalize（finalize 会抛）。
+    assert sim.physical_step == physical_before
+    assert sim.execute_attempts == attempts_before
+    assert observer.reads["sampling_complete"] == 3
+    assert observer.reads["initial_forbidden_contact"] == 3
+
+    # 未知单字段省略；无观察器返回空字典（不复用旧键集合）。
+    env_unknown = _ContactEnv()
+    observer_unknown = _FactsObserver(
+        sampling_complete=None, initial_forbidden_contact=None,
+    )
+    env_unknown.contact_observer = observer_unknown
+    assert _component(env_unknown).get_observation_facts() == {}
+
+    env_absent = _ContactEnv()
+    assert _component(env_absent).get_observation_facts() == {}
