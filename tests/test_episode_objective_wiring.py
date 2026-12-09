@@ -9,7 +9,7 @@ episode 层接线事实；artifacts 层的持久化/篡改/重定位语义已由
   prepare；
 * 声明输入（``tennis_joint_reference``）在准备阶段只读一次，结果层
   ``input_snapshots`` 就是该次读取的原始字节/哈希，同回合改盘不影响；
-* 结果对象经 ``r1d_runner`` 真正写盘后，删源文件仍能从产物快照重建参考
+* 结果对象经 ``artifacts`` writer 真正写盘后，删源文件仍能从产物快照重建参考
   轨迹，且 ``relative_path`` 使用中性 ``inputs/<role>.bin``（不泄漏源路径）。
 
 全部用例使用真实配置解析、真实 prepare/assemble/结果构造与真实
@@ -42,6 +42,7 @@ from src.ilqt.objectives.reference import (
 )
 from src.ilqt.objectives.types import ObjectiveSpec
 from src.sim.artifacts import load_episode_artifacts
+from src.sim.artifacts.snapshot import write_v12_r1d_artifacts
 from src.sim.configuration.resolution import resolve_v12_config
 from src.sim.episode.assembly import assemble_episode
 from src.sim.episode.objective_wiring import (
@@ -50,7 +51,6 @@ from src.sim.episode.objective_wiring import (
 )
 from src.sim.episode.preparation import prepare_episode
 from src.sim.episode.results import build_unreachable_result
-from src.sim.r1d_runner import write_v12_r1d_artifacts
 
 #: R1D 右臂 overlay 解析入口（与生产 ``--robot-config`` 同源，不加载模型）。
 _R1D_EXPLICIT_OPTIONS = frozenset({"--robot-config", "--seed", "--no-plot"})
@@ -270,7 +270,7 @@ def test_r1d_unreachable_result_carries_snapshot_into_artifact_writer(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """R1D 不可达早退：prepare 一次、快照随结果经 r1d_runner 落盘可重建。"""
+    """R1D 不可达早退：prepare 一次、快照随结果经 artifacts writer 落盘可重建。"""
     base = _r1d_config()
     probe = prepare_episode(base)
     joint_names = _joint_names_from_prep(probe)

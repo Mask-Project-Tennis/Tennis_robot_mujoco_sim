@@ -21,6 +21,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import queue
@@ -30,6 +31,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -70,6 +72,7 @@ from src.sim.artifacts.types import (
     SNAPSHOT_MANIFEST_NAME,
     SNAPSHOT_SCENE_NAME,
     ArtifactBusyError,
+    ArtifactInputSnapshot,
     ArtifactIntegrityError,
     CompatProjection,
     IncompleteArtifactError,
@@ -178,6 +181,32 @@ def _fabricated_result(
         ball_out_speed=5.0,
         ball_out_vy=1.0,
         metrics=metrics,
+    )
+
+
+def _r1d_ready_result(
+    resolved_config: Any,
+    *,
+    frames: int = 4,
+) -> V12EpisodeResult:
+    """构造带旧 v1 元数据的合成 R1D 结果（writer 入口要求该元数据）。"""
+    result = _fabricated_result(resolved_config, frames=frames)
+    result.metrics["r1d_artifact"] = {
+        "schema": "r1d_sim_episode_v1",
+        "simulation_only": True,
+        "hit": {"hit_type": "active", "step": 2, "face_speed": 1.7},
+        "metrics": {"seed": 0, "note": "R2-SPEC-01 合成 R1D 结果"},
+    }
+    return result
+
+
+def _joint_reference_snapshot(raw_bytes: bytes) -> ArtifactInputSnapshot:
+    """按加载时字节构造中性 ``joint_reference`` 输入快照。"""
+    return ArtifactInputSnapshot(
+        role="joint_reference",
+        sha256=hashlib.sha256(raw_bytes).hexdigest(),
+        raw_bytes=raw_bytes,
+        relative_path="files/inputs/joint_reference.bin",
     )
 
 
@@ -1394,7 +1423,7 @@ def test_r1d_v1_projection_published_in_same_transaction(
     resolved_config: Any,
 ) -> None:
     """write_v12_r1d_artifacts 的 v1 JSON/NPZ 投影必须与 v2 同一事务、清单登记。"""
-    from src.sim.r1d_runner import write_v12_r1d_artifacts
+    from src.sim.artifacts.snapshot import write_v12_r1d_artifacts
 
     out = tmp_path / "episode"
     artifact = {
@@ -1450,7 +1479,7 @@ def test_r1d_projection_failure_publishes_no_v2_artifacts(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """v1 投影生成阶段失败时 v2 也不得发布（同一事务）。"""
-    from src.sim.r1d_runner import write_v12_r1d_artifacts
+    from src.sim.artifacts.snapshot import write_v12_r1d_artifacts
 
     out = tmp_path / "episode"
     result = _fabricated_result(resolved_config)
@@ -1474,7 +1503,7 @@ def test_r1d_projection_failure_keeps_previous_generation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """已有旧代时 v1 投影失败不得替换旧代（无半发布、无中断标记）。"""
-    from src.sim.r1d_runner import write_v12_r1d_artifacts
+    from src.sim.artifacts.snapshot import write_v12_r1d_artifacts
 
     out = tmp_path / "episode"
     first_payload = write_episode_artifacts(_fabricated_result(resolved_config), out)
@@ -1501,12 +1530,129 @@ def test_r1d_projection_requires_r1d_artifact_metrics(
     resolved_config: Any,
 ) -> None:
     """缺失 metrics['r1d_artifact'] 时明确报错且不创建产物目录。"""
-    from src.sim.r1d_runner import write_v12_r1d_artifacts
+    from src.sim.artifacts.snapshot import write_v12_r1d_artifacts
 
     out = tmp_path / "episode"
     with pytest.raises(ValueError, match="r1d_artifact"):
         write_v12_r1d_artifacts(_fabricated_result(resolved_config), out)
     assert not out.exists()
+
+
+def test_r1d_writer_rejects_duplicate_result_input_snapshots(
+    tmp_path: Path,
+    resolved_config: Any,
+) -> None:
+    """R2-SPEC-01：result 重复 role 必须经共享 helper 在暂存前拒绝。"""
+    from src.sim.artifacts.snapshot import write_v12_r1d_artifacts
+
+    first = b"joint-reference-first\n"
+    second = b"joint-reference-second-longer\n"
+    result = replace(
+        _r1d_ready_result(resolved_config),
+        input_snapshots=(
+            _joint_reference_snapshot(first),
+            _joint_reference_snapshot(second),
+        ),
+    )
+    out = tmp_path / "episode"
+    with pytest.raises(ValueError, match="重复角色"):
+        write_v12_r1d_artifacts(result, out)
+    # 拒绝发生在暂存前：不得创建输出目录，也不得残留 staging/锁/中断标记。
+    assert not out.exists()
+    _assert_no_transaction_residue(out)
+
+
+def test_r1d_writer_duplicate_rejection_keeps_previous_generation(
+    tmp_path: Path,
+    resolved_config: Any,
+) -> None:
+    """R2-SPEC-01：重复 role 拒绝不得删除或损坏已有上一代产物。"""
+    from src.sim.artifacts.snapshot import write_v12_r1d_artifacts
+
+    out = tmp_path / "episode"
+    first_raw = b"joint-reference-generation-one\n"
+    first_result = replace(
+        _r1d_ready_result(resolved_config),
+        input_snapshots=(_joint_reference_snapshot(first_raw),),
+    )
+    first_payload = write_v12_r1d_artifacts(first_result, out)
+    assert first_payload == first_result.metrics["r1d_artifact"]
+    digest_before = _tree_digest(out)
+    generation_before = _read_manifest(out)["generation_id"]
+
+    duplicate_result = replace(
+        _r1d_ready_result(resolved_config, frames=5),
+        input_snapshots=(
+            _joint_reference_snapshot(b"duplicate-a\n"),
+            _joint_reference_snapshot(b"duplicate-b-longer\n"),
+        ),
+    )
+    with pytest.raises(ValueError, match="重复角色"):
+        write_v12_r1d_artifacts(duplicate_result, out)
+
+    assert _tree_digest(out) == digest_before, "重复 role 拒绝不得改动旧代任何字节"
+    assert _read_manifest(out)["generation_id"] == generation_before
+    view = load_artifact_view(out)
+    assert view.generation_id == generation_before
+    assert not (out / INCOMPLETE_MARKER_NAME).exists()
+    _assert_no_transaction_residue(out)
+
+
+def test_r1d_writer_accepts_neutral_mapping_and_unique_snapshot(
+    tmp_path: Path,
+    resolved_config: Any,
+) -> None:
+    """R2-SPEC-01：中性 Mapping 与唯一对象快照都经共享 helper 正常落盘。"""
+    from src.sim.artifacts.snapshot import write_v12_r1d_artifacts
+
+    # 中性 Mapping：role -> {sha256, raw_bytes}（共享 helper 既有合同）。
+    mapping_raw = "中性 mapping joint_reference 字节\n".encode()
+    expected_mapping_sha = hashlib.sha256(mapping_raw).hexdigest()
+    mapping_out = tmp_path / "mapping_episode"
+    mapping_result = replace(
+        _r1d_ready_result(resolved_config),
+        input_snapshots={
+            "joint_reference": {
+                "sha256": expected_mapping_sha,
+                "raw_bytes": mapping_raw,
+            }
+        },
+    )
+    returned = write_v12_r1d_artifacts(mapping_result, mapping_out)
+    assert returned == mapping_result.metrics["r1d_artifact"]
+    assert (mapping_out / "r1d_episode.json").is_file(), "兼容投影须同事务发布"
+    mapping_payload = _read_payload_json(mapping_out)
+    assert mapping_payload["input_sha256"]["joint_reference"] == expected_mapping_sha
+    mapping_loaded = load_episode_artifacts(mapping_out)
+    assert (
+        mapping_loaded.payload["input_sha256"]["joint_reference"]
+        == expected_mapping_sha
+    )
+    mapping_snapshot = mapping_loaded.input_snapshots["joint_reference"]
+    assert mapping_snapshot.sha256 == expected_mapping_sha
+    assert mapping_snapshot.raw_bytes == mapping_raw
+    mapping_file = mapping_out / "snapshot" / mapping_snapshot.relative_path
+    assert mapping_file.read_bytes() == mapping_raw
+    _assert_no_transaction_residue(mapping_out)
+
+    # 唯一对象快照：ArtifactInputSnapshot 元组。
+    object_raw = "唯一对象 joint_reference 字节\n".encode()
+    expected_object_sha = hashlib.sha256(object_raw).hexdigest()
+    object_out = tmp_path / "unique_object_episode"
+    object_result = replace(
+        _r1d_ready_result(resolved_config, frames=5),
+        input_snapshots=(_joint_reference_snapshot(object_raw),),
+    )
+    write_v12_r1d_artifacts(object_result, object_out)
+    object_payload = _read_payload_json(object_out)
+    assert object_payload["input_sha256"]["joint_reference"] == expected_object_sha
+    object_loaded = load_episode_artifacts(object_out)
+    object_snapshot = object_loaded.input_snapshots["joint_reference"]
+    assert object_snapshot.sha256 == expected_object_sha
+    assert object_snapshot.raw_bytes == object_raw
+    object_file = object_out / "snapshot" / object_snapshot.relative_path
+    assert object_file.read_bytes() == object_raw
+    _assert_no_transaction_residue(object_out)
 
 
 # ---------------------------------------------------------------------------

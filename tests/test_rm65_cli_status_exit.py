@@ -1,13 +1,15 @@
 """R1-04 回归：CLI 入口消费结构化终止状态并以非零码退出。
 
-覆盖三条真实入口路径（不是只测 helper）：
+覆盖两条真实入口路径（不是只测 helper）：
 
 1. RM65 ``main()``：``result.metrics["execution_outcome"]`` 为
    failed/cancelled/timed_out（或兼容回退 ``timed_out``/``status=="error"``）
    时，产物照常写出，但随后 ``SystemExit(1)``；completed 未命中仍正常返回；
-2. R1D overlay 分派：``_dispatch_robot_selection`` 在产物写出后返回 1；
-3. R1D legacy 固定任务分派：旧 payload 的 ``episode.failure_reason`` 安全类
-   原因返回 1；正常未命中 / ``ball_unreachable`` 仍返回 0。
+2. R1D overlay 分派：``_dispatch_robot_selection`` 在产物写出后返回 1。
+
+旧 R1D legacy 固定任务分派（``--sim-task-config`` / 旧 payload
+``episode.failure_reason`` 退出码翻译）已随 S6 入口退休删除；当前 R1D 只有
+overlay 路径，终端状态统一来自共享管线 ``result.metrics``。
 
 测试全部 monkeypatch 掉真实仿真与产物写入，只验证 CLI 控制流与退出语义；
 产物内容的真实 writer 路径由 ``tests/test_results_status_propagation.py`` 覆盖。
@@ -222,103 +224,6 @@ def test_r1d_overlay_completed_returns_zero(
     assert written == [Path(tmp_path)]
 
 
-def _legacy_args(tmp_path: Path) -> Any:
-    """R1D legacy 固定任务模式 args：runtime/task 文件需要真实存在。"""
-
-    runtime_path = tmp_path / "runtime.yaml"
-    task_path = tmp_path / "task.yaml"
-    runtime_path.write_text("{}", encoding="utf-8")
-    task_path.write_text("{}", encoding="utf-8")
-    parser = cli._build_parser()
-    return parser.parse_args(
-        [
-            "--robot-config",
-            str(tmp_path / "r1d.yaml"),
-            "--runtime-config",
-            str(runtime_path),
-            "--sim-task-config",
-            str(task_path),
-        ]
-    )
-
-
-def _patch_legacy_dispatch(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-    *,
-    payload: dict[str, Any],
-) -> None:
-    """替换 legacy 分支的 profile 加载/旧 runner/打印。"""
-
-    monkeypatch.setattr(
-        cli,
-        "load_robot_profile",
-        lambda path: SimpleNamespace(robot_id="unitree_r1d"),
-    )
-    monkeypatch.setattr(cli, "run_r1d_episode", lambda *a, **k: payload)
-    monkeypatch.setattr(cli, "_print_r1d_result", lambda *a, **k: None)
-
-
-@pytest.mark.parametrize(
-    ("failure_reason", "expected_code"),
-    [
-        ("safety_filter_stop", 1),
-        ("observed_forbidden_contact", 1),
-        ("planner_error", 1),
-        ("some_unexpected_runtime_error", 1),
-        ("timed_out", 1),
-        ("cancelled", 1),
-        # 正常未命中：failure_reason=None，保持成功退出。
-        (None, 0),
-        # 不可达/未执行不算终端失败（与 R2 裁定一致）。
-        ("ball_unreachable", 0),
-    ],
-)
-def test_r1d_legacy_payload_terminal_mapping(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-    failure_reason: str | None,
-    expected_code: int,
-) -> None:
-    """旧 runner payload 的 failure_reason → 退出码映射。"""
-    payload = {
-        "side": "right",
-        "hit": {"type": "miss", "step": -1},
-        "episode": {
-            "total_steps": 10,
-            "safe_steps": 10,
-            "failure_reason": failure_reason,
-        },
-    }
-    _patch_legacy_dispatch(monkeypatch, tmp_path, payload=payload)
-    parser = cli._build_parser()
-    args = _legacy_args(tmp_path)
-
-    code = cli._dispatch_robot_selection(parser, args, [])
-
-    assert code == expected_code
-
-
-def test_r1d_legacy_structured_keys_take_priority(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    """旧 payload 若已携带结构化状态键，优先按它判定终端失败。"""
-    payload = {
-        "side": "right",
-        "hit": {"type": "miss", "step": -1},
-        "episode": {"total_steps": 1, "safe_steps": 0, "failure_reason": None},
-        "execution_outcome": "timed_out",
-    }
-    _patch_legacy_dispatch(monkeypatch, tmp_path, payload=payload)
-    parser = cli._build_parser()
-    args = _legacy_args(tmp_path)
-
-    code = cli._dispatch_robot_selection(parser, args, [])
-
-    assert code == 1
-
-
 # ══════════════════════════════════════════════════════════════════════
 # R2-05：CLI 真实中断（KeyboardInterrupt）也必须留下 cancelled attempt 记录
 # ══════════════════════════════════════════════════════════════════════
@@ -485,35 +390,8 @@ def test_r1d_overlay_records_cancelled_attempt_on_keyboard_interrupt(
     assert not (tmp_path / "v12_episode.json").exists()
 
 
-def test_r1d_legacy_records_cancelled_attempt_on_keyboard_interrupt(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    """R1D legacy fixed：真实中断写 cancelled 记录、不伪造产物、原样重抛。"""
-    _patch_legacy_dispatch(monkeypatch, tmp_path, payload={})
-    monkeypatch.setattr(
-        cli,
-        "run_r1d_episode",
-        _raise_keyboard_interrupt("injected legacy interrupt"),
-    )
-    parser = cli._build_parser()
-    args = _legacy_args(tmp_path)
-    # 显式指定输出目录，让真实 ``_derive_r1d_output_dir`` 落到 tmp_path。
-    args.output = str(tmp_path)
-
-    with pytest.raises(KeyboardInterrupt):
-        cli._dispatch_robot_selection(parser, args, [])
-
-    record = _read_attempt_record(tmp_path)
-    _assert_cancelled_attempt(
-        record, robot_id="unitree_r1d", stage="run_r1d_episode"
-    )
-    assert not (tmp_path / "v12_episode.json").exists()
-
-
 if __name__ == "__main__":  # pragma: no cover - 便于本地直接运行
     raise SystemExit(pytest.main([__file__]))
-
 
 # ══════════════════════════════════════════════════════════════════════
 # S3 切片 MC-19：prepare 取消/超时且未形成合法轨迹 → 结构化失败 + 非零退出

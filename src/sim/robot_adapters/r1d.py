@@ -37,6 +37,7 @@ from src.robot.runtime_parameters import (
     load_runtime_parameters,
     resolve_joint_dynamics,
 )
+from src.sim.configuration.validation import resolve_fixed_serve_initial_state
 from src.sim.env_factory import build_r1d_environments
 from src.sim.episode.physics import effective_physics_identity
 from src.sim.robot_adapters.r1d_envs import (
@@ -54,7 +55,6 @@ from src.sim.robot_adapters.types import (
 from src.sim.sim_config import (
     BallPhysicsConfig,
     SimTaskConfig,
-    load_sim_task_config,
     resolve_ball_physics,
 )
 from src.sim.tennis_scene import TennisSceneBundle
@@ -182,16 +182,41 @@ def _coerce_ball_physics(value: Any) -> BallPhysicsConfig | None:
     )
 
 
+def _resolve_r1d_ball_initial_state(
+    config: ResolvedV12Config,
+) -> tuple[np.ndarray, np.ndarray]:
+    """返回 R1D SimTask 来球初态：配置 fixed 优先，否则 provisional。
+
+    ``serve.mode="fixed"`` 时与 World 准备共用同一配置提取点
+    （:func:`resolve_fixed_serve_initial_state`），保证模型构造与首帧真实
+    安装使用同一份 (p0, v0)，不得在此维护第二份 fixed 解析；非 fixed 保留
+    阶段 3 provisional 行为（T5 运行期仍以 serve 覆盖）。
+
+    Args:
+        config: resolved V12 配置。
+
+    Returns:
+        ``(initial_ball_position, initial_ball_velocity)`` 三维 float64 数组。
+    """
+    fixed_state = resolve_fixed_serve_initial_state(dict(config.serve_config))
+    if fixed_state is not None:
+        return fixed_state
+    return (
+        np.array(_R1D_PROVISIONAL_BALL_POSITION, dtype=np.float64),
+        np.array(_R1D_PROVISIONAL_BALL_VELOCITY, dtype=np.float64),
+    )
+
+
 def _resolve_r1d_sim_task(
     config: ResolvedV12Config,
     profile: RobotProfile,
 ) -> SimTaskConfig:
     """解析 R1D 仿真任务配置（含 task 球物理与拍 body 名单一来源）。
 
-    ``r1d_fixed_ball_compat`` 模式直接读取 T3 指定的 legacy 任务文件（阶段 3
-    ``SimTaskConfig`` 语义）；``r1d_overlay`` 模式由 resolved 配置合成任务，
-    来球初态使用阶段 3 的 provisional 数值（T5 运行期以 serve 覆盖）。overlay
-    路径把 resolved 配置中的 ``ball_physics``（``configs/r1d_v12.yaml`` 的
+    S6 起 R1D 只有原生 overlay 任务模式：由 resolved 配置合成任务。来球初态
+    在 ``serve.mode="fixed"`` 时取配置固定值（与 World 准备同源），否则使用
+    阶段 3 的 provisional 数值（T5 运行期以 serve 覆盖）。overlay 路径把
+    resolved 配置中的 ``ball_physics``（``configs/r1d_v12.yaml`` 的
     ``physics`` 节解析结果）传给 :class:`SimTaskConfig`，保证场景组装、执行
     环境与规划层使用同一份球物理参数。
 
@@ -201,16 +226,10 @@ def _resolve_r1d_sim_task(
 
     Returns:
         :class:`SimTaskConfig`。
-
-    Raises:
-        ValueError: fixed_ball_compat 模式缺少 task 路径。
     """
-    if config.task_mode == "r1d_fixed_ball_compat":
-        if config.task_path is None:
-            raise ValueError(
-                "r1d_fixed_ball_compat 模式需要 --sim-task-config 指定任务文件"
-            )
-        return load_sim_task_config(Path(config.task_path), profile)
+    initial_ball_position, initial_ball_velocity = (
+        _resolve_r1d_ball_initial_state(config)
+    )
     return SimTaskConfig(
         robot_id=profile.robot_id,
         joint_names=tuple(profile.active_joint_names),
@@ -220,12 +239,8 @@ def _resolve_r1d_sim_task(
         protected_geom_pairs=_R1D_RIGHT_PROTECTED_GEOM_PAIRS,
         workspace_center=np.asarray(config.target_center, dtype=np.float64),
         workspace_radius=float(config.workspace_radius),
-        initial_ball_position=np.array(
-            _R1D_PROVISIONAL_BALL_POSITION, dtype=np.float64
-        ),
-        initial_ball_velocity=np.array(
-            _R1D_PROVISIONAL_BALL_VELOCITY, dtype=np.float64
-        ),
+        initial_ball_position=initial_ball_position,
+        initial_ball_velocity=initial_ball_velocity,
         max_steps=_R1D_MAX_STEPS,
         actuator_mode=str(config.actuator_mode),
         solver_config=dict(config.solver_config),

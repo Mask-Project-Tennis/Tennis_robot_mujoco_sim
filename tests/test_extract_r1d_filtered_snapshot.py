@@ -37,9 +37,9 @@ for _path in (ROOT, TESTS_DIR):
 from test_fig_asset_r1d_consumer import _fabricated_r1d_result  # 复用既有真实夹具
 
 from scripts.extract import extract_r1d_smoke_stats as extractor
+from src.sim.artifacts.snapshot import write_v12_r1d_artifacts
 from src.sim.configuration.resolution import resolve_v12_config
 from src.sim.episode.types import V12EpisodeResult
-from src.sim.r1d_runner import write_v12_r1d_artifacts
 
 _EXPERIMENT = "exp17d_mechanism"
 _CASE = "r3_filtered_snapshot"

@@ -427,7 +427,7 @@ tube_cost_k = ½ · s_k · Q_p_tube · max(0, ‖P_⊥(p_ee - p_ball,ref)‖ - r
     等于全程不豁免。
 - 当前 V12 主路径**默认不逐步更新** `k_hit_remaining`：`PredictiveSafetyFilter`
   初始化默认 99（`predictive_safety.py:179`），普通 `assemble_episode`/R1D 装配
-  （`src/sim/episode/assembly.py`、`src/sim/r1d_runner.py`）都不写入。唯一显式写入点
+  （`src/sim/episode/assembly.py`；旧 `r1d_runner` 装配已退休）都不写入。唯一显式写入点
   是评价模式：`run_v12_episode`（`src/sim/episode/execution.py`）在
   `evaluation_protocol is not None` 时把它设为协议值，并要求
   `k_hit_remaining > terminal_exempt_steps`（D-002，评价全程禁止终段豁免；否则直接

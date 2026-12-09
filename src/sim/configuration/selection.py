@@ -1,16 +1,16 @@
 """V12 配置解析：机器人身份选择与 R1D 显式注册表。
 
-从 ``src/sim/v12_config.py`` 迁入的 R1D 注册表、显式路径解析、旧 sim-task
-兼容校验与 RM65/R1D 机器人选择。注册表在模块 import 时即需要绝对路径，
-因此本模块显式派生仓库 ``configs/`` 目录（本文件位于
-``src/sim/configuration/``，向上三级为仓库根），不依赖 CWD。
+从 ``src/sim/v12_config.py`` 迁入的 R1D 注册表、显式路径解析与 RM65/R1D
+机器人选择。注册表在模块 import 时即需要绝对路径，因此本模块显式派生
+仓库 ``configs/`` 目录（本文件位于 ``src/sim/configuration/``，向上三级为
+仓库根），不依赖 CWD。
 """
 
 from __future__ import annotations
 
 import argparse
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
@@ -102,6 +102,10 @@ class _RobotSelection:
     task_physics: dict[str, Any] | None = None
     # A-004/F-007：任务配置 metadata 节（点路径 → 来源/临时性元数据）
     overlay_metadata: dict[str, Any] | None = None
+    # S1/A1：显式 --task-config 叠加在注册表任务覆盖之上（低 → 高），
+    # base_overlay 保存注册表基础层；显式文件层仍走 overlay/overlay_origin。
+    base_overlay: dict[str, Any] = field(default_factory=dict)
+    base_overlay_origin: str | None = None
 
 
 def _resolve_explicit_path(raw: Any, label: str) -> Path:
@@ -116,6 +120,39 @@ def _resolve_racket_path(raw: Any) -> Path | None:
     if raw is None:
         return None
     return _resolve_explicit_path(raw, "显式 --racket-config")
+
+
+#: legacy 球拍物理五项（runtime ``scene`` 提供时即为旧圆盘唯一事实来源）。
+_LEGACY_RACKET_SCENE_FIELDS: tuple[str, ...] = (
+    "racket_position",
+    "racket_quaternion",
+    "racket_radius",
+    "racket_half_thickness",
+    "racket_mass",
+)
+
+
+def _runtime_has_complete_legacy_racket(
+    runtime: RobotRuntimeParameters,
+) -> bool:
+    """判断显式 runtime 的 scene 是否给出完整五项 legacy 球拍物理字段。
+
+    只有五个字段全部非 ``None`` 才算“完整旧圆盘来源”；缺任一项仍按注册表
+    路径处理（fail-closed，避免只凭部分字段推测任意 runtime 球拍）。
+
+    Args:
+        runtime: 显式 ``--runtime-config`` 解析出的运行参数。
+
+    Returns:
+        五项是否全部非 ``None``。
+    """
+    scene = runtime.scene
+    if scene is None:
+        return False
+    return all(
+        getattr(scene, name) is not None
+        for name in _LEGACY_RACKET_SCENE_FIELDS
+    )
 
 
 def _load_task_overlay(
@@ -179,45 +216,6 @@ def _load_task_overlay(
     )
 
 
-def _check_compat_task(path: Path, profile: RobotProfile) -> None:
-    """校验旧固定球 sim-task YAML 的机器人身份（不导入 sim_config）。"""
-    if not path.is_file():
-        raise FileNotFoundError(f"显式 --sim-task-config 文件不存在: {path}")
-    raw = yaml.safe_load(path.read_text(encoding="utf-8"))
-    if not isinstance(raw, Mapping):
-        raise ValueError(f"旧 sim-task 配置必须是映射: {path}")  # noqa: TRY004
-    if raw.get("robot_id") != profile.robot_id:
-        raise ValueError(
-            "旧 sim-task 配置 robot_id 与机器人描述不一致："
-            f"{raw.get('robot_id')!r} != {profile.robot_id!r}"
-        )
-    joint_names = raw.get("joint_names")
-    if not isinstance(joint_names, (list, tuple)):
-        raise ValueError("旧 sim-task 配置缺少 joint_names 列表")  # noqa: TRY004
-    if tuple(joint_names) != profile.active_joint_names:
-        raise ValueError(
-            "旧 sim-task 配置 joint_names 与机器人描述主动关节顺序不一致"
-        )
-    actuator_mode = raw.get("actuator_mode")
-    if actuator_mode is not None and actuator_mode not in ("torque", "position"):
-        raise ValueError(
-            f"旧 sim-task 配置 actuator_mode 非法: {actuator_mode!r}"
-        )
-
-
-_FIXED_BALL_CONFLICT_FLAGS: tuple[tuple[str, str], ...] = (
-    ("serve_box", "--serve-box"),
-    ("ball_speed", "--ball-speed"),
-    ("ball_distance", "--ball-distance"),
-    ("approach_angle", "--approach-angle"),
-    ("no_bounce", "--no-bounce"),
-    ("serve_distance", "--serve-distance"),
-    ("serve_height", "--serve-height"),
-    ("serve_x_size", "--serve-x-size"),
-    ("serve_y_size", "--serve-y-size"),
-    ("serve_z_size", "--serve-z-size"),
-)
-
 _R1D_FORBIDDEN_FLAGS: tuple[tuple[str, str], ...] = (
     ("limits_config", "--limits-config"),
     ("fix_joint5", "--fix-joint5"),
@@ -243,14 +241,20 @@ def _select_robot(
     """解析机器人身份并确定 runtime/任务/球拍路径。"""
     robot_raw = _arg(args, "robot_config")
     runtime_raw = _arg(args, "runtime_config")
-    sim_task_raw = _arg(args, "sim_task_config")
+    # S1/A1：R1D 原生任务文件选择（旧 --sim-task-config 已在 S6 退休）。
+    task_config_raw = _arg(args, "task_config")
     racket_raw = _arg(args, "racket_config")
 
     if robot_raw is None:
-        if runtime_raw is not None or sim_task_raw is not None:
+        if task_config_raw is not None:
             raise ValueError(
-                "RM65 旧路径不接受 --runtime-config/--sim-task-config："
-                "这两个参数只用于 R1D 显式配置"
+                "--task-config 必须与 --robot-config 同时提供："
+                "R1D 原生任务文件不能脱离机器人描述单独使用"
+            )
+        if runtime_raw is not None:
+            raise ValueError(
+                "RM65 旧路径不接受 --runtime-config："
+                "该参数只用于 R1D 显式配置"
             )
         racket_path = _resolve_racket_path(racket_raw)
         path_sources: dict[str, str] = {}
@@ -276,10 +280,15 @@ def _select_robot(
     profile = load_robot_profile(profile_path)
 
     if profile.robot_id == "rm65":
-        if runtime_raw is not None or sim_task_raw is not None:
+        if task_config_raw is not None:
             raise ValueError(
-                "RM65 旧路径不接受 --runtime-config/--sim-task-config："
-                "这两个参数只用于 R1D 显式配置"
+                "RM65 旧路径不接受 --task-config：R1D 原生任务文件不能用于 "
+                "RM65（不能接受后忽略）"
+            )
+        if runtime_raw is not None:
+            raise ValueError(
+                "RM65 旧路径不接受 --runtime-config："
+                "该参数只用于 R1D 显式配置"
             )
         if profile.ndof != 6:
             raise ValueError(
@@ -315,7 +324,7 @@ def _select_robot(
         profile=profile,
         profile_path=profile_path,
         runtime_raw=runtime_raw,
-        sim_task_raw=sim_task_raw,
+        task_config_raw=task_config_raw,
         racket_raw=racket_raw,
         args=args,
         explicit=explicit,
@@ -326,7 +335,7 @@ def _select_r1d(
     profile: RobotProfile,
     profile_path: Path,
     runtime_raw: Any,
-    sim_task_raw: Any,
+    task_config_raw: Any,
     racket_raw: Any,
     args: argparse.Namespace,
     explicit: frozenset[str],
@@ -373,49 +382,81 @@ def _select_r1d(
     if runtime_source:
         path_sources["runtime_path"] = runtime_source
 
-    # 任务：显式 sim-task → 固定球兼容模式；否则注册表任务覆盖 → R1D overlay
-    if sim_task_raw is not None:
-        task_path = _resolve_explicit_path(sim_task_raw, "显式 --sim-task-config")
-        _check_compat_task(task_path, profile)
-        for dest, flag in _FIXED_BALL_CONFLICT_FLAGS:
-            if _is_explicit(args, dest, explicit):
-                raise ValueError(
-                    f"固定球兼容模式不允许 {flag}：来球由旧 sim-task 文件决定，"
-                    "不能同时给 V12 发球参数"
-                )
-        task_mode = "r1d_fixed_ball_compat"
-        overlay: dict[str, Any] = {}
-        overlay_origin: str | None = None
-        task_physics: dict[str, Any] | None = None
-        overlay_metadata: dict[str, Any] | None = None
-        path_sources["task_path"] = "cli:--sim-task-config"
+    # 任务：显式原生任务文件优先；否则注册表任务覆盖 → R1D overlay。
+    # S6：旧固定球兼容入口（--sim-task-config / r1d_fixed_ball_compat）已退休。
+    base_overlay: dict[str, Any] = {}
+    base_overlay_origin: str | None = None
+    if task_config_raw is not None:
+        # 显式原生任务文件是最高任务层；未在该文件声明的字段仍取注册表
+        # 基础层（机器人专用事实），避免“换文件即丢失 R1D 已知条件”。
+        task_path = _resolve_explicit_path(
+            task_config_raw, "显式 --task-config"
+        )
+        registry_task_physics: dict[str, Any] | None = None
+        registry_metadata: dict[str, Any] | None = None
+        if registry is not None:
+            (
+                base_overlay,
+                registry_task_physics,
+                registry_metadata,
+            ) = _load_task_overlay(registry.task_path, profile)
+            base_overlay_origin = registry.task_path.name
+        (
+            file_overlay,
+            file_physics,
+            file_metadata,
+        ) = _load_task_overlay(task_path, profile)
+        overlay = file_overlay
+        overlay_origin = task_path.name
+        # physics 节：显式文件给出即完整替换；未给出沿用注册表事实。
+        task_physics = (
+            file_physics
+            if file_physics is not None
+            else registry_task_physics
+        )
+        # metadata：按目标路径逐项合并，文件条目覆盖注册表条目。
+        merged_metadata: dict[str, Any] = dict(registry_metadata or {})
+        merged_metadata.update(file_metadata or {})
+        overlay_metadata = merged_metadata or None
+        path_sources["task_path"] = "cli:--task-config"
     else:
         if registry is None:
             raise ValueError(
                 "该 R1D 机器人描述未在 R1D V12 注册表中登记：请显式提供 "
-                "--runtime-config 与 --sim-task-config，或使用已注册的 "
-                "configs/robots/r1d_right.yaml"
+                "--runtime-config 与 --task-config，"
+                "或使用已注册的 configs/robots/r1d_right.yaml"
             )
         task_path = registry.task_path
         overlay, task_physics, overlay_metadata = _load_task_overlay(
             task_path, profile
         )
         overlay_origin = task_path.name
-        task_mode = "r1d_overlay"
         path_sources["task_path"] = f"registry:r1d_{registry.side}"
+    task_mode = "r1d_overlay"
 
-    # 固定球兼容模式必须同时有 runtime：旧入口用 runtime 重建模型/限位，
-    # 不能在 resolve 阶段放过、留到 T5 才失败（复审 Q1）。
-    if task_mode == "r1d_fixed_ball_compat" and runtime_path is None:
+    # 原生 overlay（含显式 --task-config）同样必须有 runtime：模型/限位由
+    # runtime 重建，不能在 resolve 阶段放过、留到环境构造才失败。
+    if runtime_path is None:
         raise ValueError(
-            "固定球兼容模式（--sim-task-config）必须同时提供 --runtime-config："
-            "旧入口依赖 runtime 重建模型与限位，不能留到 T5 才失败"
+            "R1D 原生任务覆盖（--task-config）必须同时提供 --runtime-config："
+            "overlay 入口依赖 runtime 重建模型与限位，不能留到环境构造才失败"
         )
 
-    # 球拍：显式优先，其次注册表（本层只记录路径，不要求文件已交付）
+    # 球拍来源（S3/A3）：显式 --racket-config 最高；否则若调用方显式给出
+    # legacy runtime 且其 scene 五项球拍物理字段完整，则消费 runtime 旧圆盘，
+    # 不注入注册表档案（避免“静默换 Blade”）。默认 V12 注册表 runtime 不含
+    # 这五项，仍按注册表注入；双显式来源继续由环境组装的现有检查 fail-closed
+    # 拒绝（不在此层放宽）。
     if racket_raw is not None:
         racket_path = _resolve_explicit_path(racket_raw, "显式 --racket-config")
         path_sources["racket_path"] = "cli:--racket-config"
+    elif (
+        runtime_raw is not None
+        and runtime_params is not None
+        and _runtime_has_complete_legacy_racket(runtime_params)
+    ):
+        racket_path = None
+        path_sources["racket_source"] = "runtime-legacy-racket"
     elif registry is not None:
         racket_path = registry.racket_path
         path_sources["racket_path"] = f"registry:r1d_{registry.side}"
@@ -438,4 +479,6 @@ def _select_r1d(
         path_sources=path_sources,
         task_physics=task_physics,
         overlay_metadata=overlay_metadata,
+        base_overlay=base_overlay,
+        base_overlay_origin=base_overlay_origin,
     )

@@ -54,11 +54,11 @@ python scripts/rm65_mpc_v12.py --serve-box --ball-speed 9
 #   --Q-tcp-soft 5000
 # 关节安全扫描
 python scripts/tools/scan_joint_safety.py
-# R1D 右臂闭环仿真（阶段 3 旧路径，离线；完整参数与产物见上方 R1D 小节）
+# R1D 右臂闭环仿真（V12 注册表 + 共享管线，离线；完整参数与产物见上方 R1D 小节）
 python scripts/rm65_mpc_v12.py --robot-config configs/robots/r1d_right.yaml \
-  --runtime-config configs/robots/r1d_sim_runtime_right.yaml \
-  --sim-task-config configs/r1d_sim_right.yaml \
   --output results/r1d_episode_right --seed 42 --no-plot
+# 需要显式原生任务文件（五顶层 schema，如固定来球三字段）时追加：
+#   --task-config configs/r1d_v12_fixed_right.yaml
 # R1D×V12 固定案例 / 论文 smoke：见上方 R1D×V12 小节与 docs/r1d_v12_usage.md §0
 # 多机器人关节查看器（默认 RM65；R1D 加 --robot-config configs/robots/r1d_right.yaml --racket-config configs/rackets/blade100_v9_reference.yaml）
 python scripts/tools/rm65_joint_viewer.py
@@ -71,8 +71,8 @@ ruff check src/ tests/ scripts/
 - 成功（`execution_outcome="completed"`）写出 v2 产物后返回 `0`；失败**非零退出**
   并显式打 stderr：RM65 的运行期异常与写盘异常、R1D overlay 的写盘异常为 `exit 1`，
   stderr 标 `episode_failed=true`（运行期）或 `artifact_write_failed=true`（写盘），
-  带 `robot_id`/`stage`/`error_type`；R1D overlay 与 R1D 固定任务入口
-  （`--sim-task-config`）的既有运行异常路径仍走 `parser.error`（`exit 2`）。
+  带 `robot_id`/`stage`/`error_type`；R1D overlay 的运行异常路径仍走
+  `parser.error`（`exit 2`）。
 - 失败时尽力在 `--output` 目录写旁路 `<output>/execution_failure.json`：它是
   attempt 记录（schema `r1d_episode_attempt_v1`，extra 标
   `record_kind="cli_execution_failure"`、`artifact_schema="v12_execution_failure_v1"`、
@@ -104,7 +104,7 @@ ruff check src/ tests/ scripts/
 
 | 文件 | 用途 |
 |------|------|
-| `rm65_mpc_v12.py` | ★ V12：EpisodeRunner 管线架构 + MPCController 策略化（力矩模式 7 m/s 命中率 85.4%，200 seeds，[2026-09-10 exp13 重跑报告](../docs/experiments/reports/2026-09-10_exp13_v12_arch_rerun.md)）；阶段 3 起支持 R1D 单臂仿真入口（`--robot-config`/`--runtime-config`/`--sim-task-config`，见下方 R1D 小节） |
+| `rm65_mpc_v12.py` | ★ V12：EpisodeRunner 管线架构 + MPCController 策略化（力矩模式 7 m/s 命中率 85.4%，200 seeds，[2026-09-10 exp13 重跑报告](../docs/experiments/reports/2026-09-10_exp13_v12_arch_rerun.md)）；R1D 单臂仿真入口（`--robot-config`/`--runtime-config`/`--task-config`，见下方 R1D 小节） |
 | `rm65_mpc_v11.py` | V11 薄壳（29 行，委托到 V12 main） |
 | `rm65_mpc_ilqr_5_5.py` | Tube/iLQR 基线（工具脚本依赖） |
 | `rm65_evaluate.py` | 评估脚本（用法见 [docs/rm65_evaluate_usage.md](../docs/rm65_evaluate_usage.md)） |
@@ -113,32 +113,42 @@ ruff check src/ tests/ scripts/
 | `replay_trajectory.py` | 真机轨迹重演 CLI（含 `--speed` 安全检查；**默认连接真机**：未加 `--mock` 时构造 `RobotInterface` 并 connect，会向真机下发关节命令；离线验证/流程演练必须加 `--mock` 使用 FakeRobot）。真机执行需**现场授权**并满足对应机体既有前置：R1D 阶段 4 须 G3 只读通过、G4 冻结（仅 R1D 作用域，不适用于 RM65）；本 CLI 当前真机后端为 RM65 `RobotInterface`，按 RM65 既有安全流程执行（见 [src/real/README.md §安全红线](../src/real/README.md#安全红线先读)）。`--speed` 默认 0.1、>1.0 拒绝（仅支持减速）。字段语义与三层速度防御见 [src/real/README.md §轨迹重演](../src/real/README.md#轨迹重演字段语义与真机重演) |
 | `trajectory_studio.py` | 轨迹交互式查看/编辑工具（CLI/TUI，可用 print 输出界面；用途与参数见脚本 docstring） |
 
-## R1D 单臂控制 + 双侧渲染入口（阶段 3 旧路径，保留兼容）
+## R1D 单臂控制 + 双侧渲染入口（共享 V12 管线；旧三件套入口已退休）
 
-> 2026-11-19 起新增 R1D×V12 共享管线入口（见下一节）。本节旧三件套路径仍可运行，
-> 产物为旧 `r1d_sim_episode_v1`；新工作请优先使用 R1D×V12 路径。
+> 2026-11-19 起 R1D 仿真统一走 R1D×V12 共享管线（见下一节）。S6 起旧固定任务
+> 入口（`--sim-task-config` / `r1d_fixed_ball_compat` 模式 / 旧
+> `run_r1d_episode` 分派）已退休，该 flag 现被 argparse 正常拒绝（退出码 2，不做
+> 自动翻译）。旧 `r1d_sim_episode_v1` 兼容投影仍由共享产物 writer 写出
+> （`r1d_episode.json`/`r1d_episode.npz`，帧语义不变）；历史基线配置
+> `configs/r1d_sim_{left,right}.yaml` 继续作为配置契约/历史读取保留。
 
-`scripts/rm65_mpc_v12.py` 同时是 R1-A7-D 单臂闭环仿真入口（实现委托 `src/sim/r1d_runner.py::run_r1d_episode`）。
-R1D 路径只接受 `--robot-config`/`--runtime-config`/`--sim-task-config`/`--output`/`--seed`/`--no-plot`/`--viewer`/`--log-level`（其中 `--seed`/`--no-plot`/`--viewer`/`--output`/`--log-level` 为共享基础参数，`--robot-config`/`--runtime-config`/`--sim-task-config` 为 R1D 专属配置项），其余 RM65 旧参数（`--serve-box`/`--position-mode`/`--async-replan`/`--fix-joint5`/`--dump-trajectory` 等）被拒绝（退出码 2）：
+`scripts/rm65_mpc_v12.py` 同时是 R1-A7-D 单臂闭环仿真入口，R1D 分支走共享 V12
+管线。R1D 路径接受 `--robot-config`/`--runtime-config`/`--task-config`/`--output`/
+`--seed`/`--no-plot`/`--viewer`/`--log-level`/`--racket-config`/`--task-overrides`
+（`--seed`/`--no-plot`/`--viewer`/`--output`/`--log-level` 为共享基础参数；
+`--robot-config`/`--runtime-config`/`--task-config` 为 R1D 配置项），其余 RM65 旧
+参数（`--fix-joint5`/`--dump-trajectory`/`--limits-config`/`--ablation` 等）被拒绝
+（退出码 2）；`--serve-box`/`--ball-speed`/`--no-bounce`/`--position-mode`/
+`--async-replan` 自 T4/T5 起为 R1D 共享能力。
 
 ```bash
 python scripts/rm65_mpc_v12.py \
   --robot-config configs/robots/r1d_right.yaml \
-  --runtime-config configs/robots/r1d_sim_runtime_right.yaml \
-  --sim-task-config configs/r1d_sim_right.yaml \
   --output results/r1d_episode_right --seed 42 --viewer
+# 显式原生任务文件（五顶层 schema；固定来球三字段）示例：
+#   --task-config configs/r1d_v12_fixed_right.yaml
 ```
 
 > 批处理/无头环境把 `--viewer` 换成 `--no-plot`（R1D 下仅表示不回放；`--viewer` 会阻塞到窗口关闭）。
 
-- 三份 YAML 必须显式给出，侧别（left/right）与路径一致，否则退出码 2。
+- 注册表已登记（如 `configs/robots/r1d_right.yaml`）时 runtime/task/球拍路径自动解析；显式给出时侧别（left/right）必须一致，否则退出码 2；未注册 profile 必须显式 `--runtime-config` + `--task-config`。
 - 模型为“单侧主动臂 + 对侧静态渲染臂”：右臂模板中左臂无关节/无执行器，只作为视觉挂件；`nq/nv/nu=7` 不变。两侧模板都带 RM65 checker 球场/白线与落地支撑柱。
-- 产物：`--output` 目录下 `r1d_episode.json`（schema `r1d_sim_episode_v1`：输入 SHA256、固定场景参数、hit/碰撞/耗时/指标）+ `r1d_episode.npz`（`X`(N+1,14)/`U`(N,7)/`ball_pos`/`ball_vel`(N+1,3)/`t`）。
+- 产物：`--output` 目录由同一工件事务一次发布——v2 规范产物 `v12_episode.json`/`v12_episode.npz`（`X`(N+1,14)/`U`(N,7)/`ball_pos`/`ball_vel`(N+1,3)/`time`，含 `artifact_commit.json` 清单）+ 旧 `r1d_sim_episode_v1` 兼容投影 `r1d_episode.json`/`r1d_episode.npz`（`X`/`U`/`ball_pos`/`ball_vel`/`t`，帧语义不变；兼容投影是同一执行事实的冻结视图，不是第二套积分）。
 - 可视化：加 `--viewer` 会在产物写完后用 MuJoCo 被动查看器循环回放（0.2× 慢放；窗口关闭后进程退出）。无图形环境时只记警告，不影响产物。
 - 固定可达案例（阶段 3 验收；冻结数值只在 **Linux x86_64 / Python FD 本机**成立，Windows/default 未复验 = pending-native，不得跨平台代填；路径相对 scenario 文件解析）：
-  - 右臂：`configs/scenarios/r1d_stage3_reachable.yaml`（右臂三路径、`seed 42`、`expected_hit_type: active`）。2026-11-25（B2/WP4 S5）起该案例恢复 **active 物理命中硬验收**：`tests/test_r1d_closed_loop.py::test_right_fixed_case_safety_and_deterministic` 断言 contact step 209、time 1.045 s、拍面 1.1019603124783244 m/s、`total_steps=safe_steps=222`、`mpc_done=true`、`failure_reason=null`、TCP 峰值 1.7861668（≤ 1.8）、同 seed 三次逐位一致。2026-11-24 的 `expected_hit_type: miss`（远段 JT 抢跑→规划侧安全停止、未触球）是当时的安全停止回归口径，保留为历史沿革，**不再代表当前期望**；`tests/test_r1d_v12_acceptance.py` 的 V12 两模式仍独立成立。
+  - 右臂：`configs/scenarios/r1d_stage3_reachable.yaml`（右臂三路径、`seed 42`、`expected_hit_type: active`）。2026-11-25（B2/WP4 S5）起该案例恢复 **active 物理命中硬验收**：`tests/test_r1d_closed_loop.py::test_right_fixed_case_safety_and_deterministic` 断言 contact step 209、time 1.045 s、拍面 1.1019603124783244 m/s、`total_steps=safe_steps=222`、`mpc_done=true`、`failure_reason=null`、已执行 TCP 速度不越 runtime 硬限 1.8 m/s、同 seed 三次逐位一致。**已知冻结差异（2026-12-09 迁移复验，保留原断言）**：V12 原生入口同条件实测首个物理接触为 210（总步 222、active、安全/收尾断言成立）；209 及下游冻结值不改写，该 node 会在 209 断言处失败，详见 [使用指南 §5.1](../docs/r1d_v12_usage.md#51-阶段-3-右臂固定案例原生-v12-入口)。2026-11-24 的 `expected_hit_type: miss`（远段 JT 抢跑→规划侧安全停止、未触球）是当时的安全停止回归口径，保留为历史沿革，**不再代表当前期望**；`tests/test_r1d_v12_acceptance.py` 的 V12 两模式仍独立成立。
   - 左臂（2026-12-02 已退出击球兼容验收）：原 `configs/scenarios/r1d_stage3_left_reachable.yaml` 与对应固定案例测试已删除，恢复基点为 `72cdbda`；左侧基础配置/模型/渲染仍可运行，但不承诺左侧击球结果。V12 共享管线（下一节）仍是**右臂主动、左臂渲染**。
-- 离线仿真口径：单回合首 plan 约 6–14 s、整回合 8–14 s（Python 有限差分后端）；2026-11-25 本机 S5 右固定案例实测首 plan ≈9.3 s、整回合 wall 10.7–12.7 s。均为离线量级，**不得称实时**。
+- 离线仿真口径：旧 r1d_runner 单臂入口历史记录为首 plan 约 6–14 s、整回合 8–14 s（Python 有限差分后端，2026-11-25 本机 S5 右固定案例首 plan ≈9.3 s、wall 10.7–12.7 s，历史参考）；V12 原生固定案例 2026-12-09 本机复验首 plan ≈11.9–12.2 s、整回合 wall ≈65–77 s（含 222 步主段与安全准入）。均为离线量级，**不得称实时**。
 - 左侧命令仍可运行（`--robot-config ... r1d_left.yaml` 等三份 left 配置），仅用于基础配置/渲染/通用数学验证；左臂击球兼容验收已于 2026-12-02 退出，论文/V12 验收口径以右臂为主（V12 共享管线左臂只渲染）。
 
 ## R1D × V12 Parity（阶段 4，2026-11-19）
@@ -147,8 +157,9 @@ python scripts/rm65_mpc_v12.py \
 `src/sim/configuration` → `v12_robot_adapter.py` → `src/sim/episode` → `src/sim/artifacts`
 共享管线；无需再传旧三件套（注册表自动指向 `r1d_v12_runtime_right.yaml`/`r1d_v12.yaml`/
 `blade100_v9_reference.yaml`）。`--serve-box/--ball-speed/--position-mode/--seed/--no-plot/
---async-replan/--racket-config/--task-overrides` 均可用于 R1D；旧 `--runtime-config/--sim-task-config`
-三件套仍兼容。
+--async-replan/--racket-config/--task-overrides` 均可用于 R1D；显式 runtime 仍可经
+`--runtime-config` 给出，任务覆盖用 `--task-config`（旧 `--sim-task-config` 三件套入口
+已于 S6 退休，被 argparse 拒绝）。
 
 ```bash
 # 固定案例（两模式真实 active）完整命令：见 docs/r1d_v12_usage.md §4

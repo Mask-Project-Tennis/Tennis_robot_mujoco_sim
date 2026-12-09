@@ -366,8 +366,8 @@ def _compute_world_offset(selection: ModelSelection, q_hit: np.ndarray,
                           tcp_hit: np.ndarray) -> np.ndarray | None:
     """计算回放世界系与模型根系的平移（R1D v12 回放记录的是场景世界坐标）。
 
-    模型 XML 只有机器人本体、根在原点；而 r1d_runner 产物里的关节/拍心轨迹都
-    在场景世界系（含底座平移）。用同一 hit 步的 FK 拍心与记录拍心之差作为常量
+    模型 XML 只有机器人本体、根在原点；而旧 Stage3 产物（已退休的 r1d_runner
+    写的 v1 产物）里的关节/拍心轨迹都在场景世界系（含底座平移）。用同一 hit 步的 FK 拍心与记录拍心之差作为常量
     平移，渲染前从球/拍心轨迹里减掉，才能让球轨迹与机械臂对齐。
     """
     if not selection.is_r1d:
@@ -477,8 +477,8 @@ def load_episode(path: str | Path, *, robot_config: Path | None = None,
             if "racket_pos" not in keys:
                 raise ValueError(
                     f"R1D 回放 NPZ 缺少 racket_pos（拍心轨迹）：{npz_path}；"
-                    "请改用 v12_episode.npz（含 racket_pos），或在 r1d_runner "
-                    "产物中补拍心轨迹")
+                    "请改用 v12_episode.npz（含 racket_pos）；旧 r1d_runner 入口已退休，"
+                    "其 v1 产物不再扩展")
             if "X" not in keys:
                 raise ValueError(f"R1D 回放 NPZ 缺少 X（关节轨迹）: {npz_path}")
             q_actual = np.asarray(npz["X"], dtype=float)[:, :selection.n_joints]

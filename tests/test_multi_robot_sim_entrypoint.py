@@ -1,26 +1,26 @@
-"""多机器人仿真入口测试 — V12 CLI 机器人选择分派 + run_r1d_episode。
+"""多机器人仿真入口测试 — V12 CLI 机器人选择分派 + R1D 原生任务路径。
 
-Task 3.10 TDD（先 RED 后 GREEN）。覆盖：
+覆盖（S6 起旧固定任务入口 ``--sim-task-config`` / 旧 ``run_r1d_episode``
+分派已退休）：
 
 1. V12 参数面（红线：RM65 缺省路径逐字不变）：
-   - 新参数 ``--robot-config/--runtime-config/--sim-task-config`` 缺省 None；
+   - 多机器人共享参数 ``--robot-config/--runtime-config/--task-config/
+     --output`` 缺省 None；旧 ``--sim-task-config`` 被 argparse 正常拒绝
+     （退出码 2，不自动翻译）；
    - 显式 ``configs/robots/rm65.yaml`` 与缺省等价（继续旧路径）；
-   - R1D 三件套缺一、rm65 配 R1D 配置、未支持 robot_id → 构造 runner 前
-     退出非零（退出码 2）；
-   - RM65 专属旧参数对 R1D 必须**拒绝**（不能接受后忽略），含 ``--fix-joint5``
-     点名；共享基础参数（seed/no-plot/output/log-level）明确支持；
-2. ``run_r1d_episode``：真实 R1D 左/右配置短回合 → JSON+NPZ 产物
-   （字段清单 + simulation-only 标记 + 两次固定参数运行逐位可复现），
-   side 由完整关节名前缀校验得出；
-3. import guard：r1d_runner 不依赖 ``src.real``（真机模块/SDK），
-   无 SDK 机器可运行。
+   - R1D 未注册 profile 缺显式 runtime/task、rm65 配 R1D 配置、未支持
+     robot_id → 构造 runner 前退出非零（退出码 2）；
+   - RM65 专属旧参数对 R1D 必须**拒绝**（不能接受后忽略），含
+     ``--fix-joint5`` 点名；共享基础参数（seed/no-plot/viewer/output/
+     log-level）明确支持；
+   - R1D 原生 ``--task-config`` 入口（fixed 任务文件/显式采样旗标冲突）；
+2. import guard：入口导入不拉入 ``src.real`` 真机模块/SDK，无 SDK 机器可运行；
+3. R1D 兼容投影帧契约：零步 NPZ（U(0,7)/X(1,14)）与 N/N+1 帧、simulation
+   标记由 V12 产物 writer 承担（旧 runner 短回合产物测试退休后的现行归属）。
 
-短回合 YAML 副本：测试基于仓库真实 ``configs/r1d_sim_{left,right}.yaml``
-生成 tmp 缩减副本（episode 步数/迭代预算削减、按侧保留来球到达所需规划
-视野、字段结构不变），不改生产 configs/。生产配置是配置契约的单源：本文件
-断言直接与 ``configs/r1d_sim_{left,right}.yaml`` 和
-``configs/robots/r1d_sim_runtime_{left,right}.yaml`` 比对（工作中心、来球
-初态、场景几何），不在测试里硬编码旧数值。
+配置单源：断言直接与 ``configs/robots/r1d_{left,right}.yaml``、
+``configs/robots/r1d_sim_runtime_{left,right}.yaml`` 比对（身份/侧别/来源），
+不在测试里硬编码旧 runner 数值。
 """
 
 from __future__ import annotations
@@ -44,82 +44,12 @@ PROFILE_LEFT = REPO_ROOT / "configs" / "robots" / "r1d_left.yaml"
 PROFILE_RIGHT = REPO_ROOT / "configs" / "robots" / "r1d_right.yaml"
 RUNTIME_LEFT = REPO_ROOT / "configs" / "robots" / "r1d_sim_runtime_left.yaml"
 RUNTIME_RIGHT = REPO_ROOT / "configs" / "robots" / "r1d_sim_runtime_right.yaml"
+# 旧 SimTask 任务文件（历史读取/身份基线；S6 起不再由 CLI 直接消费，
+# 仅用于断言旧参数被 argparse 拒绝时不读取该文件）
 TASK_LEFT = REPO_ROOT / "configs" / "r1d_sim_left.yaml"
-TASK_RIGHT = REPO_ROOT / "configs" / "r1d_sim_right.yaml"
+# S3 交付的 R1D 原生任务覆盖文件（含固定来球三字段）
+NATIVE_FIXED_TASK = REPO_ROOT / "configs" / "r1d_v12_fixed_right.yaml"
 PROFILE_RM65 = REPO_ROOT / "configs" / "robots" / "rm65.yaml"
-
-# run_r1d_episode 产物 JSON 必含的顶层键（Task 3.10 brief 清单）
-REQUIRED_JSON_KEYS = {
-    "schema", "simulation_only", "robot_id", "side", "joint_names",
-    "dt", "mode", "backend", "input_sha256", "provisional_fields",
-    "fixed_scene_params", "workspace", "ball_initial",
-    "episode", "hit", "metrics", "seed",
-}
-
-
-# 短回合副本保留的规划视野（步），按侧分别取值：
-# - 左：生产 task 的来球约 t≈0.442s≈88 步到达击球高度（见
-#   configs/r1d_sim_left.yaml 文件头抛物线验算），120 步（0.6s）覆盖到达。
-# - 右：生产 task 的来球是上抛弧线（v_z=+4.25 m/s），约 t≈1.05s≈210 步才
-#   到达工作中心高度（生产 total_horizon=320 步），短回合取 240 步（1.2s）
-#   覆盖到达并留余量。
-# find_hitting_point_physics 只在 remaining_horizon=total_horizon-step 内搜
-# 可达点：若把 total_horizon 压到来球到达步数以下，第 0 步即判
-# ball_unreachable、回合 0 步结束（2026-11-16 起点实测：total_steps=0、
-# X 仅 1 行）。episode 步数另行削减以控制测试耗时。
-_SHORT_HORIZON = 120
-_RIGHT_SHORT_HORIZON = 240
-
-
-def _short_task_copy(
-    tmp_path: Path,
-    source: Path,
-    *,
-    max_steps: int = 60,
-    total_horizon: int = _SHORT_HORIZON,
-    workspace_center: list[float] | None = None,
-    workspace_radius: float | None = None,
-) -> Path:
-    """基于真实 task YAML 生成短回合副本（仅削减步数/迭代，结构不变）。
-
-    Args:
-        tmp_path: 目标目录。
-        source: 仓库真实 task YAML（configs/r1d_sim_{left,right}.yaml）。
-        max_steps: 缩减后的 episode 步数上限。
-        total_horizon: 规划视野步数；默认 ``_SHORT_HORIZON``（左），右侧
-            lob 来球需传 ``_RIGHT_SHORT_HORIZON`` 以覆盖来球到达。
-        workspace_center: 可选工作空间中心覆盖（世界系 (3,)）。生产
-            configs 的中心本身可过 ``validate_workspace_against_model``；
-            该参数仅供需要构造临时可验证工作区的测试使用（如旧 schema
-            冒烟用初始拍心位置），不用于修正生产配置。
-        workspace_radius: 可选工作空间半径覆盖（m）；与中心一起构造临时
-            工作区（不改生产 YAML）。
-
-    Returns:
-        写出的 tmp YAML 路径（provisional 数值原样保留，缩减项仅限
-        episode 步数与规划迭代预算 —— 属测试耗时控制，非调参）。
-    """
-    data = yaml.safe_load(source.read_text(encoding="utf-8"))
-    data["max_steps"] = max_steps
-    if workspace_center is not None:
-        data["workspace_center"] = list(workspace_center)
-    if workspace_radius is not None:
-        data["workspace_radius"] = float(workspace_radius)
-    mpc = data["mpc_config"]
-    mpc.update(
-        total_horizon=total_horizon,  # 按侧保留来球到达视野（见上方常量注释）
-        fixed_horizon=40,             # 单次 iLQR 优化视野上限（测试耗时控制）
-        replan_interval=25,
-        max_iter_per_plan=2,
-        first_plan_iters=2,
-        near_plan_iters=2,
-        near_threshold=30,
-    )
-    solver = data["solver_config"]
-    solver.update(horizon=40, max_iter=3)  # 与 fixed_horizon 对齐
-    out = tmp_path / f"short_task_{source.stem}.yaml"
-    out.write_text(yaml.safe_dump(data, allow_unicode=True), encoding="utf-8")
-    return out
 
 
 def _make_d2_profile(tmp_path: Path) -> Path:
@@ -147,14 +77,16 @@ class TestV12LegacyArgface:
     """新参数不改变 RM65 缺省路径的参数面。"""
 
     def test_new_flags_default_none(self) -> None:
-        """四个新参数缺省 None → RM65 旧路径（缺省行为不变）。"""
+        """多机器人共享参数缺省 None；退休 flag 不再存在 → RM65 旧路径不变。"""
         import rm65_mpc_v12 as v12
 
         args = v12._build_parser().parse_args([])
         assert args.robot_config is None
         assert args.runtime_config is None
-        assert args.sim_task_config is None
+        assert args.task_config is None
         assert args.output is None
+        # S6：旧固定任务入口已退休，parser 不得再暴露该字段。
+        assert not hasattr(args, "sim_task_config")
 
     def test_legacy_defaults_unchanged_sample(self) -> None:
         """抽检关键旧参数缺省值（防手滑改动 RM65 参数面）。"""
@@ -172,7 +104,7 @@ class TestV12LegacyArgface:
 
 
 class TestV12RetiredFirstPlanFlightFlag:
-    """退休的首飞 CLI 开关按正常 argparse 参数错误失败，不静默忽略。"""
+    """退休的 CLI 开关按正常 argparse 参数错误失败，不静默忽略。"""
 
     def test_no_freeze_first_plan_is_unrecognized(
         self, capsys: pytest.CaptureFixture[str]
@@ -187,6 +119,21 @@ class TestV12RetiredFirstPlanFlightFlag:
         assert "unrecognized arguments" in stderr
         assert "--no-freeze-first-plan" in stderr
 
+    def test_sim_task_config_is_unrecognized(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """S6 退休的 --sim-task-config → 退出码 2 且 stderr 点名（不自动翻译）。"""
+        import rm65_mpc_v12 as v12
+
+        with pytest.raises(SystemExit) as exc:
+            v12._build_parser().parse_args(
+                ["--sim-task-config", str(TASK_LEFT)]
+            )
+        assert int(exc.value.code) == 2
+        stderr = capsys.readouterr().err
+        assert "unrecognized arguments" in stderr
+        assert "--sim-task-config" in stderr
+
 
 # ============================================================================
 #  2. V12 机器人选择分派（构造 runner 前退出非零）
@@ -194,7 +141,7 @@ class TestV12RetiredFirstPlanFlightFlag:
 
 
 class TestV12RobotSelection:
-    """_dispatch_robot_selection：rm65 继续旧路径，R1D 委托新 runner。"""
+    """_dispatch_robot_selection：rm65 继续旧路径，R1D 委托共享 V12 管线。"""
 
     @staticmethod
     def _dispatch(argv: list[str]) -> object:
@@ -214,26 +161,25 @@ class TestV12RobotSelection:
         assert self._dispatch(["--robot-config", str(PROFILE_RM65)]) is None
 
     def test_rm65_profile_with_runtime_config_rejected(self) -> None:
-        """rm65 profile + R1D 运行/任务配置 → 退出码 2（组合非法）。"""
+        """rm65 profile + R1D 运行配置 → 退出码 2（组合非法）。"""
         with pytest.raises(SystemExit) as exc:
             self._dispatch(
                 ["--robot-config", str(PROFILE_RM65),
-                 "--runtime-config", str(RUNTIME_LEFT),
-                 "--sim-task-config", str(TASK_LEFT)]
+                 "--runtime-config", str(RUNTIME_LEFT)]
             )
         assert int(exc.value.code) == 2
 
     def test_r1d_missing_runtime_config_exits_2(self) -> None:
-        """R1D 缺 --runtime-config → 退出码 2，消息指明缺 runtime。"""
+        """未注册 R1D profile 给原生 task 但缺 runtime → 退出码 2。"""
         with pytest.raises(SystemExit) as exc:
             self._dispatch(
                 ["--robot-config", str(PROFILE_LEFT),
-                 "--sim-task-config", str(TASK_LEFT)]
+                 "--task-config", str(NATIVE_FIXED_TASK)]
             )
         assert int(exc.value.code) == 2
 
     def test_r1d_missing_task_config_exits_2(self) -> None:
-        """R1D 缺 --sim-task-config → 退出码 2，消息指明缺 task。"""
+        """未注册 R1D profile 只给 runtime（无 task/注册表）→ 退出码 2。"""
         with pytest.raises(SystemExit) as exc:
             self._dispatch(
                 ["--robot-config", str(PROFILE_LEFT),
@@ -248,9 +194,9 @@ class TestV12RobotSelection:
         assert int(exc.value.code) == 2
 
     def test_task_config_without_robot_config_exits_2(self) -> None:
-        """--sim-task-config 单独给出（无 --robot-config）→ 退出码 2。"""
+        """--task-config 单独给出（无 --robot-config）→ 退出码 2。"""
         with pytest.raises(SystemExit) as exc:
-            self._dispatch(["--sim-task-config", str(TASK_LEFT)])
+            self._dispatch(["--task-config", str(NATIVE_FIXED_TASK)])
         assert int(exc.value.code) == 2
 
     def test_missing_profile_file_exits_2(
@@ -260,8 +206,7 @@ class TestV12RobotSelection:
         with pytest.raises(SystemExit) as exc:
             self._dispatch(
                 ["--robot-config", str(tmp_path / "no_such.yaml"),
-                 "--runtime-config", str(RUNTIME_LEFT),
-                 "--sim-task-config", str(TASK_LEFT)]
+                 "--runtime-config", str(RUNTIME_LEFT)]
             )
         assert int(exc.value.code) == 2
 
@@ -270,17 +215,18 @@ class TestV12RobotSelection:
         with pytest.raises(SystemExit) as exc:
             self._dispatch(
                 ["--robot-config", str(_make_d2_profile(tmp_path)),
-                 "--runtime-config", str(RUNTIME_LEFT),
-                 "--sim-task-config", str(TASK_LEFT)]
+                 "--runtime-config", str(RUNTIME_LEFT)]
             )
         assert int(exc.value.code) == 2
 
 
 class TestV12R1dExclusiveFlagsRejected:
-    """RM65 专属旧参数对 R1D 必须拒绝（不能接受后忽略）。"""
+    """RM65 专属旧参数对 R1D 必须拒绝（不能接受后忽略）。
 
-    _BASE = ["--robot-config", "@PROFILE", "--runtime-config", "@RUNTIME",
-             "--sim-task-config", "@TASK"]
+    ``--serve-box/--ball-speed/--no-bounce/--position-mode/--async-replan``
+    自 T4/T5 起是 R1D 共享能力（见 tests/test_v12_shared_pipeline.py），不再
+    属于"RM65 专属拒绝"清单；此处只覆盖仍专属 RM65 的参数。
+    """
 
     @staticmethod
     def _dispatch(argv_extra: list[str]) -> None:
@@ -289,7 +235,6 @@ class TestV12R1dExclusiveFlagsRejected:
         base = [
             "--robot-config", str(PROFILE_LEFT),
             "--runtime-config", str(RUNTIME_LEFT),
-            "--sim-task-config", str(TASK_LEFT),
         ]
         parser = v12._build_parser()
         argv = base + argv_extra
@@ -299,17 +244,14 @@ class TestV12R1dExclusiveFlagsRejected:
     @pytest.mark.parametrize(
         "extra",
         [
-            ["--serve-box"],
             ["--fix-joint5"],                       # brief 点名：明确拒绝
-            ["--ball-speed", "7"],
             ["--dump-trajectory", "x.npz"],
-            ["--position-mode"],
             ["--limits-config", "configs/real_robot.yaml"],
             ["--ablation", "none"],
         ],
     )
     def test_rm65_exclusive_flag_rejected(self, extra: list[str]) -> None:
-        """每个 RM65 专属参数与 R1D 三件套同给 → 退出码 2 且点名该参数。"""
+        """每个 RM65 专属参数与 R1D 配置同给 → 退出码 2 且点名该参数。"""
         with pytest.raises(SystemExit) as exc:
             self._dispatch(extra)
         assert int(exc.value.code) == 2
@@ -334,7 +276,6 @@ class TestV12R1dExclusiveFlagsRejected:
         base = [
             "--robot-config", str(PROFILE_LEFT),
             "--runtime-config", str(RUNTIME_LEFT),
-            "--sim-task-config", str(TASK_LEFT),
         ]
         parser = v12._build_parser()
         argv = base + extra
@@ -352,7 +293,6 @@ class TestV12R1dExclusiveFlagsRejected:
         argv = [
             "--robot-config", str(PROFILE_LEFT),
             "--runtime-config", str(RUNTIME_LEFT),
-            "--sim-task-config", str(TASK_LEFT),
             "--fix-joint5"
         ]
         parser = v12._build_parser()
@@ -367,90 +307,94 @@ class TestV12R1dExclusiveFlagsRejected:
 
 
 class TestV12SharedFlagsAccepted:
-    """共享基础参数（seed/no-plot/viewer/output/log-level）对 R1D 明确支持。"""
+    """共享基础参数（seed/no-plot/viewer/output/log-level）对 R1D 明确支持。
 
-    def test_shared_flags_reach_runner(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    S6 起 R1D 只走共享 V12 管线（注册表 runtime/task + 原生任务覆盖），旧
+    ``run_r1d_episode`` 分派已退休；这里验证共享参数真正进入解析后的
+    ``ResolvedV12Config``，而不是被旧 runner 接受后忽略。
+    """
+
+    @staticmethod
+    def _patch_overlay(
+        monkeypatch: pytest.MonkeyPatch, captured: dict[str, object]
     ) -> None:
-        """三件套 + 共享参数 → run_r1d_episode 被调用，退出码 0。"""
+        """替换 overlay 分支的重资产调用（只验证配置解析与分派返回值）。"""
+        from types import SimpleNamespace
+
         import rm65_mpc_v12 as v12
 
-        calls: dict[str, object] = {}
+        def _fake_run(config: object, **kwargs: object) -> object:
+            captured["config"] = config
+            captured["run_kwargs"] = kwargs
+            return SimpleNamespace(
+                metrics={"execution_outcome": "completed", "status": "ok"}
+            )
 
-        def _fake_run(
-            profile_path: Path,
-            runtime_path: Path,
-            task_path: Path,
-            output_dir: Path,
-            *,
-            seed: int | None = None,
-            viewer: bool = False,
-        ) -> dict:
-            calls["profile"] = profile_path
-            calls["runtime"] = runtime_path
-            calls["task"] = task_path
-            calls["output"] = output_dir
-            calls["viewer"] = viewer
-            return {"hit": {"type": "miss"}, "episode": {"total_steps": 0}}
+        def _fake_write(result: object, output_dir: Path) -> dict[str, object]:
+            captured["written"] = output_dir
+            return {"hit": {"type": "miss"}, "episode": {}}
 
-        monkeypatch.setattr(v12, "run_r1d_episode", _fake_run)
+        monkeypatch.setattr(v12, "run_v12_episode", _fake_run)
+        monkeypatch.setattr(v12, "write_v12_r1d_artifacts", _fake_write)
+        monkeypatch.setattr(v12, "_print_r1d_result", lambda *a, **k: None)
+        monkeypatch.setattr(v12, "_view_r1d_overlay", lambda *a, **k: None)
+
+    def test_shared_flags_enter_resolved_config(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """注册表 profile + 共享参数 → 进入 ResolvedV12Config，退出码 0。"""
+        import rm65_mpc_v12 as v12
+
+        captured: dict[str, object] = {}
+        self._patch_overlay(monkeypatch, captured)
         out_dir = tmp_path / "r1d_out"
         parser = v12._build_parser()
         argv = [
-            "--robot-config", str(PROFILE_LEFT),
-            "--runtime-config", str(RUNTIME_LEFT),
-            "--sim-task-config", str(TASK_LEFT),
+            "--robot-config", str(PROFILE_RIGHT),
             "--seed", "42", "--no-plot", "--viewer", "--log-level", "WARNING",
-            "--output", str(out_dir)
+            "--output", str(out_dir),
         ]
         args = parser.parse_args(argv)
         rc = v12._dispatch_robot_selection(parser, args, argv)
         assert rc == 0
-        assert calls["profile"] == PROFILE_LEFT
-        assert calls["runtime"] == RUNTIME_LEFT
-        assert calls["task"] == TASK_LEFT
-        assert calls["output"] == out_dir
-        assert calls["viewer"] is True
+        config = captured["config"]
+        assert Path(config.output_dir) == out_dir.resolve()
+        assert int(config.seed) == 42
+        assert bool(config.viewer) is True
+        assert Path(captured["written"]) == out_dir.resolve()
 
     def test_default_output_dir_resolved(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """未给 --output 时使用缺省 results/r1d_sim 目录（仍进 runner）。"""
+        """未给 --output 时缺省 results/r1d_sim（仍进入 overlay 分派）。"""
         import rm65_mpc_v12 as v12
 
-        calls: dict[str, object] = {}
-
-        def _fake_run(*args: object, **kwargs: object) -> dict:
-            calls["output"] = args[3]
-            return {}
-
-        monkeypatch.setattr(v12, "run_r1d_episode", _fake_run)
+        captured: dict[str, object] = {}
+        self._patch_overlay(monkeypatch, captured)
         parser = v12._build_parser()
-        argv = [
-            "--robot-config", str(PROFILE_LEFT),
-            "--runtime-config", str(RUNTIME_LEFT),
-            "--sim-task-config", str(TASK_LEFT)
-        ]
+        argv = ["--robot-config", str(PROFILE_RIGHT)]
         args = parser.parse_args(argv)
         rc = v12._dispatch_robot_selection(parser, args, argv)
         assert rc == 0
-        assert Path(calls["output"]).name == "r1d_sim"
+        assert Path(captured["config"].output_dir).name == "r1d_sim"
 
 
-class TestV12SideMismatchExitsBeforeRunner:
-    """profile 侧别错配在构造 runner（环境/求解器）前退出非零。"""
+class TestV12SideMismatchExitsBeforeConfig:
+    """profile/runtime 侧别错配在构造环境（runner）前以退出码 2 结束。"""
 
-    def test_left_profile_right_task_exits_2_before_env(
-        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    def test_left_profile_right_runtime_exits_2_before_env(
+        self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """left profile 配 right task → 退出码 2，且环境工厂未被调用。
+        """left profile 配 right runtime → 退出码 2，环境/runner 未被构造。
 
-        失败路径会尽力写 ``execution_failure.json``（生产行为）；这里显式
-        传 ``--output`` 到 ``tmp_path``，避免测试把审计记录写进仓库
-        ``results/r1d_sim``。
+        身份/侧别校验在 runner 配置解析阶段完成（显式 runtime 与 profile
+        关节序不一致即拒绝）；本节点与 ``test_v12_config.py`` 的
+        ``test_r1d_runtime_side_mismatch_fails`` 同源，只是验证 CLI 分派
+        把它转换为退出码 2。
         """
         import rm65_mpc_v12 as v12
-        import src.sim.r1d_runner as r1d_runner_mod
+
+        import src.sim.robot_adapters.r1d as r1d_adapter_mod
 
         builds = {"n": 0}
 
@@ -459,458 +403,18 @@ class TestV12SideMismatchExitsBeforeRunner:
             raise AssertionError("侧别错配不得进入环境构造")
 
         monkeypatch.setattr(
-            r1d_runner_mod, "build_r1d_environments", _spy_build
+            r1d_adapter_mod, "build_r1d_environments", _spy_build
         )
         parser = v12._build_parser()
         argv = [
             "--robot-config", str(PROFILE_LEFT),
-            "--runtime-config", str(RUNTIME_LEFT),
-            "--sim-task-config", str(TASK_RIGHT),
-            "--output", str(tmp_path / "side_mismatch_out"),
+            "--runtime-config", str(RUNTIME_RIGHT),
         ]
         args = parser.parse_args(argv)
         with pytest.raises(SystemExit) as exc:
             v12._dispatch_robot_selection(parser, args, argv)
         assert int(exc.value.code) == 2
         assert builds["n"] == 0
-        # 失败审计记录必须落在显式 --output 下，而不是仓库 results/
-        assert (
-            tmp_path / "side_mismatch_out" / "execution_failure.json"
-        ).is_file()
-
-
-# ============================================================================
-#  3. run_r1d_episode：拒绝语义（构造环境前）
-# ============================================================================
-
-
-class TestRunR1dEpisodeRejections:
-    """配置身份/侧别错误在重资产构造前抛 ValueError。"""
-
-    def test_non_r1d_profile_rejected(self) -> None:
-        """rm65 profile 进入 R1D runner → ValueError（点名 robot_id）。"""
-        from src.sim.r1d_runner import run_r1d_episode
-
-        with pytest.raises(ValueError, match="rm65"):
-            run_r1d_episode(
-                PROFILE_RM65, RUNTIME_LEFT, TASK_LEFT, Path("unused")
-            )
-
-    def test_side_mismatch_rejected_before_env_build(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """left profile + right task → ValueError，build_r1d_environments 0 次。"""
-        import src.sim.r1d_runner as r1d_runner_mod
-        from src.sim.r1d_runner import run_r1d_episode
-
-        builds = {"n": 0}
-
-        def _spy_build(*args: object, **kwargs: object) -> object:
-            builds["n"] += 1
-            raise AssertionError("侧别错配不得进入环境构造")
-
-        monkeypatch.setattr(
-            r1d_runner_mod, "build_r1d_environments", _spy_build
-        )
-        with pytest.raises(ValueError, match="joint_names"):
-            run_r1d_episode(
-                PROFILE_LEFT, RUNTIME_LEFT, TASK_RIGHT, Path("unused")
-            )
-        assert builds["n"] == 0
-
-    def test_runtime_side_mismatch_rejected(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """left profile + right runtime → ValueError，环境工厂 0 次。"""
-        import src.sim.r1d_runner as r1d_runner_mod
-        from src.sim.r1d_runner import run_r1d_episode
-
-        builds = {"n": 0}
-        monkeypatch.setattr(
-            r1d_runner_mod, "build_r1d_environments",
-            lambda *a, **k: builds.__setitem__("n", builds["n"] + 1),
-        )
-        with pytest.raises(ValueError):
-            run_r1d_episode(
-                PROFILE_LEFT, RUNTIME_RIGHT, TASK_LEFT, Path("unused")
-            )
-        assert builds["n"] == 0
-
-    def test_missing_task_file_raises(self) -> None:
-        """task YAML 不存在 → FileNotFoundError（入口层转退出非零）。"""
-        from src.sim.r1d_runner import run_r1d_episode
-
-        with pytest.raises(FileNotFoundError):
-            run_r1d_episode(
-                PROFILE_LEFT, RUNTIME_LEFT,
-                Path("no_such_task.yaml"), Path("unused")
-            )
-
-    def test_rm65_only_mpc_keys_rejected(
-        self, tmp_path: Path
-    ) -> None:
-        """task mpc_config 含 RM65 专属键（如 fix_joint5_angle）→ ValueError。"""
-        from src.sim.r1d_runner import run_r1d_episode
-
-        task = _short_task_copy(tmp_path, TASK_LEFT)
-        data = yaml.safe_load(task.read_text(encoding="utf-8"))
-        data["mpc_config"]["fix_joint5_angle"] = 0.1
-        task.write_text(yaml.safe_dump(data), encoding="utf-8")
-        with pytest.raises(ValueError, match="fix_joint5"):
-            run_r1d_episode(
-                PROFILE_LEFT, RUNTIME_LEFT, task, tmp_path / "out"
-            )
-
-
-# ============================================================================
-#  4. R1D 回放（无显示环境用 fake viewer 验证状态写入）
-# ============================================================================
-
-
-class TestR1dReplay:
-    """R1D --viewer 回放函数：逐帧写状态并同步，不触碰真实窗口。"""
-
-    def test_replay_writes_arm_and_ball_frames(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """fake viewer 下至少写入一帧关节/球状态，并退出循环。"""
-        import mujoco.viewer
-        from src.sim.r1d_runner import _replay_r1d_episode
-
-        class _Cam:
-            def __init__(self) -> None:
-                self.distance = 0.0
-                self.elevation = 0.0
-                self.azimuth = 0.0
-                self.lookat = [0.0, 0.0, 0.0]
-
-        class _Viewer:
-            def __init__(self) -> None:
-                self.cam = _Cam()
-                self.checks = 0
-                self.synced = 0
-
-            def __enter__(self) -> "_Viewer":
-                return self
-
-            def __exit__(self, *args: object) -> bool:
-                return False
-
-            def is_running(self) -> bool:
-                self.checks += 1
-                return self.checks <= 4
-
-            def sync(self) -> None:
-                self.synced += 1
-
-        class _Execution:
-            model = object()
-            data = object()
-
-            def __init__(self) -> None:
-                self.arm: list[np.ndarray] = []
-                self.ball: list[tuple[np.ndarray, np.ndarray]] = []
-
-            def set_arm_state(self, x: np.ndarray) -> None:
-                self.arm.append(np.array(x))
-
-            def set_ball_state(
-                self, pos: np.ndarray, vel: np.ndarray
-            ) -> None:
-                self.ball.append((np.array(pos), np.array(vel)))
-
-        fake_viewer = _Viewer()
-        monkeypatch.setattr(
-            mujoco.viewer, "launch_passive",
-            lambda model, data: fake_viewer,
-        )
-        execution = _Execution()
-        _replay_r1d_episode(
-            execution,
-            np.zeros((3, 14)),
-            np.zeros((3, 3)),
-            np.zeros((3, 3)),
-            0.01,
-            speed=1000.0,
-        )
-        assert execution.arm
-        assert execution.ball
-        assert fake_viewer.synced >= 1
-
-
-# ============================================================================
-#  5. run_r1d_episode：短回合产物（JSON + NPZ）
-# ============================================================================
-
-
-class TestRunR1dEpisodeOutputs:
-    """真实 R1D 配置短回合：产物字段、标记与可复现性。"""
-
-    @pytest.fixture(scope="class")
-    def left_short_episode(
-        self, tmp_path_factory: pytest.TempPathFactory
-    ) -> dict:
-        """跑一次左侧短回合（真实全链：规划/安全/执行/接触判定）。
-
-        class 级共享：两个测试类（字段/复现）复用同一次运行的结果目录。
-        """
-        from src.sim.r1d_runner import run_r1d_episode
-
-        tmp = tmp_path_factory.mktemp("r1d_left_short")
-        task = _short_task_copy(tmp, TASK_LEFT)
-        result = run_r1d_episode(
-            PROFILE_LEFT, RUNTIME_LEFT, task, tmp / "out", seed=7
-        )
-        return {"result": result, "out_dir": tmp / "out", "task": task}
-
-    def test_json_fields_complete(
-        self, left_short_episode: dict
-    ) -> None:
-        """JSON 产物字段覆盖 brief 清单，且标记 simulation-only。"""
-        out_dir: Path = left_short_episode["out_dir"]
-        json_path = out_dir / "r1d_episode.json"
-        assert json_path.is_file()
-        import json
-
-        payload = json.loads(json_path.read_text(encoding="utf-8"))
-        missing = REQUIRED_JSON_KEYS - set(payload)
-        assert not missing, f"JSON 缺字段: {missing}"
-        # 标记：新输出 simulation-only（不作真机轨迹承诺）
-        assert payload["simulation_only"] is True
-        # 身份与侧别（side 由完整关节名校验得出）
-        assert payload["robot_id"] == "unitree_r1d"
-        assert payload["side"] == "left"
-        assert payload["joint_names"][0] == "left_shoulder_pitch_joint"
-        assert len(payload["joint_names"]) == 7
-        # 模式/后端/步长
-        assert payload["mode"] == "torque"
-        assert "python" in payload["backend"]["effective"]
-        assert payload["dt"] == pytest.approx(0.005)
-        # 输入哈希与 provisional 标记
-        sha = payload["input_sha256"]
-        assert {"profile_yaml", "runtime_yaml", "task_yaml",
-                "model_template"} <= set(sha)
-        for name, digest in sha.items():
-            assert isinstance(digest, str) and len(digest) == 64, (
-                f"{name} 应为 SHA256 十六进制摘要"
-            )
-            int(digest, 16)  # 非法十六进制在此抛 ValueError
-        assert "dt" in payload["provisional_fields"]
-        # 工作区/来球初态：直接与生产 task 单源比对（不在测试里硬编码旧值）
-        task_yaml = yaml.safe_load(TASK_LEFT.read_text(encoding="utf-8"))
-        assert payload["workspace"]["center"] == pytest.approx(
-            task_yaml["workspace_center"]
-        )
-        assert payload["workspace"]["radius"] == pytest.approx(
-            task_yaml["workspace_radius"]
-        )
-        assert payload["ball_initial"]["position"] == pytest.approx(
-            task_yaml["initial_ball_position"]
-        )
-        assert payload["ball_initial"]["velocity"] == pytest.approx(
-            task_yaml["initial_ball_velocity"]
-        )
-        # 固定场景几何：直接与生产 runtime 单源比对。底座 z 在 20397eb
-        # 由 1.0 下移到 0.155（本任务核心更正），故不能再硬编码 1.0。
-        runtime_yaml = yaml.safe_load(
-            RUNTIME_LEFT.read_text(encoding="utf-8")
-        )
-        runtime_scene = runtime_yaml["scene"]
-        scene = payload["fixed_scene_params"]
-        assert scene["base_position"] == pytest.approx(
-            runtime_scene["base_position"]
-        )
-        assert scene["racket_radius"] == pytest.approx(
-            runtime_scene["racket_radius"]
-        )
-        assert scene["torso_half_size"] == pytest.approx(
-            runtime_scene["torso_half_size"]
-        )
-        # 接触类型/时刻/速度 + 规划耗时 + 失败原因字段（brief 输出清单逐项）
-        assert {"type", "step", "time_s", "racket_face_speed"} <= set(
-            payload["hit"]
-        )
-        assert {"max_steps", "total_steps", "safe_steps", "first_plan_ms",
-                "failure_reason"} <= set(payload["episode"])
-        # episode 与接触记录
-        assert 0 < payload["episode"]["total_steps"] <= 60
-        assert payload["hit"]["type"] in ("active", "passive", "miss")
-        assert isinstance(payload["hit"]["step"], int)
-        # 拍速：发生接触时为 float，未触球时为 None（如实记录，不造 0）
-        assert payload["hit"]["racket_face_speed"] is None or isinstance(
-            payload["hit"]["racket_face_speed"], float
-        )
-
-    def test_npz_series_shapes(
-        self, left_short_episode: dict
-    ) -> None:
-        """NPZ 时间序列：X/U/ball 形状对齐且数值有限。"""
-        import numpy as np
-
-        npz_path: Path = left_short_episode["out_dir"] / "r1d_episode.npz"
-        assert npz_path.is_file()
-        data = np.load(npz_path)
-        assert set(data.files) >= {"X", "U", "ball_pos", "ball_vel", "t"}
-        X, U = data["X"], data["U"]
-        ball_pos, ball_vel, t = data["ball_pos"], data["ball_vel"], data["t"]
-        assert X.ndim == 2 and X.shape[1] == 14
-        assert U.ndim == 2 and U.shape[1] == 7
-        assert U.shape[0] == X.shape[0] - 1
-        assert ball_pos.shape == (X.shape[0], 3)
-        assert ball_vel.shape == (X.shape[0], 3)
-        assert t.shape == (X.shape[0],)
-        assert bool(np.all(np.isfinite(X)))
-        assert bool(np.all(np.isfinite(U)))
-        assert t[0] == pytest.approx(0.0)
-        assert t[1] - t[0] == pytest.approx(0.005)
-
-    def test_result_dict_json_serializable(
-        self, left_short_episode: dict
-    ) -> None:
-        """返回值可直接 json.dumps（契约：JSON 可序列化指标）。"""
-        import json
-
-        result: dict = left_short_episode["result"]
-        text = json.dumps(result, ensure_ascii=False)
-        assert "unitree_r1d" in text
-
-    def test_side_right_resolved(self, tmp_path: Path) -> None:
-        """右侧生产配置运行 → side == "right"（由 joint_names 前缀校验）。
-
-        配置单源：直接使用生产 ``configs/r1d_sim_right.yaml`` +
-        ``r1d_sim_runtime_right.yaml``，不覆盖工作中心。右臂底座在世界系
-        x=-12.5，生产中心 [-11.75, -0.9, 1.25]（基座前 0.75m、全尺寸球拍）
-        同侧；该中心/半径 0.8m 在真实模型上可通过
-        ``validate_workspace_against_model`` 与 ``MPCController`` 构造校验
-        （实测：肩世界 [-12.441, -0.886, 1.357]，中心距肩 0.699m，IK 解全部
-        落在 jnt_range 内）。旧测试里的左臂坐标系中心 [0.25, -0.10, 1.35]
-        是过期夹具，已删除。
-
-        规划视野按实际合同取 240 步（``_RIGHT_SHORT_HORIZON``）：右侧来球
-        是上抛弧线（v_z=+4.25 m/s，自 z=2.2m），约 t≈1.05s≈210 步才降到
-        中心高度 1.25m（生产 total_horizon=320）；短回合若沿用左侧 120 步
-        视野，第 0 步即判 ball_unreachable、回合 0 步结束，测不到真实执行链。
-        """
-        from src.sim.r1d_runner import run_r1d_episode
-
-        task = _short_task_copy(
-            tmp_path, TASK_RIGHT, max_steps=30,
-            total_horizon=_RIGHT_SHORT_HORIZON,
-        )
-        result = run_r1d_episode(
-            PROFILE_RIGHT, RUNTIME_RIGHT, task, tmp_path / "out_r"
-        )
-        assert result["side"] == "right"
-        assert result["joint_names"][0] == "right_shoulder_pitch_joint"
-        # 产物工作区/来球字段回显生产配置（单源，不在测试里另写一份数值）
-        task_yaml = yaml.safe_load(TASK_RIGHT.read_text(encoding="utf-8"))
-        assert result["workspace"]["center"] == pytest.approx(
-            task_yaml["workspace_center"]
-        )
-        assert result["workspace"]["radius"] == pytest.approx(
-            task_yaml["workspace_radius"]
-        )
-        assert result["ball_initial"]["position"] == pytest.approx(
-            task_yaml["initial_ball_position"]
-        )
-
-    def test_two_identical_runs_reproducible_bitwise(
-        self, tmp_path: Path
-    ) -> None:
-        """固定参数执行两次短回合：字段/数组逐位一致（同 seed）。
-
-        短回合保留 120 步规划视野、实际执行 40 步（球在生产初态下可达，
-        首个规划成功），确保复现性断言作用在非零多步的 X/U/ball 序列上，
-        而不是"第 0 步即 ball_unreachable"的空回合。
-        """
-        import json
-
-        import numpy as np
-
-        from src.sim.r1d_runner import run_r1d_episode
-
-        task = _short_task_copy(tmp_path, TASK_LEFT, max_steps=40)
-        out1, out2 = tmp_path / "run1", tmp_path / "run2"
-        r1 = run_r1d_episode(PROFILE_LEFT, RUNTIME_LEFT, task, out1, seed=3)
-        r2 = run_r1d_episode(PROFILE_LEFT, RUNTIME_LEFT, task, out2, seed=3)
-
-        # NPZ 数组逐位一致（MuJoCo/FD 确定性，无随机源）
-        d1 = np.load(out1 / "r1d_episode.npz")
-        d2 = np.load(out2 / "r1d_episode.npz")
-        assert set(d1.files) == set(d2.files)
-        for key in d1.files:
-            assert np.array_equal(d1[key], d2[key]), f"数组 {key} 不逐位一致"
-
-        # JSON 确定性字段一致（排除墙钟耗时等非确定字段）
-        j1 = json.loads((out1 / "r1d_episode.json").read_text(encoding="utf-8"))
-        j2 = json.loads((out2 / "r1d_episode.json").read_text(encoding="utf-8"))
-        for field in ("robot_id", "side", "joint_names", "dt", "mode",
-                      "backend", "input_sha256", "provisional_fields",
-                      "fixed_scene_params", "workspace", "ball_initial",
-                      "hit", "seed"):
-            assert j1[field] == j2[field], f"JSON 字段 {field} 不一致"
-        assert j1["episode"]["total_steps"] == j2["episode"]["total_steps"]
-        assert r1["hit"] == r2["hit"]
-
-    def test_failure_reason_recorded_when_no_progress(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """首个执行步被安全滤波拒绝（球可达）→ failure_reason=safety_filter_stop。
-
-        来球在 120 步规划视野内可达（首个规划成功、不触发 ball_unreachable），
-        随后注入"恒不安全"的滤波替身，确保停止来自安全拒绝分支而非
-        "球不可达"提前结束；零执行步时 NPZ 仍写入初态一帧（U 为 0 行，
-        其余四类各 1 帧，球速首帧即任务配置的环境初速）。
-        """
-        import numpy as np
-
-        import src.sim.r1d_runner as r1d_runner_mod
-        from src.sim.r1d_runner import run_r1d_episode
-
-        class _AlwaysUnsafe:
-            """恒不安全的安全滤波替身（停止分支可观察性）。"""
-
-            def filter(self, u_cmd: np.ndarray, arm_state: np.ndarray):
-                """恒拒绝。"""
-                return np.asarray(u_cmd), False
-
-        # 最小侵入：替换 r1d_runner 命名空间的 PredictiveSafetyFilter 构造
-        original_cls = r1d_runner_mod.PredictiveSafetyFilter
-
-        def _fake_filter(*args: object, **kwargs: object) -> object:
-            return _AlwaysUnsafe()
-
-        monkeypatch.setattr(
-            r1d_runner_mod, "PredictiveSafetyFilter", _fake_filter
-        )
-        try:
-            task = _short_task_copy(tmp_path, TASK_LEFT, max_steps=20)
-            result = run_r1d_episode(
-                PROFILE_LEFT, RUNTIME_LEFT, task, tmp_path / "out_f"
-            )
-        finally:
-            monkeypatch.setattr(
-                r1d_runner_mod, "PredictiveSafetyFilter", original_cls
-            )
-        assert result["episode"]["safe_steps"] == 0
-        assert result["episode"]["failure_reason"] == "safety_filter_stop"
-        assert result["hit"]["type"] == "miss"
-        # 零执行步仍保留初态一帧：球速首帧必须精确等于该任务配置的初速。
-        with np.load(tmp_path / "out_f" / "r1d_episode.npz") as data:
-            assert data["U"].shape == (0, 7)
-            assert data["X"].shape == (1, 14)
-            assert data["ball_pos"].shape == (1, 3)
-            assert data["ball_vel"].shape == (1, 3)
-            assert data["t"].shape == (1,)
-            assert float(data["t"][0]) == 0.0
-            task_yaml = yaml.safe_load(task.read_text(encoding="utf-8"))
-            expected_v0 = np.asarray(
-                task_yaml["initial_ball_velocity"], dtype=np.float64
-            )
-            assert np.array_equal(data["ball_vel"][0], expected_v0), (
-                "零步 NPZ 球速首帧应精确等于任务配置初速："
-                f"{data['ball_vel'][0]!r} vs {expected_v0!r}"
-            )
 
 
 # ============================================================================
@@ -921,55 +425,16 @@ class TestRunR1dEpisodeOutputs:
 class TestImportGuard:
     """入口不导入真实 SDK、不开放 unitree 真机入口。"""
 
-    def test_r1d_runner_source_has_no_real_import(self) -> None:
-        """r1d_runner 源码不含 src.real import（契约：不连接 real 模块）。"""
-        source = (REPO_ROOT / "src" / "sim" / "r1d_runner.py").read_text(
-            encoding="utf-8"
-        )
-        assert "src.real" not in source
-        assert "robot_interface" not in source
-        assert "RobotInterface" not in source
-
-    def test_r1d_runner_importable_with_real_blocked(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """把 src.real.* 全部置为不可导入后，r1d_runner 仍可正常 import。"""
-        import importlib
-
-        class _Blocker:
-            """按前缀阻断 import 的 meta_path 钩子。"""
-
-            def find_module(self, fullname: str, path: object = None):
-                """阻断 src.real.* 的查找。"""
-                if fullname.startswith("src.real"):
-                    return self
-                return None
-
-            def load_module(self, fullname: str):
-                """阻断时抛 ImportError。"""
-                raise ImportError(f"测试阻断: {fullname}")
-
-        blocker = _Blocker()
-        monkeypatch.setattr(sys, "meta_path", [blocker, *sys.meta_path])
-        # 移除已导入的 r1d_runner 强制重导入
-        saved = sys.modules.pop("src.sim.r1d_runner", None)
-        try:
-            module = importlib.import_module("src.sim.r1d_runner")
-            assert callable(module.run_r1d_episode)
-        finally:
-            if saved is not None:
-                sys.modules["src.sim.r1d_runner"] = saved
-
     def test_v12_import_does_not_pull_sdk(self) -> None:
-        """子进程隔离：全新解释器 import 入口 → 不拉入真机 SDK/real_runner。
+        """子进程隔离：全新解释器 import 入口 → 不拉入真机 SDK/real 实现。
 
         同一 pytest 进程收集 tests/test_robot_profile_entrypoint.py 时会
         import run_real_robot（其模块级导入 src.real.real_runner），
         令本进程 sys.modules 检查受收集污染——即使被测入口本身不导入。
         改用独立解释器验证（等价"无 SDK 机器直接运行入口"的真实条件）：
-        子进程 import V12 入口 + R1D 运行器后，sys.modules 不得出现
-        src.real.robot_interface / src.real.real_runner（含 ``src.real.rm65`` 子包同名
-        实现模块）及 SDK 根模块。
+        子进程 import V12 入口 + R1D 共享管线/产物写入模块后，sys.modules
+        不得出现 src.real.robot_interface / src.real.real_runner（含
+        ``src.real.rm65`` 子包同名实现模块）及 SDK 根模块。
         """
         import json
         import os
@@ -978,7 +443,8 @@ class TestImportGuard:
         script = (
             "import json, sys\n"
             "import rm65_mpc_v12\n"
-            "import src.sim.r1d_runner\n"
+            "import src.sim.artifacts.replay\n"
+            "import src.sim.v12_episode\n"
             # S3 迁移收紧：实现已移入 src.real.rm65 子包，黑名单需同时覆盖新路径，
             # 否则入口若改为 import 实现模块将绕过该隔离断言。
             "blocked = sorted(\n"
@@ -1006,6 +472,7 @@ class TestImportGuard:
             encoding="utf-8",
             errors="replace",
             timeout=300,
+            check=False,
         )
         assert proc.returncode == 0, (
             f"入口导入拉入被禁止模块或子进程失败（rc={proc.returncode}）：\n"
@@ -1016,115 +483,267 @@ class TestImportGuard:
 
 
 # ============================================================================
-#  6. R15：旧固定任务入口不得静默忽略新共享参数 / 缺文件必须早退
+#  4. S1/A1：R1D 原生 --task-config 入口与 fixed SimTask 同源
 # ============================================================================
 
 
-class TestV12FixedTaskRejectsNewSharedFlags:
-    """``--sim-task-config`` 兼容分支对球拍/任务覆盖/异步重规划显式报错。"""
+class TestV12NativeTaskConfig:
+    """--task-config 是 R1D 原生任务文件选择；非法组合必须早拒绝。"""
 
-    _BASE = [
-        "--robot-config", str(PROFILE_LEFT),
-        "--runtime-config", str(RUNTIME_LEFT),
-    ]
+    def test_new_flag_default_none(self) -> None:
+        """--task-config 缺省 None；R1D 共享旗标白名单包含该参数。"""
+        import rm65_mpc_v12 as v12
 
-    @staticmethod
-    def _dispatch(argv: list[str]) -> object:
-        """解析并分派给定 argv（返回退出码；错误路径抛 SystemExit(2)）。"""
+        args = v12._build_parser().parse_args([])
+        assert args.task_config is None
+        assert "task_config" in v12._R1D_SHARED_FLAGS
+
+    def test_task_config_without_robot_config_exits_2(self) -> None:
+        """--task-config 单独给出（无 --robot-config）→ 退出码 2。"""
         import rm65_mpc_v12 as v12
 
         parser = v12._build_parser()
+        argv = ["--task-config", str(NATIVE_FIXED_TASK)]
         args = parser.parse_args(argv)
-        return v12._dispatch_robot_selection(parser, args, argv)
-
-    @pytest.mark.parametrize(
-        ("extra", "option"),
-        [
-            (["--racket-config", "does-not-exist.yaml"], "--racket-config"),
-            (["--task-overrides", "unknown.option=123"], "--task-overrides"),
-            (["--async-replan"], "--async-replan"),
-        ],
-    )
-    def test_explicit_new_flag_rejected(
-        self, extra: list[str], option: str,
-        capsys: pytest.CaptureFixture[str],
-    ) -> None:
-        """固定任务 + 三个新参数分别退出 2，stderr 点名该参数。"""
-        argv = self._BASE + ["--sim-task-config", str(TASK_LEFT)] + extra
         with pytest.raises(SystemExit) as exc:
-            self._dispatch(argv)
+            v12._dispatch_robot_selection(parser, args, argv)
         assert int(exc.value.code) == 2
-        assert option in capsys.readouterr().err
 
-    def test_missing_task_file_exits_2(
-        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
-    ) -> None:
-        """--sim-task-config 指向不存在文件 → 退出 2，不进入 runner。"""
-        argv = self._BASE + [
-            "--sim-task-config", str(tmp_path / "no_such_task.yaml"),
-            "--output", str(tmp_path / "out"),
-        ]
-        with pytest.raises(SystemExit) as exc:
-            self._dispatch(argv)
-        assert int(exc.value.code) == 2
-        assert "任务文件不存在" in capsys.readouterr().err
+    def test_rm65_profile_with_task_config_exits_2(self) -> None:
+        """RM65 profile + R1D 原生任务文件 → 退出码 2（不接受后忽略）。"""
+        import rm65_mpc_v12 as v12
 
-    def test_missing_runtime_file_exits_2(
-        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
-    ) -> None:
-        """--runtime-config 指向不存在文件 → 退出 2，不进入 runner。"""
+        parser = v12._build_parser()
         argv = [
-            "--robot-config", str(PROFILE_LEFT),
-            "--runtime-config", str(tmp_path / "no_such_runtime.yaml"),
-            "--sim-task-config", str(TASK_LEFT),
-            "--output", str(tmp_path / "out"),
+            "--robot-config", str(PROFILE_RM65),
+            "--task-config", str(NATIVE_FIXED_TASK),
         ]
+        args = parser.parse_args(argv)
         with pytest.raises(SystemExit) as exc:
-            self._dispatch(argv)
+            v12._dispatch_robot_selection(parser, args, argv)
         assert int(exc.value.code) == 2
-        assert "运行参数文件不存在" in capsys.readouterr().err
 
-    def test_no_extra_flags_runs_old_schema(self, tmp_path: Path) -> None:
-        """无额外参数仍返回 0，并产出旧 ``r1d_sim_episode_v1`` schema。
+    def test_missing_task_file_exits_2(self, tmp_path: Path) -> None:
+        """--task-config 指向不存在文件 → 退出码 2（构造 runner 前）。"""
+        import rm65_mpc_v12 as v12
 
-        生产左右 task 的 workspace 中心已在 WP3 按真实模型重新标定并通过
-        ``validate_workspace_against_model``（见
-        ``tests/test_production_sim_config_guard.py``）；但旧 runner 冒烟若
-        直接用生产中心，会依赖调参后的击球窗口合同且视野/来球时序更重，
-        与本 R15 兼容分支无关。这里仍用初始 TCP 位置作为可达中心（半径
-        0.2m）构造 tmp 副本：仅改测试输入，不改生产 configs。
-        """
-        import json
+        parser = v12._build_parser()
+        argv = [
+            "--robot-config", str(PROFILE_RIGHT),
+            "--task-config", str(tmp_path / "missing_native_task.yaml"),
+        ]
+        args = parser.parse_args(argv)
+        with pytest.raises(SystemExit) as exc:
+            v12._dispatch_robot_selection(parser, args, argv)
+        assert int(exc.value.code) == 2
 
-        from src.robot.robot_profile import load_robot_profile
-        from src.robot.runtime_parameters import load_runtime_parameters
-        from src.sim.env_factory import build_r1d_environments
-        from src.sim.sim_config import load_sim_task_config
+    def test_fixed_task_file_rejects_conflicting_sampling_flag(
+        self, tmp_path: Path
+    ) -> None:
+        """fixed 原生任务文件 + 显式发球采样旗标 → 退出码 2（冲突拒绝）。"""
+        import rm65_mpc_v12 as v12
 
-        profile = load_robot_profile(PROFILE_LEFT)
-        runtime = load_runtime_parameters(RUNTIME_LEFT, profile)
-        base_task = load_sim_task_config(TASK_LEFT, profile)
-        envs = build_r1d_environments(profile, runtime, base_task)
-        center = envs.execution.get_ee_pos().tolist()
-
-        task = _short_task_copy(
-            tmp_path, TASK_LEFT, max_steps=20,
-            workspace_center=center, workspace_radius=0.2,
+        task_path = tmp_path / "fixed_native_task.yaml"
+        task_path.write_text(
+            yaml.safe_dump(
+                {
+                    "schema_version": 1,
+                    "robot_id": "unitree_r1d",
+                    "overrides": {
+                        "serve": {
+                            "mode": "fixed",
+                            "initial_position": [0.3, -0.6, 2.2],
+                            "initial_velocity": [-11.5, -0.3, 4.25],
+                        }
+                    },
+                },
+                allow_unicode=True,
+            ),
+            encoding="utf-8",
         )
-        out_dir = tmp_path / "out"
-        rc = self._dispatch(
-            [
-                "--robot-config", str(PROFILE_LEFT),
-                "--runtime-config", str(RUNTIME_LEFT),
-                "--sim-task-config", str(task),
-                "--seed", "42",
-                "--no-plot",
-                "--output", str(out_dir),
-            ]
+        parser = v12._build_parser()
+        argv = [
+            "--robot-config", str(PROFILE_RIGHT),
+            "--task-config", str(task_path),
+            "--serve-box",
+        ]
+        args = parser.parse_args(argv)
+        with pytest.raises(SystemExit) as exc:
+            v12._dispatch_robot_selection(parser, args, argv)
+        assert int(exc.value.code) == 2
+
+
+def test_native_fixed_serve_flows_into_r1d_sim_task() -> None:
+    """fixed 的 R1D SimTask 初态与配置同源；非 fixed 保留 provisional。"""
+    import argparse
+
+    from src.robot.robot_profile import load_robot_profile
+    from src.sim.robot_adapters.r1d import (
+        _R1D_PROVISIONAL_BALL_POSITION,
+        _R1D_PROVISIONAL_BALL_VELOCITY,
+        _resolve_r1d_sim_task,
+    )
+    from src.sim.v12_config import resolve_v12_config
+
+    fixed_position = [0.3, -0.6, 2.2]
+    fixed_velocity = [-11.5, -0.3, 4.25]
+    profile = load_robot_profile(PROFILE_RIGHT)
+    config = resolve_v12_config(
+        argparse.Namespace(
+            robot_config=PROFILE_RIGHT,
+            task_overrides={
+                "serve": {
+                    "mode": "fixed",
+                    "initial_position": fixed_position,
+                    "initial_velocity": fixed_velocity,
+                }
+            },
+        ),
+        frozenset({"--robot-config"}),
+    )
+    task = _resolve_r1d_sim_task(config, profile)
+    # fixed 模式：SimTask 初态必须取同一配置来源，不得仍用 provisional 双源。
+    np.testing.assert_allclose(task.initial_ball_position, fixed_position)
+    np.testing.assert_allclose(task.initial_ball_velocity, fixed_velocity)
+
+    # 非 fixed：保留现行 provisional 行为（默认路径不变）。
+    default_config = resolve_v12_config(
+        argparse.Namespace(robot_config=PROFILE_RIGHT),
+        frozenset({"--robot-config"}),
+    )
+    default_task = _resolve_r1d_sim_task(default_config, profile)
+    np.testing.assert_allclose(
+        default_task.initial_ball_position, _R1D_PROVISIONAL_BALL_POSITION
+    )
+    np.testing.assert_allclose(
+        default_task.initial_ball_velocity, _R1D_PROVISIONAL_BALL_VELOCITY
+    )
+
+
+# ============================================================================
+#  6. R1D 兼容投影帧契约（旧 runner 短回合产物测试退休后的 V12 归属）
+# ============================================================================
+
+
+def _fabricate_r1d_result(
+    *,
+    frames: int,
+    failure_reason: str | None = None,
+) -> object:
+    """构造 R1D ``V12EpisodeResult``（真实注册表配置 + 真实装配依赖清单）。
+
+    旧 ``TestRunR1dEpisodeOutputs`` 通过真实 ``run_r1d_episode`` 短回合验证
+    产物帧契约；S6 起该入口退休，本 helper 用真实注册表配置装配一次 R1D
+    机器人事实（只为取得装配依赖清单，不推进物理），再由 V12 产物 writer
+    写出同一兼容投影，验证零步/多步帧语义不因入口退休而丢失。
+    """
+    import argparse
+
+    from src.robot.robot_profile import load_robot_profile
+    from src.robot.runtime_parameters import load_runtime_parameters
+    from src.sim.v12_config import resolve_v12_config
+    from src.sim.v12_episode import V12EpisodeResult
+    from src.sim.v12_robot_adapter import build_v12_robot
+
+    config = resolve_v12_config(
+        argparse.Namespace(robot_config=PROFILE_RIGHT),
+        frozenset({"--robot-config"}),
+    )
+    profile = load_robot_profile(config.robot_profile_path)
+    runtime = load_runtime_parameters(config.runtime_path, profile)
+    joint_names = tuple(str(name) for name in runtime.joint_names)
+    n = len(joint_names)
+    n_rows = frames + 1
+    bundle = build_v12_robot(config)
+    robot_model_bundle = bundle.robot_model_bundle
+    assert robot_model_bundle is not None, "R1D 装配必须返回模型事实"
+    r1d_artifact = {
+        "schema": "r1d_sim_episode_v1",
+        "simulation_only": True,
+        "robot_id": "unitree_r1d",
+        "side": "right",
+        "joint_names": list(joint_names),
+        "dt": float(config.dt),
+        "mode": str(config.actuator_mode),
+        "hit": {"type": "miss", "step": -1},
+        "episode": {
+            "total_steps": frames,
+            "safe_steps": frames,
+            "failure_reason": failure_reason,
+        },
+    }
+    return V12EpisodeResult(
+        config=config,
+        robot_id="unitree_r1d",
+        mode=str(config.actuator_mode),
+        joint_names=joint_names,
+        dt=float(config.dt),
+        racket_id=None,
+        X=np.zeros((n_rows, 2 * n), dtype=np.float64),
+        U=np.zeros((frames, n), dtype=np.float64),
+        ball_pos=np.zeros((n_rows, 3), dtype=np.float64),
+        ball_vel=np.zeros((n_rows, 3), dtype=np.float64),
+        time=np.arange(n_rows, dtype=np.float64) * float(config.dt),
+        racket_pos=np.zeros((n_rows, 3), dtype=np.float64),
+        hit_type="miss",
+        hit_step=-1,
+        active_contact=False,
+        passive_contact=False,
+        v_ee_at_hit=None,
+        p_ee_at_hit=None,
+        ball_pos_at_hit=None,
+        ball_out_speed=None,
+        ball_out_vy=None,
+        metrics={
+            "total_steps": frames,
+            "safe_steps": frames,
+            "failure_reason": failure_reason,
+            "r1d_artifact": r1d_artifact,
+        },
+        model_dependency_manifest=tuple(robot_model_bundle.dependency_manifest),
+    )
+
+
+class TestV12R1dArtifactFrames:
+    """旧 runner 产物帧契约在 V12 兼容投影 writer 上的现行归属。"""
+
+    def test_zero_step_projection_keeps_single_initial_frame(
+        self, tmp_path: Path
+    ) -> None:
+        """零执行步：X(1,14)、U(0,7)，schema/simulation_only 照常写出。"""
+        from src.sim.artifacts.snapshot import write_v12_r1d_artifacts
+
+        result = _fabricate_r1d_result(
+            frames=0, failure_reason="ball_unreachable"
         )
-        assert rc == 0
-        payload = json.loads(
-            (out_dir / "r1d_episode.json").read_text(encoding="utf-8")
-        )
+        out = tmp_path / "zero_step"
+        payload = write_v12_r1d_artifacts(result, out)
         assert payload["schema"] == "r1d_sim_episode_v1"
-        assert payload["robot_id"] == "unitree_r1d"
+        with np.load(out / "r1d_episode.npz") as data:
+            assert data["X"].shape == (1, 14)
+            assert data["U"].shape == (0, 7)
+            assert data["ball_pos"].shape == (1, 3)
+            assert data["ball_vel"].shape == (1, 3)
+            assert data["t"].shape == (1,)
+            assert float(data["t"][0]) == pytest.approx(0.0)
+            assert data["U"].shape[0] == data["X"].shape[0] - 1
+            assert data["schema"].item() == "r1d_sim_episode_v1"
+            assert bool(data["simulation_only"]) is True
+
+    def test_frames_keep_n_plus_one_alignment(self, tmp_path: Path) -> None:
+        """N 控制步 → N+1 状态帧；回放数组对齐、步长与有限性保持。"""
+        from src.sim.artifacts.snapshot import write_v12_r1d_artifacts
+
+        result = _fabricate_r1d_result(frames=3)
+        out = tmp_path / "frames"
+        write_v12_r1d_artifacts(result, out)
+        with np.load(out / "r1d_episode.npz") as data:
+            assert data["X"].shape == (4, 14)
+            assert data["U"].shape == (3, 7)
+            assert data["ball_pos"].shape == (4, 3)
+            assert data["ball_vel"].shape == (4, 3)
+            assert data["t"].shape == (4,)
+            np.testing.assert_allclose(
+                np.diff(data["t"]), float(result.dt)
+            )
+            assert bool(np.all(np.isfinite(data["X"])))

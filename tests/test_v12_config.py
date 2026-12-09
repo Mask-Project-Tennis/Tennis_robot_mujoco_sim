@@ -24,7 +24,6 @@ import pytest
 import yaml
 
 from src.ilqt.tube_types import TubeConfig
-from src.robot.robot_profile import load_robot_profile
 from src.sim.artifacts.config_codec import config_from_dict, config_to_dict
 from src.sim.configuration.objectives import (
     MOTION_WEIGHTS_VERSION,
@@ -467,79 +466,12 @@ def test_r1d_registry_accepts_async_replan() -> None:
     assert r.sources["mpc.async_mode"] == "cli:--async-replan"
 
 
-# ---------------------------------------------------------------------------
-# 固定球旧任务兼容模式
-# ---------------------------------------------------------------------------
-
-
-def _write_compat_task(
-    tmp_path: Path,
-    profile_path: Path = ROBOTS_DIR / "r1d_right.yaml",
-) -> Path:
-    """写最小 R1D 旧 sim-task YAML（resolver 只校验身份/关节序）。"""
-    profile = load_robot_profile(profile_path)
-    payload = {
-        "schema_version": 1,
-        "robot_id": profile.robot_id,
-        "joint_names": list(profile.active_joint_names),
-    }
-    path = tmp_path / f"{profile_path.stem}_compat_task.yaml"
-    path.write_text(
-        yaml.safe_dump(payload, allow_unicode=True), encoding="utf-8"
-    )
-    return path
-
-
-def test_fixed_ball_compat_mode_happy_path(tmp_path: Path) -> None:
-    task_path = _write_compat_task(tmp_path)
-    runtime_path = (ROBOTS_DIR / "r1d_sim_runtime_right.yaml").resolve()
-    r = resolve_v12_config(
-        _args(
-            robot_config=ROBOTS_DIR / "r1d_right.yaml",
-            runtime_config=runtime_path,
-            sim_task_config=task_path,
-        ),
-        frozenset({"--robot-config", "--runtime-config", "--sim-task-config"}),
-    )
-    assert r.task_mode == "r1d_fixed_ball_compat"
-    assert r.task_path == task_path.resolve()
-    assert r.runtime_path == runtime_path
-
-
-def test_fixed_ball_compat_conflicts_with_serve_flags(tmp_path: Path) -> None:
-    task_path = _write_compat_task(tmp_path)
-    runtime_path = (ROBOTS_DIR / "r1d_sim_runtime_right.yaml").resolve()
-    for kwargs, flag in (
-        ({"serve_box": True}, "--serve-box"),
-        ({"ball_speed": 7.0}, "--ball-speed"),
-        ({"no_bounce": True}, "--no-bounce"),
-        ({"serve_distance": 6.0}, "--serve-distance"),
-    ):
-        with pytest.raises(ValueError, match="固定球兼容模式"):
-            resolve_v12_config(
-                _args(
-                    robot_config=ROBOTS_DIR / "r1d_right.yaml",
-                    runtime_config=runtime_path,
-                    sim_task_config=task_path,
-                    **kwargs,
-                ),
-                frozenset(
-                    {"--robot-config", "--runtime-config", "--sim-task-config", flag}
-                ),
-            )
-
-
-def test_rm65_rejects_r1d_only_configs(tmp_path: Path) -> None:
-    task_path = _write_compat_task(tmp_path)
+def test_rm65_rejects_r1d_only_configs() -> None:
+    """RM65 旧路径不接受 R1D 专属 runtime 配置（不能接受后忽略）。"""
     with pytest.raises(ValueError, match="RM65"):
         resolve_v12_config(
             _args(runtime_config=Path("configs/robots/r1d_sim_runtime_right.yaml")),
             frozenset({"--runtime-config"}),
-        )
-    with pytest.raises(ValueError, match="RM65"):
-        resolve_v12_config(
-            _args(sim_task_config=task_path),
-            frozenset({"--sim-task-config"}),
         )
 
 
@@ -771,19 +703,6 @@ def test_tube_softmin_terminal_override_applied_after_ablation() -> None:
         baseline.sources["cost.tube.use_softmin_terminal"]
         == "派生(ablation_mode)"
     )
-
-
-def test_fixed_ball_compat_requires_runtime(tmp_path: Path) -> None:
-    """固定球兼容模式缺 runtime 必须在 resolve 阶段失败（复审 Q1）。"""
-    task_path = _write_compat_task(tmp_path, ROBOTS_DIR / "r1d_left.yaml")
-    with pytest.raises(ValueError, match="runtime"):
-        resolve_v12_config(
-            _args(
-                robot_config=ROBOTS_DIR / "r1d_left.yaml",
-                sim_task_config=task_path,
-            ),
-            frozenset({"--robot-config", "--sim-task-config"}),
-        )
 
 
 def test_resolved_config_equality_handles_arrays() -> None:
@@ -1167,3 +1086,492 @@ def test_policy_fields_parse_snapshot_roundtrip_is_idempotent() -> None:
     assert rebuilt.mpc_config["solver_step_policy"] == "fixed"
     assert rebuilt.sources["mpc.far_plan_policy"] == "task_overrides"
     assert config_to_dict(rebuilt) == payload
+
+
+# ---------------------------------------------------------------------------
+# S1/A1：原生 --task-config 与固定来球输入（唯一来源）
+# ---------------------------------------------------------------------------
+
+_R1D_RIGHT_PROFILE = ROBOTS_DIR / "r1d_right.yaml"
+
+# 默认 serve 字面量键集（旧快照/字节口径）：新增固定输入只能经显式覆盖出现。
+_DEFAULT_SERVE_KEYS = {
+    "approach_angle",
+    "ball_direction",
+    "ball_distance",
+    "ball_speed",
+    "ball_start_y_range",
+    "ball_start_z_range",
+    "hit_time_uniform",
+    "mode",
+    "serve_box_center",
+    "serve_box_halfsize",
+    "serve_distance",
+    "serve_height",
+    "serve_x_size",
+    "serve_y_size",
+    "serve_z_size",
+    "speed_range",
+}
+
+_FIXED_SERVE_OVERRIDES: dict[str, object] = {
+    "serve": {
+        "mode": "fixed",
+        "initial_position": [0.3, -0.6, 2.2],
+        "initial_velocity": [-11.5, -0.3, 4.25],
+    }
+}
+
+
+def _write_native_task_overlay(
+    tmp_path: Path,
+    overrides: dict[str, object] | None = None,
+    *,
+    name: str = "native_task.yaml",
+    robot_id: str = "unitree_r1d",
+    extra: dict[str, object] | None = None,
+) -> Path:
+    """写最小原生任务覆盖文件（五顶层 schema）供 ``--task-config`` 使用。"""
+    payload: dict[str, object] = {
+        "schema_version": 1,
+        "robot_id": robot_id,
+        "overrides": {} if overrides is None else overrides,
+    }
+    if extra:
+        payload.update(extra)
+    path = tmp_path / name
+    path.write_text(yaml.safe_dump(payload, allow_unicode=True), encoding="utf-8")
+    return path
+
+
+def test_native_task_config_precedence(tmp_path: Path) -> None:
+    """--task-config 文件优先注册表；task-overrides 优先文件；显式 CLI 最高。"""
+    task_path = _write_native_task_overlay(
+        tmp_path,
+        {
+            "target.center": [-1.0, -2.0, 3.0],
+            "cost.tube.softmin_beta": 6.0,
+        },
+    )
+    resolved = resolve_v12_config(
+        _args(robot_config=_R1D_RIGHT_PROFILE, task_config=task_path),
+        frozenset({"--robot-config", "--task-config"}),
+    )
+    # 复用既有 overlay 模式：不新增 task_mode 字符串，也不新增回合执行分支。
+    assert resolved.task_mode == "r1d_overlay"
+    assert resolved.task_path == task_path.resolve()
+    assert resolved.sources["task_path"] == "cli:--task-config"
+    # 文件覆盖优先于注册表任务文件（注册表 center 为 [-11.75,-0.9,1.25]）。
+    assert np.allclose(resolved.target_center, [-1.0, -2.0, 3.0])
+    assert resolved.sources["target.center"] == task_path.name
+    # 文件未声明的字段继续来自 V12/注册表基线，不被清空。
+    assert resolved.workspace_radius == pytest.approx(0.80)
+    assert resolved.cost_config["tube"]["softmin_beta"] == pytest.approx(6.0)
+
+    # --task-overrides 覆盖任务文件。
+    overridden = resolve_v12_config(
+        _args(
+            robot_config=_R1D_RIGHT_PROFILE,
+            task_config=task_path,
+            task_overrides={
+                "target.center": [4.0, 5.0, 6.0],
+                "cost.tube.softmin_beta": 7.0,
+            },
+        ),
+        frozenset({"--robot-config", "--task-config"}),
+    )
+    assert np.allclose(overridden.target_center, [4.0, 5.0, 6.0])
+    assert overridden.sources["target.center"] == "task_overrides"
+    assert overridden.cost_config["tube"]["softmin_beta"] == pytest.approx(7.0)
+
+    # 显式专用 CLI 仍高于 task-overrides / 任务文件。
+    cli = resolve_v12_config(
+        _args(
+            robot_config=_R1D_RIGHT_PROFILE,
+            task_config=task_path,
+            task_overrides={"cost.tube.softmin_beta": 7.0},
+            softmin_beta=8.0,
+        ),
+        frozenset(
+            {"--robot-config", "--task-config", "--softmin-beta"}
+        ),
+    )
+    assert cli.cost_config["tube"]["softmin_beta"] == pytest.approx(8.0)
+    assert cli.mpc_config["softmin_beta"] == pytest.approx(8.0)
+    assert cli.sources["cost.tube.softmin_beta"] == "cli:--softmin-beta"
+
+
+def test_native_task_config_early_rejections(tmp_path: Path) -> None:
+    """文件缺失/robot_id 不匹配/非法 schema/RM65/缺 robot-config 都必须早拒绝。"""
+    valid = _write_native_task_overlay(tmp_path, {"target.offset": 0.2})
+    # 1) 文件不存在。
+    with pytest.raises(FileNotFoundError, match="--task-config"):
+        resolve_v12_config(
+            _args(
+                robot_config=_R1D_RIGHT_PROFILE,
+                task_config=tmp_path / "missing_task.yaml",
+            ),
+            frozenset({"--robot-config", "--task-config"}),
+        )
+    # 2) robot_id 不匹配。
+    wrong_robot = _write_native_task_overlay(
+        tmp_path, {}, robot_id="rm65", name="wrong_robot.yaml"
+    )
+    with pytest.raises(ValueError, match="robot_id"):
+        resolve_v12_config(
+            _args(robot_config=_R1D_RIGHT_PROFILE, task_config=wrong_robot),
+            frozenset({"--robot-config", "--task-config"}),
+        )
+    # 3) 非法顶层 schema（旧专属/未批准字段不能被接受后忽略）。
+    bad_schema = _write_native_task_overlay(
+        tmp_path, {}, extra={"stage3_mode": True}, name="bad_schema.yaml"
+    )
+    with pytest.raises(ValueError, match="未知顶层键"):
+        resolve_v12_config(
+            _args(robot_config=_R1D_RIGHT_PROFILE, task_config=bad_schema),
+            frozenset({"--robot-config", "--task-config"}),
+        )
+    # 4) RM65 不接受 R1D 原生任务文件。
+    with pytest.raises(ValueError, match="RM65"):
+        resolve_v12_config(
+            _args(robot_config=ROBOTS_DIR / "rm65.yaml", task_config=valid),
+            frozenset({"--robot-config", "--task-config"}),
+        )
+    # 5) 未给 --robot-config 时同样早拒绝（必须与 --robot-config 同给）。
+    with pytest.raises(ValueError, match="同时提供"):
+        resolve_v12_config(
+            _args(task_config=valid),
+            frozenset({"--task-config"}),
+        )
+
+
+def test_native_fixed_serve_single_source(tmp_path: Path) -> None:
+    """fixed 三字段经原生文件解析；默认快照不多键，配置快照往返保真。"""
+    task_path = _write_native_task_overlay(tmp_path, dict(_FIXED_SERVE_OVERRIDES))
+    resolved = resolve_v12_config(
+        _args(robot_config=_R1D_RIGHT_PROFILE, task_config=task_path),
+        frozenset({"--robot-config", "--task-config"}),
+    )
+    serve = resolved.serve_config
+    assert serve["mode"] == "fixed"
+    assert isinstance(serve["initial_position"], np.ndarray)
+    np.testing.assert_allclose(serve["initial_position"], [0.3, -0.6, 2.2])
+    np.testing.assert_allclose(serve["initial_velocity"], [-11.5, -0.3, 4.25])
+    assert resolved.sources["serve.mode"] == task_path.name
+    assert resolved.sources["serve.initial_position"] == task_path.name
+    assert resolved.sources["serve.initial_velocity"] == task_path.name
+
+    # 配置/产物快照往返保持同一来源值（单一事实来源可追溯）。
+    rebuilt = config_from_dict(config_to_dict(resolved))
+    assert rebuilt.serve_config["mode"] == "fixed"
+    np.testing.assert_allclose(
+        np.asarray(rebuilt.serve_config["initial_position"], dtype=float),
+        [0.3, -0.6, 2.2],
+    )
+    np.testing.assert_allclose(
+        np.asarray(rebuilt.serve_config["initial_velocity"], dtype=float),
+        [-11.5, -0.3, 4.25],
+    )
+
+    # 默认 serve 字面量绝不新增 None 键：旧快照键集/字节语义不变。
+    default = resolve_v12_config(
+        _args(robot_config=_R1D_RIGHT_PROFILE),
+        frozenset({"--robot-config"}),
+    )
+    assert set(default.serve_config) == _DEFAULT_SERVE_KEYS
+    assert "initial_position" not in default.serve_config
+    assert "initial_velocity" not in default.serve_config
+
+
+@pytest.mark.parametrize(
+    ("serve_overrides", "match"),
+    (
+        # fixed 必须同时给出两个向量。
+        ({"mode": "fixed", "initial_position": [0.3, -0.6, 2.2]}, "initial_velocity"),
+        ({"mode": "fixed", "initial_velocity": [-11.5, -0.3, 4.25]}, "initial_position"),
+        # 有限性、长度、类型必须早失败。
+        (
+            {
+                "mode": "fixed",
+                "initial_position": [float("nan"), 0.0, 0.0],
+                "initial_velocity": [0.0, 0.0, 0.0],
+            },
+            "有限",
+        ),
+        (
+            {
+                "mode": "fixed",
+                "initial_position": [0.0, 0.0, 0.0],
+                "initial_velocity": [0.0, 0.0, float("inf")],
+            },
+            "有限",
+        ),
+        (
+            {
+                "mode": "fixed",
+                "initial_position": [0.0, 0.0, 0.0],
+                "initial_velocity": [0.0, 0.0],
+            },
+            "长度为 3",
+        ),
+        # 非 fixed 模式出现任一固定向量即拒绝（不接受后静默忽略）。
+        ({"initial_position": [0.3, -0.6, 2.2]}, "fixed"),
+        ({"initial_velocity": [-11.5, -0.3, 4.25]}, "fixed"),
+    ),
+)
+def test_native_fixed_serve_rejects_invalid_inputs(
+    serve_overrides: dict[str, object], match: str
+) -> None:
+    """fixed 缺值/NaN/Inf/错误长度/非 fixed 给向量都必须早拒绝。"""
+    with pytest.raises(ValueError, match=match):
+        resolve_v12_config(
+            _args(
+                robot_config=_R1D_RIGHT_PROFILE,
+                task_overrides={"serve": serve_overrides},
+            ),
+            frozenset({"--robot-config"}),
+        )
+
+
+def test_native_fixed_serve_rejects_conflicting_sampling_cli() -> None:
+    """fixed 来球与显式发球采样 CLI 冲突时拒绝；不冲突的显式 CLI 仍最高。"""
+    for kwargs, flag in (
+        ({"serve_box": True}, "--serve-box"),
+        ({"ball_speed": 7.0}, "--ball-speed"),
+        ({"no_bounce": True}, "--no-bounce"),
+        ({"serve_distance": 6.0}, "--serve-distance"),
+    ):
+        with pytest.raises(ValueError, match="fixed"):
+            resolve_v12_config(
+                _args(
+                    robot_config=_R1D_RIGHT_PROFILE,
+                    task_overrides=dict(_FIXED_SERVE_OVERRIDES),
+                    **kwargs,
+                ),
+                frozenset({"--robot-config", flag}),
+            )
+    # 与固定来球不冲突的显式专用 CLI（执行器模式）语义仍最高。
+    resolved = resolve_v12_config(
+        _args(
+            robot_config=_R1D_RIGHT_PROFILE,
+            task_overrides=dict(_FIXED_SERVE_OVERRIDES),
+            position_mode=True,
+        ),
+        frozenset({"--robot-config", "--position-mode"}),
+    )
+    assert resolved.serve_config["mode"] == "fixed"
+    assert resolved.actuator_mode == "position"
+
+
+# ---------------------------------------------------------------------------
+# S3/A3：原生固定实验配方（configs/r1d_v12_fixed_right.yaml）有效值
+# ---------------------------------------------------------------------------
+
+#: 旧固定案例运行参数文件（显式 legacy runtime；scene 含旧圆盘五项）。
+_R1D_OLD_RUNTIME = ROBOTS_DIR / "r1d_sim_runtime_right.yaml"
+#: 阶段 3 右固定案例的原生 V12 配方。
+_R1D_FIXED_RECIPE = REPO_ROOT / "configs" / "r1d_v12_fixed_right.yaml"
+_FIXED_EXPLICIT = frozenset(
+    {"--robot-config", "--runtime-config", "--task-config"}
+)
+
+
+def _resolve_fixed_recipe(**overrides: object) -> ResolvedV12Config:
+    """按固定案例真实来源解析原生配方（显式旧 runtime + 原生任务文件）。"""
+    args: dict[str, object] = {
+        "robot_config": _R1D_RIGHT_PROFILE,
+        "runtime_config": _R1D_OLD_RUNTIME,
+        "task_config": _R1D_FIXED_RECIPE,
+    }
+    args.update(overrides)
+    return resolve_v12_config(_args(**args), _FIXED_EXPLICIT)
+
+
+def test_native_fixed_recipe_effective_values() -> None:
+    """原生固定配方解析出旧右案例的有效条件；球拍取 runtime 旧圆盘。"""
+    resolved = _resolve_fixed_recipe()
+    assert resolved.robot_id == "unitree_r1d"
+    assert resolved.task_mode == "r1d_overlay"
+    assert resolved.task_path == _R1D_FIXED_RECIPE.resolve()
+    assert resolved.sources["task_path"] == "cli:--task-config"
+    assert resolved.sources["runtime_path"] == "cli:--runtime-config"
+    # S3/A3：显式旧 runtime 的 scene 五项完整且未给 --racket-config →
+    # 消费 runtime 旧圆盘，不注入注册表 Blade（来源不得仍写注册表档案）。
+    assert resolved.racket_path is None
+    assert "racket_path" not in resolved.sources
+    assert resolved.sources["racket_source"] == "runtime-legacy-racket"
+    # 固定来球（世界系 m / m/s，逐位等于旧任务值）。
+    serve = resolved.serve_config
+    assert serve["mode"] == "fixed"
+    np.testing.assert_array_equal(
+        np.asarray(serve["initial_position"], dtype=np.float64),
+        np.array([0.3, -0.6, 2.2]),
+    )
+    np.testing.assert_array_equal(
+        np.asarray(serve["initial_velocity"], dtype=np.float64),
+        np.array([-11.5, -0.3, 4.25]),
+    )
+    assert resolved.seed == 42
+    # 规划期限 H / 单计划固定段 / solver horizon 各自独立。
+    mpc = dict(resolved.mpc_config)
+    assert mpc["total_horizon"] == 270
+    assert mpc["fixed_horizon"] == 260
+    assert mpc["replan_interval"] == 20
+    assert mpc["max_iter_per_plan"] == 10
+    assert mpc["first_plan_iters"] == 30
+    assert mpc["near_plan_iters"] == 5
+    assert mpc["near_threshold"] == 80
+    assert mpc["racket_speed"] == pytest.approx(3.0)
+    assert mpc["target_speed"] == pytest.approx(3.0)
+    assert mpc["normal_weight"] == pytest.approx(0.0)
+    assert mpc["no_follow_through"] is True
+    assert mpc["follow_through_steps"] == 0
+    assert mpc["use_r_decay"] is False
+    assert mpc["Q_p_scale_far"] == pytest.approx(5.0)
+    assert mpc["Q_v_scale_far"] == pytest.approx(3.0)
+    assert mpc["Q_p_scale_near"] == pytest.approx(8.0)
+    assert mpc["Q_v_scale_near"] == pytest.approx(120.0)
+    # 终端权重：原生填半值，经 _finalize ×2 后有效基底=旧直接系数 50000/200。
+    np.testing.assert_array_equal(
+        np.asarray(mpc["Q_p_base"], dtype=np.float64),
+        np.full(3, 50000.0),
+    )
+    np.testing.assert_array_equal(
+        np.asarray(mpc["Q_v_base"], dtype=np.float64),
+        np.full(3, 200.0),
+    )
+    np.testing.assert_array_equal(
+        np.asarray(resolved.cost_config["Q_p"], dtype=np.float64),
+        np.full(3, 25000.0),
+    )
+    np.testing.assert_array_equal(
+        np.asarray(resolved.cost_config["Q_v"], dtype=np.float64),
+        np.full(3, 100.0),
+    )
+    assert resolved.cost_config["R"] == pytest.approx(1.0e-4)
+    # 运动平滑权重：旧配方经唯一换算后的完整浮点值（逐位相等）。
+    phases = resolved.cost_config["motion_weights"]
+    assert phases["far"] == {
+        "Q_velocity": 0.20001000000000002,
+        "Q_control_difference": 0.0001,
+        "Q_acceleration": 0.0,
+    }
+    assert phases["mid"] == {
+        "Q_velocity": 2.0001,
+        "Q_control_difference": 0.0002,
+        "Q_acceleration": 0.0,
+    }
+    assert phases["near"] == {
+        "Q_velocity": 20.001,
+        "Q_control_difference": 0.0005,
+        "Q_acceleration": 0.0,
+    }
+    # Tube 保留旧原值（不参与上面的 ×2）；contact_offset/mode 取 TubeConfig 缺省。
+    from src.sim.episode.preparation import _build_tube_config
+
+    tube = _build_tube_config(dict(resolved.cost_config))
+    assert tube.window_half_ms == pytest.approx(50.0)
+    assert tube.Q_p_tube == pytest.approx(50000.0)
+    assert tube.Q_v_tube == pytest.approx(200.0)
+    assert tube.Q_n_tube == pytest.approx(100000.0)
+    assert tube.tube_cost_ratio == pytest.approx(1.0)
+    assert tube.softmin_beta == pytest.approx(5.0)
+    assert tube.use_softmin_terminal is True
+    assert tube.contact_offset == pytest.approx(0.0)
+    assert tube.tube_cost_mode == "weighted_sum"
+    assert tube.corridor_radius == pytest.approx(0.12)
+    # 求解器：旧显式 python 后端、max_iter=10、horizon=80。
+    assert resolved.solver_backend == "python"
+    assert resolved.solver_config["max_iter"] == 10
+    assert resolved.solver_config["horizon"] == 80
+    # S2/A2：900 只进入执行上限，不进入 MPC/规划时域。
+    assert dict(resolved.runtime_overrides) == {"max_steps": 900}
+    assert "max_steps" not in mpc
+    # 工作区、球物理、真值观测/零扰动。
+    np.testing.assert_array_equal(
+        np.asarray(resolved.target_center, dtype=np.float64),
+        np.array([-11.75, -0.9, 1.25]),
+    )
+    assert resolved.workspace_radius == pytest.approx(0.80)
+    physics = resolved.ball_physics
+    assert physics is not None
+    assert physics.ball_radius == pytest.approx(0.033)
+    assert physics.bounce_restitution == pytest.approx(0.75)
+    assert physics.bounce_friction == pytest.approx(0.95)
+    assert physics.ball_mass == pytest.approx(0.058)
+    perception = dict(resolved.perception_config)
+    assert perception["obs_freq"] == pytest.approx(0.0)
+    assert perception["obs_noise_pos"] == pytest.approx(0.0)
+    assert perception["obs_noise_vel"] == pytest.approx(0.0)
+    assert perception["obs_use_kf"] is False
+    # 配置快照往返保留固定输入与执行上限（供 artifact 追溯请求值）。
+    payload = config_to_dict(resolved)
+    assert payload["serve_config"]["mode"] == "fixed"
+    assert payload["runtime_overrides"] == {"max_steps": 900}
+    restored = config_from_dict(payload)
+    assert restored.racket_path is None
+    assert dict(restored.runtime_overrides) == {"max_steps": 900}
+    np.testing.assert_array_equal(
+        np.asarray(restored.serve_config["initial_position"]), [0.3, -0.6, 2.2]
+    )
+
+
+def test_native_fixed_recipe_naive_weight_passthrough_doubles() -> None:
+    """证明“把旧直接系数 50000/200 原样填进 cost.Q_p/Q_v 会翻倍”。
+
+    旧 STAGE3 的 cost_config.Q_p/Q_v 是最终基础矩阵系数；V12 对原生
+    ``cost.Q_p/Q_v`` 在 ``_finalize`` 中再 ×2，故直接照抄会得到 100000/400。
+    本用例同时锁定新配方的半值表达得到 50000/200，以及 V12 默认仍是
+    100000/400（不因迁移改变默认）。
+    """
+    default = resolve_v12_config(
+        _args(robot_config=_R1D_RIGHT_PROFILE),
+        frozenset({"--robot-config"}),
+    )
+    default_mpc = dict(default.mpc_config)
+    np.testing.assert_array_equal(
+        np.asarray(default_mpc["Q_p_base"]), np.full(3, 100000.0)
+    )
+    np.testing.assert_array_equal(
+        np.asarray(default_mpc["Q_v_base"]), np.full(3, 400.0)
+    )
+    # 照抄旧直接系数：有效值翻倍为 100000/400（与旧有效 50000/200 不同）。
+    naive = resolve_v12_config(
+        _args(
+            robot_config=_R1D_RIGHT_PROFILE,
+            task_overrides={
+                "cost.Q_p": [50000.0, 50000.0, 50000.0],
+                "cost.Q_v": [200.0, 200.0, 200.0],
+            },
+        ),
+        frozenset({"--robot-config"}),
+    )
+    naive_mpc = dict(naive.mpc_config)
+    np.testing.assert_array_equal(
+        np.asarray(naive_mpc["Q_p_base"]), np.full(3, 100000.0)
+    )
+    np.testing.assert_array_equal(
+        np.asarray(naive_mpc["Q_v_base"]), np.full(3, 400.0)
+    )
+    assert not np.array_equal(
+        np.asarray(naive_mpc["Q_p_base"]), np.full(3, 50000.0)
+    )
+    # 新配方：半值原生 + ×2 = 旧有效 50000/200。
+    fixed = _resolve_fixed_recipe()
+    np.testing.assert_array_equal(
+        np.asarray(fixed.mpc_config["Q_p_base"]), np.full(3, 50000.0)
+    )
+    np.testing.assert_array_equal(
+        np.asarray(fixed.mpc_config["Q_v_base"]), np.full(3, 200.0)
+    )
+
+
+def test_native_fixed_recipe_task_overrides_still_above_file() -> None:
+    """显式 --task-overrides 仍高于原生固定配方文件（优先级链不反转）。"""
+    overridden = _resolve_fixed_recipe(
+        task_overrides={"execution.max_steps": 901, "target.offset": 0.05}
+    )
+    assert dict(overridden.runtime_overrides) == {"max_steps": 901}
+    assert overridden.sources["execution.max_steps"] == "task_overrides"
+    assert overridden.target_offset == pytest.approx(0.05)
+    assert overridden.sources["target.offset"] == "task_overrides"

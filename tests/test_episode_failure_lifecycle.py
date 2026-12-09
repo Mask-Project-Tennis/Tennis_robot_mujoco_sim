@@ -39,6 +39,7 @@ from src.sim.episode.execution import (
 )
 from src.sim.episode.results import (
     CANCELLED_STOP_REASON,
+    EPISODE_ERROR_STOP_REASON,
     PLANNER_ERROR_STOP_REASON,
     TIMED_OUT_STOP_REASON,
     _resolve_failure_reason,
@@ -806,3 +807,160 @@ class TestRunV12EpisodeImplDeadline:
         assert "emergency_stop_count" in run_metrics
         assert harness.build_kwargs["post_hit_steps"] == 4
         assert harness.build_kwargs["post_hit_skipped_reason"] is None
+
+
+# ──────────────────────────────────────────────────────────────────────
+# B1R2-M2：旧 r1d_runner 语义对齐——active 命中且 mpc_done 属正常收尾
+# ──────────────────────────────────────────────────────────────────────
+class TestResolveFailureReasonActiveHit:
+    """真实 active 命中 + 控制器正常结束不得被 ball_unreachable 误报。
+
+    语义来源：``src/sim/r1d_runner.py::_summarize``（旧汇总规则）——
+    ``active and mpc_done`` 在安全/异常/规划异常分支之后、不可达 latch
+    之前返回正常；命中后球飞离工作区触发的 ``ball_unreachable`` 只是
+    收尾语义。真实执行失败（异常/安全停止/超时/取消/规划异常）优先级
+    必须保留，不能被“曾命中”覆盖。
+    """
+
+    def test_active_hit_with_mpc_done_is_normal_finish(self) -> None:
+        """active 命中 + mpc_done + 不可达 latch → 正常收尾（None）。"""
+        reason = _resolve_failure_reason(
+            run_metrics={
+                "total_steps": 900,
+                "safe_steps": 900,
+                "mpc_done": True,
+                "stop_reason": "mpc_done",
+                "ball_unreachable": True,
+            },
+            ball_unreachable=True,
+            stop_reason="mpc_done",
+            active_contact=True,
+        )
+
+        assert reason is None
+
+    def test_no_hit_mpc_done_ball_unreachable_still_fails(self) -> None:
+        """未命中（active_contact=False）时不可达仍如实报失败。"""
+        reason = _resolve_failure_reason(
+            run_metrics={
+                "total_steps": 100,
+                "safe_steps": 100,
+                "mpc_done": True,
+            },
+            ball_unreachable=True,
+            stop_reason="mpc_done",
+            active_contact=False,
+        )
+
+        assert reason == "ball_unreachable"
+
+    def test_hit_but_not_mpc_done_still_ball_unreachable(self) -> None:
+        """曾命中但控制器未正常结束：不可达不得被命中事实掩盖。"""
+        reason = _resolve_failure_reason(
+            run_metrics={
+                "total_steps": 100,
+                "safe_steps": 100,
+                "mpc_done": False,
+            },
+            ball_unreachable=True,
+            stop_reason="unreachable",
+            active_contact=True,
+        )
+
+        assert reason == "ball_unreachable"
+
+    def test_active_hit_does_not_mask_runtime_error(self) -> None:
+        """运行期异常优先级最高，命中收尾不得覆盖。"""
+        reason = _resolve_failure_reason(
+            run_metrics={
+                "total_steps": 900,
+                "safe_steps": 900,
+                "mpc_done": True,
+                "error": "RuntimeError: boom",
+            },
+            ball_unreachable=True,
+            stop_reason="mpc_done",
+            active_contact=True,
+        )
+
+        assert reason == "RuntimeError: boom"
+
+    def test_active_hit_does_not_mask_planner_error(self) -> None:
+        """规划异常终止（planning_failed/planner_error）不得被命中收尾覆盖。"""
+        reason = _resolve_failure_reason(
+            run_metrics={
+                "total_steps": 900,
+                "safe_steps": 900,
+                "mpc_done": True,
+                "planner_error": "RuntimeError: solver",
+            },
+            ball_unreachable=True,
+            stop_reason="mpc_done",
+            active_contact=True,
+        )
+
+        assert reason == PLANNER_ERROR_STOP_REASON
+
+    def test_active_hit_does_not_mask_safety_execution_stop(self) -> None:
+        """真实执行安全停止（规范化 execution_stop_reason）优先于命中收尾。"""
+        reason = _resolve_failure_reason(
+            run_metrics={
+                "total_steps": 900,
+                "safe_steps": 899,
+                "mpc_done": True,
+            },
+            ball_unreachable=True,
+            stop_reason="mpc_done",
+            execution_stop_reason="observed_forbidden_contact",
+            active_contact=True,
+        )
+
+        assert reason == "observed_forbidden_contact"
+
+    def test_active_hit_does_not_mask_raw_unsafe_stop_reason(self) -> None:
+        """未经 finalize 的原始 stop_reason="unsafe" 仍报安全停止。"""
+        reason = _resolve_failure_reason(
+            run_metrics={
+                "total_steps": 900,
+                "safe_steps": 899,
+                "mpc_done": True,
+                "stop_reason": "unsafe",
+            },
+            ball_unreachable=True,
+            stop_reason="unsafe",
+            active_contact=True,
+        )
+
+        assert reason == "safety_filter_stop"
+
+    @pytest.mark.parametrize(
+        ("stop_reason", "execution_stop_reason", "expected"),
+        [
+            ("timeout", None, TIMED_OUT_STOP_REASON),
+            (None, TIMED_OUT_STOP_REASON, TIMED_OUT_STOP_REASON),
+            ("cancelled", None, CANCELLED_STOP_REASON),
+            (None, CANCELLED_STOP_REASON, CANCELLED_STOP_REASON),
+            ("planner_error", None, PLANNER_ERROR_STOP_REASON),
+            ("episode_error", None, EPISODE_ERROR_STOP_REASON),
+        ],
+    )
+    def test_active_hit_does_not_mask_timeout_cancel_error(
+        self,
+        stop_reason: str | None,
+        execution_stop_reason: str | None,
+        expected: str,
+    ) -> None:
+        """超时/取消/规划异常/回合异常均保留为 failure_reason。"""
+        reason = _resolve_failure_reason(
+            run_metrics={
+                "total_steps": 900,
+                "safe_steps": 900,
+                "mpc_done": True,
+            },
+            ball_unreachable=True,
+            stop_reason=stop_reason,
+            execution_stop_reason=execution_stop_reason,
+            active_contact=True,
+        )
+
+        assert reason == expected

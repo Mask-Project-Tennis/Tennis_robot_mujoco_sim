@@ -415,3 +415,108 @@ def test_config_roundtrip_preserves_target_metadata_and_ball_physics() -> None:
     assert restored.target_metadata == cfg.target_metadata
     assert restored.ball_physics == cfg.ball_physics
     assert type(restored.ball_physics) is type(cfg.ball_physics)
+
+
+# ---------------------------------------------------------------------------
+# S2/A2：execution.max_steps 独立执行上限（配置 -> runtime_overrides -> 往返）
+# ---------------------------------------------------------------------------
+
+
+def test_execution_cap_registered_and_survives_config_roundtrip() -> None:
+    """显式 ``execution.max_steps`` 成为 runtime cap；默认配置不出现该键。"""
+    from src.sim.configuration.validation import allowed_override_keys
+
+    assert "execution.max_steps" in allowed_override_keys()
+    cfg = resolve_v12_config(
+        _args(
+            serve_box=True,
+            ball_speed=7.0,
+            seed=42,
+            no_plot=True,
+            task_overrides={"execution.max_steps": 30},
+        ),
+        frozenset(
+            {"--serve-box", "--ball-speed", "--seed", "--no-plot",
+             "--task-overrides"}
+        ),
+    )
+    # 请求值以裸正整数保存在既有 runtime_overrides（不新增配置字段）。
+    assert cfg.runtime_overrides == {"max_steps": 30}
+    payload = config_to_dict(cfg)
+    assert payload["runtime_overrides"] == {"max_steps": 30}
+    restored = config_from_dict(payload)
+    assert restored.runtime_overrides == {"max_steps": 30}
+    # 默认解析合同不变：空字典、快照不出现 None/未知键。
+    default = _resolve_rm65_snapshot()
+    assert default.runtime_overrides == {}
+    assert "max_steps" not in config_to_dict(default)["runtime_overrides"]
+
+
+@pytest.mark.parametrize("value", ["0", "-5", "true", "1.5", "abc", "[]"])
+def test_execution_cap_rejects_invalid_values(value: str) -> None:
+    """bool/0/负/浮点/字符串/容器均拒绝（不是“忽略后回落默认”）。"""
+    argv = {
+        "serve_box": True,
+        "ball_speed": 7.0,
+        "seed": 42,
+        "no_plot": True,
+        "task_overrides": {"execution.max_steps": yaml.safe_load(value)},
+    }
+    with pytest.raises(ValueError):
+        resolve_v12_config(
+            _args(**argv),
+            frozenset(
+                {"--serve-box", "--ball-speed", "--seed", "--no-plot",
+                 "--task-overrides"}
+            ),
+        )
+
+
+def test_execution_cap_runtime_helpers_preserve_only_explicit_key() -> None:
+    """运行期 helper：无键返回 None；显式键追加在旧键序末尾；旧快照不变。"""
+    from src.sim.episode_runtime import (
+        apply_runtime_overrides,
+        resolve_requested_execution_cap,
+        resolve_runtime_overrides,
+    )
+
+    assert resolve_requested_execution_cap({}) is None
+    assert resolve_requested_execution_cap({"max_steps": 900}) == 900
+    for bad in (0, -1, True, 1.5, "900", None):
+        with pytest.raises(ValueError):
+            resolve_requested_execution_cap({"max_steps": bad})
+
+    saved = {
+        "limits_config": None,
+        "max_tcp": {"requested": None, "effective": 1.8, "note": None},
+        "terminal_exempt_steps": {"requested": None, "effective": 20},
+        "dq_max_fraction": {"requested": None, "effective": 0.5},
+        "qdot_max": [1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+        "dq_max": [0.025] * 6,
+        "init_q": [0.0] * 6,
+        "ball_speed_perturb_pct": 0.0,
+        "always_collision": False,
+        "fixed_direction": False,
+        "hit_direction": None,
+        "max_steps": 900,
+    }
+    resolved = resolve_runtime_overrides({}, saved)
+    assert list(resolved)[-1] == "max_steps"
+    assert resolved["max_steps"] == 900
+    # 旧快照（无 max_steps）解析后键集/顺序逐字不变。
+    legacy = {key: value for key, value in saved.items() if key != "max_steps"}
+    assert "max_steps" not in resolve_runtime_overrides({}, legacy)
+    with pytest.raises(ValueError):
+        resolve_runtime_overrides({}, {"max_steps": 0})
+    # 规范化只保留显式键；旧 runtime（无该键）不得被补 None。
+    bundle = _fake_bundle()
+    normalized = apply_runtime_overrides(
+        bundle, dict(resolve_runtime_overrides({}, saved)), dt=0.005
+    )
+    assert normalized["max_steps"] == 900
+    assert list(normalized)[-1] == "max_steps"
+    legacy_bundle = _fake_bundle()
+    legacy_normalized = apply_runtime_overrides(
+        legacy_bundle, dict(resolve_runtime_overrides({}, legacy)), dt=0.005
+    )
+    assert "max_steps" not in legacy_normalized

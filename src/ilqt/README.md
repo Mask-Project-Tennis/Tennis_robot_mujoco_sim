@@ -325,11 +325,30 @@ B4 把这条边界固化为下列可观测契约（由 `tests/test_async_plan_ge
   `clone_prediction_environment(env)` 的独立模型/MjData 副本上执行 IK 与
   轨迹预测，live 执行环境、模型动态数组、雅可比缓存与观测状态均只读；
   返回建议只含 `p_hit/k_hit`，不保留任何预测侧物理副作用。
-- **力矩制动的重力前馈**：`execution_physics.gravity_feedforward` 用独立
-  MjData 的 `mj_forward → qfrc_bias` 取臂关节静态重力，作为 `-20*qdot`
-  制动的叠加项；尾段 `100*(q_hold-q)-10*qdot` 同样叠加 g(q)。位置模式由
-  执行器伺服自身抗重力，不重复补偿。该单一实现同时服务执行层安全滤波、
-  候选准入初值修复与回放预测，不修改原增益/预算/阈值。
+- **力矩制动/保持的重力前馈与稳定隐式离散**：`execution_physics.gravity_feedforward`
+  用独立 MjData 的 `mj_forward → qfrc_bias` 取臂关节广义重力 `g(q)`，作为连续时间
+  阻尼制动（历史力矩阻尼系数 `-20*qdot`，单位 N·m·s/rad）与尾段保持阻尼（历史
+  `-10*qdot`，原式 `100*(q_hold-q)-10*qdot` 的 `q_hold` 即当前关节角、P 项恒零）的
+  模型前馈。真实模型下 `execution_physics.discrete_damping_control` 保持**同一阻尼
+  系数 k、同一模型与 dt**，把原连续律按隐式 Euler 离散：
+  `(M + dt*K) qdot_next = M qdot - dt*C(q,qdot) qdot`（`K=k*I`；`C qdot` 由同一执行
+  模型的带速度偏置与纯重力偏置之差给出），再施加 `tau = -K qdot_next + g(q)` 并按
+  actuator gear/gain 映射为 ctrl。显式离散阻尼在低惯量腕关节上会出现
+  `I - k*dt*M^{-1}` 特征值 |λ|>1、扭矩饱和极限环与关节漂移。隐式格式的稳定性
+  只针对**该阻尼子问题**：当前状态冻结质量阵、`K=k*I`、无显式耦合项进入、
+  执行器未饱和、严格按上式隐式求解时，离散特征值 `m_i/(m_i+dt*k)`（`m_i>0` 为
+  冻结质量阵特征值）在任意正 dt 下均位于单位圆内、形式稳定；质量阵/耦合进入
+  离散动力学，dt→0 严格回到 `-k*qdot+g`，且施加力矩只保留原重力项、不显式
+  抵消科氏/离心项。全机器人闭环/执行路径仍含以偏置差形式进入显式预测项、
+  施加力矩不抵消的科氏/离心项，以及关节非线性、控制/力矩饱和与执行器积分器，
+  故该结论**不等于**全系统任意 dt 稳定；已验范围是 B1R2 的冻结模型、单位
+  N·m·s/rad、`dt=0.005 s`、900 步主段预算与
+  `tests/test_braking_discrete_stability.py` 的对应断言，未做任意 dt 的全系统实验。
+  静止 `qdot=0` 时退化为 `tau=g`（与重力前馈一致），
+  静止保持行为逐位不变。位置模式由执行器伺服自身抗重力，不重复补偿。该单一实现
+  同时服务执行层安全滤波（紧急制动与有限恢复续段）、候选准入初值修复、策略停止
+  制动与实际击打后保持段，不修改原阻尼系数/预算/阈值；未绑定真实模型的轻量替身
+  仍走原显式公式。
 - **击球时刻 guard 参考 request**：`replan_core` 的击球时刻候选保护（B-008）仅在
   `not request.is_first_plan` 时生效，参考值取 `request.k_hit_current`（>0 时），否则
   取本次 `k_hit_new`，钳到 `max(1, k_hit_ref - config.replan_interval)`；

@@ -659,7 +659,8 @@ def _normalize_manifest(manifest: Mapping[str, Any]) -> dict[str, Any]:
     if configs.get("sim_task_config") is not None:
         raise ManifestError(
             "manifest.configs.sim_task_config 必须为 null：paper smoke 走 R1D overlay 模式"
-            "（显式 --sim-task-config 会切到固定球兼容模式并拒绝 serve-box 等参数）")
+            "（旧 --sim-task-config/固定球兼容入口已随 B2/S6 退休；该字段只作历史"
+            " manifest 读取守卫保留）")
     identity_defaults = manifest.get("identity_defaults")
     if not isinstance(identity_defaults, Mapping):
         raise ManifestError("manifest.identity_defaults 必须是映射")

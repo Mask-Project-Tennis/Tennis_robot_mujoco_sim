@@ -1,0 +1,157 @@
+# R1D 右臂 V12 原生固定实验任务配置（阶段 3 固定案例迁入 V12，schema：五顶层 task overlay）
+#
+# 本文件即生产配置：configs/r1d_v12_fixed_right.yaml（阶段 3 固定案例的 V12 原生表达）。
+# 加载方式：V12 CLI `--task-config configs/r1d_v12_fixed_right.yaml`（S1 新增），
+#           复用现有 `_load_task_overlay` 五顶层格式；文件优先于 R1D 注册表任务覆盖
+#           `configs/r1d_v12.yaml`，但仍低于 `--task-overrides` 与显式 CLI。
+# 配套调用（固定案例的真实来源，缺一不可）：
+#   --robot-config   configs/robots/r1d_right.yaml
+#   --runtime-config configs/robots/r1d_sim_runtime_right.yaml   # 含旧圆盘拍五项
+#   --task-config    configs/r1d_v12_fixed_right.yaml            # 本文件
+#   且不传 --racket-config（最小修正后：显式 runtime 完整五项 ⇒ 消费 runtime、不注入 registry Blade）
+#
+# 旧条件来源（固定基点 3bb4b6f）：configs/r1d_sim_right.yaml（任务）、
+# configs/robots/r1d_sim_runtime_right.yaml（运行参数/旧圆盘拍）、
+# configs/scenarios/r1d_stage3_reachable.yaml（seed=42 固定案例）。
+# 本文件只表达“原值经 V12 语义后的有效值”，不在运行时翻译旧 SimTaskConfig；
+# 逐项换算与独立数值证据见任务记录 T/work/S3-investigation.md（工作过程资料，不入库）。
+#
+# 依赖标注：
+#   [S1] serve.mode=fixed / serve.initial_position / serve.initial_velocity 需要 S1 新增校验与准备分支；
+#   [S2] execution.max_steps 需要 S2 把显式执行上限贯通运行时（900 只约束主段，不改 H=270 规划期限）。
+# 在该两片实现前，本文件因白名单缺键而早失败（拒绝而非静默忽略）。
+
+schema_version: 1
+robot_id: unitree_r1d
+
+overrides:
+  # ── 固定来球 [S1] ───────────────────────────────────────────────────────────
+  # 旧 task initial_ball_position / initial_ball_velocity（世界系，m、m/s）。
+  # 固定模式必须同时给出两个有限三维向量；与 API ball_initial_state 双源时拒绝。
+  serve.mode: fixed
+  serve.initial_position: [0.3, -0.6, 2.2]
+  serve.initial_velocity: [-11.5, -0.3, 4.25]
+
+  # ── 执行上限 [S2] ──────────────────────────────────────────────────────────
+  # 旧 task max_steps=900（4.5 s @ dt=0.005）。这是主段“关门时间”，
+  # 不进入 MPCConfig，不改变 mpc.total_horizon=270 的规划期限。
+  execution.max_steps: 900
+
+  # ── 目标区域 ───────────────────────────────────────────────────────────────
+  # 旧 task workspace_center / workspace_radius（configs/r1d_sim_right.yaml）。
+  target.center: [-11.75, -0.9, 1.25]
+  target.workspace_radius: 0.80
+
+  # ── 终端基础权重（V12 语义：_finalize 中 Q_p_base=2×Q_p、Q_v_base=2×Q_v）──
+  # 旧 cost_config.Q_p/Q_v 是直接基础矩阵系数 50000/200；新案例必须填半值，
+  # 经 ×2 后有效基底仍为 50000/200（V12 默认 100000/400 不变）。
+  cost.Q_p: [25000.0, 25000.0, 25000.0]
+  cost.Q_v: [100.0, 100.0, 100.0]
+  # 旧 mpc_config.R=1e-4；V12 默认也是 1e-4，这里显式固定固定案例配方。
+  cost.R: 1.0e-4
+
+  # ── 阶段倍率（旧 mpc_config.Q_p_scale_* / Q_v_scale_*）────────────────────
+  # 远段有效终端权重 50000×5=250000 I（位置）/200×3=600 I（速度）；
+  # 近段 50000×8=400000 I / 200×120=24000 I；中段沿用现有 sigmoid 调度规则。
+  # 与 V12 默认同值；显式写出以固定该案例配方。
+  mpc.Q_p_scale_far: 5.0
+  mpc.Q_v_scale_far: 3.0
+  mpc.Q_p_scale_near: 8.0
+  mpc.Q_v_scale_near: 120.0
+
+  # ── 运动平滑权重（旧 Q_qdot/Q_qddot/Q_du + 阶段倍率的唯一迁移结果）──────
+  # 由现有唯一实现导出，不手抄显示舍入值：
+  #   src.sim.configuration.objectives.resolve_mpc_config_motion_weights(
+  #       old_mpc_config, old_task.cost_config, dt=0.005)
+  # 公式：Q_velocity = Q_qdot*m_dot + Q_qddot*m_ddot/dt^2；
+  #       Q_control_difference = Q_du*m_du；Q_acceleration = 0（旧键迁移不产生加速度项）。
+  # 旧基底 Q_qdot=0.001、Q_qddot=0.0005、Q_du=0.001；倍率见下（far/mid/near）。
+  # 注意：不得在本文件同时显式给 cost.Q_qdot/Q_qddot/Q_du，否则与 motion_weights 双源冲突。
+  cost.motion_weights.far.Q_velocity: 0.20001000000000002
+  cost.motion_weights.far.Q_control_difference: 0.0001
+  cost.motion_weights.far.Q_acceleration: 0.0
+  cost.motion_weights.mid.Q_velocity: 2.0001
+  cost.motion_weights.mid.Q_control_difference: 0.0002
+  cost.motion_weights.mid.Q_acceleration: 0.0
+  cost.motion_weights.near.Q_velocity: 20.001
+  cost.motion_weights.near.Q_control_difference: 0.0005
+  cost.motion_weights.near.Q_acceleration: 0.0
+
+  # ── Tube（旧 cost_config.tube 原值；Tube 不参与上述 ×2 折算）─────────────
+  # 旧 Q_p_tube/Q_v_tube/Q_n_tube=50000/200/100000，而 V12 默认是 500/0/0，
+  # 故必须显式覆盖。其余 Tube 项与 V12/TubeConfig 默认同值，显式写出以固定配方。
+  cost.tube.window_half_ms: 50.0
+  cost.tube.Q_p_tube: 50000.0
+  cost.tube.Q_v_tube: 200.0
+  cost.tube.Q_n_tube: 100000.0
+  cost.tube.tube_cost_ratio: 1.0
+  cost.tube.softmin_beta: 5.0
+  cost.tube.use_softmin_terminal: true
+  # 注：旧 tube.contact_offset=0.0、tube_cost_mode=weighted_sum 是 TubeConfig 缺省值，
+  #     当前 override 白名单无对应键（见 S3-investigation.md）→ 有效值相同，不新增翻译键。
+
+  # ── MPC 规划期限 / 迭代 / 重规划（旧 mpc_config 原值）─────────────────────
+  # total_horizon=270 是规划期限 H；fixed_horizon=260 是单次计划固定段上限；
+  # 二者与 solver.horizon=80 各自独立，不合并为一个数字。
+  mpc.total_horizon: 270
+  mpc.fixed_horizon: 260
+  mpc.replan_interval: 20
+  mpc.max_iter_per_plan: 10
+  mpc.first_plan_iters: 30
+  mpc.near_plan_iters: 5
+  mpc.near_threshold: 80
+  # 目标拍速与法向权重（旧 mpc_config 原值；V12 默认 normal_weight=5e5/拍速 1.8）。
+  mpc.racket_speed: 3.0
+  mpc.target_speed: 3.0
+  mpc.normal_weight: 0.0
+  # 旧 mpc_config.follow_through_steps=20，但 no_follow_through=true 令实际策略随挥步=0；
+  # V12 _finalize 同样在 no_follow_through=true 时把 follow_through_steps/length/
+  # v_terminal 归零，故此处不给 20（原值/派生值分别在 S3-investigation.md 记录）。
+  mpc.no_follow_through: true
+  # V12 默认 use_r_decay=true；旧配方为 false（保持 R=1e-4 不衰减）。
+  mpc.use_r_decay: false
+  # 旧 mpc_config 显式关闭的软惩罚（V12 默认同为 0.0；显式固定配方）。
+  mpc.Q_tcp_soft: 0.0
+  mpc.Q_qdot_limit: 0.0
+
+  # ── 求解器（旧 solver_config 原值）────────────────────────────────────────
+  # R1D 七维只支持 Python 有限差分；旧配置显式 python（V12 默认 auto），
+  # 显式写出避免 requested 后端歧义。horizon=80、max_iter=10 同旧值。
+  solver.backend: python
+  solver.horizon: 80
+  solver.max_iter: 10
+  # tol/mu_min/mu_max/mu_init/delta_0/alpha_list/lin_eps 与 V12 default.yaml 逐项同值，
+  # 不为同值增加第二份常量（已在 S3-investigation.md 逐项核对）。
+
+  # ── 可复现与零噪声/零扰动（旧 scenario seed=42；旧 runner 无随机源）──────
+  # 固定模式不采样来球；仍保留原扰动流程的零值显式声明，不能把“固定”误写成
+  # “自动禁用所有噪声”。真值观测 + 零噪声 = 旧 SimPerception(execution) 口径。
+  seed: 42
+  perception.obs_freq: 0.0
+  perception.obs_noise_pos: 0.0
+  perception.obs_noise_vel: 0.0
+  perception.obs_use_kf: false
+  mpc.time_perturb_s: 0.0
+  mpc.space_perturb_m: 0.0
+  mpc.perturb_alpha_min: 0.0
+
+# ── 球物理（V12 任务配置唯一来源）────────────────────────────────────────────
+# 数值与 configs/r1d_v12.yaml 相同；旧路径无 physics 节时由
+# src.sim.sim_config.resolve_ball_physics 回退 src/robot/constants.py 的同一组标称值，
+# 故有效球物理（半径/恢复/摩擦/质量）不变；仅 source 标签由 constants.py 变为
+# estimated_model（该差异在 S3-investigation.md 记录，不影响物理数值）。
+physics:
+  source: estimated_model
+  provisional: true
+  ball_radius: 0.033
+  bounce_restitution: 0.75
+  bounce_friction: 0.95
+  ball_mass: 0.058
+
+# ── 目标区域来源元数据（与 configs/r1d_v12.yaml 一致）────────────────────────
+metadata:
+  target.center:
+    source: configs/r1d_sim_right.yaml
+    kind: provisional
+    provisional: true
+    note: 阶段 3 R1D 固定球任务离线估计；T4 真机确认前不得转述为权威值

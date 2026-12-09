@@ -16,6 +16,17 @@ T8a 扩展：数据根/输出目录/机器人配置/超时可注入，R1D 与旧
    命中目标类别且 episode 时长达标（wall >= min_wall_s）即保存
    → ``<output>/raw/*.npz``
 
+R1D 图资产消费正常 V12 配置面（``--robot-config``/``--runtime-config``/
+``--task-config``，按需 ``--racket-config``/``--task-overrides``），产物走
+``--output``；不再转发旧固定任务命令（``--sim-task-config``），本脚本不提供
+旧命令路由。
+
+R1D 来球参数按生产解析器判定的 ``serve.mode`` 选择（``main`` 只解析一次配置面）：
+默认（``target_box``/``serve_box`` 等）保留 ``--serve-box --ball-speed 9`` 的
+随机采样行为；``serve.mode=fixed``（如 ``--task-config
+configs/r1d_v12_fixed_right.yaml``）的来球初态完全由配置定义，脚本不注入这两个
+采样参数，也不把 fixed 翻译成 serve-box 数值。
+
 默认输出 ``experiment_data/exp18_fig_assets``（旧 RM65 默认不变）；
 R1D 论文 smoke 建议 ``--output <run_root>/exp18_fig_assets``。
 
@@ -29,6 +40,12 @@ R1D 论文 smoke 建议 ``--output <run_root>/exp18_fig_assets``。
         --robot-config configs/robots/r1d_right.yaml \
         --runtime-config configs/robots/r1d_v12_runtime_right.yaml \
         --racket-config configs/rackets/blade100_v9_reference.yaml
+    # R1D 原生固定任务（fixed 来球；不传 --racket-config，球拍取 runtime 旧圆盘）
+    python scripts/exp/collect_fig_assets.py \
+        --output experiment_data/r1d_v12_parity/paper_smoke/exp18_fig_assets_fixed \
+        --robot-config configs/robots/r1d_right.yaml \
+        --runtime-config configs/robots/r1d_sim_runtime_right.yaml \
+        --task-config configs/r1d_v12_fixed_right.yaml
 """
 from __future__ import annotations
 
@@ -42,21 +59,26 @@ import statistics
 import subprocess
 import sys
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any
 
 PROJECT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(PROJECT))
 
-from scripts.exp.batch_runner import parse_result_line  # noqa: E402
-from src.sim.artifacts import (  # noqa: E402
+from scripts.exp.batch_runner import parse_result_line
+from src.sim.artifacts import (
     ARTIFACT_JSON_NAME,
     ArtifactBusyError,
     ArtifactIntegrityError,
     IncompleteArtifactError,
 )
 from src.sim.artifacts.consumer_io import open_consumer_artifacts
+from src.sim.configuration.resolution import (
+    _FIXED_SERVE_CLI_CONFLICT_FLAGS,
+    resolve_v12_config,
+)
 from src.sim.hit_detection import determine_hit_from_type
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
@@ -76,11 +98,19 @@ RESULT_RE = re.compile(r"__RESULT__: (.+)")
 STEP_RE = re.compile(r"__STEP_TIMING__: (.+)")
 LAT_RE = re.compile(r"__STEP_LATENCIES__: (.+)")
 RUN_TIMEOUT_S = 180
-# 固定任务模式（显式 --sim-task-config）下 R1D 拒绝这些旧 CLI 参数
-FIXED_TASK_CONFLICT_KEYS = ("--serve-box", "--ball-speed", "--no-bounce",
-                            "--position-mode")
 
 BASE_9MS: dict[str, Any] = {"--serve-box": None, "--ball-speed": 9, "--no-plot": None}
+
+#: 脚本默认注入的发球采样参数（``BASE_9MS``）；fixed 来球模式不得注入它们，
+#: 否则生产解析器会以“fixed 与显式发球采样 CLI 冲突”拒绝整条命令。
+_DEFAULT_SERVE_SAMPLE_KEYS: tuple[str, ...] = ("--serve-box", "--ball-speed")
+
+#: fixed 来球模式与显式发球采样 CLI 的冲突清单：直接复用生产解析器
+#: ``src.sim.configuration.resolution._FIXED_SERVE_CLI_CONFLICT_FLAGS`` 的同一
+#: 事实来源，避免消费者侧再维护第二份清单（两者漂移会导致“接受后忽略”）。
+_FIXED_SERVE_CONFLICT_FLAGS: frozenset[str] = frozenset(
+    flag for _dest, flag in _FIXED_SERVE_CLI_CONFLICT_FLAGS
+)
 
 # 图资产四类目标 run；min_wall_s 过滤早退 episode（噪声大时 0.2s 空采样早退）
 TARGETS: list[dict[str, Any]] = [
@@ -196,11 +226,24 @@ def build_robot_args(
     runtime_config: str | Path | None = None,
     racket_config: str | Path | None = None,
     position_mode: bool = False,
+    task_config: str | Path | None = None,
 ) -> list[str]:
-    """把机器人配置透传参数拼成 argv 片段（R1D/RM65 共用）。"""
+    """把机器人配置透传参数拼成 argv 片段（R1D/RM65 共用）。
+
+    Args:
+        robot_config: 机器人描述 YAML（``--robot-config``）。
+        runtime_config: 运行参数 YAML（``--runtime-config``）。
+        racket_config: 球拍配置 YAML（``--racket-config``）。
+        position_mode: True 时追加 ``--position-mode``。
+        task_config: 原生任务覆盖 YAML（``--task-config``，R1D 固定/覆盖配置）。
+
+    Returns:
+        透传参数 argv 片段（顺序：robot/runtime/task/racket/position-mode）。
+    """
     args: list[str] = []
     for flag, value in (("--robot-config", robot_config),
                         ("--runtime-config", runtime_config),
+                        ("--task-config", task_config),
                         ("--racket-config", racket_config)):
         if value:
             args += [flag, str(value)]
@@ -212,6 +255,97 @@ def build_robot_args(
 def is_r1d_robot(robot_config: str | Path | None) -> bool:
     """按 robot-config 文件名判定是否 R1D 入口（r1d_*.yaml）。"""
     return bool(robot_config) and Path(str(robot_config)).name.startswith("r1d")
+
+
+def _repo_relative_path(path: str | Path | None) -> Path | None:
+    """把配置路径解析为仓库根相对形式（与子进程 ``cwd=PROJECT`` 一致）。"""
+    if path is None:
+        return None
+    candidate = Path(str(path)).expanduser()
+    if not candidate.is_absolute():
+        candidate = PROJECT / candidate
+    return candidate
+
+
+def resolve_serve_mode(
+    robot_config: str | Path | None,
+    runtime_config: str | Path | None,
+    task_config: str | Path | None = None,
+    racket_config: str | Path | None = None,
+) -> str:
+    """用生产 V12 解析入口判定来球模式（fixed/随机采样判定唯一入口）。
+
+    只喂配置面（robot/runtime/task/racket），不喂目标自身的发球采样参数与
+    ``--task-overrides``：fixed/非 fixed 判定必须只看配置面，不能被目标条件
+    或扰动项影响。R1D 注册表缺省（runtime/task/racket）由生产解析器补齐，
+    因此与 V12 CLI 的解析语义完全一致。
+
+    Args:
+        robot_config: ``--robot-config`` 机器人描述路径。
+        runtime_config: ``--runtime-config`` 运行参数路径。
+        task_config: ``--task-config`` 原生任务覆盖路径。
+        racket_config: ``--racket-config`` 球拍配置路径。
+
+    Returns:
+        ``serve.mode``（如 ``"target_box"`` / ``"serve_box"`` / ``"fixed"``）。
+
+    Raises:
+        ValueError: 配置面非法（如 task_config 与机器人不匹配、fixed 缺初态）。
+        FileNotFoundError: 显式给出的配置文件不存在。
+        OSError: 配置文件读取失败。
+    """
+    namespace = argparse.Namespace(
+        robot_config=_repo_relative_path(robot_config),
+        runtime_config=_repo_relative_path(runtime_config),
+        task_config=_repo_relative_path(task_config),
+        racket_config=_repo_relative_path(racket_config),
+    )
+    explicit = frozenset(
+        dest for dest, value in (
+            ("robot_config", namespace.robot_config),
+            ("runtime_config", namespace.runtime_config),
+            ("task_config", namespace.task_config),
+            ("racket_config", namespace.racket_config),
+        ) if value is not None
+    )
+    config = resolve_v12_config(namespace, explicit)
+    return str(config.serve_config.get("mode", ""))
+
+
+def serve_params_for_mode(
+    params: dict[str, Any],
+    *,
+    fixed_serve: bool,
+) -> dict[str, Any]:
+    """按生产解析出的来球模式选择 episode 参数（集中一处，避免重复）。
+
+    * 非 fixed（默认）：原样返回，保持 ``BASE_9MS`` 随机采样行为逐字不变；
+    * fixed：剔除脚本默认注入的 ``--serve-box`` / ``--ball-speed``——fixed 的
+      来球位置/速度完全由配置定义，不做“翻译成 serve-box 数值”；其余显式
+      发球采样参数属于非法混用，直接 ValueError（不静默修正）。
+
+    Args:
+        params: 目标/计时条件参数（``{"--flag": value, "--开关": None}``）。
+        fixed_serve: 生产解析结果是否为 ``serve.mode=fixed``。
+
+    Returns:
+        按模式选择后的参数副本（不修改入参）。
+
+    Raises:
+        ValueError: fixed 模式仍显式给出其它发球采样参数。
+    """
+    selected = dict(params)
+    if not fixed_serve:
+        return selected
+    for key in _DEFAULT_SERVE_SAMPLE_KEYS:
+        selected.pop(key, None)
+    conflicts = sorted(set(selected) & _FIXED_SERVE_CONFLICT_FLAGS)
+    if conflicts:
+        raise ValueError(
+            "serve.mode=fixed 的来球初态由配置固定，目标参数不能显式给出"
+            f"发球采样参数 {conflicts}（不能接受后忽略）"
+        )
+    return selected
 
 
 def _append_params(cmd: list[str], params: dict[str, Any]) -> None:
@@ -233,26 +367,28 @@ def build_episode_cmd(
     robot_args: Sequence[str] = (),
     is_r1d: bool = False,
     output_dir: str | Path | None = None,
-    fixed_task: bool = False,
+    fixed_serve: bool = False,
 ) -> list[str]:
     """构造单个 V12 episode 的命令（集中一处，便于测试）。
 
     Args:
-        params: 条件 CLI 参数（{"--flag": value, "--开关": None}）。
+        params: 条件 CLI 参数（{"--flag": value, "--开关": None}），全部是
+            正常 V12 配置参数（发球模式/球速/``--task-overrides`` 等）。
         dump_path: RM65 的 ``--dump-trajectory`` 输出路径（R1D 忽略）。
         robot_args: 机器人配置透传参数（见 build_robot_args）。
         is_r1d: True 时使用 R1D 产物路径（``--output``），不传 dump 参数。
         output_dir: R1D 单 episode 输出目录。
-        fixed_task: 显式 ``--sim-task-config`` 固定任务模式，去掉冲突参数。
+        fixed_serve: 生产解析出的 ``serve.mode=fixed``；True 时由
+            :func:`serve_params_for_mode` 剔除默认发球采样参数。
 
     Returns:
         完整 argv（首元素为当前 Python 解释器）。
+
+    Raises:
+        ValueError: ``fixed_serve=True`` 时 params 仍含其它发球采样参数。
     """
-    if fixed_task:
-        params = {k: v for k, v in params.items()
-                  if k not in FIXED_TASK_CONFLICT_KEYS}
     cmd = [sys.executable, str(V12), *[str(a) for a in robot_args]]
-    _append_params(cmd, params)
+    _append_params(cmd, serve_params_for_mode(params, fixed_serve=fixed_serve))
     if is_r1d:
         if output_dir is not None:
             cmd += ["--output", str(output_dir)]
@@ -293,7 +429,7 @@ def run_episode(
     robot_args: Sequence[str] = (),
     is_r1d: bool = False,
     output_dir: str | Path | None = None,
-    fixed_task: bool = False,
+    fixed_serve: bool = False,
 ) -> tuple[str, dict[str, Any], float]:
     """运行单个 V12 episode，返回（完整输出, 指标字段, 墙钟秒）。
 
@@ -304,7 +440,7 @@ def run_episode(
         robot_args: 机器人配置透传参数。
         is_r1d: True 时走 R1D 产物路径（--output）。
         output_dir: R1D 单 episode 输出目录。
-        fixed_task: 固定任务模式（去掉冲突参数）。
+        fixed_serve: 生产解析出的 ``serve.mode=fixed``（来球由配置定义）。
 
     Returns:
         (stdout+stderr 合并文本, 解析后的指标字段, 墙钟秒)。
@@ -312,7 +448,7 @@ def run_episode(
     cfg = paths if paths is not None else resolve_paths()
     cmd = build_episode_cmd(
         params, dump_path=dump_path, robot_args=robot_args,
-        is_r1d=is_r1d, output_dir=output_dir, fixed_task=fixed_task)
+        is_r1d=is_r1d, output_dir=output_dir, fixed_serve=fixed_serve)
     t0 = time.perf_counter()
     result = subprocess.run(
         cmd, capture_output=True, text=True, timeout=cfg.run_timeout_s,
@@ -347,7 +483,7 @@ def collect_series(
     paths: FigAssetPaths | None = None,
     robot_args: Sequence[str] = (),
     is_r1d: bool = False,
-    fixed_task: bool = False,
+    fixed_serve: bool = False,
 ) -> dict[str, Any]:
     """运行 N 个 episode，聚合重规划求解耗时（sync 或 async 序列）。
 
@@ -358,7 +494,8 @@ def collect_series(
         paths: 目录/超时配置。
         robot_args: 机器人配置透传参数。
         is_r1d: True 时用 R1D 共享 CLI 面（去掉 dump-step-* 与 async）。
-        fixed_task: 固定任务模式。
+        fixed_serve: 生产解析出的 ``serve.mode=fixed``；True 时计时序列同样
+            不注入默认发球采样参数（来球由配置定义）。
 
     Returns:
         timing.json 中的一条序列记录。
@@ -383,7 +520,7 @@ def collect_series(
         _text, fields, wall = run_episode(
             run_params,
             paths=cfg, robot_args=robot_args, is_r1d=is_r1d,
-            output_dir=out_dir, fixed_task=fixed_task)
+            output_dir=out_dir, fixed_serve=fixed_serve)
         hits = [dict(zip(("step", "k_hit", "iters", "horizon", "t_ms"),
                          (int(g[0]), int(g[1]), int(g[2]), int(g[3]), int(g[4]))))
                 for g in pattern.findall(_text)]
@@ -555,7 +692,7 @@ def scan_npz(
     paths: FigAssetPaths | None = None,
     robot_args: Sequence[str] = (),
     is_r1d: bool = False,
-    fixed_task: bool = False,
+    fixed_serve: bool = False,
 ) -> list[dict[str, Any]]:
     """逐 seed 扫描四类目标 run，达标即保存 NPZ。
 
@@ -565,7 +702,8 @@ def scan_npz(
         paths: 目录/超时配置。
         robot_args: 机器人配置透传参数。
         is_r1d: True 时用 R1D 产物路径（v12_episode.json + episode NPZ）。
-        fixed_task: 固定任务模式。
+        fixed_serve: 生产解析出的 ``serve.mode=fixed``；True 时目标命令不注入
+            默认发球采样参数（fixed 来球初态由配置定义）。
 
     Returns:
         manifest 条目列表（未命中时 seed 为 None）。
@@ -583,7 +721,7 @@ def scan_npz(
                 tmp_dir.mkdir(parents=True, exist_ok=True)
                 _text, fields, wall = run_episode(
                     run_params, paths=cfg, robot_args=robot_args,
-                    is_r1d=True, output_dir=tmp_dir, fixed_task=fixed_task)
+                    is_r1d=True, output_dir=tmp_dir, fixed_serve=fixed_serve)
                 if "error" in fields:
                     logger.warning("[npz] %s seed=%d 运行异常: %s",
                                    target["name"], seed, fields["error"])
@@ -616,7 +754,7 @@ def scan_npz(
             tmp.parent.mkdir(parents=True, exist_ok=True)
             _text, fields, wall = run_episode(
                 run_params, dump_path=str(tmp), paths=cfg,
-                robot_args=robot_args, fixed_task=fixed_task)
+                robot_args=robot_args)
             if "error" in fields:
                 logger.warning("[npz] %s seed=%d 运行异常: %s",
                                target["name"], seed, fields["error"])
@@ -649,8 +787,8 @@ def scan_npz(
     return manifest
 
 
-def main(argv: Sequence[str] | None = None) -> int:
-    """入口: 双序列计时 + NPZ 扫描，产物写入 <output>（默认旧 exp18_fig_assets）。"""
+def _build_parser() -> argparse.ArgumentParser:
+    """构造图资产收集 CLI 参数解析器（集中一处，便于测试断言参数面）。"""
     parser = argparse.ArgumentParser(description="图资产收集（计时 + NPZ 扫描）")
     parser.add_argument("--timing-episodes", type=int, default=30,
                         help="sync 计时 episode 数（默认 30）")
@@ -669,26 +807,48 @@ def main(argv: Sequence[str] | None = None) -> int:
                         help=f"单 episode 超时秒数（默认 {RUN_TIMEOUT_S}）")
     parser.add_argument("--robot-config", default=None, help="机器人描述透传")
     parser.add_argument("--runtime-config", default=None, help="运行参数透传")
+    parser.add_argument("--task-config", type=Path, default=None,
+                        help="R1D 原生任务覆盖透传（如 "
+                             "configs/r1d_v12_fixed_right.yaml；fixed 来球由配置定义）")
     parser.add_argument("--racket-config", default=None, help="球拍配置透传")
-    parser.add_argument("--sim-task-config", default=None,
-                        help="固定任务配置透传（R1D 固定来球模式）")
     parser.add_argument("--position-mode", action="store_true",
                         help="位置执行模式")
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """入口: 双序列计时 + NPZ 扫描，产物写入 <output>（默认旧 exp18_fig_assets）。
+
+    R1D 时先用生产解析路径解析一次配置面得到 ``serve.mode``：fixed 来球模式
+    下目标/计时命令不再注入默认发球采样参数；其它模式保持原 ``BASE_9MS``
+    随机采样行为。配置面非法（如 task_config 与机器人不匹配）时 fail-fast
+    退出（退出码 2），不把错误留给子进程静默吞掉。
+    """
+    parser = _build_parser()
     args = parser.parse_args(argv)
 
     is_r1d = is_r1d_robot(args.robot_config)
-    fixed_task = bool(args.sim_task_config)
+    serve_mode: str | None = None
+    # --task-config 只适用于 R1D；给非 R1D 配置时同样交给生产解析器拒绝，
+    # 避免“接受后每个 seed 子进程都失败却继续扫”的吞错行为。
+    if is_r1d or args.task_config is not None:
+        try:
+            serve_mode = resolve_serve_mode(
+                args.robot_config, args.runtime_config,
+                args.task_config, args.racket_config)
+        except (ValueError, FileNotFoundError, OSError) as exc:
+            parser.error(str(exc))
+    fixed_serve = is_r1d and serve_mode == "fixed"
     robot_args = build_robot_args(
         args.robot_config, args.runtime_config, args.racket_config,
-        args.position_mode)
-    if fixed_task:
-        robot_args += ["--sim-task-config", str(args.sim_task_config)]
+        args.position_mode, task_config=args.task_config)
     paths = resolve_paths(args.data_root, args.output, args.timeout)
 
     libdir = _ensure_mujoco_libpath()
     logger.info("mujoco 库目录: %s", libdir or "未找到（依赖调用方环境）")
-    logger.info("图资产输出: %s | timeout=%.0fs | is_r1d=%s",
-                paths.out_dir, paths.run_timeout_s, is_r1d)
+    logger.info("图资产输出: %s | timeout=%.0fs | is_r1d=%s | serve_mode=%s",
+                paths.out_dir, paths.run_timeout_s, is_r1d,
+                serve_mode if serve_mode is not None else "-")
     paths.raw_dir.mkdir(parents=True, exist_ok=True)
     paths.timing_log_dir.mkdir(parents=True, exist_ok=True)
 
@@ -696,7 +856,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 args.timing_episodes, args.async_episodes)
     sync = collect_series(args.timing_episodes, False, "sync", paths=paths,
                           robot_args=robot_args, is_r1d=is_r1d,
-                          fixed_task=fixed_task)
+                          fixed_serve=fixed_serve)
     logger.info("sync: %s", {k: v for k, v in sync.items()
                              if k in ("n_replans", "all", "first_plan",
                                       "steady_state", "by_iters", "stall")})
@@ -705,7 +865,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         async_series = collect_series(args.async_episodes, True, "async",
                                       paths=paths, robot_args=robot_args,
                                       is_r1d=is_r1d,
-                                      fixed_task=fixed_task)
+                                      fixed_serve=fixed_serve)
         logger.info("async: %s", {k: v for k, v in async_series.items()
                                   if k in ("n_replans", "all", "first_plan",
                                            "steady_state", "by_iters",
@@ -713,7 +873,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     elif args.async_episodes > 0:
         logger.warning("R1D 共享 CLI 面不接受 --async-replan，跳过 async 序列")
     timing = {"generated": time.strftime("%Y-%m-%d %H:%M:%S"),
-              "config": BASE_9MS, "robot_args": list(robot_args),
+              "config": serve_params_for_mode(
+                  dict(BASE_9MS), fixed_serve=fixed_serve),
+              "serve_mode": serve_mode,
+              "robot_args": list(robot_args),
               "is_r1d": is_r1d, "sync": sync, "async": async_series}
     (paths.out_dir / "timing.json").write_text(
         json.dumps(timing, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -725,11 +888,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     logger.info("==== Part 2 NPZ 扫描: 4 类目标, cap=%d ====", args.scan_cap)
     manifest = scan_npz(args.scan_cap, args.seed_start, paths=paths,
                         robot_args=robot_args, is_r1d=is_r1d,
-                        fixed_task=fixed_task)
+                        fixed_serve=fixed_serve)
     (paths.out_dir / "manifest.json").write_text(
         json.dumps({"generated": time.strftime("%Y-%m-%d %H:%M:%S"),
-                    "robot_args": list(robot_args), "is_r1d": is_r1d,
-                    "targets": manifest},
+                    "robot_args": list(robot_args), "serve_mode": serve_mode,
+                    "is_r1d": is_r1d, "targets": manifest},
                    ensure_ascii=False, indent=2), encoding="utf-8")
     for item in manifest:
         logger.info("manifest: %s seed=%s outcome=%s",

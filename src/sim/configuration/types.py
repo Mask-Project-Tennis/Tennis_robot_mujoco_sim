@@ -80,8 +80,7 @@ class ResolvedV12Config:
 
     Attributes:
         robot_id: ``"rm65"`` 或 ``"unitree_r1d"``。
-        task_mode: ``"legacy_cli"`` / ``"r1d_overlay"`` /
-            ``"r1d_fixed_ball_compat"``。
+        task_mode: ``"legacy_cli"`` / ``"r1d_overlay"``。
         robot_profile_path: 显式机器人描述路径（旧 RM65 缺省为 None）。
         runtime_path: R1D runtime 路径（显式或注册表；RM65 为 None）。
         racket_path: 球拍配置路径（显式或注册表；可为 None）。

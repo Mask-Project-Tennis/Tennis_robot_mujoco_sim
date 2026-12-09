@@ -156,13 +156,23 @@ assert resolve_v12_config is src.sim.configuration.resolve_v12_config
 
 - 来源顺序（低 → 高）：`default.yaml` → `v5_active_hit.yaml` → `mpc.yaml`
   合并 → V12 脚本字面量默认 → 服务箱自动值（仅未显式给出的时间字段）
-  → R1D 覆盖 `configs/r1d_v12.yaml`（仅 R1D）→ 显式 `--task-overrides`
-  → 显式 CLI 旗标；即 R1D 覆盖先于任务覆盖与 CLI，不会盖住显式命令行；
+  → R1D 注册表任务覆盖 `configs/r1d_v12.yaml`（仅 R1D；显式 `--task-config`
+  时降为基础层，未声明字段回退到它）→ 显式 `--task-config` 原生任务文件
+  （五顶层 overlay schema）→ 显式 `--task-overrides` → 显式 CLI 旗标；
 - 覆盖实现入口：任务覆盖/显式覆盖由 `overrides.py::_apply_overrides` 应用，
   CLI 命名空间由 `overrides.py::_apply_cli` 处理，二者都由
   `resolution.py::resolve_v12_config` 调用；禁止在别处另写第二套覆盖逻辑；
-- R1D 任务覆盖文件固定为 `configs/r1d_v12.yaml`
-  （`selection._R1D_TASK_CONFIG_PATH`，相对仓库根）；
+- R1D 原生任务文件（`--task-config`）的 schema 恰为五顶层键
+  `schema_version`/`robot_id`/`overrides`/`physics`/`metadata`；overrides
+  是点路径白名单，`physics` 整节替换（缺省时回退注册表事实）、`metadata`
+  按目标路径逐项合并（文件条目覆盖注册表条目）。显式任务文件仍需要
+  `--runtime-config`（overlay 依赖 runtime 重建模型与限位，解析期即失败，
+  不留到环境构造）；
+- 固定来球：`serve.mode=fixed` 必须同时给出三维 `serve.initial_position`
+  与 `serve.initial_velocity`，与采样类来球参数显式冲突时 fail-closed；
+  R1D 任务模式只有 `r1d_overlay`（`task_mode` 枚举无第二值）；旧
+  `--sim-task-config`/`r1d_fixed_ball_compat` 兼容入口已随 B2/S6 退休，
+  不保留旧格式自动翻译；
 - `False` / `0` / `None` 三分语义，显式值不被 truthiness 吞掉；
 - `sources` 逐字段来源标签、`explicit_options` 仅记录显式项；
 - 异常类型与消息口径不变（含 `_validate_overrides` 的历史路径提示文本）。

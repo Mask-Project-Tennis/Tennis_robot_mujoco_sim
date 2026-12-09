@@ -1432,3 +1432,112 @@ class TestV12RuntimeConfig:
             racket.mass + (racket.connector.mass if racket.connector else 0.0),
             abs=1e-12,
         )
+
+
+class TestFixedNativeRacketSource:
+    """S3/A3：原生固定案例的球拍来源（显式 legacy runtime → 旧圆盘）。
+
+    固定案例显式给出旧 runtime（scene 含完整五项球拍物理字段）且不给
+    ``--racket-config`` 时，必须消费 runtime 旧圆盘（0.30 kg / 0.12 m /
+    原惯量 / 9 geoms / 法兰 +[0,0,0.54]），不得自动注入注册表 Blade；
+    默认 V12 注册表路径与显式 profile 双来源拒绝语义保持不变。
+    """
+
+    @staticmethod
+    def _root() -> Path:
+        return Path(__file__).resolve().parents[1]
+
+    @classmethod
+    def _resolve_fixed(cls, *, racket_config: Path | None = None) -> Any:
+        """解析固定案例原生配置（可叠加显式 --racket-config）。"""
+        import argparse
+
+        from src.sim.v12_config import resolve_v12_config
+
+        root = cls._root()
+        namespace = argparse.Namespace(
+            robot_config=root / "configs" / "robots" / "r1d_right.yaml",
+            runtime_config=(
+                root / "configs" / "robots" / "r1d_sim_runtime_right.yaml"
+            ),
+            task_config=root / "configs" / "r1d_v12_fixed_right.yaml",
+        )
+        explicit = {"--robot-config", "--runtime-config", "--task-config"}
+        if racket_config is not None:
+            namespace.racket_config = racket_config
+            explicit.add("--racket-config")
+        return resolve_v12_config(namespace, frozenset(explicit))
+
+    def test_fixed_recipe_consumes_legacy_runtime_disc(self) -> None:
+        """无显式 profile 时消费 runtime 旧圆盘：质量/惯量/几何/TCP 实测。"""
+        from src.sim.robot_adapters import build_v12_robot
+
+        resolved = self._resolve_fixed()
+        assert resolved.racket_path is None
+        assert resolved.sources["racket_source"] == "runtime-legacy-racket"
+        assert "racket_path" not in resolved.sources
+
+        bundle = build_v12_robot(resolved)
+        assert bundle.racket is None
+        assert bundle.robot_model_bundle is not None
+        model = bundle.robot_model_bundle.model
+        body = _body_id(model, "r1d_racket")
+        scene = bundle.robot_model_bundle.parameters.scene
+        assert scene is not None
+        # 旧圆盘真实几何/质量（本例 0.12 m 旧圆盘，不外推任意 runtime 半径）。
+        assert scene.racket_radius == pytest.approx(0.12)
+        assert scene.racket_half_thickness == pytest.approx(0.005)
+        assert scene.racket_mass == pytest.approx(0.30)
+        assert model.body_mass[body] == pytest.approx(0.30, abs=1e-12)
+        assert np.allclose(
+            model.body_inertia[body], [0.0018, 0.0040, 0.0040], atol=1e-12
+        )
+        flange_site = _site_id(model, "r1d_flange")
+        assert np.allclose(
+            model.body_pos[body],
+            model.site_pos[flange_site] + scene.racket_position,
+            atol=1e-12,
+        )
+        assert len(_racket_geom_ids(model)) == 9
+        face = _geom_id(model, "racket_face")
+        assert int(model.geom_type[face]) == int(
+            mujoco.mjtGeom.mjGEOM_CYLINDER
+        )
+        assert np.allclose(
+            model.geom_size[face][:2],
+            [scene.racket_radius, scene.racket_half_thickness],
+            atol=1e-12,
+        )
+
+    def test_default_v12_still_injects_registry_blade(self) -> None:
+        """默认 V12 注册表路径仍注入 Blade 档案（固定案例修正不外溢）。"""
+        import argparse
+
+        from src.sim.robot_adapters import build_v12_robot
+        from src.sim.v12_config import resolve_v12_config
+
+        root = self._root()
+        resolved = resolve_v12_config(
+            argparse.Namespace(
+                robot_config=root / "configs" / "robots" / "r1d_right.yaml"
+            ),
+            frozenset({"--robot-config"}),
+        )
+        assert resolved.racket_path is not None
+        assert resolved.racket_path.name == "blade100_v9_reference.yaml"
+        assert resolved.sources["racket_path"] == "registry:r1d_right"
+        bundle = build_v12_robot(resolved)
+        assert bundle.racket is not None
+
+    def test_explicit_racket_profile_with_legacy_runtime_is_rejected(
+        self,
+    ) -> None:
+        """显式 profile + 旧 runtime 五项仍是双来源：环境构造 fail-closed。"""
+        from src.sim.robot_adapters import build_v12_robot
+
+        resolved = self._resolve_fixed(
+            racket_config=REFERENCE_RACKET_PROFILE_PATH
+        )
+        assert resolved.racket_path is not None
+        with pytest.raises(ValueError, match="racket"):
+            build_v12_robot(resolved)

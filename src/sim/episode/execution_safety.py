@@ -180,7 +180,8 @@ class ExecutionSafetyFacts:
 
         仅当现有初值（JT/热启动等原控制律构造）在执行安全事实上不可行时
         使用：逐 step 用同一 ``strict_braking_check``/X 墙/保护对验证；失败
-        的 step 改用原 ``braking_control``（位置保持或 -20*qdot）并重新验证。
+        的 step 改用唯一 ``braking_control``（位置保持或阻尼制动；V12 装配下为同增益的
+        隐式 Euler 稳定离散实现）并重新验证。
         不改变目标、求解预算、控制盒或任何安全阈值；修复后的序列必须整体
         通过 :meth:`validate_trajectory`，否则返回 ``None``，由调用方回退。
 
@@ -210,21 +211,33 @@ class ExecutionSafetyFacts:
             x_next = np.asarray(env.step_from_state(cur, u), dtype=np.float64)
             reason = self._state_reason(x_next, cur, u, k)
             if reason:
-                gravity = (
-                    None
-                    if self._is_position_mode or self._gravity_control is None
-                    else self._gravity_control(env, cur)
-                )
-                u_brake = np.clip(
-                    braking_control(
+                model = getattr(env, "model", None)
+                if (
+                    self._gravity_control is not None
+                    and model is not None
+                    and hasattr(model, "nq")
+                ):
+                    # V12 装配绑定重力前馈时，真实执行模型走唯一制动律的
+                    # 隐式 Euler 稳定离散（B1R2）；未绑定的历史调用保持原显式律。
+                    u_brake_raw = braking_control(
+                        cur,
+                        is_position_mode=self._is_position_mode,
+                        nq=self._nq,
+                        env=env,
+                    )
+                else:
+                    gravity = (
+                        None
+                        if self._is_position_mode or self._gravity_control is None
+                        else self._gravity_control(env, cur)
+                    )
+                    u_brake_raw = braking_control(
                         cur,
                         is_position_mode=self._is_position_mode,
                         nq=self._nq,
                         gravity=gravity,
-                    ),
-                    lo,
-                    hi,
-                )
+                    )
+                u_brake = np.clip(u_brake_raw, lo, hi)
                 # 注意：这里的 beta 是“向制动控制插值”的启发式权重，不是
                 # 执行安全器的 apply_control_beta 同律（后者按真实 beta
                 # 递降列表与位置/力矩模式不同）；仅用于生成可行初值猜测。

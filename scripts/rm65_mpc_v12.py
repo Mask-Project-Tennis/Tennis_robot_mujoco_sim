@@ -43,18 +43,21 @@ from src.robot.constants import INIT_Q, INIT_Q_LEFT
 from src.robot.robot_profile import load_robot_profile
 from src.utils.yaml_utils import load_config, merge_configs
 
-# ── 多机器人入口（阶段 3 · Task 3.10）：R1D 仿真路径委托新 runner ──
-# 模块级导入使 CLI 分派可被测试 monkeypatch（不复制 V12 主循环）
+# ── 多机器人入口：R1D 仿真路径走共享 V12 管线（S6 起旧固定任务入口退休）──
+# 模块级导入使 CLI 分派可被测试 monkeypatch（不复制 V12 主循环）。
 from src.sim.hit_detection import classify_hit_result
-from src.sim.r1d_runner import run_r1d_episode, write_v12_r1d_artifacts
 
 # ── V12 共享管线（Task 5）：RM65/R1D 共用 src/sim/v12_episode.py ──
 from src.sim.v12_config import ResolvedV12Config, resolve_v12_config
 from src.sim.v12_episode import V12EpisodeResult, run_v12_episode
 
 # ── T6：统一 v2 产物（v12_episode_v2 JSON/NPZ + snapshot）──
-# 产物写入走内部共享入口（携带目标输入快照；facade 只导出冻结 2 参版本）
-from src.sim.artifacts.snapshot import write_episode_artifacts_with_projection
+# 产物写入走内部共享入口（携带目标输入快照；facade 只导出冻结 2 参版本）。
+# R1D 旧 v1 兼容投影 writer 同源归位 artifacts（S6：旧 r1d_runner 定义已删）。
+from src.sim.artifacts.snapshot import (
+    write_episode_artifacts_with_projection,
+    write_v12_r1d_artifacts,
+)
 from src.sim.episode.objective_wiring import input_snapshots_by_role
 
 logging.basicConfig(
@@ -134,13 +137,13 @@ def _import_v11_visuals():
 
 
 # ==============================================================================
-# 多机器人入口（阶段 3 · Task 3.10）：R1D 仿真路径分派
+# 多机器人入口：R1D 仿真路径分派（共享 V12 管线）
 # ==============================================================================
 
 # R1D 路径明确支持的共享基础参数（其余 RM65 专属旧参数一律拒绝，
-# 不能接受后忽略 —— R1D 的来球/步数/权重等全部来自 --sim-task-config YAML）
+# 不能接受后忽略 —— R1D 的来球/步数/权重等全部来自原生任务文件/注册表配置）
 _R1D_SHARED_FLAGS = frozenset({
-    "robot_config", "runtime_config", "sim_task_config", "output",
+    "robot_config", "runtime_config", "task_config", "output",
     "seed", "no_plot", "viewer", "log_level",
     "racket_config", "task_overrides",
     # V12 共享基础参数：R1D overlay 同样接受并真正进入 ResolvedV12Config
@@ -156,7 +159,7 @@ _last_r1d_rejected_flags: list[str] = []
 
 
 def _build_parser() -> argparse.ArgumentParser:
-    """构造 V12 参数解析器（RM65 参数面与 V11 一致 + 4 个多机器人新参数）。"""
+    """构造 V12 参数解析器（RM65 参数面与 V11 一致 + 多机器人共享参数）。"""
     parser = argparse.ArgumentParser(description="RM-65 V12 EpisodeRunner 管线架构")
     parser.add_argument(
         "--viewer", action="store_true",
@@ -268,17 +271,18 @@ def _build_parser() -> argparse.ArgumentParser:
                         help="输出每步主循环耗时摘要（__STEP_TIMING__, 同步/异步停顿对比用）")
     parser.add_argument("--dump-step-latencies", action="store_true",
                         help="额外输出逐步耗时原始序列（__STEP_LATENCIES__, 真 per-step ECDF 数据源）")
-    # ── 多机器人入口（Task 3.10）：R1D 仿真路径（缺省全部 None → RM65 旧路径）──
+    # ── 多机器人入口：R1D 仿真路径（原生任务/注册表 overlay；缺省全 None → RM65 旧路径）──
     parser.add_argument("--robot-config", type=Path, default=None,
                         help="机器人描述 YAML（缺省 RM65 旧路径；显式 rm65.yaml 等价缺省；"
                              "unitree_r1d 进入 R1D 仿真路径，须与 --runtime-config/"
-                             "--sim-task-config 同时提供）")
+                             "--task-config 同时提供）")
     parser.add_argument("--runtime-config", type=Path, default=None,
                         help="R1D 仿真运行参数 YAML（仅 R1D 路径，如 configs/robots/"
                              "r1d_sim_runtime_left.yaml）")
-    parser.add_argument("--sim-task-config", type=Path, default=None,
-                        help="R1D 仿真任务 YAML（仅 R1D 路径，如 configs/r1d_sim_left.yaml；"
-                             "来球/步数/权重全部来自该文件）")
+    # S6：旧 --sim-task-config/固定球兼容入口已退休；R1D 只接受原生任务覆盖文件。
+    parser.add_argument("--task-config", type=Path, default=None,
+                        help="R1D 原生任务覆盖 YAML（五顶层 schema，优先于注册表任务文件，"
+                             "如 configs/r1d_v12_fixed_right.yaml）")
     parser.add_argument("--output", type=Path, default=None,
                         help="产物输出目录（RM65 与 R1D 路径均生效；RM65 缺省 "
                              "results/，R1D 缺省 results/r1d_sim）")
@@ -446,17 +450,10 @@ def _config_or_error(
         raise AssertionError("unreachable")  # pragma: no cover - parser.error 退出
 
 
-def _derive_r1d_output_dir(args: argparse.Namespace) -> Path:
-    """R1D 产物目录：显式 --output 优先，否则 <repo>/results/r1d_sim。"""
-    if args.output is not None:
-        return Path(args.output)
-    return Path(__file__).resolve().parent.parent / "results" / "r1d_sim"
-
-
 def _print_r1d_result(
     payload: dict[str, object], output_dir: Path
 ) -> None:
-    """打印旧 ``__R1D_RESULT__`` 行（字段/顺序与 T0 一致）。"""
+    """打印 R1D 回合 ``__R1D_RESULT__`` 行（字段/顺序与 T0 一致）。"""
     hit = dict(payload.get("hit") or {})
     episode = dict(payload.get("episode") or {})
     print(
@@ -474,22 +471,6 @@ def _print_r1d_result(
 
 # 结构化终止状态（R1-04）：只有这三种代表“非正常完成”，需要非零退出。
 _TERMINAL_FAILURE_OUTCOMES = frozenset({"failed", "cancelled", "timed_out"})
-
-# 旧固定任务 payload 只有 ``episode.failure_reason``，按固定事实映射退出语义：
-# 安全/规划/脚本类失败 → failed；超时/取消显式区分；球的正常未命中
-# （failure_reason=None）与“不可达/未执行”（ball_unreachable）保持成功退出。
-_LEGACY_FAILURE_REASONS: dict[str, str] = {
-    "timed_out": "timed_out",
-    "timeout": "timed_out",
-    "cancelled": "cancelled",
-    "safety_filter_stop": "failed",
-    "observed_forbidden_contact": "failed",
-    "observation_error": "failed",
-    "safety_evidence_incomplete": "failed",
-    "planner_error": "failed",
-    "episode_error": "failed",
-}
-_LEGACY_SUCCESS_FAILURE_REASONS = frozenset({"ball_unreachable"})
 
 
 def _structured_terminal_outcome(result: V12EpisodeResult) -> str | None:
@@ -518,48 +499,15 @@ def _structured_terminal_outcome(result: V12EpisodeResult) -> str | None:
     return None
 
 
-def _legacy_payload_terminal_outcome(payload: object) -> str | None:
-    """读取旧固定任务入口 payload 的终端失败状态（R1-04 legacy 路径）。
-
-    旧 runner 输出 schema 没有结构化 ``execution_outcome`` 键；若未来出现则
-    优先消费。否则由 ``episode.failure_reason`` 的固定事实映射：安全/规划/
-    脚本类原因判 failed，超时/取消显式区分，正常未命中与不可达保持退出 0。
-
-    Args:
-        payload: ``run_r1d_episode`` 返回的 JSON 兼容字典。
-
-    Returns:
-        ``"failed"`` / ``"cancelled"`` / ``"timed_out"`` 或 None（成功语义）。
-    """
-    if not isinstance(payload, Mapping):
-        return None
-    outcome = payload.get("execution_outcome")
-    if isinstance(outcome, str) and outcome in _TERMINAL_FAILURE_OUTCOMES:
-        return outcome
-    if bool(payload.get("timed_out", False)):
-        return "timed_out"
-    if bool(payload.get("cancelled", False)):
-        return "cancelled"
-    if payload.get("status") == "error":
-        return "failed"
-    episode = payload.get("episode")
-    if not isinstance(episode, Mapping):
-        return None
-    reason = str(episode.get("failure_reason") or "").strip().lower()
-    if not reason or reason in _LEGACY_SUCCESS_FAILURE_REASONS:
-        return None
-    return _LEGACY_FAILURE_REASONS.get(reason, "failed")
-
-
 def _view_r1d_overlay(
     config: ResolvedV12Config, result: V12EpisodeResult
 ) -> None:
     """R1D overlay 路径的 --viewer 回放（0.2x，产物已写出后）。"""
-    from src.sim.r1d_runner import _replay_r1d_episode
+    from src.sim.artifacts.replay import replay_r1d_episode
     from src.sim.v12_robot_adapter import build_v12_robot
 
     bundle = build_v12_robot(config)
-    _replay_r1d_episode(
+    replay_r1d_episode(
         bundle.execution,
         result.X,
         result.ball_pos,
@@ -572,7 +520,7 @@ def _dispatch_robot_selection(
     parser: argparse.ArgumentParser, args: argparse.Namespace,
     argv: Sequence[str],
 ) -> int | None:
-    """机器人分派：RM65 走共享 V12 管线，R1D 固定任务/overlay 双路径。
+    """机器人分派：RM65 走共享 V12 管线，R1D 走原生任务/注册表 overlay 路径。
 
     Args:
         parser: V12 参数解析器（错误经 parser.error 以退出码 2 呈现）。
@@ -592,13 +540,13 @@ def _dispatch_robot_selection(
     _last_r1d_rejected_flags = []
 
     has_r1d_config = (
-        args.runtime_config is not None or args.sim_task_config is not None
+        args.runtime_config is not None
+        or args.task_config is not None
     )
     if args.robot_config is None:
         if has_r1d_config:
             parser.error(
-                "--runtime-config/--sim-task-config 必须与 --robot-config "
-                "同时提供"
+                "--runtime-config/--task-config 必须与 --robot-config 同时提供"
             )
         return None
 
@@ -611,7 +559,7 @@ def _dispatch_robot_selection(
     if profile.robot_id == "rm65":
         if has_r1d_config:
             parser.error(
-                "RM65 机器人描述不接受 --runtime-config/--sim-task-config"
+                "RM65 机器人描述不接受 --runtime-config/--task-config"
             )
         return None
     if profile.robot_id != "unitree_r1d":
@@ -627,117 +575,9 @@ def _dispatch_robot_selection(
             "R1D 仿真路径不支持 RM65 专属参数（不能接受后忽略）: "
             + ", ".join(rejected)
             + "；共享基础参数仅 seed/no-plot/viewer/output/log-level/"
-            "robot-config/runtime-config/sim-task-config/racket-config/"
-            "task-overrides"
+            "robot-config/runtime-config/task-config/"
+            "racket-config/task-overrides"
         )
-
-    output_dir = _derive_r1d_output_dir(args)
-
-    if args.sim_task_config is not None:
-        # 旧固定任务兼容模式：三件套委托旧 runner（T6 才迁产物 writer）。
-        # 该模式的球初态/执行模式来自任务文件，serve/ball-speed/no-bounce/
-        # position-mode 无法被旧 runner 消费，显式给出即报错（不接受后忽略）。
-        if args.runtime_config is None:
-            parser.error("R1D 固定任务模式须同时提供 --runtime-config")
-        runtime_path = Path(args.runtime_config)
-        task_path = Path(args.sim_task_config)
-        if not runtime_path.is_file():
-            parser.error(
-                f"R1D 固定任务模式的运行参数文件不存在: {runtime_path}"
-            )
-        if not task_path.is_file():
-            parser.error(f"R1D 固定任务模式的任务文件不存在: {task_path}")
-        fixed_explicit = _explicit_cli_actions(parser, argv)
-        fixed_dests = {action.dest for action in fixed_explicit}
-        # 旧固定任务入口只消费 seed/viewer；球拍/任务覆盖/异步重规划在
-        # run_r1d_episode 中无对应入口，显式给出必须报错（否则静默丢弃）。
-        unsupported = [
-            flag for flag in (
-                "racket_config", "task_overrides", "async_replan",
-            )
-            if flag in fixed_dests
-        ]
-        if unsupported:
-            parser.error(
-                "旧固定任务入口（--sim-task-config）不支持 "
-                + ", ".join(
-                    "--" + flag.replace("_", "-") for flag in unsupported
-                )
-                + "；球拍/任务覆盖/异步重规划请改用 R1D overlay 模式"
-                "（省略 --sim-task-config）"
-            )
-        fixed_conflicts = [
-            flag for flag in (
-                "serve_box", "ball_speed", "no_bounce", "position_mode",
-            )
-            if flag in fixed_dests
-        ]
-        if fixed_conflicts:
-            parser.error(
-                "R1D 固定任务模式（--sim-task-config）的来球初态/执行模式由"
-                "任务文件决定，不接受 "
-                + ", ".join(
-                    "--" + flag.replace("_", "-") for flag in fixed_conflicts
-                )
-                + "；请改用 R1D overlay 模式（省略 --sim-task-config）"
-            )
-        try:
-            result = run_r1d_episode(
-                Path(args.robot_config),
-                runtime_path,
-                task_path,
-                output_dir,
-                seed=args.seed,
-                viewer=args.viewer,
-            )
-        except KeyboardInterrupt as exc:
-            # R2-05：旧固定任务入口的真实中断同样尽力留 cancelled 记录，
-            # 不写完整 v2 产物/不伪造轨迹；写盘失败只记日志，中断原样重抛。
-            _record_execution_failure(
-                None,
-                exc,
-                stage="run_r1d_episode",
-                robot_id="unitree_r1d",
-                output_dir=Path(output_dir),
-                outcome="cancelled",
-            )
-            logger.error(
-                "episode_cancelled=true robot=unitree_r1d path=legacy "
-                "stage=run_r1d_episode error_type=%s",
-                type(exc).__name__,
-            )
-            raise
-        except (ValueError, FileNotFoundError, OSError) as exc:
-            # 旧固定任务入口保持参数/运行异常退出码 2，但尽力留下可审计记录。
-            _record_execution_failure(
-                None,
-                exc,
-                stage="run_r1d_episode",
-                robot_id="unitree_r1d",
-                output_dir=Path(output_dir),
-            )
-            logger.error(
-                "episode_failed=true robot=unitree_r1d stage=run_r1d_episode "
-                "error_type=%s error=%s",
-                type(exc).__name__,
-                exc,
-            )
-            parser.error(str(exc))
-            raise AssertionError("unreachable")  # pragma: no cover
-        _print_r1d_result(result, output_dir)
-        # R1-04：旧固定任务入口也要消费结构化终止事实——安全/规划失败等
-        # 终端失败在产物（旧 runner 已写）保留后以非零码退出；正常未命中
-        # 与不可达仍成功退出。
-        legacy_outcome = _legacy_payload_terminal_outcome(result)
-        if legacy_outcome is not None:
-            logger.error(
-                "episode_terminal=%s robot=unitree_r1d path=legacy "
-                "output=%s",
-                legacy_outcome,
-                output_dir,
-            )
-            return 1
-        return 0
 
     # R1D overlay（注册表任务 + serve 覆盖 provisional 球初态）→ 共享 V12 管线
     config = _config_or_error(parser, args, argv)

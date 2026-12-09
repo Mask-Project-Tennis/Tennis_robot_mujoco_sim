@@ -649,18 +649,20 @@ def test_fig_assets_r1d_command_uses_output_not_dump(tmp_path: Path) -> None:
     assert "--output" in cmd
     assert "--dump-trajectory" not in cmd
     assert "--serve-box" in cmd
+    assert "--sim-task-config" not in cmd
 
 
 def test_fig_assets_rm65_command_keeps_dump(tmp_path: Path) -> None:
-    """RM65 命令保持旧行为：--dump-trajectory 可见；fixed_task 时剔除冲突参数。"""
+    """RM65 命令保持旧行为：--dump-trajectory 可见，无 R1D 配置参数。
+
+    旧固定任务冲突剔除路由（``fixed_task``/``FIXED_TASK_CONFLICT_KEYS``）随
+    ``--sim-task-config`` 退休，见 ``test_collect_fig_assets_native_command.py``。
+    """
     cmd = fig_assets.build_episode_cmd(
         dict(fig_assets.BASE_9MS), dump_path=tmp_path / "traj.npz")
     assert "--dump-trajectory" in cmd
     assert "--robot-config" not in cmd
-    fixed = fig_assets.build_episode_cmd(
-        dict(fig_assets.BASE_9MS), dump_path=tmp_path / "traj.npz", fixed_task=True)
-    assert "--ball-speed" not in fixed
-    assert "--serve-box" not in fixed
+    assert "--sim-task-config" not in cmd
 
 
 # ---------------------------------------------------------------------------

@@ -51,7 +51,9 @@ consumer_io    →  transaction, types（scripts 侧消费者的统一受控读�
 
 上图只画跨模块直接依赖；每个模块还依赖 `types.py`。`serialization` 仅在
 `build_episode_payload` 函数内 import `dependencies._assets_section`
-（保持原有函数内引用位置，不承诺首次加载时刻），模块级无回边。
+（保持原有函数内引用位置，不承诺首次加载时刻），模块级无回边。S5 归位的
+`snapshot.write_v12_r1d_artifacts` 与 `replay.replay_r1d_episode` 复用既有
+模块，未新增模块或依赖边。
 
 依赖是单向的：下层不得 import 上层。`transaction.py` 是最底层的**文件系统
 事务**模块，只依赖 `types.py` / `encoding.py`、标准库与 numpy，不得 import
@@ -62,9 +64,10 @@ consumer_io    →  transaction, types（scripts 侧消费者的统一受控读�
 `transaction` / `serialization` / `dependencies` / `snapshot` / `validation` /
 `materialization` / `replay`、旧 facade 或 `src.sim.episode.execution`
 （它们保留的既有跨包函数内引用见下节“允许依赖”）。
-任何模块都**禁止**反向 import `src.sim.episode_artifacts`（旧 facade）、
-`src.sim.episode.execution` 或 `src.sim.r1d_runner`：兼容投影数据只能由
-调用方通过 `CompatProjection` 传入，子包不认识 runner。实现模块的显式运行期
+任何模块都**禁止**反向 import `src.sim.episode_artifacts`（旧 facade）或
+`src.sim.episode.execution`：兼容投影数据只能由调用方通过 `CompatProjection`
+传入，子包不认识 runner。旧 `src.sim.r1d_runner` 已随 B2/S6 退休；其唯一 v1
+兼容投影写入口已归位本子包 `snapshot.write_v12_r1d_artifacts`。实现模块的显式运行期
 import 图必须无环，由 `tests/test_artifact_dependency_direction.py` 静态校验
 （含函数内 import、相对导入、`TYPE_CHECKING` 分支与字面量动态导入）。
 
@@ -79,10 +82,10 @@ import 图必须无环，由 `tests/test_artifact_dependency_direction.py` 静�
 | `transaction.py` | 产物文件系统事务：目录锁、发布中断标记、暂存目录、提交清单、一次发布、受控读取会话 | `acquire_artifact_lock`、`ArtifactLock`、`staging_directory`、`new_generation_id`、`build_commit_manifest`、`validate_commit_manifest`、`write_commit_manifest`、`read_commit_manifest`、`manifest_paths`、`verify_manifest_files`、`publish_staged_artifacts`、`normalize_relative_path`、`ArtifactReadSession`、`ArtifactReadView`、`artifact_read_session`、`load_artifact_view` |
 | `serialization.py` | 数组校验、场景/命中信息、完整 payload 组装；基础函数同对象重导出 | `_arrays_from_result`、`_scene_snapshot`、`_hit_section`、`build_episode_payload` |
 | `dependencies.py` | 模型资产/XML 依赖闭包扫描、条目归一化、暂存与复制 | `_model_asset_entries`、`_normalize_dependency_entries`、`_build_dependency_entries`、`_write_dependency_copies`、`resolve_verified_assets`、`_DependencyStager`、`_is_ascii_text`、`_loadable_asset_path` |
-| `snapshot.py` | 产物写盘与快照元数据；事务写入口 | `write_episode_artifacts`、`write_episode_artifacts_with_projection`、`_write_snapshot`、`_write_snapshot_metadata` |
+| `snapshot.py` | 产物写盘与快照元数据；事务写入口；R1D 旧 v1 兼容投影 writer（S5 归位） | `write_episode_artifacts`、`write_episode_artifacts_with_projection`、`write_v12_r1d_artifacts`、`_write_snapshot`、`_write_snapshot_metadata` |
 | `validation.py` | 读取、来源优先级、模型/资产哈希校验、新协议严格校验（E-002） | `load_episode_artifacts`、`_snapshot_entries`、`_verify_model_assets`、`_verify_and_resolve_sources`、`_verify_loaded_model`、`_resolved_model_path` |
 | `materialization.py` | 快照模型物化（跨盘/非 ASCII 路径）与回放 bundle 组装 | `_materialize_profile`、`_materialize_snapshot_model`、`_prepare_replay_config`、`_build_replay_bundle_with_snapshot`、`_model_origin_dir`、`_MATERIALIZED_MODEL_PREFIX` |
-| `replay.py` | 公开回放入口、bundle 代际绑定与 viewer 可视化 | `build_replay_bundle`、`replay_episode_artifacts`、`_replay_frames`、`_visualize_replay` |
+| `replay.py` | 公开回放入口、bundle 代际绑定与 viewer 可视化；R1D 内存数组被动查看器回放（S5 归位，不读写产物） | `build_replay_bundle`、`replay_episode_artifacts`、`replay_r1d_episode`、`_replay_frames`、`_visualize_replay` |
 | `consumer_io.py` | 活跃消费者的统一受控读取入口：协议信号探测、新协议受控会话物化、legacy 旧格式 NPZ 显式判定（内部模块，不导出到包/facade） | `has_protocol_signal`、`open_consumer_artifacts`、`ConsumerArtifactAccess`、`load_legacy_episode_npz` |
 
 ## 基础函数迁移表（16 个）
@@ -277,7 +280,7 @@ artifact_commit_version=None)` 只在传入 `generation_id` 时向 payload 写�
 兼容投影、不携带目标输入快照）；内部共享入口
 `write_episode_artifacts_with_projection(result, output_dir, *,
 compat_projection=None, input_snapshots=None)` 不加入包聚合导出，供
-`r1d_runner.write_v12_r1d_artifacts` 与脚本入口（`scripts/rm65_mpc_v12.py`、
+`snapshot.write_v12_r1d_artifacts` 与脚本入口（`scripts/rm65_mpc_v12.py`、
 `scripts/exp/_run_r1d_tuning_episode.py`）发布兼容投影/目标输入快照。两者是同一
 事务实现，不存在第二套写盘逻辑。
 
@@ -285,9 +288,13 @@ compat_projection=None, input_snapshots=None)` 不加入包聚合导出，供
 `types.py` 的 `INPUT_SNAPSHOT_ROLES`，当前仅 `joint_reference`），来源是结果对象
 `result.input_snapshots`（准备期冻结的原始字节）。传入后写入
 `snapshot/files/inputs/<role>.bin`，`v12_episode.json` 的 `input_sha256` 记录角色
-哈希；为空时不传（`None`），产物字节与冻结 2 参入口一致。脚本/runner 统一经
-`input_snapshots_by_role(result.input_snapshots) or None` 传入，避免启用
-`tennis_joint_reference` 时静默丢目标输入。
+哈希；为空时不传（`None`），产物字节与冻结 2 参入口一致。`write_v12_r1d_artifacts`
+不另建 role 投影、也不显式传 `input_snapshots`，而是由共享入口回落到同文件
+`_project_input_snapshots_from_result`（与公开入口同一 helper）统一从
+`result.input_snapshots` 投影：重复角色在暂存前 `ValueError` 拒绝、中性 Mapping
+与唯一对象快照都按同一合同处理；脚本入口统一经
+`input_snapshots_by_role(result.input_snapshots) or None` 传入，
+避免启用 `tennis_joint_reference` 时静默丢目标输入。
 
 一次写入的完整流程：
 
@@ -346,14 +353,15 @@ compat_projection=None, input_snapshots=None)` 不加入包聚合导出，供
   强退后，必须人工核实并删除
   `<target.parent>/.<name>.artifact.lock` 与/或
   `<target>/.artifact_incomplete`，本实现不会自动修补。
-- **兼容投影**：由 writer（如 `r1d_runner.write_v12_r1d_artifacts`）构造
+- **兼容投影**：由 writer（如 `snapshot.write_v12_r1d_artifacts`）构造
   `CompatProjection(json_name, npz_name, payload, arrays)`；文件名必须是
   暂存根下的单文件名且不得与 `v12_episode.*`/`artifact_commit.json` 同名。
   投影 JSON 保持旧 v1 字段语义（`allow_nan=True`、尾换行，字段忠实优先），
   NPZ 写 `X`/`U`/`ball_pos`/`ball_vel`/`t`/`simulation_only`/`schema`；
   `_write_compat_projection` 写入暂存 → `build_commit_manifest` 以
   `compat_names` 登记为 `compat_json`/`compat_npz` → 随同一提交最后发布，
-  不允许“先发 v2 再单独补 v1”。
+  不允许“先发 v2 再单独补 v1”。S5 起 R1D 兼容投影的构造与发布都在
+  `snapshot.write_v12_r1d_artifacts`；`r1d_runner` 不再承载写盘责任。
 
 ### 读取流程：受控读取会话
 
@@ -625,8 +633,8 @@ ValueError` 调用方）；`NonFiniteArtifactContentError` 同样是 `ValueError
 - 兼容投影与 legacy：新协议把 `r1d_episode.json`/`r1d_episode.npz` 作为
   `compat_json`/`compat_npz` 登记并随 v2 提交一起发布；读取时只能经
   `read_registered_*` 消费，未登记即拒绝。旧 stage3 入口
-  `src/sim/r1d_runner.py::run_r1d_episode` 直写的 v1 产物、以及论文 smoke/
-  图表资产流程的旧裸读路径，属于 legacy/消费者迁移范围（B2/S5），不能借
+  `src/sim/r1d_runner.py::run_r1d_episode`（已退休）曾直写 v1 产物；论文 smoke/
+  图表资产流程的旧裸读路径属于 legacy/消费者迁移范围（B2/S5），不能借
   “旧格式兼容”继续向新协议目录写旁路文件。`load_episode_artifacts` /
   回放入口只接受 `schema == "v12_episode_v2"`，不支持旧 R1D
   `r1d_sim_episode_v1`；旧 `v12_episode_v2` payload 缺 `assets`/装配依赖
@@ -653,8 +661,9 @@ ValueError` 调用方）；`NonFiniteArtifactContentError` 同样是 `ValueError
 - 新的 payload 组装/数组校验/场景与命中信息 → `serialization.py`；
 - 依赖扫描或暂存行为 → `dependencies.py`；
 - 写盘/读盘/物化/回放行为 → 对应阶段模块；
-- 兼容投影：由调用方构造 `CompatProjection` 传给
-  `write_episode_artifacts_with_projection`，**不要**在 `artifacts` 子包里
+- 兼容投影：R1D 旧 v1 投影由 `snapshot.write_v12_r1d_artifacts` 从结果对象的
+  中性字段构造后交给同一事务写链；其它调用方构造 `CompatProjection` 传给
+  `write_episode_artifacts_with_projection`。**不要**在 `artifacts` 子包里
   import runner，也不要另写一份“先写 v2 再补 v1”的逻辑；
 - **不要**把逻辑写回 `src/sim/episode_artifacts.py`。
 
@@ -689,13 +698,24 @@ from src.sim.artifacts import (
 入口，不加入包聚合导出，需要时从 `src.sim.artifacts.transaction` /
 `src.sim.artifacts.snapshot` 显式导入。
 
+S5 归位的两个入口同样不进包聚合导出，按定义模块显式导入：
+
+```python
+from src.sim.artifacts.replay import replay_r1d_episode   # R1D 内存数组被动回放
+from src.sim.artifacts.snapshot import write_v12_r1d_artifacts  # R1D v1 兼容投影
+```
+
+`write_v12_r1d_artifacts` 只消费结果对象的中性字段（含 `metrics["r1d_artifact"]`
+与 `input_snapshots`），不 import 回合/目标/控制器实现模块；`replay_r1d_episode`
+只做 viewer 可视化，不读取、不校验、不改写任何已保存产物。
+
 ## 允许依赖
 
 `artifacts` 只依赖自身子模块、标准库/numpy/pyyaml、`src.utils.mujoco_loader`，以及
 `src.robot.model_assets` / `src.robot.model_building` / `src.robot.robot_profile`
 的只读模型闭包与配置 helper（延迟导入）；禁止 import 旧 facade
 `src.sim.episode_artifacts`、`src.robot.model_factory`、
-`src.sim.episode.execution` 或 `src.sim.r1d_runner`；
+`src.sim.episode.execution`（旧 `src.sim.r1d_runner` 已退休）；
 MuJoCo 只在回放函数内延迟导入。
 
 `transaction.py` 是额外约束最严的底层模块：只允许依赖标准库、numpy、

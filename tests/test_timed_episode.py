@@ -3494,3 +3494,119 @@ def test_wait_hold_cancel_without_deadline_never_reads_clock(
     assert metrics["stop_reason"] == "cancelled"
     assert metrics["total_steps"] == 1
     assert _six_history_lengths(component) == [1, 1, 1, 1, 1, 1]
+
+
+# ===========================================================================
+# S2/A2：execution.max_steps 进入准备预算与 timed 主段截止（H/T 独立）
+# ===========================================================================
+
+
+def test_execution_cap_enters_preparation_budget_without_moving_horizon() -> None:
+    """显式 cap 在准备阶段成为主段预算；规划时域 H 与 F 字段保持独立。"""
+    from dataclasses import replace
+
+    from src.sim.episode.preparation import prepare_ball_state_unavailable
+
+    config = replace(_make_config(), runtime_overrides={"max_steps": 123})
+    world = prepare_episode_world(config)
+    # runtime 解析/应用后仍保留唯一请求值（不写 None、不丢键）。
+    assert int(world.runtime["max_steps"]) == 123
+    # H 仍是规划时域，不因执行 cap 改变；World.total_steps 原语义（H）不变。
+    assert int(world.total_horizon) == int(world.total_steps)
+    assert int(world.total_steps) != 123
+    # 准备快照的主段预算取同一 cap（零执行半可用准备也记录实际预算）。
+    prep = prepare_ball_state_unavailable(world)
+    assert int(prep.total_steps) == 123
+    assert int(prep.total_horizon) == int(world.total_horizon)
+    assert int(prep.follow_through_steps) == int(world.follow_through_steps)
+
+
+class _AlwaysActiveTimedController(_R201TimedPlanController):
+    """主段永不完结的窄计划控制器替身：用于证明主段截止由 cap 控制。"""
+
+    def step(
+        self,
+        ball_pos: Any,
+        ball_vel: Any,
+        arm_state: Any,
+        *,
+        physical_step: int,
+        ball_estimate: Any = None,
+    ) -> Any:
+        """始终返回 ACTIVE 计划步（不报告 done）。"""
+        del ball_pos, ball_vel, arm_state, ball_estimate
+        n = int(physical_step)
+        self.step_calls.append(n)
+        return SimpleNamespace(
+            phase="active",
+            control_source="planned",
+            plan_id=0,
+            accepted_buffer_index=0,
+            u_cmd=np.zeros(_NU, dtype=np.float64),
+            info={},
+            execution_target=ExecutionTarget(
+                k_hit=99,
+                p_hit=np.zeros(3, dtype=np.float64),
+                n_des=np.zeros(3, dtype=np.float64),
+            ),
+        )
+
+
+def test_timed_explicit_cap_controls_main_cutoff(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """timed：显式 cap 时 main_cutoff=min(B,T)；H/T/首计划期限保持独立。
+
+    断言真实 ``run_timed`` 实参、timing_report 与实际执行计数；默认无 cap
+    回合保持现行 ``H+F`` 截止合同。
+    """
+    from dataclasses import replace
+
+    from src.ilqt.episode_runner import EpisodeRunner
+    from src.sim.episode.execution import run_v12_episode_impl
+
+    observation_steps = 6
+    cap = 3
+    captured: dict[str, Any] = {}
+    real_run_timed = EpisodeRunner.run_timed
+
+    def _spy_run_timed(self: Any, **kwargs: Any) -> Any:
+        captured.update(kwargs)
+        return real_run_timed(self, **kwargs)
+
+    monkeypatch.setattr(EpisodeRunner, "run_timed", _spy_run_timed)
+    config = replace(
+        _make_config(), runtime_overrides={"max_steps": int(cap)}
+    )
+    result = run_v12_episode_impl(
+        config,
+        timing=_r201_timing(),
+        evaluation_protocol=_r201_protocol(observation_steps),
+        mpc_controller_cls=_AlwaysActiveTimedController,
+    )
+    horizon = int(config.mpc_config["total_horizon"])
+    follow = int(config.mpc_config["follow_through_steps"])
+    report = result.timing_report
+    # 实际预算同源：运行实参、报告字段、执行计数一致。
+    assert captured["main_cutoff_step"] == min(cap, observation_steps) == 3
+    assert report["main_cutoff_step"] == 3
+    assert report["effective_parameters"]["main_cutoff_step"] == 3
+    # 观察窗口仍按 T 计数（主段截止不被 T 扩成观察预算，也不截断观察证据）。
+    assert int(result.metrics["total_steps"]) == observation_steps
+    # H 与 T 保持独立：规划期限仍是 H，观察窗口仍是 T。
+    assert captured["plan_deadline_step"] == horizon
+    assert captured["observation_steps"] == observation_steps
+    assert int(report["effective_parameters"]["total_horizon"]) == horizon
+    assert int(report["observation_steps"]) == observation_steps
+
+    # 默认无 cap：main_cutoff 仍为 H+F（旧合同逐字不变）。
+    captured.clear()
+    default = run_v12_episode_impl(
+        _make_config(),
+        timing=_r201_timing(),
+        evaluation_protocol=_r201_protocol(observation_steps),
+        mpc_controller_cls=_AlwaysActiveTimedController,
+    )
+    assert captured["main_cutoff_step"] == horizon + follow
+    assert default.timing_report["main_cutoff_step"] == horizon + follow
+    assert int(default.metrics["total_steps"]) == observation_steps

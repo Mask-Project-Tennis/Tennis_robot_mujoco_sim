@@ -985,15 +985,26 @@ class SimComponent:
         from src.ilqt.components.predictive_safety import braking_control
 
         arm = np.asarray(arm_state, dtype=np.float64).ravel()
-        gravity = None
-        if not self._is_position_mode:
-            gravity = gravity_feedforward(self._env, arm)
-        u_brake = braking_control(
-            arm,
-            is_position_mode=bool(self._is_position_mode),
-            nq=self._nq,
-            gravity=gravity,
-        )
+        model = getattr(self._env, "model", None)
+        if model is not None and hasattr(model, "nq"):
+            # 真实执行模型走唯一制动律的隐式 Euler 稳定离散（B1R2）：与安全滤波、
+            # 初值修复同源；位置模式在该函数内直接返回保持角。
+            u_brake = braking_control(
+                arm,
+                is_position_mode=bool(self._is_position_mode),
+                nq=self._nq,
+                env=self._env,
+            )
+        else:
+            gravity = None
+            if not self._is_position_mode:
+                gravity = gravity_feedforward(self._env, arm)
+            u_brake = braking_control(
+                arm,
+                is_position_mode=bool(self._is_position_mode),
+                nq=self._nq,
+                gravity=gravity,
+            )
         ctrl_range = np.asarray(self._env.control_range, dtype=np.float64)
         return np.clip(u_brake, ctrl_range[:, 0], ctrl_range[:, 1])
 

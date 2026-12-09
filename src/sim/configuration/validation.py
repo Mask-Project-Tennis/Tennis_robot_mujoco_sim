@@ -184,6 +184,10 @@ _register("actuator.feedforward", _v_bool)
 _register("actuator.kp", _v_gain_vector)
 _register("actuator.kd", _v_gain_vector)
 
+# 执行预算（S2/A2）：显式主段执行上限。它不是规划时域，缺省（None）不写
+# runtime_overrides；只接受正整数（bool/0/负/浮点/字符串由 _v_pos_int 拒绝）。
+_register("execution.max_steps", _v_pos_int)
+
 # MPC 时间/阈值/权重字面量
 for _key in (
     "total_horizon",
@@ -293,7 +297,11 @@ _register("perception.obs_noise_vel", _v_nonneg_num)
 _register("perception.obs_use_kf", _v_bool)
 
 # 来球
-_register("serve.mode", _choice_validator("serve_box", "target_box"))
+# fixed（S1/A1）：固定来球初态的两个三维向量；仅 fixed 模式允许出现，
+# 缺一/NaN/Inf/错长度与“非 fixed 却给向量”由 resolution._finalize 交叉拒绝。
+_register("serve.mode", _choice_validator("serve_box", "target_box", "fixed"))
+_register("serve.initial_position", _v_vec3)
+_register("serve.initial_velocity", _v_vec3)
 _register("serve.ball_speed", _v_pos_num)
 _register("serve.ball_distance", _v_pos_num)
 _register("serve.approach_angle", _v_num)
@@ -326,6 +334,49 @@ _register("hitting.hit_direction", _v_vec3)
 def allowed_override_keys() -> frozenset[str]:
     """返回 V12 task override 白名单的键集合（只读副本）。"""
     return frozenset(_OVERRIDE_VALIDATORS)
+
+
+def resolve_fixed_serve_initial_state(
+    serve_config: Mapping[str, Any],
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """从已解析 serve 配置提取固定来球初始状态（fixed 模式的唯一提取点）。
+
+    ``serve.mode="fixed"`` 时返回配置中的名义初态 ``(p0, v0)``（世界系，
+    单位 m / m/s）；非 fixed 模式返回 ``None``，交给既有来球采样分支。
+    本函数只做读取与形状/有限性复核（幂等），调用方据此复用既有
+    ``ball_initial_state`` 流程，不得再维护第二份 fixed 解析。
+
+    Args:
+        serve_config: ``ResolvedV12Config.serve_config``（或等价映射）。
+
+    Returns:
+        ``(p0, v0)`` 三维 float64 数组副本；非 fixed 模式返回 ``None``。
+
+    Raises:
+        ValueError: fixed 模式缺少 ``initial_position``/``initial_velocity``，
+            或向量长度不为 3、含 NaN/Inf（产物快照等绕过解析期校验的入口）。
+    """
+    if str(serve_config.get("mode", "")) != "fixed":
+        return None
+    position = serve_config.get("initial_position")
+    velocity = serve_config.get("initial_velocity")
+    missing = [
+        name
+        for name, value in (
+            ("serve.initial_position", position),
+            ("serve.initial_velocity", velocity),
+        )
+        if value is None
+    ]
+    if missing:
+        raise ValueError(
+            "serve.mode=fixed 要求同时提供 serve.initial_position 与 "
+            f"serve.initial_velocity，缺少 {missing}"
+        )
+    return (
+        np.array(_v_vec3(position), dtype=np.float64, copy=True),
+        np.array(_v_vec3(velocity), dtype=np.float64, copy=True),
+    )
 
 
 def _flatten_overrides(value: Any, prefix: str = "") -> dict[str, Any]:

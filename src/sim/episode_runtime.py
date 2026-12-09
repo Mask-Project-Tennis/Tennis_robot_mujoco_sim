@@ -44,6 +44,7 @@ __all__ = [
     "UNSET",
     "UnsetType",
     "apply_runtime_limits",
+    "resolve_requested_execution_cap",
     "resolve_runtime_options",
 ]
 
@@ -115,6 +116,62 @@ _REAL_ARRAY_FIELDS: Final[frozenset[str]] = frozenset(
 
 #: ``max_tcp=0``（不限速）在产物里的固定说明。
 _MAX_TCP_UNLIMITED_NOTE: Final[str] = "max_tcp=0 → 不限速（effective=null）"
+
+
+# ---------------------------------------------------------------------------
+# 执行上限（S2/A2）：显式主段执行预算的唯一读取点
+# ---------------------------------------------------------------------------
+
+
+def _require_execution_cap(value: Any, *, origin: str) -> int:
+    """校验单个执行上限值，返回正整数（fail-closed，不静默回落默认）。
+
+    Args:
+        value: 待校验值（来自已保存快照或已解析配置）。
+        origin: 报错时说明来源的标签。
+
+    Returns:
+        正整数执行上限。
+
+    Raises:
+        ValueError: 值不是正整数（bool/0/负/浮点/字符串/容器）。
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
+        raise ValueError(  # noqa: TRY004 - 配置非法值统一按 ValueError 合同
+            f"{origin} 的 max_steps 必须是正整数，收到 {value!r}；"
+            "bool/0/负值/浮点/字符串一律拒绝（不静默忽略）"
+        )
+    number = int(value)
+    if number <= 0:
+        raise ValueError(
+            f"{origin} 的 max_steps 必须是正整数，收到 {value!r}；"
+            "0/负值一律拒绝（不静默回落默认）"
+        )
+    return number
+
+
+def resolve_requested_execution_cap(
+    runtime: Mapping[str, Any] | None,
+) -> int | None:
+    """读取显式主段执行上限（S2/A2 配置→执行链的唯一解析入口）。
+
+    该上限属于执行预算而不是规划时域：显式提供时约束主段执行步数，缺省时
+    调用方沿用旧 ``H + 有效F`` 公式。值只能由原生配置（``execution.max_steps``）
+    或已保存的 ``runtime_overrides`` 携带，不新增 CLI 参数、不进入
+    ``_KNOWN_KEYS``。
+
+    Args:
+        runtime: 已解析/已保存的运行时覆盖映射；``None`` 等价空映射。
+
+    Returns:
+        显式请求的正整数上限；未显式提供时返回 ``None``。
+
+    Raises:
+        ValueError: ``max_steps`` 存在但不是正整数。
+    """
+    if not runtime or "max_steps" not in runtime:
+        return None
+    return _require_execution_cap(runtime["max_steps"], origin="runtime_overrides")
 
 
 # ---------------------------------------------------------------------------
@@ -490,6 +547,12 @@ def resolve_runtime_overrides(
 
     for key in _OPTION_KEYS:
         resolved[key] = _resolve_option(key, explicit, saved_map)
+    # S2/A2：显式主段执行上限只由配置/已保存快照携带，条件式追加在旧键序
+    # 末尾；缺省不写键，旧产物/默认快照逐字节不变。
+    if "max_steps" in saved_map:
+        resolved["max_steps"] = _require_execution_cap(
+            saved_map["max_steps"], origin="已保存的 runtime_overrides"
+        )
     return resolved
 
 
@@ -722,6 +785,12 @@ def _normalize_runtime_overrides(
     for key in _OPTION_KEYS:
         normalized[key] = _coerce_option(
             key, runtime.get(key, _OPTION_DEFAULTS[key])
+        )
+    # S2/A2：显式执行上限条件式保留在规范化键序末尾；旧 runtime（无该键）
+    # 绝不补 None，保证旧产物/诊断键集不变。
+    if "max_steps" in runtime:
+        normalized["max_steps"] = _require_execution_cap(
+            runtime["max_steps"], origin="运行时覆盖"
         )
     return normalized
 

@@ -29,8 +29,8 @@ for _path in (ROOT, TESTS_DIR):
 from test_fig_asset_r1d_consumer import _fabricated_r1d_result
 
 from scripts.tools.render_swing_hero import load_episode
+from src.sim.artifacts.snapshot import write_v12_r1d_artifacts
 from src.sim.configuration.resolution import resolve_v12_config
-from src.sim.r1d_runner import write_v12_r1d_artifacts
 
 #: 测试固定 seed：产物 payload 写入该 seed，覆盖 metadata 读取口径。
 _SEED = 7

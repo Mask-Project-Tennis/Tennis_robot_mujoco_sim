@@ -64,9 +64,8 @@ from src.robot.model_factory import collect_model_dependencies  # 兼容 facade�
 from src.robot.model_building import RacketAssembly, RobotModelBundle  # 共享结果类型
 from src.robot.racket_profile import load_racket_profile   # 球拍档案（几何/质量/COM/惯量/安装/来源，SI）
 from src.robot.model_kinematics import ModelKinematics    # 名称映射运动学探针（TCP 位姿/雅可比）
-from src.sim.sim_config import load_sim_task_config, validate_simulation_inputs  # R1D 仿真任务配置（阶段 3）
+from src.sim.sim_config import load_sim_task_config, validate_simulation_inputs  # R1D 场景/任务装配输入（共享配置层，非执行入口）
 from src.sim.env_factory import build_r1d_environments     # R1D 执行/规划环境组装（阶段 3）
-from src.sim.r1d_runner import run_r1d_episode             # R1D 旧单臂闭环入口（阶段 3，兼容）
 from src.sim.configuration import resolve_v12_config          # V12 配置解析（新入口）
 from src.sim.robot_adapters import build_v12_robot        # V12RobotBundle/SimulationEnv 双机器人适配（新入口；旧路径 v12_robot_adapter 兼容）
 from src.sim.episode import V12EpisodeResult  # 结果类型（轻量）
@@ -103,13 +102,12 @@ from src.real.r1d_factory import build_r1d_arm              # R1D 单臂驱动�
 - `rm65_env.py`：`RM65Env` 双臂环境（力矩/位置双模式、前馈补偿、雅可比缓存、球弹跳、碰撞控制、KF 集成）
 - `viewer.py`：MuJoCo 可视化工具
 - `hit_detection.py`：击打检测共享模块（`classify_hit_result` 主动/被动/未命中判定）；接触语义（球—拍 geom 对且 `contact.dist<=0`）与主动阈值 `ACTIVE_HIT_FACE_SPEED_THRESHOLD=0.3` 由 `src/ilqt/components/sim_component.py:29,301-332` 定义
-- `sim_config.py`（阶段 3）：`SimTaskConfig` + `load_sim_task_config(path, profile)` + `validate_simulation_inputs(profile, parameters, task)`（仿真任务 YAML 严格解析/侧别与工件契约校验，纯配置层）
+- `sim_config.py`：`SimTaskConfig` + `load_sim_task_config(path, profile)` + `validate_simulation_inputs(profile, parameters, task)`（R1D 场景/环境装配输入与既有测试夹具；纯配置层，**不是执行入口**——生产配置走 `configuration/` 的 V12 解析）
 - `tennis_scene.py`（阶段 3）：`TennisSceneBundle` + `build_tennis_scene(profile, parameters, task)`（球 freejoint/球—拍 pair/球拍与机身碰撞掩码/torso 场景装配）
 - `bound_robot_env.py`（阶段 3）：`BoundRobotEnv` 名称绑定单臂环境（`NQ/NX/NU`、`control_range`、`set_arm_state/update_kinematics/get_ee_*`、`step_from_state` 私有 scratch 隔离、力矩裁剪到 `torque_max`）
 - `profile_sim_env.py`（阶段 3）：`ProfileSimEnv` 带球执行环境（`step_full` + 球状态读写 + `set_arm_collision` 只切球—拍 pair_margin + `get_racket_face_speed`）
 - `env_factory.py`（阶段 3）：`RobotEnvironments` + `build_r1d_environments(profile, parameters, task)`（执行/规划双环境组装、位置模式 PD 同步、球初态注入）
 - `collision_checks.py`（阶段 3）：`has_forbidden_contact` + `ForbiddenContactChecker.from_env/has_contact_at_q`（禁止机身—臂接触检查，独立 MjData 零污染）
-- `r1d_runner.py`（阶段 3）：`run_r1d_episode(profile_path, runtime_path, task_path, output_dir, *, seed=None)` 旧 R1D 单臂闭环入口（保留兼容；T5 后主路径改走 `v12_episode`）
 - `configuration/`（T3）：V12 配置解析（types/validation/selection/defaults/overrides/resolution）；`resolve_v12_config(args, explicit_options)` → `ResolvedV12Config`；RM65 默认→v5→mpc→CLI 顺序，R1D 显式注册表 + 稀疏覆盖
 - `v12_config.py`（T3）：兼容 facade（`resolve_v12_config`/`R1D_V12_REGISTRY`；实现已拆到 `configuration/`）
 - `robot_adapters/`（T4）：`SimulationEnv` Protocol + `V12RobotBundle`（execution/planning/limits/init_q/joint_names/几何/保护接触/X 墙/planning_env_factory/backend/racket）+ `build_v12_robot(config)`；拆为 types/rm65/r1d/factory；R1D 七维地址、异步工厂、estimated joint damping/armature 注入

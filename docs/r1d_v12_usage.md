@@ -16,7 +16,7 @@
 |---|---|
 | 看共享管线入口与 RM65/R1D 分派 | §1「这是什么」 |
 | 跑 R1D×V12 两模式固定案例（硬验收） | §4「R1D 固定案例」 |
-| 跑 R1D 闭环仿真/旧 stage3 兼容入口 | §5「R1D 其他常用入口」§5.1「阶段 3（r1d_runner）兼容入口」 |
+| 跑 R1D 闭环仿真/右臂固定案例 | §5「R1D 其他常用入口」§5.1「阶段 3 右臂固定案例（原生 V12 入口）」 |
 | 跑论文 smoke 链路（runner→统计→图表） | §8「论文实验 smoke 链路」 |
 | 用多机器人关节查看器 | §7 末尾「多机器人关节查看器」 |
 | 查配置分层、球拍来源、物理身份/评分版本 | §6「配置分层」§6.2「球拍（RacketProfile）与来源」§6.3「物理身份、provisional 标记与评分版本」 |
@@ -172,84 +172,78 @@ python scripts/rm65_mpc_v12.py \
   --seed 42 --no-plot --serve-box --ball-speed 7 \
   --output results/r1d_legacy_racket
 
-# 旧 stage3 固定任务兼容入口（schema v1 仍写）
+# 原生固定案例（右臂 active 硬验收；见 §5.1）
 python scripts/rm65_mpc_v12.py \
   --robot-config configs/robots/r1d_right.yaml \
   --runtime-config configs/robots/r1d_sim_runtime_right.yaml \
-  --sim-task-config configs/r1d_sim_right.yaml \
-  --output results/r1d_stage3_legacy --seed 42 --no-plot
+  --task-config configs/r1d_v12_fixed_right.yaml \
+  --output results/r1d_fixed_right --seed 42 --no-plot
 ```
 
 - `--racket-config` 缺省：R1D 注册表用 `blade100_v9_reference`；RM65 仍用 XML
   内建 legacy 拍，不需要该参数。
 - `--task-overrides path=value` 只能覆盖 T3 白名单点路径；未知/非法值在加载
   模型前失败。
-- R1D 命令不需要也不应再传 `--runtime-config`/`--sim-task-config`（注册表自动
-  指向 V12 专用文件）；传旧三件套仍走旧兼容路径。
-- 左臂配置（`r1d_left.yaml`）只保留渲染/基础资产用途；2026-12-02 起不再承担击球兼容验收（见 §5.1.1）。
+- 注册表已登记 profile（如 `configs/robots/r1d_right.yaml`）时 runtime/task/球拍
+  路径自动解析；显式给出 `--runtime-config`/`--task-config` 时侧别（left/right）
+  必须一致，否则退出码 2；未注册 profile 必须显式 `--runtime-config` +
+  `--task-config`。
+- 旧 `--sim-task-config` / `r1d_fixed_ball_compat` 三件套入口已按计划退休
+  （B2/S6）：CLI 不再接受该参数（按普通未知参数报错退出 2），也不保留旧格式
+  自动翻译。旧 `SimTaskConfig`/`load_sim_task_config` 与
+  `configs/r1d_sim_{left,right}.yaml` 只作为共享 R1D 场景/环境装配输入与既有
+  测试夹具保留，不再是执行入口；生产配置解析统一走 V12 配置层。
+- V12 共享管线（§4）为右臂主动、左臂渲染；左臂配置（`r1d_left.yaml`）只保留
+  渲染/基础资产用途，2026-12-02 起不再承担击球兼容验收（现行右臂固定案例见 §5.1
+  原生 V12 入口；旧 stage3 兼容入口已按计划退休）。
 
-### 5.1 阶段 3（r1d_runner）兼容入口
+### 5.1 阶段 3 右臂固定案例（原生 V12 入口）
 
-> 支持范围更新（2026-12-02 用户决策，2026-12-06 文档整理）：左臂击球兼容验收已退出范围；保留左侧模型、配置、映射、硬件与通用安全。下文左右臂固定案例及测试数量为 2026-11-25 历史记录，不作为当前左臂验收承诺。本次仅更新文档，不删除历史配置或测试。
+> 支持范围更新（2026-12-02 用户决策）：左臂击球兼容验收已退出范围；保留左侧
+> 模型、配置、映射、硬件与通用安全。右臂固定案例继续承担 active 命中硬验收与
+> 确定性回归，但执行入口已从旧 `r1d_runner` 迁移到 V12 原生固定案例
+> （B2/S6，2026-12-09）；冻结数值与容差逐项保留，不随迁移放宽或更新。
 
-旧 R1D 闭环（非 V12 共享管线）仍保留：`scripts/rm65_mpc_v12.py` 在旧三件套
-（`--runtime-config`/`--sim-task-config`）下经 `src/sim/r1d_runner.py::run_r1d_episode`
-执行「预测 → MPC/iLQR 重规划 → 安全滤波 → 仿真执行 → 物理接触判定」，产物为
-`r1d_episode.json`（schema `r1d_sim_episode_v1`）+ `r1d_episode.npz`
-（`X(N+1,14)`/`U(N,7)`/`ball_pos(N+1,3)`/`ball_vel(N+1,3)`/`t(N+1)`）。
+右臂固定案例由 `configs/scenarios/r1d_stage3_reachable.yaml` 冻结（6 键：
+`profile_path`/`runtime_path`/`task_path`/`seed`/`expected_hit_type`/
+`schema_version`）：右臂 profile、右臂 runtime 与 V12 原生固定任务配置
+`configs/r1d_v12_fixed_right.yaml`（旧配方到原生有效值的逐项换算、固定来球
+[0.3,-0.6,2.2] m / [-11.5,-0.3,4.25] m/s、目标区、900 主段上限与 270 规划期限
+等均在该任务配置与 `tests/test_r1d_closed_loop.py` 契约中可核对）。旧 task
+`configs/r1d_sim_right.yaml` 的原始数值仍可在 Git 历史与迁移记录中追溯，运行时
+不再翻译旧格式。
 
 - 模型：单侧主动臂 + 对侧无关节静态渲染臂（`nq/nv/nu=7`）；左右臂各自维护自己的
-  profile/runtime/task（`r1d_left.yaml` 与 `r1d_right.yaml` 两套，分别 provisional），
-  两侧事实不得互相代填。V12 共享管线（§4）为右臂主动、左臂渲染；stage3 兼容入口的
-  击球兼容验收只覆盖右臂固定案例（见下）。左侧基础资产（模型/描述/渲染/坐标与关节
-  映射/硬件边界/通用安全实现）继续保留，但不承诺左侧击球结果。
-- 配置分层：`configs/robots/r1d_{left,right}.yaml`、
-  `configs/robots/r1d_sim_runtime_{left,right}.yaml`（全部 provisional）、
-  `configs/r1d_sim_{left,right}.yaml`、`configs/scenarios/r1d_stage3_reachable.yaml`
-  （右臂三路径、seed 42、`expected_hit_type: active`）。原左臂 scenario
-  `configs/scenarios/r1d_stage3_left_reachable.yaml` 已于 2026-12-02 随左臂击球兼容
-  验收退出而删除。
-- 历史证据：2026-11-16 阶段 3 初版以左侧固定案例通过（该报告记录的左臂是
-  contact step 90 命中、右侧为短回合；本节的 step 89 记录出自 2026-11-18 对基点
-  AGENTS.md 的转述，**两处出处不互换**），见
-  [2026-11-16 unitree stage3 报告](experiments/reports/2026-11-16-unitree-stage3.md)
-  （含规划耗时）。该历史记录保留，但不再代表当前验收范围。
-- 规划耗时属离线仿真量级（首 plan 秒级、整回合约 8–10 s），**不得称实时**，也不得当作
-  真机能力证据；R1D 真机未验收（见 §9 第 7 条）。
-
-#### 5.1.1 右臂固定案例（2026-12-02 起仅右臂承担击球兼容验收）
-
-**2026-12-02 范围决策**：用户明确要求退出左臂击球兼容验收，删除左臂固定案例
-测试与场景，以缩小维护面和技术债。左臂基础模型/配置/渲染/映射/硬件/通用安全
-实现保留，但不再承诺左臂击球结果兼容；恢复基点为 `72cdbda`（删除前的完整
-左臂案例可从该基点查看）。该决策是退出支持范围，不是修复已知左臂行为。
-
-2026-11-24 该右臂案例曾因远段 JT 抢跑触发 TCP 速度安全停止（`safety_filter_stop` /
-`miss`），active 验收临时迁至 V12 两模式。2026-11-25 B2 合并预检按 lead 诊断重新标定：
-S5 对齐右臂 runtime 准备姿态与 task mpc 参数到 V12 T7 已验证值（不改任何硬安全限、
-不关安全滤波、不动 V12 冻结值），使该案例恢复 **active 物理命中硬验收**：
-
-以下表格及三次确定性记录属于 **2026-11-25 历史标定**，不是当前代码复测结果。当前右臂原冻结断言仍为期望 209、实际 210；详见[目标行为修复报告](experiments/reports/2026-12-01-objective-behavior-repair.md)。本次取消左臂验收不改变右侧断言。
+  profile/runtime，两侧事实不得互相代填。击球兼容验收只覆盖右臂固定案例；左侧
+  基础资产保留，但不承诺左侧击球结果。
+- 历史证据（保留当时事实）：2026-11-25 S5 按 lead 诊断对齐右臂 runtime 准备姿态
+  与 task mpc 参数（不改硬安全限、不关安全滤波、不动 V12 冻结值）后恢复 active
+  硬验收；旧 runner 口径的验收表与三次 NPZ 逐位一致记录见下表（历史标定，非当前
+  入口复测）。
 
 | 案例 | scenario | seed | hit step | hit time [s] | 拍面速度 [m/s] | total=safe steps | TCP 峰值 [m/s] | failure_reason |
 |---|---|---|---|---|---|---|---|---|
-| 右臂 | `configs/scenarios/r1d_stage3_reachable.yaml` | 42 | 209 | 1.045 | 1.1019603124783244 | 222 | 1.7861668（≤ 1.8） | null |
+| 右臂（2026-11-25 历史标定） | `configs/scenarios/r1d_stage3_reachable.yaml` | 42 | 209 | 1.045 | 1.1019603124783244 | 222 | 1.7861668（≤ 1.8） | null |
 
-该案例 `mpc_done=true`、禁止机身接触 0 帧、同配置同 seed 连跑 3 次逐位一致
-（NPZ sha256 `a882465ac1b4f0c15a7b8f5d9c72a9ee239c89cd7fe07ae89eec79122a5b0050`）。复现：
+该案例 `mpc_done=true`、禁止机身接触 0 帧。上表是 **Linux x86_64 + Python FD
+本机仿真**记录，Windows/default 平台值未复验（pending-native），不得外推，也不得
+当作真机能力证据；`configs/**` 中的准备姿态/权重/阈值全部为 provisional 仿真值，
+不得转述为真机权威数值。旧右臂 step 89 / 拍面 0.574 m/s（2026-11-18 转述、
+未核实）与旧右臂最小关节裕度 1.21° 不代表当前复测结果、不构成保证。
+
+**已知冻结差异（2026-12-09 迁移复验，保留原断言）**：同一固定条件下，V12 原生
+入口实测首个物理接触为 210（`total_steps=safe_steps=222`、`mpc_done=true`、
+`failure_reason=null`、active 物理接触成立；TCP/禁止接触硬约束仍满足），原 209
+及其下游冻结数值仍按原合同保留为期望值，因此右固定测试会在 209 断言处失败；
+迁移对照分别报告基点与迁移结果，不以 210 改写常量，也不 skip/xfail。迁移复验中
+V12 入口同 seed/同配置连跑三次的轨迹数组逐位一致（过程证据，不随仓库分发）。
+
+复现：
 
 ```bash
 python -m pytest tests/test_r1d_closed_loop.py -q
-# 右臂固定案例契约/硬验收/确定性 node（本机真实 run_r1d_episode，无 mock）
+# 右臂固定案例契约/硬验收/确定性 node（真实生产 CLI：V12 原生入口，无 mock）
 ```
-
-口径与限制：上表是 **Linux x86_64 + Python FD 本机仿真**记录，Windows/default
-平台值未复验（pending-native），不得外推，也不得当作真机能力证据；`configs/**`
-中的准备姿态/权重/阈值全部为 provisional 仿真值，不得转述为真机权威数值。旧右臂
-step 89 / 拍面 0.574 m/s（2026-11-18 转述、未核实）与旧右臂最小关节裕度 1.21°
-**不代表当前复测结果、不构成保证**；2026-11-25 标定实测最小裕度仅是该条轨迹的事实（右
-`right_wrist_pitch_joint` 2.9345° @ step 222）。左臂历史标定记录保留在
-`reports/S6-left-calibration.md`（本地过程资料，不入库），不再属于当前验收。
 
 ## 6. 配置分层
 
@@ -505,7 +499,7 @@ smoke 规模，未跑完整批量。
    `input_sha256["effective_physics"]`）；旧产物无该节按 unknown 读取，仍按
    历史只读证据引用（详见 T7 报告 §3.2 与 §6.3）。
 3. **左臂只渲染（仅 V12 共享管线）**：本指南 §4 的 V12 固定案例与论文口径中，左臂固定姿态、
-   不参与控制，左侧不承担 V12 验收。stage3 兼容入口（§5.1.1）的击球兼容验收只覆盖右臂固定案例；
+   不参与控制，左侧不承担 V12 验收。现行右臂固定案例（§5.1 原生 V12 入口；旧 stage3 兼容入口已按计划退休）的击球兼容验收只覆盖右臂；
    左臂固定案例与 scenario 已于 2026-12-02 随左臂击球兼容验收退出而删除（恢复基点 `72cdbda`），
    左侧基础资产保留但不承诺击球结果，不得把两条路径或左右结论混用。
 4. **R1D X 墙未启用**（`enabled=false`），中线保护由 T2 的命名保护接触对承担；

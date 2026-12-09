@@ -1132,6 +1132,8 @@ def test_evaluation_control_then_recovery_respects_total_budget(
     monkeypatch.setattr(mpc, "start", _counting_start)
     monkeypatch.setattr(mpc, "stop", _counting_stop)
 
+    # S2/A2：运行前把实际 cap 同源写入有限恢复窗口；结果记录同一实际预算。
+    assembly.recovery_window_state = {"max_steps": 0}
     recorded: dict[str, object] = {}
     _install_s4_stage_spies(monkeypatch, prep, assembly, recorded)
     # 恢复保持没有被替换：仍是 assessment.recovery 模块里的真实 run_recovery_hold
@@ -1158,6 +1160,8 @@ def test_evaluation_control_then_recovery_respects_total_budget(
         recorded["build_result"]["post_hit_skipped_reason"]
         == "evaluation_protocol"
     )
+    # S2/A2：结果层必须收到与实际执行相同的 min(B,T) 主段预算。
+    assert recorded["build_result"]["main_budget"] == 3
 
     # 单次捕获 + 同对象评分：评分拿到的必须是捕获返回的同一 evidence。
     assert recorded["evaluate"]["evidence"] is recorded["evidence"]
@@ -1709,3 +1713,464 @@ def test_evaluation_recovery_error_skips_evaluation_and_result(
     assert evaluate_spy == []
     assert build_result_spy == []
     assert "确认完整返回的 execute 次数=0" in caplog.text
+
+
+# ────────────────────────────────────────────────────────────────────────
+# S2/A2：显式 execution.max_steps 是真实主段截止（与恢复窗口/结果同源）
+# ────────────────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "cap,total",
+    [
+        (2, 5),   # B < H(=3)、T > B
+        (7, 5),   # B > H、T < B → min(B,T)=T
+        (5, 9),   # B > H、T > B
+        (7, 9),   # B > H、T > B
+    ],
+)
+def test_explicit_cap_controls_main_and_recovery(
+    monkeypatch: pytest.MonkeyPatch, cap: int, total: int
+) -> None:
+    """显式 cap 同时决定真实主段、恢复窗口初值与结果实际预算。
+
+    轻量执行/滤波替身 + 真实 ``EpisodeRunner``/恢复/编排；规划由确定性桩
+    提供控制（不冒充物理）。断言实际执行计数，不只断言配置字典。
+    """
+    from dataclasses import replace
+
+    sim = _S4FakeSim()
+    prep = _s4_prep(total_steps=cap, execution=sim)
+    mpc = _S4FakeMpc()
+    assembly, _safety, sim = _s4_assembly(mpc, executor=sim)
+    # 故意给错误初值：执行前必须由同一解析规则覆写成 min(cap,T)。
+    assembly.recovery_window_state = {"max_steps": 0}
+    captured: dict[str, object] = {}
+    real_run = assembly.runner.run
+
+    def _spy_run(*args: object, **kwargs: object) -> object:
+        captured["max_steps"] = int(kwargs["max_steps"])
+        captured["window"] = dict(assembly.recovery_window_state)
+        return real_run(*args, **kwargs)
+
+    monkeypatch.setattr(assembly.runner, "run", _spy_run)
+    recorded: dict[str, object] = {}
+    _install_s4_stage_spies(monkeypatch, prep, assembly, recorded)
+
+    config = replace(_resolved_config(), runtime_overrides={"max_steps": cap})
+    protocol = _make_episode_protocol(total)
+    result = execution.run_v12_episode_impl(
+        config, evaluation_protocol=protocol
+    )
+
+    budget = min(cap, total)
+    # 首次候选/装配之后、Runner 执行之前必须已是同一实际预算。
+    assert captured["max_steps"] == budget
+    assert captured["window"]["max_steps"] == budget
+    metrics = recorded["build_result"]["run_metrics"]
+    assert metrics["total_steps"] == budget
+    assert metrics["safe_steps"] == budget
+    assert metrics["stop_reason"] == "max_steps"
+    # 结果层记录同一实际主段预算（不是请求值、不是旧 H+F）。
+    assert recorded["build_result"]["main_budget"] == budget
+    recovery = recorded["capture"]["recovery"]
+    assert recovery.start_step == budget
+    assert recovery.end_step == total
+    assert recovery.steps == total - budget
+    assert recovery.failed is False
+    assert len(sim.executed) == total
+    assert result.kind == "built"
+
+
+def test_explicit_cap_is_upper_bound_not_forced_steps(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """安全拒绝可提前结束：cap 只是上限，不强迫执行满预算。"""
+    from dataclasses import replace
+
+    sim = _S4FakeSim()
+    prep = _s4_prep(total_steps=7, execution=sim)
+    mpc = _S4FakeMpc()
+    assembly, safety, sim = _s4_assembly(mpc, executor=sim)
+    real_filter = safety.filter
+    calls = {"n": 0}
+
+    def _reject_from_third(u_cmd: object, arm_state: np.ndarray) -> tuple:
+        calls["n"] += 1
+        if calls["n"] >= 3:
+            control = np.asarray(u_cmd, dtype=np.float64).copy()
+            return control, False
+        return real_filter(u_cmd, arm_state)
+
+    monkeypatch.setattr(safety, "filter", _reject_from_third)
+    recorded: dict[str, object] = {}
+    _install_s4_stage_spies(monkeypatch, prep, assembly, recorded)
+
+    execution.run_v12_episode_impl(
+        replace(_resolved_config(), runtime_overrides={"max_steps": 7}),
+        evaluation_protocol=_make_episode_protocol(7),
+    )
+    metrics = recorded["build_result"]["run_metrics"]
+    assert metrics["total_steps"] == 2
+    assert metrics["unsafe"] is True
+    assert metrics["total_steps"] < 7
+    assert recorded["build_result"]["main_budget"] == 7
+
+
+# ────────────────────────────────────────────────────────────────────────
+# R1-SPEC-02 返修：感知首帧未就绪零执行结果记录评价 min(B,T) 实际预算
+# ────────────────────────────────────────────────────────────────────────
+#
+# 回归目标（S2/A2）：B=900、T=500 的评价回合在感知首帧未就绪时直接返回
+# 零执行结果，实际主段 cap 必须是 min(B,T)=500；修复前两处早退把评价协议
+# 传成 None，结果层仍记录请求值 900。测试走生产编排入口
+# ``run_v12_episode_impl``，只替换世界/感知/准备事实与结果打包前的重阶段，
+# 断言结果层真正写出的 ``r1d_artifact.episode.max_steps``，不复述预算公式。
+# 同一组替身下无评价协议仍是 B=900、无 cap 仍是旧 H+F=270，锁住默认行为。
+
+_SPEC2_TOTAL_HORIZON = 270
+_SPEC2_REQUESTED_CAP = 900
+_SPEC2_PROTOCOL_TOTAL = 500
+
+
+class _Spec2UnreadyPerception:
+    """位置-only 未就绪感知替身：reset/observe/query 记录，估计恒 None。"""
+
+    def __init__(self) -> None:
+        self.resets = 0
+        self.observes: list[tuple[int, float]] = []
+        self.queries: list[tuple[int, float]] = []
+
+    def reset(self) -> None:
+        """记录一次接纳前的重置。"""
+        self.resets += 1
+
+    def observe(self, step: int = 0, *, now: float = 0.0) -> None:
+        """记录首帧观测时刻（本测试不产生估计）。"""
+        self.observes.append((int(step), float(now)))
+
+    def get_ball_estimate(
+        self, step: int = 0, *, state_at: float = 0.0
+    ) -> None:
+        """恒返回 None：模拟首帧只有位置、尚不足形成完整估计。"""
+        self.queries.append((int(step), float(state_at)))
+
+
+def _spec2_r1d_config(*, requested_cap: int | None) -> ResolvedV12Config:
+    """构造 R1D 固定实验条件配置（H=270、感知开启；只解析不启动仿真）。
+
+    使用真实注册表配置解析（``configs/robots/r1d_right.yaml``）保证
+    ``_r1d_artifact_metadata`` 的配置路径/哈希事实真实，不在测试里伪造
+    产物元数据；``runtime_overrides``/``mpc_config``/``perception_config``
+    按 S2 契约覆写为本用例条件。
+    """
+    import argparse
+    from dataclasses import replace
+
+    from src.sim.v12_config import resolve_v12_config
+
+    base = resolve_v12_config(
+        argparse.Namespace(
+            robot_config="configs/robots/r1d_right.yaml",
+            seed=42,
+            no_plot=True,
+        ),
+        frozenset({"--robot-config", "--seed", "--no-plot"}),
+    )
+    runtime_overrides: dict[str, object] = (
+        {} if requested_cap is None else {"max_steps": int(requested_cap)}
+    )
+    return replace(
+        base,
+        runtime_overrides=runtime_overrides,
+        mpc_config={
+            **base.mpc_config,
+            "total_horizon": _SPEC2_TOTAL_HORIZON,
+            # 与固定实验同条件：随挥 0，规划时域仍是 H=270。
+            "follow_through_steps": 0,
+            "no_follow_through": True,
+        },
+        perception_config={
+            **base.perception_config,
+            "obs_freq_effective": 200.0,
+        },
+    )
+
+
+@pytest.fixture(scope="module")
+def _spec2_r1d_assets() -> SimpleNamespace:
+    """真实 R1D 机器人事实与两种 cap 配置（模块内只读复用，不启动仿真）。
+
+    bundle 只承载模型/几何/限位事实，与运行时 cap、规划时域无关：构建一次
+    即可供本组零执行测试使用；测试只读 bundle 并构造结果，不推进物理。
+    """
+    config_cap = _spec2_r1d_config(requested_cap=_SPEC2_REQUESTED_CAP)
+    config_no_cap = _spec2_r1d_config(requested_cap=None)
+    return SimpleNamespace(
+        config_cap=config_cap,
+        config_no_cap=config_no_cap,
+        bundle=build_v12_robot(config_no_cap),
+    )
+
+
+def _spec2_unready_prep(
+    config: ResolvedV12Config,
+    bundle: object,
+    *,
+    requested_cap: int | None,
+) -> SimpleNamespace:
+    """构造未就绪零执行准备替身：runtime/total_steps 携带请求 cap。
+
+    真实 ``prepare_ball_state_unavailable`` 会在 ``total_steps``/``runtime``
+    写入已解析主段预算（见 preparation.py），替身保持同一事实形状；本组
+    测试验证的是该事实到结果层 ``episode.max_steps`` 的贯通。
+    """
+    p0 = np.array([0.2, 0.0, 1.0], dtype=np.float64)
+    v0 = np.array([0.0, -5.0, 0.0], dtype=np.float64)
+    runtime: dict[str, object] = (
+        {} if requested_cap is None else {"max_steps": int(requested_cap)}
+    )
+    return SimpleNamespace(
+        config=config,
+        bundle=bundle,
+        execution=bundle.execution,  # type: ignore[attr-defined]
+        backend={"requested": "auto", "effective": "python"},
+        p0_real=p0,
+        v0_real=v0,
+        p0=p0,
+        v0=v0,
+        rng=np.random.default_rng(0),
+        target_center=np.zeros(3, dtype=np.float64),
+        workspace_radius=0.8,
+        workspace_center=None,
+        physics_snapshot=None,
+        hit_info=None,
+        total_steps=(
+            _SPEC2_TOTAL_HORIZON
+            if requested_cap is None
+            else int(requested_cap)
+        ),
+        runtime=runtime,
+        objective_inputs=None,
+    )
+
+
+def _install_spec2_unready(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    config: ResolvedV12Config,
+    bundle: object,
+    requested_cap: int | None,
+) -> _Spec2UnreadyPerception:
+    """替换准备/装配/结果入口，只保留待测的未就绪预算路径。
+
+    世界与感知用最小替身（首帧估计 None），准备事实用带 runtime cap 的
+    ``prepare_ball_state_unavailable`` 替身；组装与正常结果打包设为抛错
+    替身，保证未就绪回合确实在组装/首次规划前返回、不伪造轨迹。
+    """
+    perception = _Spec2UnreadyPerception()
+    unavailable_prep = _spec2_unready_prep(
+        config, bundle, requested_cap=requested_cap
+    )
+
+    monkeypatch.setattr(
+        execution, "prepare_episode_world", lambda *args, **kwargs: SimpleNamespace()
+    )
+    monkeypatch.setattr(
+        execution, "build_episode_perception", lambda world: perception
+    )
+    monkeypatch.setattr(
+        execution,
+        "prepare_ball_state_unavailable",
+        lambda world: unavailable_prep,
+    )
+
+    def _forbidden(name: str) -> object:
+        def _raise(*args: object, **kwargs: object) -> None:
+            raise AssertionError(f"未就绪零执行回合不得进入 {name}")
+
+        return _raise
+
+    monkeypatch.setattr(
+        execution, "assemble_episode", _forbidden("assemble_episode")
+    )
+    monkeypatch.setattr(execution, "build_result", _forbidden("build_result"))
+    return perception
+
+
+def _assert_spec2_zero_step_result(
+    result: object,
+    *,
+    expected_max_steps: int,
+    expected_failure_reason: str,
+) -> None:
+    """断言零执行结果的预算与真实初始事实（不伪造轨迹/计数）。
+
+    ``X`` 只含准备阶段的一行初始 7 关节状态（7 q + 7 qdot），``U``/时间轴
+    无额外物理步；上限来自结果层实际写入的 ``episode.max_steps``。
+    """
+    metrics = result.metrics  # type: ignore[attr-defined]
+    assert int(metrics["r1d_artifact"]["episode"]["max_steps"]) == int(
+        expected_max_steps
+    )
+    assert int(metrics["r1d_artifact"]["episode"]["total_steps"]) == 0
+    assert int(metrics["total_steps"]) == 0
+    assert int(metrics["safe_steps"]) == 0
+    assert metrics["failure_reason"] == expected_failure_reason
+    # 无伪造轨迹：X 只有初始 1 行（R1D 7 q + 7 qdot），U 为空，时间轴只有 0。
+    assert np.asarray(result.X).shape == (1, 14)  # type: ignore[attr-defined]
+    assert np.asarray(result.U).shape == (0, 7)  # type: ignore[attr-defined]
+    assert np.asarray(result.ball_pos).shape == (1, 3)  # type: ignore[attr-defined]
+    assert np.asarray(result.ball_vel).shape == (1, 3)  # type: ignore[attr-defined]
+    assert np.asarray(result.time).tolist() == [0.0]  # type: ignore[attr-defined]
+    assert np.asarray(result.racket_pos).shape == (1, 3)  # type: ignore[attr-defined]
+    assert result.hit_type == "miss"  # type: ignore[attr-defined]
+    assert int(result.hit_step) == -1  # type: ignore[attr-defined]
+
+
+def test_unready_perception_evaluation_records_min_cap_for_no_ball(
+    monkeypatch: pytest.MonkeyPatch, _spec2_r1d_assets: SimpleNamespace
+) -> None:
+    """未就绪 no_ball（无早退）+ 评价协议：记录 min(B,T)=500 实际预算。"""
+    config = _spec2_r1d_assets.config_cap
+    perception = _install_spec2_unready(
+        monkeypatch,
+        config=config,
+        bundle=_spec2_r1d_assets.bundle,
+        requested_cap=_SPEC2_REQUESTED_CAP,
+    )
+
+    result = execution.run_v12_episode_impl(
+        config,
+        evaluation_protocol=_make_episode_protocol(_SPEC2_PROTOCOL_TOTAL),
+        soft_deadline_s=30.0,
+    )
+
+    # 首帧接纳链真实执行：一次 reset、首帧 observe(0, 0.0)、一次估计查询。
+    assert perception.resets == 1
+    assert perception.observes == [(0, 0.0)]
+    assert perception.queries == [(0, 0.0)]
+    metrics = result.metrics
+    _assert_spec2_zero_step_result(
+        result,
+        expected_max_steps=_SPEC2_PROTOCOL_TOTAL,
+        expected_failure_reason="ball_state_unavailable",
+    )
+    assert metrics["stop_reason"] == "no_ball"
+    assert metrics["unreachable"] is False
+    # 现状保持：no_ball 不是超时/取消，不新增 evaluation_skipped_reason。
+    assert "evaluation_skipped_reason" not in metrics
+    assert not metrics.get("timed_out")
+    assert not metrics.get("cancelled")
+    # H/T 本身不被预算解析改写：配置仍是 H=270、协议仍是 T=500。
+    assert int(config.mpc_config["total_horizon"]) == _SPEC2_TOTAL_HORIZON
+
+
+def test_unready_perception_timed_out_records_min_cap(
+    monkeypatch: pytest.MonkeyPatch, _spec2_r1d_assets: SimpleNamespace
+) -> None:
+    """未就绪 + deadline 已到：早退结果仍记录 min(B,T)=500，超时语义不变。"""
+    config = _spec2_r1d_assets.config_cap
+    _install_spec2_unready(
+        monkeypatch,
+        config=config,
+        bundle=_spec2_r1d_assets.bundle,
+        requested_cap=_SPEC2_REQUESTED_CAP,
+    )
+
+    result = execution.run_v12_episode_impl(
+        config,
+        evaluation_protocol=_make_episode_protocol(_SPEC2_PROTOCOL_TOTAL),
+        # 正数但远小于首帧准备耗时：检查点必然已到期（确定性触发）。
+        soft_deadline_s=1e-9,
+    )
+
+    metrics = result.metrics
+    _assert_spec2_zero_step_result(
+        result,
+        expected_max_steps=_SPEC2_PROTOCOL_TOTAL,
+        expected_failure_reason="wall_timeout",
+    )
+    assert metrics["timed_out"] is True
+    assert not metrics.get("cancelled")
+    assert metrics["stop_reason"] == "timeout"
+    assert metrics["evaluation_skipped_reason"] == "wall_timeout"
+
+
+def test_unready_perception_cancelled_records_min_cap(
+    monkeypatch: pytest.MonkeyPatch, _spec2_r1d_assets: SimpleNamespace
+) -> None:
+    """未就绪 + 取消令牌已置位：早退结果仍记录 min(B,T)=500，取消语义不变。"""
+    from src.ilqt.run_control import CancelToken
+
+    config = _spec2_r1d_assets.config_cap
+    _install_spec2_unready(
+        monkeypatch,
+        config=config,
+        bundle=_spec2_r1d_assets.bundle,
+        requested_cap=_SPEC2_REQUESTED_CAP,
+    )
+    token = CancelToken()
+    token.cancel()
+
+    result = execution.run_v12_episode_impl(
+        config,
+        evaluation_protocol=_make_episode_protocol(_SPEC2_PROTOCOL_TOTAL),
+        cancellation=token,
+    )
+
+    metrics = result.metrics
+    _assert_spec2_zero_step_result(
+        result,
+        expected_max_steps=_SPEC2_PROTOCOL_TOTAL,
+        expected_failure_reason="cancelled",
+    )
+    assert metrics["cancelled"] is True
+    assert not metrics.get("timed_out")
+    assert metrics["stop_reason"] == "cancelled"
+    assert metrics["evaluation_skipped_reason"] == "cancelled"
+
+
+def test_unready_perception_without_evaluation_keeps_requested_cap(
+    monkeypatch: pytest.MonkeyPatch, _spec2_r1d_assets: SimpleNamespace
+) -> None:
+    """未就绪且无评价协议：仍是旧普通回合口径 B=900（不被 T 截断）。"""
+    config = _spec2_r1d_assets.config_cap
+    _install_spec2_unready(
+        monkeypatch,
+        config=config,
+        bundle=_spec2_r1d_assets.bundle,
+        requested_cap=_SPEC2_REQUESTED_CAP,
+    )
+
+    result = execution.run_v12_episode_impl(config)
+
+    metrics = result.metrics
+    _assert_spec2_zero_step_result(
+        result,
+        expected_max_steps=_SPEC2_REQUESTED_CAP,
+        expected_failure_reason="ball_state_unavailable",
+    )
+    assert metrics["stop_reason"] == "no_ball"
+    assert "evaluation_skipped_reason" not in metrics
+
+
+def test_unready_perception_without_cap_keeps_legacy_horizon_formula(
+    monkeypatch: pytest.MonkeyPatch, _spec2_r1d_assets: SimpleNamespace
+) -> None:
+    """未就绪且无显式 cap、无评价协议：保留结果层旧 H+F=270 公式。"""
+    config = _spec2_r1d_assets.config_no_cap
+    _install_spec2_unready(
+        monkeypatch,
+        config=config,
+        bundle=_spec2_r1d_assets.bundle,
+        requested_cap=None,
+    )
+
+    result = execution.run_v12_episode_impl(config)
+
+    _assert_spec2_zero_step_result(
+        result,
+        expected_max_steps=_SPEC2_TOTAL_HORIZON,
+        expected_failure_reason="ball_state_unavailable",
+    )

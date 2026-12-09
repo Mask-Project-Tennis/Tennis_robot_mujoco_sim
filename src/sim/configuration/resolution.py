@@ -16,7 +16,11 @@ from typing import Any
 
 import numpy as np
 
-from src.sim.configuration.defaults import _arg, _build_base_values
+from src.sim.configuration.defaults import (
+    _arg,
+    _build_base_values,
+    _is_explicit,
+)
 from src.sim.configuration.objectives import (
     MOTION_WEIGHTS_VERSION,
     resolve_motion_weights,
@@ -32,6 +36,7 @@ from src.sim.configuration.selection import _RobotSelection, _select_robot
 from src.sim.configuration.types import ResolvedV12Config, _ConfigDict
 from src.sim.configuration.validation import (
     _TARGET_METADATA_PATHS,
+    _v_vec3,
     _validate_overrides,
 )
 
@@ -48,6 +53,89 @@ _CONFIGS_DIR = _REPO_ROOT / "configs"
 # ---------------------------------------------------------------------------
 # 收尾：代价基底、执行器解析、派生量
 # ---------------------------------------------------------------------------
+
+
+#: fixed 来球模式与显式发球采样 CLI 的冲突清单（不得接受后静默忽略）。
+_FIXED_SERVE_CLI_CONFLICT_FLAGS: tuple[tuple[str, str], ...] = (
+    ("serve_box", "--serve-box"),
+    ("ball_speed", "--ball-speed"),
+    ("ball_distance", "--ball-distance"),
+    ("approach_angle", "--approach-angle"),
+    ("no_bounce", "--no-bounce"),
+    ("serve_distance", "--serve-distance"),
+    ("serve_height", "--serve-height"),
+    ("serve_x_size", "--serve-x-size"),
+    ("serve_y_size", "--serve-y-size"),
+    ("serve_z_size", "--serve-z-size"),
+)
+
+
+def _reject_fixed_serve_cli_conflicts(
+    fixed_mode_before_cli: bool,
+    args: argparse.Namespace,
+    explicit: frozenset[str],
+) -> None:
+    """fixed 来球模式拒绝与之冲突的显式发球采样 CLI（S1/A1）。
+
+    显式专用 CLI 的优先级不变，但 fixed 来球初态来自配置：若再显式给出
+    发球采样参数，接受后会被静默忽略，因此必须在解析期拒绝。
+
+    Args:
+        fixed_mode_before_cli: 应用 CLI 之前配置是否已是 ``serve.mode=fixed``。
+        args: CLI 参数命名空间（判定显式性用）。
+        explicit: 用户显式给出的选项集合。
+
+    Raises:
+        ValueError: fixed 模式下出现任一冲突的显式发球采样旗标。
+    """
+    if not fixed_mode_before_cli:
+        return
+    for dest, flag in _FIXED_SERVE_CLI_CONFLICT_FLAGS:
+        if _is_explicit(args, dest, explicit):
+            raise ValueError(
+                f"serve.mode=fixed 的来球初态由配置固定，显式 {flag} 与之"
+                "冲突，不能接受后忽略"
+            )
+
+
+def _finalize_fixed_serve(
+    serve: dict[str, Any],
+    sources: dict[str, str],
+) -> None:
+    """fixed 来球交叉字段校验（S1/A1）：模式与两个初态向量必须一致。
+
+    - ``serve.mode="fixed"`` 必须同时给出 ``serve.initial_position`` 与
+      ``serve.initial_velocity`` 两个有限三维向量（缺一/NaN/Inf/错长度拒绝）；
+    - 非 fixed 模式出现任一固定向量时拒绝（看键是否存在，不比较值），
+      避免“接受后静默忽略”。
+
+    Args:
+        serve: 已合并全部覆盖与命令行后的 serve 配置草稿（就地规范化）。
+        sources: 逐字段来源标签（本函数不新增/改写来源，保持与覆盖链一致）。
+
+    Raises:
+        ValueError: 模式与固定向量不一致、向量缺失或非法。
+    """
+    del sources  # 来源标签由 overrides 阶段写入；此函数只做一致性校验
+    mode = str(serve.get("mode", ""))
+    fixed_keys = ("initial_position", "initial_velocity")
+    present = [key for key in fixed_keys if key in serve]
+    if mode == "fixed":
+        missing = [key for key in fixed_keys if key not in serve]
+        if missing:
+            raise ValueError(
+                "serve.mode=fixed 要求同时提供 serve.initial_position 与 "
+                f"serve.initial_velocity，缺少 {['serve.' + k for k in missing]}"
+            )
+        serve["initial_position"] = _v_vec3(serve["initial_position"])
+        serve["initial_velocity"] = _v_vec3(serve["initial_velocity"])
+        return
+    if present:
+        raise ValueError(
+            "serve.mode 非 fixed 时不接受固定来球输入 "
+            f"{['serve.' + key for key in present]}：固定初态字段不能在其它"
+            "来球模式下被接受后忽略（必须显式 serve.mode=fixed）"
+        )
 
 
 
@@ -215,6 +303,10 @@ def _finalize(
         sources[f"hitting.{key}"] = sources.get(
             f"mpc.{key}", "V12 字面量"
         )
+
+    # S1/A1：fixed 来球交叉字段校验（模式 ↔ 两个初态向量）。必须在发球箱
+    # 派生几何之前完成，保证固定初态来源与旧快照键集同时成立。
+    _finalize_fixed_serve(serve, sources)
 
     # 发球箱派生几何（供 T5 直接传给 generate_ball_from_serve_box）。
     # 来源标签必须反映实际参与派生的分量来源，不能无条件写“V12 字面量”
@@ -428,8 +520,7 @@ def resolve_v12_config(
 
     Raises:
         ValueError: 未知 robot、错配 runtime、非法覆盖、6/7 维向量冲突、
-            固定球兼容模式与来球参数冲突、``perception.obs_use_kf=true``
-            但有效观测频率非正（C-006）等。
+            ``perception.obs_use_kf=true`` 但有效观测频率非正（C-006）等。
         FileNotFoundError: 显式给出的配置/profile 文件不存在。
     """
     namespace = argparse.Namespace() if args is None else args
@@ -444,6 +535,15 @@ def resolve_v12_config(
     # 后续文件覆盖/CLI 显式值仍可覆盖，最终 BallPhysicsConfig 取最终值。
     _apply_task_physics(values, sources, selection)
 
+    # S1/A1：显式 --task-config 是最高任务层，但注册表任务覆盖仍是基础层
+    # （文件未声明字段继续取注册表机器人专用事实）。
+    if selection.base_overlay:
+        _apply_overrides(
+            values,
+            sources,
+            selection.base_overlay,
+            selection.base_overlay_origin or "r1d_v12.yaml",
+        )
     if selection.overlay:
         _apply_overrides(
             values,
@@ -459,21 +559,29 @@ def resolve_v12_config(
         else {}
     )
     if overrides:
-        if selection.task_mode == "r1d_fixed_ball_compat":
-            for key in overrides:
-                if key.startswith(("serve.", "target.")):
-                    raise ValueError(
-                        "固定球兼容模式不允许任务覆盖 "
-                        f"{key}：来球/目标由旧 sim-task 文件决定"
-                    )
         _apply_overrides(values, sources, overrides, "task_overrides")
 
+    # S1/A1：fixed 来源在应用 CLI 前判定；显式发球采样 CLI 与 fixed 冲突时
+    # 拒绝（不得先被 CLI 覆盖成别的 mode 再静默吞掉固定初态字段）。
+    fixed_serve_from_config = str(values["serve"].get("mode", "")) == "fixed"
     _apply_cli(values, sources, namespace, explicit, selection, _REPO_ROOT)
+    _reject_fixed_serve_cli_conflicts(
+        fixed_serve_from_config, namespace, explicit
+    )
     _finalize(values, sources, selection)
     # A-004/F-007：目标区域来源元数据（覆盖层声明 + 未声明 unknown）
     target_metadata = _build_target_metadata(sources, selection)
     # A-101/A-102：球物理配置（用最终生效 scene 数值，保证任务与环境一致）
     ball_physics = _build_ball_physics(values, selection)
+
+    # S2/A2：显式 execution.max_steps 是独立执行上限，只作为 runtime_overrides
+    # 的可选请求值保存（不新增 ResolvedV12Config 字段）；缺省 None 不写键，
+    # 旧快照的 runtime_overrides 仍是空字典。
+    requested_execution_cap = (values.get("execution") or {}).get("max_steps")
+    runtime_overrides: dict[str, Any] = (
+        {} if requested_execution_cap is None
+        else {"max_steps": int(requested_execution_cap)}
+    )
 
     return ResolvedV12Config(
         robot_id=str(values["robot_id"]),
@@ -506,6 +614,7 @@ def resolve_v12_config(
         no_plot=bool(values["no_plot"]),
         sources=dict(sources),
         explicit_options=explicit,
+        runtime_overrides=runtime_overrides,
         target_metadata=target_metadata,
         ball_physics=ball_physics,
     )

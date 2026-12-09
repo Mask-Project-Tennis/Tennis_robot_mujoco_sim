@@ -71,17 +71,21 @@ bilateral rendering, an RM65-style court/pedestal, and right-arm fixed-case
 acceptance. It does not change any paper result.
 
 ```bash
-# Right-arm fixed reachable case, bilateral viewer (0.2x slow-motion replay)
+# Right-arm fixed reachable case (native V12 config), bilateral viewer
 python scripts/rm65_mpc_v12.py \
   --robot-config configs/robots/r1d_right.yaml \
   --runtime-config configs/robots/r1d_sim_runtime_right.yaml \
-  --sim-task-config configs/r1d_sim_right.yaml \
-  --output results/r1d_episode_right --seed 42 --viewer
+  --task-config configs/r1d_v12_fixed_right.yaml \
+  --output results/r1d_fixed_right --seed 42 --no-plot
 ```
 
-Expected: `hit_type=active` at step 89, then a MuJoCo window titled
-`MuJoCo : r1d_right_tennis_scene`; close it to exit. The passive left arm has no
-joints/actuators, so `nq/nv/nu` stay 7 and the planner contract is unchanged.
+Expected: real `physical_hit_type=active` (frozen case retains the original
+`hit.step=209`; the 2026-12-09 migration re-run first hit is at step 210 — see
+`docs/r1d_v12_usage.md` §5.1 for the known frozen difference). `--viewer` opens
+a MuJoCo window titled `MuJoCo : r1d_right_tennis_scene`; close it to exit. The
+passive left arm has no joints/actuators, so `nq/nv/nu` stay 7 and the planner
+contract is unchanged. The retired `--sim-task-config` entry is rejected by the
+parser (exit 2), not auto-translated.
 
 ### Real-Robot Deployment
 

@@ -50,6 +50,10 @@ logger = logging.getLogger(__name__)
 # 击打后继续仿真步数（旧脚本 L1003，V11 语义）
 _POST_HIT_STEPS = 20
 
+# 击打后保持段的连续时间阻尼增益（历史 T4 公式的 -10*qdot 项；不新增参数）。
+# 真实模型下由 execution_physics.discrete_damping_control 保持同一阻尼系数做隐式 Euler 稳定离散。
+_POST_HIT_DAMPING_RATE: float = 10.0
+
 # 允许执行击打后保持段的终止原因（R01）：只有 MPC 正常完成或达到步数上限
 # 才继续推进仿真；安全拒绝/球状态不可用时立即截断，不再执行未经滤波的控制。
 _POST_HIT_ALLOWED_STOP_REASONS = frozenset({"mpc_done", "max_steps"})
@@ -68,6 +72,8 @@ def post_hit_hold_control(
     nq: int,
     control_bounds: np.ndarray | None = None,
     gravity: np.ndarray | None = None,
+    env: Any | None = None,
+    scratch: Any | None = None,
 ) -> np.ndarray:
     """计算击打后保持段的原始控制量（滤波前候选）。
 
@@ -75,7 +81,9 @@ def post_hit_hold_control(
     与原内联循环逐字一致的 ``100*(q_hold-q) - 10*qdot``（q_hold 即当前
     关节角，故等价于原阻尼项），并按执行控制盒裁剪。T5 有限恢复后续
     通过 assembly 依赖注入复用同一函数，避免复制公式或阈值；执行层必须
-    先经 ``assembly.safety`` 两参数过滤，再落 ``step_full``。
+    先经 ``assembly.safety`` 两参数过滤，再落 ``step_full``。传入真实
+    模型 ``env`` 时，阻尼项改由同一阻尼系数 10 的隐式 Euler 稳定离散（见
+    :func:`execution_physics.discrete_damping_control`），静止行为不变。
 
     Args:
         arm_state: 当前完整臂状态，形状 ``(NX,)``。
@@ -91,9 +99,27 @@ def post_hit_hold_control(
     if is_position_mode:
         u = q_hold.copy()
     else:
-        u = 100.0 * (q_hold - x[: int(nq)]) - 10.0 * x[int(nq) :]
-        if gravity is not None:
-            u = u + np.asarray(gravity, dtype=np.float64)
+        model = getattr(env, "model", None) if env is not None else None
+        if model is not None and hasattr(model, "nq"):
+            # 真实模型：同一阻尼系数 10 的隐式 Euler 稳定离散。q_hold 恒等于当前
+            # 关节角（本函数每拍以当前状态重建），故 100*(q_hold-q) 恒零；
+            # 阻尼项按连续律的离散衰减实现，避免低惯量腕关节显式阻尼失稳、
+            # 扭矩饱和极限环与漂移。静止 qdot=0 时退化为重力补偿，与原
+            # 行为一致。预测尾段与实际击打后保持段共用此唯一实现。
+            from src.ilqt.components.execution_physics import (
+                discrete_damping_control,
+            )
+
+            u = discrete_damping_control(
+                env,
+                x,
+                damping_rate=_POST_HIT_DAMPING_RATE,
+                scratch=scratch,
+            )
+        else:
+            u = 100.0 * (q_hold - x[: int(nq)]) - 10.0 * x[int(nq) :]
+            if gravity is not None:
+                u = u + np.asarray(gravity, dtype=np.float64)
         if control_bounds is not None:
             bounds = np.asarray(control_bounds, dtype=np.float64)
             nu = int(u.shape[0])
@@ -638,6 +664,7 @@ def _run_post_hit_hold(
             nq=nq,
             control_bounds=ctrl_range,
             gravity=gravity_now,
+            env=execution,
         )
         # R2-S02：有限恢复窗口是**可选窄能力**，不能假设所有合法
         # SafetyComponent（协议只有 filter）都实现 set_recovery_window。

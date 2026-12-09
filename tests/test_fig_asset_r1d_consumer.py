@@ -33,9 +33,9 @@ from test_episode_artifact_transaction import _fabricated_result  # 复用既有
 
 from scripts.exp import collect_fig_assets
 from scripts.tools.render_swing_hero import load_episode
+from src.sim.artifacts.snapshot import write_v12_r1d_artifacts
 from src.sim.configuration.resolution import resolve_v12_config
 from src.sim.episode.types import V12EpisodeResult
-from src.sim.r1d_runner import write_v12_r1d_artifacts
 
 #: R1D 右臂 7 个主动关节名（与 ``configs/robots/r1d_right.yaml`` 顺序一致）。
 _R1D_JOINTS = (

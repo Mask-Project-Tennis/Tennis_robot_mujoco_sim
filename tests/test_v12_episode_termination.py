@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import types
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -27,6 +28,7 @@ import pytest
 
 from src.ilqt.episode_runner import EpisodeRunner
 from src.perception.types import BallEstimate
+from src.sim.episode.preparation import prepare_episode_world
 from src.sim.episode_artifacts import config_to_dict
 from src.sim.v12_config import ResolvedV12Config, resolve_v12_config
 from src.sim.v12_episode import (
@@ -37,6 +39,8 @@ from src.sim.v12_episode import (
     _seed_ball_history,
     run_v12_episode,
 )
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 class _PassThroughPostHitSafety:
@@ -555,7 +559,7 @@ def test_resolve_failure_reason_matrix(
     stop_reason: str,
     expected: str | None,
 ) -> None:
-    """R08：按旧 r1d_runner 顺序判定失败原因。"""
+    """R08：按旧 r1d_runner 顺序判定失败原因（旧入口已退休，规则迁至 results）。"""
     assert _resolve_failure_reason(
         run_metrics=run_metrics,
         ball_unreachable=ball_unreachable,
@@ -703,3 +707,68 @@ def test_run_v12_episode_records_runtime_options_and_initial_ball() -> None:
     np.testing.assert_allclose(result.ball_vel[0], v0)
     # 位置/速度逐帧同长（R07 不静默补齐）
     assert result.ball_pos.shape[0] == result.ball_vel.shape[0]
+
+
+# ---------------------------------------------------------------------------
+# S1/A1：fixed 来球初态在 World 的唯一来源
+# ---------------------------------------------------------------------------
+
+_FIXED_BALL_POSITION = np.array([0.3, -0.6, 2.2], dtype=np.float64)
+_FIXED_BALL_VELOCITY = np.array([-11.5, -0.3, 4.25], dtype=np.float64)
+
+
+def _resolve_r1d_fixed_serve_config() -> ResolvedV12Config:
+    """解析 R1D 右臂 fixed 来球配置（固定输入来自原生任务覆盖层）。"""
+    return resolve_v12_config(
+        _args(
+            robot_config=_REPO_ROOT / "configs" / "robots" / "r1d_right.yaml",
+            seed=42,
+            no_plot=True,
+            task_overrides={
+                "serve": {
+                    "mode": "fixed",
+                    "initial_position": _FIXED_BALL_POSITION.tolist(),
+                    "initial_velocity": _FIXED_BALL_VELOCITY.tolist(),
+                }
+            },
+        ),
+        frozenset({"--robot-config"}),
+    )
+
+
+def test_native_fixed_serve_single_source_in_world() -> None:
+    """fixed 配置是 World 初态唯一来源：不采样、保留扰动、首帧真实安装。
+
+    普通与 timed 路径最终都经 :func:`prepare_episode_world`，因此这里验证
+    的单一提取点对两条路径同时成立（不复制 World 安装代码）。
+    """
+    config = _resolve_r1d_fixed_serve_config()
+    # API 显式 ball_initial_state 与 fixed 配置同时给出 → 拒绝双重来源。
+    with pytest.raises(ValueError, match="ball_initial_state|双来源|固定"):
+        prepare_episode_world(
+            config,
+            ball_initial_state=(np.zeros(3), np.zeros(3)),
+        )
+
+    # fixed 不采样，但仍走既有球速耦合扰动流程（10%）。
+    world = prepare_episode_world(config, ball_speed_perturb_pct=10.0)
+    np.testing.assert_allclose(world.p0, _FIXED_BALL_POSITION)
+    np.testing.assert_allclose(world.v0, _FIXED_BALL_VELOCITY)
+    offset_m = 10.0 / 100.0 * 2.0
+    p0_real = (
+        _FIXED_BALL_POSITION
+        + _FIXED_BALL_VELOCITY
+        / np.linalg.norm(_FIXED_BALL_VELOCITY)
+        * offset_m
+    )
+    np.testing.assert_allclose(world.p0_real, p0_real)
+    np.testing.assert_allclose(world.v0_real, _FIXED_BALL_VELOCITY)
+
+    # 首帧真实安装：live 执行世界读到扰动后的 p0_real/v0_real。
+    live_pos, live_vel = world.execution.get_ball_state()
+    np.testing.assert_allclose(live_pos, p0_real)
+    np.testing.assert_allclose(live_vel, _FIXED_BALL_VELOCITY)
+
+    # 固定分支不消费来球采样 RNG：与 seed=42 新建生成器状态一致（0 次消费）。
+    expected_rng = np.random.default_rng(42)
+    assert world.rng.bit_generator.state == expected_rng.bit_generator.state

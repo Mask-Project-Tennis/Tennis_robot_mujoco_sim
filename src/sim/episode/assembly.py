@@ -474,6 +474,7 @@ def _build_recovery_tail_control(
             nq=nq,
             control_bounds=bounds,
             gravity=gravity,
+            env=policy_env,
         )
 
     return _tail_control

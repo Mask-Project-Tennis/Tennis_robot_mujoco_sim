@@ -9,8 +9,9 @@
 - 2026-11 底座高度由 z=1.0 下移到 z=0.155、球拍由短拍（偏置 0.25m）
   重标定为全尺寸球拍（法兰→拍面中心 0.54m）后，左臂任务配置中心仍停在
   旧值 ``[0.25, 0.25, 1.35]``：真实模型上 IK 解 wrist_pitch=-1.055rad
-  超下界 -0.524rad（超限约 0.531rad/30.4°），``run_r1d_episode`` 在首步
-  之前就因 ``validate_workspace_against_model`` 失败。本守卫用真实模型
+  超下界 -0.524rad（超限约 0.531rad/30.4°），历史 R1D 闭环入口在首步
+  之前就因 ``validate_workspace_against_model`` 失败（旧 ``run_r1d_episode``
+  入口已随 S6 退休，本守卫保留历史基线读取语义）。本守卫用真实模型
   FK/关节限位/生产校验接口固定"任务配置必须与两侧真实模型自洽"，防止
   配置与模型再次无声漂移。
 - 本测试**不运行真实 episode**（慢），只用模型工厂、MuJoCo FK 与生产
@@ -313,8 +314,9 @@ def test_real_model_fk_and_joint_limit_constraints(side: str) -> None:
 def test_workspace_passes_production_contract_validation(side: str) -> None:
     """生产合同：环境对组装 + 工作区中心/半径通过真实模型 IK/限位校验。
 
-    等价于 ``run_r1d_episode`` 在跑回合之前的配置/模型预检链路
-    （环境对组装 + RobotLimits + ``validate_workspace_against_model``），
+    等价于历史 R1D 闭环入口在跑回合之前的配置/模型预检链路
+    （环境对组装 + RobotLimits + ``validate_workspace_against_model``；
+    旧 ``run_r1d_episode`` 入口已随 S6 退休，此处保留历史读取语义），
     不执行任何仿真步。
     """
     profile, parameters, task = _load_side_configs(side)

@@ -733,3 +733,57 @@ def test_episode_runtime_does_not_import_episode_artifacts() -> None:
         "from .episode_artifacts",
     )
     assert not any(token in source for token in forbidden)
+
+
+# ── S2/A2：显式执行上限经真实执行与产物往返 ────────────────────────────
+
+
+def _resolve_cap_config(cap: int = 10) -> Any:
+    """解析带显式 ``execution.max_steps`` 的 RM65 短配置（真实 CLI 解析器）。"""
+    argv = [*_RM65_SHORT_ARGV, "--task-overrides", f"execution.max_steps={cap}"]
+    parser = v12._build_parser()
+    args = parser.parse_args(argv)
+    args.task_overrides = v12._parse_task_overrides(args.task_overrides)
+    explicit = v12._explicit_cli_actions(parser, argv)
+    return v12.resolve_v12_config(args, explicit)
+
+
+def test_explicit_execution_cap_survives_runtime_roundtrip() -> None:
+    """显式 cap 控制真实主段，并经配置快照保存/恢复后继续生效。
+
+    断言的是实际执行步数（``metrics["total_steps"]``）而不是只看字典；
+    默认无 cap 配置仍保持 ``runtime_overrides == {}``（旧产物字节不变）。
+    """
+    config = _resolve_cap_config(10)
+    horizon = int(config.mpc_config["total_horizon"])
+    assert horizon > 0
+    assert config.runtime_overrides == {"max_steps": 10}
+
+    first = run_v12_episode(config)
+    assert first.metrics["total_steps"] == 10
+    assert first.metrics["stop_reason"] == "max_steps"
+    assert first.X.shape[0] >= 11  # 初态 1 帧 + 实际 10 步（post-hit 可能追加）
+    # 执行上限不改变规划时域：配置里的 total_horizon 原值不变。
+    assert int(first.config.mpc_config["total_horizon"]) == horizon
+
+    payload = config_to_dict(first.config)
+    assert payload["runtime_overrides"]["max_steps"] == 10
+    restored = config_from_dict(payload)
+    assert restored.runtime_overrides["max_steps"] == 10
+    second = run_v12_episode(restored)
+    assert second.metrics["total_steps"] == 10
+    assert second.metrics["stop_reason"] == "max_steps"
+    assert second.X.shape == first.X.shape
+
+    # 默认合同：无显式 cap 时不写键、主段仍为旧 H+F（不运行真实回合，
+    # 只核对解析结果和既有公式）。
+    default = _resolve_short_config()
+    assert default.runtime_overrides == {}
+    expected_default = int(default.mpc_config["total_horizon"]) + int(
+        default.mpc_config["follow_through_steps"]
+    )
+    assert expected_default == horizon + int(
+        default.mpc_config["follow_through_steps"]
+    )
+    default_payload = config_to_dict(default)
+    assert "max_steps" not in default_payload["runtime_overrides"]

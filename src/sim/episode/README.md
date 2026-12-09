@@ -35,8 +35,15 @@ L703-1480）。B2 把它拆成下列阶段模块；旧路径只保留 facade：
   克隆逐步推进（含球/接触/时间），预测前后 live 环境、观察器与 warm start 不被
   污染；候选全失败后，裁剪后的原制动命令也必须经同样的完整余段验证才可执行
   （I2），验证失败继续 fail-closed，不返回未经验证的制动命令。
+- 有限恢复续段的制动项与尾段保持项在真实执行模型下使用**同一阻尼系数的隐式
+  Euler 稳定离散**（`execution_physics.discrete_damping_control`：
+  `(M+dt*K) qdot_next = M qdot - dt*C qdot` 后施加 `tau=-K qdot_next+g(q)`；k 仍为
+  历史 20/10，不改模型/dt/阈值）：dt→0 严格回到原连续律 `-k*qdot+g`，质量阵/耦合
+  进入离散动力学，施加力矩不显式抵消科氏/离心项；静止 `qdot=0` 时退化为重力补偿，
+  故静止保持与旧行为一致，同时消除低惯量腕关节显式离散阻尼的数值失稳。
 - `run_post_hit` 在生产路径缺 `assembly.safety` 时直接 `ValueError`，不再默认放行
-  未滤波尾段控制。
+  未滤波尾段控制；其保持控制与实际击打后保持段共用上述唯一实现（真实环境传入
+  执行/预测环境，替身环境保留原公式）。
 
 ## 执行端去 MPC 与 prepared 执行目标（B1/S1–S2）
 
@@ -112,9 +119,9 @@ B1 撤掉执行组件对 `MPCController` 的对象依赖：`SimComponent.__init_
 - 结果层：`V12EpisodeResult.input_snapshots` 是该回合冻结
   `ObjectiveInputs.sources` 的 `tuple[ArtifactInputSnapshot, ...]`
   （`role`/`sha256`/`raw_bytes`，`relative_path="inputs/<role>.bin"`，
-  **不含 source 路径**）。`r1d_runner.write_v12_r1d_artifacts` 把该元组透传给
-  `write_episode_artifacts_with_projection`，产物快照因此在源文件删除后仍可
-  重建参考轨迹；无声明输入的回合该字段为 `()`、旧产物字节不变。
+  **不含 source 路径**）。`artifacts/snapshot.py::write_v12_r1d_artifacts` 把该
+  元组透传给 `write_episode_artifacts_with_projection`，产物快照因此在源文件
+  删除后仍可重建参考轨迹；无声明输入的回合该字段为 `()`、旧产物字节不变。
 - 范围：本层不扩展旧 RM65 CLI（`scripts/rm65_mpc_v12.py` 的
   `write_episode_artifacts` 冻结入口）与其他实验 runner 的参考输入能力；
   它们保持既有产物语义，未覆盖项见 B2 报告。
@@ -453,6 +460,16 @@ B1 撤掉执行组件对 `MPCController` 的对象依赖：`SimComponent.__init_
 - **测试**：`tests/test_episode_failure_lifecycle.py`（outcome/status/stop_reason 矩阵、
   软 deadline 三检查点、attempt 记录原子写）、`tests/test_episode_safety_evidence.py`、
   `tests/test_v12_episode_termination.py`（hard safety 优先与产物键集不变）共同钉住。
+
+- **命中后正常收尾与 at-hit 拍速（B1R2）**：真实 active 命中且
+  `run_metrics["mpc_done"]` 为真时，命中后球飞离工作区导致的
+  `mpc.ball_unreachable` latch **不**改写 `failure_reason`（与已退休的旧
+  `r1d_runner._summarize` 的“曾 active 命中 + 控制器正常结束 = 正常收尾”
+  语义一致；旧实现见 Git 历史）；异常、规范化执行安全停止、超时、取消、规划异常仍先于该分支返回，
+  不会被“曾命中”覆盖；不可达早退（未命中）仍报 `ball_unreachable`。
+  产物 `hit.racket_face_speed` 取首个球拍接触事件的真实速度事实
+  （`SimComponent.v_ee_at_hit`），不得用全回合最大值冒充；全回合最大值继续
+  保留在 `metrics.max_racket_face_speed`。
 
 ## B5/S12 评分版本默认与执行链（`execution.py`）
 

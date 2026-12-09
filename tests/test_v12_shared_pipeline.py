@@ -5,8 +5,9 @@
 * RM65 共享管线冒烟（n=6、X/U 形状、hit_type 集合、不依赖 active）；
 * R1D overlay 冒烟（n=7、joint_names 7、球自由关节地址不截断、允许 miss）；
 * RM65 输出保真（``__RESULT__``/打印块 + 本平台 T0 基线 NPZ 逐位对照）；
-* 旧 ``run_r1d_episode`` 产物兼容（mappingproxy 回归：``fixed_scene_params``
-  可 JSON 序列化且 ``fixed_joint_poses`` 键值保留）；
+* 场景 JSON 化 mappingproxy 回归（旧 ``run_r1d_episode`` 入口已退休；helper
+  唯一现行定义在 ``src.sim.episode.results``：``fixed_scene_params`` 可 JSON
+  序列化且 ``fixed_joint_poses`` 键值保留）；
 * ``SimComponent`` 接近半径参数化（RM65 缺省 0.033/0.12/0.03；R1D 由
   bundle 球拍给出）；
 * 发球 RNG 顺序与机器人分支无关（同 seed 直接重算 == 管线结果）；
@@ -45,7 +46,10 @@ from src.ilqt.components import sim_component as sim_component_module
 from src.robot.robot_profile import load_robot_profile
 from src.robot.runtime_parameters import load_runtime_parameters
 from src.sim import v12_episode as v12_episode_module
-from src.sim.r1d_runner import _scene_to_jsonable
+
+# S6：场景 JSON 化 helper 的唯一现行定义在 episode/results（旧 r1d_runner 的
+# 旧阶段 3 副本随旧入口退休删除；兼容 facade v12_episode 仍同对象重导出）。
+from src.sim.episode.results import _scene_to_jsonable
 from src.sim.v12_episode import run_v12_episode
 from src.sim.v12_robot_adapter import build_v12_robot
 from src.utils.platform_tag import platform_tag
@@ -496,7 +500,7 @@ def test_rm65_position_matches_t0_baseline(tmp_path: Path) -> None:
     _compare_npz_bitwise(baseline, out)
 
 
-# ── 4. 旧 run_r1d_episode 产物兼容：mappingproxy 回归 ─────────────────
+# ── 4. 场景 JSON 化 mappingproxy 回归（旧入口已退休，helper 归 results）─
 def test_r1d_legacy_scene_params_json_serializable() -> None:
     """R1 回归：fixed_scene_params 可 JSON 序列化且 fixed_joint_poses 保留。"""
     profile = load_robot_profile(_R1D_RIGHT_PROFILE)

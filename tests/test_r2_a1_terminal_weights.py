@@ -64,18 +64,6 @@ _JOINT_NAMES: dict[str, tuple[str, ...]] = {
 #: 两种控制模式（V12 解析层的 actuator_mode）。
 _MODES: tuple[str, ...] = ("torque", "position")
 
-#: 真实 R1D 原生 stage3 task YAML（task.cost_config 透传路径）。
-_R1D_STAGE3: dict[str, tuple[Path, Path]] = {
-    "right": (
-        ROOT / "configs" / "robots" / "r1d_right.yaml",
-        ROOT / "configs" / "r1d_sim_right.yaml",
-    ),
-    "left": (
-        ROOT / "configs" / "robots" / "r1d_left.yaml",
-        ROOT / "configs" / "r1d_sim_left.yaml",
-    ),
-}
-
 #: 期望的 V12 派生终端基底（default.yaml cost Q_p=50000/Q_v=200，resolution ×2）。
 _V12_Q_P_BASE = np.array([100000.0, 100000.0, 100000.0])
 _V12_Q_V_BASE = np.array([400.0, 400.0, 400.0])
@@ -322,35 +310,71 @@ def test_r2_a1_terminal_hit_weights_agree(robot: str, mode: str) -> None:
 
 
 # ---------------------------------------------------------------------------
-# C. 原生 stage3 覆盖不得回归：task.cost_config Q_p=50000/Q_v=200 仍生效
+# C. 原生 fixed 案例配方不得回归：有效终端基底 Q_p=50000/Q_v=200 仍生效
 # ---------------------------------------------------------------------------
-@pytest.mark.parametrize("side", ["right", "left"])
-def test_r1d_stage3_task_cost_config_override_kept(side: str) -> None:
-    """R1D 原生 stage3：task.cost_config 经 r1d builder 后仍为 50000/200。"""
-    from src.robot.robot_profile import load_robot_profile
-    from src.sim.r1d_runner import _build_mpc_config as _build_r1d_mpc_config
-    from src.sim.sim_config import load_sim_task_config
+def _resolve_native_fixed() -> Any:
+    """解析 V12 原生 R1D 固定案例（生产 CLI 同入口：三路径 + seed 42）。"""
+    overrides: dict[str, Any] = {
+        "robot_config": str(ROOT / "configs" / "robots" / "r1d_right.yaml"),
+        "runtime_config": str(
+            ROOT / "configs" / "robots" / "r1d_v12_runtime_right.yaml"
+        ),
+        "task_config": str(ROOT / "configs" / "r1d_v12_fixed_right.yaml"),
+        "seed": 42,
+        "no_plot": True,
+    }
+    explicit = [
+        "--robot-config",
+        "--runtime-config",
+        "--task-config",
+        "--seed",
+        "--no-plot",
+    ]
+    resolved = resolve_v12_config(argparse.Namespace(**overrides), frozenset(explicit))
+    assert resolved.robot_id == "unitree_r1d"
+    return resolved
 
-    profile_path, task_path = _R1D_STAGE3[side]
-    task = load_sim_task_config(task_path, load_robot_profile(profile_path))
-    dt = float(task.mpc_config.get("dt", _DT))
-    mpc_config, _ = _build_r1d_mpc_config(task, dt)
 
-    # 原生路径仍把 task.cost_config 原样透传给控制器自行 prepare。
-    assert dict(mpc_config.cost_config or {})["Q_p"] == pytest.approx(50000.0)
-    assert dict(mpc_config.cost_config or {})["Q_v"] == pytest.approx(200.0)
+def test_r1d_native_fixed_recipe_terminal_weights() -> None:
+    """R1D 原生 fixed 案例：有效终端基底仍为 50000/200，远段缩放 5.0/3.0。
 
-    settings = objective_settings_from_config(
-        mpc_config, tube_config=mpc_config.tube_cfg
-    )
+    B2/S6 迁移：旧测试经 ``r1d_runner._build_mpc_config`` + 旧 SimTaskConfig
+    读取 ``task.cost_config.Q_p/Q_v=50000/200``（直接基底透传）。旧入口与旧
+    SimTaskConfig 命令已退休；本测试改为解析**现行 V12 原生固定案例**
+    ``configs/r1d_v12_fixed_right.yaml``：该配置按 V12 ×2 派生语义填写半值
+    25000/100，解析后有效基底仍为 50000/200（与旧配方逐项同源），并由
+    episode 与 assembly→factory 两条链路交叉验证（原 A/B 组语义），远段有效
+    终端权重仍为 5×50000/3×200。
+    """
+    resolved = _resolve_native_fixed()
+    # 固定案例由原生 task overlay 进入共享管线（不是旧固定球兼容模式）。
+    assert resolved.task_mode == "r1d_overlay"
+    # 执行上限来自原生配置（900 只约束主段；规划期限 H=270 独立）。
+    assert int(resolved.runtime_overrides["max_steps"]) == 900
+    assert int(resolved.mpc_config["total_horizon"]) == 270
+    assert int(resolved.mpc_config["fixed_horizon"]) == 260
+    assert resolved.mpc_config["no_follow_through"] is True
+
+    # 有效基底：解析层把原生半值 ×2 回旧配方的直接基底 50000/200。
+    settings = _episode_settings(resolved)
     assert np.allclose(
         np.asarray(settings["Q_p_base"], dtype=np.float64), 50000.0
     )
     assert np.allclose(
         np.asarray(settings["Q_v_base"], dtype=np.float64), 200.0
     )
+    # 两条链路一致：episode prepare 与 assembly→MPCConfig 均看到同一基底。
+    _mpc_config, controller_settings = _controller_style_settings(resolved)
+    assert np.array_equal(
+        np.asarray(controller_settings["Q_p_base"], dtype=np.float64),
+        np.asarray(settings["Q_p_base"], dtype=np.float64),
+    )
+    assert np.array_equal(
+        np.asarray(controller_settings["Q_v_base"], dtype=np.float64),
+        np.asarray(settings["Q_v_base"], dtype=np.float64),
+    )
 
-    # 远段有效终端权重 = far 缩放 × task 覆盖值（不得回落到 V12 的 100000/400）。
+    # 远段有效终端权重 = far 缩放 × 有效基底（不得回落到 V12 缺省的 100000/400）。
     q_p, q_v = _terminal_weights(
         _build_far_objective(dict(settings), actuator_mode="torque")
     )

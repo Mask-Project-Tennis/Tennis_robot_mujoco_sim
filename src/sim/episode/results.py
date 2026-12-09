@@ -244,7 +244,7 @@ def _r1d_artifact_metadata(
     """生成 R1D 旧 ``r1d_sim_episode_v1`` schema 所需静态元数据。
 
     只依赖 bundle 事实与配置路径（不引用 env/mpc），供
-    ``src/sim/r1d_runner.py::write_v12_r1d_artifacts`` 复用。
+    ``src/sim/artifacts/snapshot.py::write_v12_r1d_artifacts`` 复用。
     """
     model_bundle = bundle.robot_model_bundle
     scene_snapshot: dict[str, Any] = {}
@@ -837,13 +837,21 @@ def _resolve_failure_reason(
     ball_unreachable: bool,
     stop_reason: str | None,
     execution_stop_reason: str | None = None,
+    active_contact: bool = False,
 ) -> str | None:
     """按旧 ``r1d_runner`` 顺序判定失败原因（R08 纯函数）。
 
-    顺序固定为：``metrics["error"]`` → ``ball_unreachable`` →
-    ``stop_reason == "unsafe"``（``safety_filter_stop``）→ ``no_ball`` 或
-    提前退出且 ``safe_steps < total_steps``（``ball_state_unavailable``）→
-    正常完成（``mpc_done``/``max_steps``）返回 ``None``。
+    顺序固定为：观测类安全失败/超时/取消/规划异常/运行期异常/其它规范化
+    安全停止 → ``active_contact and mpc_done``（``None``，命中后正常收尾）→
+    ``ball_unreachable`` → ``stop_reason == "unsafe"``
+    （``safety_filter_stop``）→ ``no_ball`` 或提前退出且
+    ``safe_steps < total_steps``（``ball_state_unavailable``）→ 正常完成
+    （``mpc_done``/``max_steps``）返回 ``None``。
+
+    旧 ``r1d_runner._summarize`` 的“曾真实 active 命中且控制器正常结束
+    → 正常收尾”语义在此对齐：命中后球飞离工作区会让异步重规划 latch
+    ``ball_unreachable``，这不能改写为任务失败；但真实执行安全停止、超时、
+    取消、规划异常、运行期异常仍先于该分支返回，不会被“曾命中”覆盖。
 
     与旧实现的差别：不再以 ``not mpc_done`` 作为前置条件，因此
     ``mpc_done=True`` 但最后一步被安全滤波拒绝时仍会报
@@ -857,6 +865,8 @@ def _resolve_failure_reason(
         execution_stop_reason: 规范化安全停止原因（``finalize_execution_status``
             的结果）；``observed_forbidden_contact``/``observation_error`` 优先
             映射为同名/``safety_evidence_incomplete`` 失败原因。
+        active_contact: 本回合是否发生真实 active 触球（首个球拍接触事件的
+            事实）；与 ``mpc_done`` 同时成立时按旧 runner 语义视为正常收尾。
 
     Returns:
         失败原因字符串；正常完成返回 ``None``。
@@ -888,12 +898,11 @@ def _resolve_failure_reason(
     # 否则同一失败在 execution_stop_reason 与 failure_reason 两个字段上不一致。
     if execution_stop_reason is not None:
         return str(execution_stop_reason)
-    if ball_unreachable:
-        return "ball_unreachable"
+    # 未经 finalize 的调用方仍可能直接传 runner 原始停止原因：这里同样归一，
+    # 且禁止落入 ball_state_unavailable。安全/超时/取消/规划异常必须先于
+    # “命中后正常收尾”与不可达判定（旧 r1d_runner 的优先级）。
     if stop_reason == "unsafe":
         return "safety_filter_stop"
-    # 未经 finalize 的调用方仍可能直接传 runner 原始停止原因：这里同样归一，
-    # 且禁止落入 ball_state_unavailable。
     if stop_reason in {"timeout", TIMED_OUT_STOP_REASON}:
         return TIMED_OUT_STOP_REASON
     if stop_reason in {"cancelled", CANCELLED_STOP_REASON}:
@@ -902,6 +911,14 @@ def _resolve_failure_reason(
         return PLANNER_ERROR_STOP_REASON
     if stop_reason in {"episode_error", EPISODE_ERROR_STOP_REASON}:
         return EPISODE_ERROR_STOP_REASON
+    # S5/旧 runner 对齐：真实 active 命中且控制器正常结束 → 正常收尾。
+    # 该分支放在所有真实失败（异常/安全停止/超时/取消/规划异常/规范化
+    # execution_stop_reason）之后、ball_unreachable 之前；不可达早退
+    # （未命中，active_contact=False）仍如实报 ball_unreachable。
+    if active_contact and bool(run_metrics.get("mpc_done", False)):
+        return None
+    if ball_unreachable:
+        return "ball_unreachable"
     safe_steps = int(run_metrics.get("safe_steps", 0))
     total_steps = int(run_metrics.get("total_steps", 0))
     if stop_reason == "no_ball" or (
@@ -1047,6 +1064,7 @@ def _unreachable_result(
     objective_inputs: Any = None,
     objective_evidence: Mapping[str, Any] | None = None,
     run_metrics: Mapping[str, Any] | None = None,
+    main_budget: int | None = None,
 ) -> V12EpisodeResult:
     """构造早退结果（不可达 / prepare 边界到期或取消共用同一 metrics 字面量）。
 
@@ -1073,6 +1091,8 @@ def _unreachable_result(
         objective_evidence: 可选的目标/recorder 证据快照（中性 mapping，T8）；
             非 ``None`` 时冻结为 ``metrics["objective"]`` 随结果携带，缺省
             ``None`` 不写键以保持旧产物字节不变。
+        main_budget: S2/A2 本回合实际主段执行预算（评价回合为 min(B,T)）；
+            ``None``（默认）时沿用旧 ``H+F`` 早退公式，保证旧产物字节不变。
     """
     nq = int(execution.NQ)  # type: ignore[attr-defined]
     nx = int(execution.NX)  # type: ignore[attr-defined]
@@ -1278,9 +1298,13 @@ def _unreachable_result(
 
     if str(bundle.robot_id) != "rm65":
         side = str(bundle.joint_names[0]).split("_", 1)[0]
-        max_steps = int(config.mpc_config.get("total_horizon", 200)) + int(
-            config.mpc_config.get("follow_through_steps", 0) or 0
-        )
+        if main_budget is not None:
+            # S2/A2：早退/零执行结果同样记录本回合实际主段预算。
+            actual_max_steps = int(main_budget)
+        else:
+            actual_max_steps = int(
+                config.mpc_config.get("total_horizon", 200)
+            ) + int(config.mpc_config.get("follow_through_steps", 0) or 0)
         artifact = _r1d_artifact_metadata(
             config,
             bundle,
@@ -1295,7 +1319,7 @@ def _unreachable_result(
         )
         artifact.update(
             episode={
-                "max_steps": int(max_steps),
+                "max_steps": int(actual_max_steps),
                 "total_steps": int(metrics.get("total_steps", 0) or 0),
                 "safe_steps": int(metrics.get("safe_steps", 0) or 0),
                 "mpc_done": bool(metrics.get("mpc_done", False)),
@@ -1369,6 +1393,7 @@ def build_unreachable_result(
     safety_evidence: Mapping[str, Any] | None = None,
     objective_evidence: Mapping[str, Any] | None = None,
     run_metrics: Mapping[str, Any] | None = None,
+    main_budget: int | None = None,
 ) -> V12EpisodeResult:
     """早退编排入口：由准备阶段快照构造 ``ball_unreachable`` 结果。
 
@@ -1406,6 +1431,7 @@ def build_unreachable_result(
         objective_inputs=getattr(prep, "objective_inputs", None),
         objective_evidence=objective_evidence,
         run_metrics=run_metrics,
+        main_budget=main_budget,
     )
 
 
@@ -1414,6 +1440,7 @@ def build_ball_state_unavailable_result(
     *,
     safety_evidence: Mapping[str, Any] | None = None,
     run_metrics: Mapping[str, Any] | None = None,
+    main_budget: int | None = None,
 ) -> V12EpisodeResult:
     """球状态未就绪（位置-only/首帧不可用）时的零执行结果（R1-02）。
 
@@ -1454,6 +1481,7 @@ def build_ball_state_unavailable_result(
         unavailable_failure_reason="ball_state_unavailable",
         objective_inputs=getattr(prep, "objective_inputs", None),
         run_metrics=run_metrics,
+        main_budget=main_budget,
     )
 
 
@@ -1467,6 +1495,7 @@ def build_early_stop_result(
     safety_evidence: Mapping[str, Any] | None = None,
     evaluation_skipped_reason: str | None = None,
     objective_evidence: Mapping[str, Any] | None = None,
+    main_budget: int | None = None,
 ) -> V12EpisodeResult:
     """prepare 返回边界已到期/取消时构造共享早退结果（R3-05）。
 
@@ -1522,6 +1551,7 @@ def build_early_stop_result(
         # B2/T7：提前返回（timed_out/cancelled）同样携带目标输入快照。
         objective_inputs=getattr(prep, "objective_inputs", None),
         objective_evidence=objective_evidence,
+        main_budget=main_budget,
     )
 
 
@@ -1546,6 +1576,7 @@ def build_result(
     evaluation_evidence: EvaluationEvidence | None = None,
     safety_evidence: Mapping[str, Any] | None = None,
     objective_evidence: Mapping[str, Any] | None = None,
+    main_budget: int | None = None,
 ) -> V12EpisodeResult:
     """把运行期事实汇总为 ``V12EpisodeResult``（旧 L1033-1150 语义）。
 
@@ -1577,6 +1608,8 @@ def build_result(
             mapping，T8）；非 ``None`` 时冻结为 ``metrics["objective"]``，
             由产物 writer 透传为可选顶层字段；``None``（默认）不写键，保持
             旧产物字节不变。
+        main_budget: S2/A2 本回合实际主段执行预算（评价回合为 min(B,T)）；
+            ``None``（默认）时沿用 ``prep.total_steps``，保证旧产物字节不变。
 
     Returns:
         :class:`V12EpisodeResult`。
@@ -1723,6 +1756,7 @@ def build_result(
         ball_unreachable=ball_unreachable,
         stop_reason=str(run_metrics.get("stop_reason") or "") or None,
         execution_stop_reason=execution_status["execution_stop_reason"],
+        active_contact=bool(sim_component.active_contact),
     )
 
     # R4-01：观测异常回合保留已执行帧，但缺失的球速不能伪装成真实采样。
@@ -1914,7 +1948,11 @@ def build_result(
         )
         artifact.update(
             episode={
-                "max_steps": int(total_steps),
+                "max_steps": (
+                    int(main_budget)
+                    if main_budget is not None
+                    else int(total_steps)
+                ),
                 "total_steps": int(run_metrics.get("total_steps", 0)),
                 "safe_steps": int(run_metrics.get("safe_steps", 0)),
                 "mpc_done": bool(run_metrics.get("mpc_done", False)),
@@ -1928,9 +1966,14 @@ def build_result(
                 "type": hit_type_en,
                 "step": int(hit_step),
                 "time_s": float(hit_step * dt) if hit_step >= 0 else None,
+                # 旧 ``r1d_runner`` 兼容投影：at-hit 拍面速度取首个球拍
+                # 接触事件的真实速度事实（``SimComponent.v_ee_at_hit``），
+                # 不得用全回合最大值（max 保留在 metrics.max_racket_face_speed）。
                 "racket_face_speed": (
-                    float(sim_component.max_racket_face_speed)
-                    if hit_step >= 0 else None
+                    float(sim_component.v_ee_at_hit)
+                    if hit_step >= 0
+                    and sim_component.v_ee_at_hit is not None
+                    else None
                 ),
                 "p_ee_at_hit": (
                     None if p_ee_at_hit is None

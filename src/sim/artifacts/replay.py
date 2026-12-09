@@ -19,6 +19,9 @@
   目录（``resolve()`` 后）与产物目录一致、代与当前提交清单代一致，否则抛
   :class:`ArtifactIntegrityError`；``bundle=None`` 时在会话内构建并登记。
 * 旧格式（legacy）不强制绑定，保持原有行为。
+
+S5 起本模块还承载 :func:`replay_r1d_episode`：R1D 旧 stage3 runner 的内存数组
+被动查看器回放（只可视化、不读写产物），从 ``src/sim/r1d_runner.py`` 归位。
 """
 
 from __future__ import annotations
@@ -333,3 +336,78 @@ def replay_episode_artifacts(
         viewer_opened=viewer_opened,
         directory=directory,
     )
+
+
+# ---------------------------------------------------------------------------
+# R1D 内存数组被动查看器回放（S5：从 ``src/sim/r1d_runner.py`` 归位）
+# ---------------------------------------------------------------------------
+
+
+def replay_r1d_episode(
+    execution: Any,
+    X: np.ndarray,
+    ball_pos: np.ndarray,
+    ball_vel: np.ndarray,
+    dt: float,
+    *,
+    speed: float = 0.2,
+) -> None:
+    """用 MuJoCo 被动查看器循环回放 R1D 回合（慢放，仅可视化）。
+
+    与 :func:`replay_episode_artifacts` 不同，本入口直接消费调用方已持有的
+    内存数组（旧 stage3 runner 的组件历史），不读取、不校验、也不改写任何
+    已保存产物；viewer 不可用时只记警告并返回，不影响回合结果与产物。
+
+    Args:
+        execution: ``ProfileSimEnv`` 执行环境（提供 model/data 与
+            ``set_arm_state``/``set_ball_state``）。
+        X: 关节状态序列，形状 ``(N+1, 14)``。
+        ball_pos: 球位置序列，形状 ``(N+1, 3)``。
+        ball_vel: 球速度序列，形状 ``(N+1, 3)``。
+        dt: 物理步长（秒）。
+        speed: 播放倍率（默认 0.2，即 5 倍慢放；R1D 回合物理时长仅
+            约 0.5 s，真实速度会一闪而过）。
+
+    Returns:
+        None。窗口关闭或无法启动查看器时返回（后者只记警告）。
+    """
+    try:
+        import mujoco.viewer
+    except ImportError as exc:  # pragma: no cover - 依赖缺失的防御分支
+        _LOGGER.warning("无法导入 mujoco.viewer，跳过 R1D 回放: %s", exc)
+        return
+
+    n = min(len(X), len(ball_pos), len(ball_vel))
+    if n <= 0:
+        _LOGGER.warning("R1D 回放无有效帧，跳过")
+        return
+
+    playback_speed = max(float(speed), 1e-3)
+    try:
+        with mujoco.viewer.launch_passive(
+            execution.model, execution.data
+        ) as viewer:
+            viewer.cam.distance = 2.8
+            viewer.cam.elevation = -15.0
+            viewer.cam.azimuth = 135.0
+            viewer.cam.lookat[:] = (0.0, 0.0, 0.8)
+
+            start = time.perf_counter()
+            last_frame = -1
+            while viewer.is_running():
+                frame = int((time.perf_counter() - start) * playback_speed / dt)
+                if frame >= n:
+                    # 末帧停留约 0.8 s，然后从头循环，方便反复观察
+                    if frame >= n + int(0.8 / dt):
+                        start = time.perf_counter()
+                        frame = 0
+                    else:
+                        frame = n - 1
+                if frame != last_frame:
+                    execution.set_arm_state(X[frame])
+                    execution.set_ball_state(ball_pos[frame], ball_vel[frame])
+                    viewer.sync()
+                    last_frame = frame
+                time.sleep(0.005)
+    except Exception as exc:  # pragma: no cover - 无显示/驱动异常时不影响产物
+        _LOGGER.warning("R1D 回放窗口启动失败（产物已正常写出）: %s", exc)

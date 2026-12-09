@@ -80,7 +80,12 @@ from src.sim.episode.results import (
     build_unreachable_result,
 )
 from src.sim.episode.types import V12EpisodeResult
-from src.sim.episode_runtime import UNSET, UnsetType, resolve_runtime_options
+from src.sim.episode_runtime import (
+    UNSET,
+    UnsetType,
+    resolve_requested_execution_cap,
+    resolve_runtime_options,
+)
 from src.sim.v12_robot_adapter import V12RobotBundle, build_v12_robot
 
 if TYPE_CHECKING:  # 仅类型检查期导入，运行时零额外依赖
@@ -725,6 +730,7 @@ def _prepare_perception_episode(
     physics_override: PhysicsOverride | None,
     deadline_monotonic: float | None,
     cancellation: CancellationToken | None,
+    evaluation_protocol: EvaluationProtocol | None,
     robot_builder: Callable[[ResolvedV12Config], V12RobotBundle],
 ) -> tuple[EpisodePreparation, Any | None, Any | None, V12EpisodeResult | None]:
     """感知模式准备回合：一次接纳首帧，再用同一快照准备目标/首请求。
@@ -735,6 +741,11 @@ def _prepare_perception_episode(
     首帧只有位置、尚不足形成完整估计时，不建目标、不启动求解，沿既有
     ``no_ball``/``ball_state_unavailable`` 零执行口径返回；不伪造
     ``ball_unreachable`` 或安全证据。
+
+    ``evaluation_protocol`` 只作为预算事实流入：未就绪的零执行/早退结果与
+    正常评价回合使用同一个 :func:`_resolve_unassembled_main_budget`，因此
+    评价回合记录 ``min(B, T)`` 实际主段预算，而不是未生效的请求 B。无评价
+    协议、无显式 cap 时仍返回 ``None``，结果层保持旧 ``H+F`` 公式。
 
     Returns:
         ``(prep, perception, initial_ball_estimate, unready_result)``：
@@ -781,6 +792,9 @@ def _prepare_perception_episode(
                         if early_stop_unready == "timed_out"
                         else "cancelled"
                     ),
+                    main_budget=_resolve_unassembled_main_budget(
+                        unavailable_prep, evaluation_protocol
+                    ),
                 ),
             )
         # R2-02/R3-04：零执行未就绪回合同样保留真实初态安全事实。安全流程
@@ -801,6 +815,9 @@ def _prepare_perception_episode(
                     "stop_reason": "no_ball",
                     "unsafe": False,
                 },
+                main_budget=_resolve_unassembled_main_budget(
+                    unavailable_prep, evaluation_protocol
+                ),
             ),
         )
     target = prepare_episode_target(
@@ -827,12 +844,17 @@ def _prepare_episode_inputs(
     physics_override: PhysicsOverride | None,
     deadline_monotonic: float | None,
     cancellation: CancellationToken | None,
+    evaluation_protocol: EvaluationProtocol | None,
     robot_builder: Callable[[ResolvedV12Config], V12RobotBundle],
 ) -> tuple[EpisodePreparation, Any | None, Any | None, V12EpisodeResult | None]:
     """按配置选择感知/真值准备路径并返回统一回合输入。
 
     感知模式由 :func:`_prepare_perception_episode` 完成一次接纳与同快照
     准备；真值模式保持旧 :func:`prepare_episode` 顺序逐位不变。
+
+    ``evaluation_protocol`` 作为纯预算事实显式透传给感知准备：感知首帧
+    未就绪的两条早退/零执行路径必须与正常评价回合使用同一 ``min(B, T)``
+    解析，不能在外层拿到结果后再改写字段。
 
     Returns:
         ``(prep, perception, initial_ball_estimate, unready_result)``；真值
@@ -853,6 +875,7 @@ def _prepare_episode_inputs(
             physics_override=physics_override,
             deadline_monotonic=deadline_monotonic,
             cancellation=cancellation,
+            evaluation_protocol=evaluation_protocol,
             robot_builder=robot_builder,
         )
     prep = prepare_episode(
@@ -908,6 +931,57 @@ def _resolve_main_budget(
         )
     assembly.safety.k_hit_remaining = k_hit
     return min(int(prep.total_steps), int(evaluation_protocol.total_steps))
+
+
+def _resolve_unassembled_main_budget(
+    prep: EpisodePreparation,
+    evaluation_protocol: EvaluationProtocol | None,
+) -> int | None:
+    """在装配/运行之前解析本回合实际主段预算（早退与零执行结果共用）。
+
+    规则与 :func:`_resolve_main_budget` 相同：显式 ``execution.max_steps``
+    优先，否则沿用旧 ``H + 有效随挥步数``；评价回合再取 ``min(B, T)``。
+    未显式给 cap 且无评价协议时返回 ``None``，让结果层沿用旧 ``H+F``
+    字面量，保证旧产物字节不变。
+
+    Args:
+        prep: 准备快照（优先读取其已解析 runtime；测试替身可缺字段）。
+        evaluation_protocol: 评价协议；None 表示普通路径。
+
+    Returns:
+        实际主段预算；``None`` 表示保留旧结果层公式。
+    """
+    runtime = getattr(prep, "runtime", None)
+    cap = resolve_requested_execution_cap(
+        runtime if isinstance(runtime, Mapping) else None
+    )
+    if cap is None and evaluation_protocol is None:
+        return None
+    if cap is not None:
+        budget = int(cap)
+    else:
+        # 配置存在时按 H+有效F 计算；测试替身只提供 total_steps 时直接沿用。
+        config = getattr(prep, "config", None)
+        mpc_cfg = (
+            dict(getattr(config, "mpc_config", None) or {})
+            if config is not None
+            else {}
+        )
+        if mpc_cfg:
+            follow = (
+                0
+                if bool(mpc_cfg.get("no_follow_through", False))
+                else int(mpc_cfg.get("follow_through_steps", 0) or 0)
+            )
+            budget = int(mpc_cfg.get("total_horizon", 200)) + follow
+        else:
+            budget = int(getattr(prep, "total_steps", 0) or 0)
+    # 早退测试可能用非协议占位对象（不读取任何协议字段）；只有协议确实
+    # 提供 total_steps 时才取 min(B,T)。
+    protocol_total = getattr(evaluation_protocol, "total_steps", None)
+    if protocol_total is not None:
+        budget = min(budget, int(protocol_total))
+    return int(budget)
 
 
 def run_v12_episode_impl(
@@ -1054,6 +1128,9 @@ def run_v12_episode_impl(
                 physics_override=physics_override,
                 deadline_monotonic=deadline_monotonic,
                 cancellation=cancellation,
+                # S2/A2 返修：评价协议作为准备事实流入感知未就绪早退，
+                # 使零执行结果与正常评价回合记录同一 min(B,T) 实际预算。
+                evaluation_protocol=evaluation_protocol,
                 robot_builder=robot_builder,
             )
         )
@@ -1087,6 +1164,9 @@ def run_v12_episode_impl(
             safety_evidence=_finalize_unreachable_safety_evidence(prep),
             evaluation_skipped_reason=evaluation_skipped_reason,
             objective_evidence=_objective_evidence_snapshot(objective_evidence),
+            main_budget=_resolve_unassembled_main_budget(
+                prep, evaluation_protocol
+            ),
         )
     if prep.hit_info is None:
         unreachable_eval = (
@@ -1106,6 +1186,9 @@ def run_v12_episode_impl(
             physics_snapshot=prep.physics_snapshot,
             safety_evidence=unreachable_safety,
             objective_evidence=_objective_evidence_snapshot(objective_evidence),
+            main_budget=_resolve_unassembled_main_budget(
+                prep, evaluation_protocol
+            ),
         )
 
     # 感知模式复用准备阶段已构造的同一感知组件（同一门控/RNG 相位），
@@ -1190,6 +1273,7 @@ def run_v12_episode_impl(
         evaluation_evidence=evaluation_evidence,
         safety_evidence=safety_evidence,
         objective_evidence=objective_snapshot,
+        main_budget=int(max_steps),
     )
 
 
@@ -2330,7 +2414,17 @@ def _run_timed_v12_episode(
         robot_builder=robot_builder,
     )
     observation_steps = int(evaluation_protocol.total_steps)
-    main_cutoff_step = int(world.total_horizon + world.follow_through_steps)
+    # S2/A2：显式执行上限时 timed 主段截止取 min(B,T)，否则保持旧 H+F；
+    # 规划期限 H 与观察窗口 T 不在本行改变（plan_deadline_step 仍传 H）。
+    requested_execution_cap = resolve_requested_execution_cap(world.runtime)
+    if requested_execution_cap is not None:
+        main_cutoff_step = min(
+            int(requested_execution_cap), observation_steps
+        )
+    else:
+        main_cutoff_step = int(
+            world.total_horizon + world.follow_through_steps
+        )
     early_stop = _resolve_prepare_early_stop(deadline_monotonic, cancellation)
     if early_stop is not None:
         legacy_prep = _legacy_unreachable_preparation(world)
@@ -2341,6 +2435,8 @@ def _run_timed_v12_episode(
             evaluation_skipped_reason=(
                 "wall_timeout" if early_stop == "timed_out" else "cancelled"
             ),
+            # S2/A2：零执行 timed 结果记录同一 min(B,T) 实际主段预算。
+            main_budget=int(main_cutoff_step),
         )
         metrics: dict[str, Any] = {
             "stop_reason": early_stop,
@@ -2654,6 +2750,8 @@ def _run_timed_v12_episode(
             evaluation_evidence=evaluation_evidence,
             safety_evidence=safety_evidence,
             objective_evidence=_objective_evidence_snapshot(objective_evidence),
+            # S2/A2：timed 实际主段预算与 runner 截止同源（min(B,T)）。
+            main_budget=int(main_cutoff_step),
         )
     else:
         result = build_unreachable_result(
@@ -2665,6 +2763,8 @@ def _run_timed_v12_episode(
             objective_evidence=_objective_evidence_snapshot(objective_evidence),
             # R3-02：把真实运行终态透传给不可达结果层归一。
             run_metrics=metrics,
+            # S2/A2：不可达 timed 结果同样记录实际主段预算。
+            main_budget=int(main_cutoff_step),
         )
         # R1-02：真实不可达事实必须进入最终 metrics（结果层的
         # ``unreachable`` 只表达“未进入主段”，不区分目标不可达/规划错误）。

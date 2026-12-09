@@ -62,17 +62,20 @@ python scripts/tools/rm65_joint_viewer.py
 论文中的任何结果。
 
 ```bash
-# 右臂固定可达案例，双侧查看器（0.2 倍慢放循环）
+# 右臂固定可达案例（V12 原生配置），双侧查看器
 python scripts/rm65_mpc_v12.py \
   --robot-config configs/robots/r1d_right.yaml \
   --runtime-config configs/robots/r1d_sim_runtime_right.yaml \
-  --sim-task-config configs/r1d_sim_right.yaml \
-  --output results/r1d_episode_right --seed 42 --viewer
+  --task-config configs/r1d_v12_fixed_right.yaml \
+  --output results/r1d_fixed_right --seed 42 --no-plot
 ```
 
-预期：`hit_type=active`（step 89），随后打开标题为
+预期：真实 `physical_hit_type=active`（冻结案例保留原 `hit.step=209`；
+2026-12-09 迁移复验实测首个命中为 210，已知冻结差异见
+`docs/r1d_v12_usage.md` §5.1）。`--viewer` 会打开标题为
 `MuJoCo : r1d_right_tennis_scene` 的窗口；关闭窗口即退出。对侧左臂无关节/
-执行器，因此 `nq/nv/nu` 仍为 7，规划契约不变。
+执行器，因此 `nq/nv/nu` 仍为 7，规划契约不变。旧 `--sim-task-config` 入口已
+退休（解析器按未知参数拒绝，退出码 2，不做自动翻译）。
 
 ### 真机部署
 

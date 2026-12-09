@@ -12,6 +12,11 @@
 提交**发布：全部内容先在目标同父目录的暂存目录生成并校验，持锁后才触碰
 目标目录；清单最后替换，``.artifact_incomplete`` 标记清除成功才算完成。
 
+S5 起本模块同时承载 R1D 旧 ``r1d_sim_episode_v1`` 兼容投影写入口
+:func:`write_v12_r1d_artifacts`（从 ``src/sim/r1d_runner.py`` 归位）：它只
+读取结果对象的中性字段构造投影，再调用本模块的事务写链，与 v2 产物同一
+提交发布；不 import 任何回合/目标/控制器实现模块。
+
 本模块的运行期直接依赖为 :mod:`types`、:mod:`encoding`、:mod:`serialization`、
 :mod:`source_paths`、:mod:`dependencies` 与 :mod:`transaction`
 （不 import 回合实现层：写盘只消费
@@ -642,3 +647,88 @@ def write_episode_artifacts_with_projection(
         generation,
     )
     return payload
+
+
+# ---------------------------------------------------------------------------
+# R1D 旧 v1 兼容投影写入口（S5：从 ``src/sim/r1d_runner.py`` 归位）
+# ---------------------------------------------------------------------------
+
+#: R1D 旧 ``r1d_sim_episode_v1`` 兼容投影的文件名与 schema 标识。
+#: 它们是 v1 消费者合同的一部分，随 ``artifact_commit.json`` 以
+#: ``compat_json``/``compat_npz`` 登记；不得改名或改变键义。
+_R1D_COMPAT_JSON_NAME = "r1d_episode.json"
+_R1D_COMPAT_NPZ_NAME = "r1d_episode.npz"
+_R1D_COMPAT_SCHEMA = "r1d_sim_episode_v1"
+
+
+def write_v12_r1d_artifacts(
+    result: V12EpisodeResult,
+    output_dir: Path,
+) -> dict[str, Any]:
+    """把 V12 共享管线结果写成 v2 产物 + 旧 ``r1d_sim_episode_v1`` 兼容投影。
+
+    T1/T2：v2 JSON/NPZ/snapshot 与 ``r1d_episode.json`` / ``r1d_episode.npz``
+    兼容投影在**同一个**工件事务里暂存、校验并一次发布；兼容投影由 writer
+    序列化并登记进 ``artifact_commit.json``（``kind=compat_json/compat_npz``），
+    不再先发布 v2 再单独写 v1。投影字段名/键义/数组键 ``t`` 逐字保持，
+    旧 R1D 消费方与 T5 回归测试不受影响。
+
+    本入口只消费结果对象已冻结的中性字段（``metrics`` / ``X`` / ``U`` /
+    ``ball_pos`` / ``ball_vel`` / ``time`` / ``input_snapshots``），不 import
+    任何回合/目标/控制器实现模块；输入快照不在此处另建投影，而是委托共享
+    写链从 ``result.input_snapshots`` 统一投影（与公开入口同一 helper），随
+    本代产物冻结字节；重复角色等合同违规由该 helper 在暂存前拒绝。
+
+    Args:
+        result: :class:`src.sim.episode.types.V12EpisodeResult` 实例（R1D
+            回合结果，``metrics["r1d_artifact"]`` 携带旧 v1 元数据）。
+        output_dir: 产物输出目录（不存在则创建）。
+
+    Returns:
+        旧 schema 的 JSON payload（可直接 ``json.dumps``）。
+
+    Raises:
+        ValueError: 结果不含 R1D 元数据（非 R1D 回合），投影内容无法物化，
+            或 ``result.input_snapshots`` 含重复角色（共享写链在暂存前拒绝）。
+        ArtifactBusyError: 目标目录已被其它受控操作占用。
+        IncompleteArtifactError: 目标目录存在发布中断标记。
+    """
+    artifact = result.metrics.get("r1d_artifact")
+    if artifact is None:
+        raise ValueError(
+            "write_v12_r1d_artifacts 只接受 R1D 回合结果"
+            "（metrics['r1d_artifact'] 缺失）"
+        )
+    output = Path(output_dir)
+    # T1：兼容投影只构造内容，序列化/登记/发布由工件事务统一完成。
+    compat_payload = json.loads(json.dumps(artifact, ensure_ascii=False))
+    compat_arrays = {
+        "X": np.asarray(result.X, dtype=np.float64),
+        "U": np.asarray(result.U, dtype=np.float64).reshape(-1, result.U.shape[-1]),
+        "ball_pos": np.asarray(result.ball_pos, dtype=np.float64),
+        "ball_vel": np.asarray(result.ball_vel, dtype=np.float64),
+        "t": np.asarray(result.time, dtype=np.float64),
+        "simulation_only": np.array(True),
+        "schema": np.array(_R1D_COMPAT_SCHEMA),
+    }
+    # B2/T7：目标输入快照不在此处另建 role 投影（避免与共享 helper 两份
+    # 逻辑），由 ``write_episode_artifacts_with_projection`` 回落到同一文件的
+    # ``_project_input_snapshots_from_result(result)`` 统一投影：重复角色拒绝、
+    # Mapping/对象两种中性形状与“无快照不写 inputs/”的合同全部复用同一入口。
+    write_episode_artifacts_with_projection(
+        result,
+        output,
+        compat_projection=CompatProjection(
+            json_name=_R1D_COMPAT_JSON_NAME,
+            npz_name=_R1D_COMPAT_NPZ_NAME,
+            payload=compat_payload,
+            arrays=compat_arrays,
+        ),
+    )
+    _LOGGER.info(
+        "R1D 共享管线产物写出: %s（X %s, U %s；含 r1d_episode.* 兼容投影）",
+        output / _R1D_COMPAT_NPZ_NAME,
+        result.X.shape,
+        result.U.shape,
+    )
+    return compat_payload

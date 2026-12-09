@@ -49,12 +49,14 @@ from src.ilqt.tube_types import HittingTube, HitWindow, TubeConfig
 from src.perception.types import BallEstimate, validate_ball_estimate
 from src.robot.constants import INIT_Q_LEFT
 from src.sim.configuration.types import ResolvedV12Config
+from src.sim.configuration.validation import resolve_fixed_serve_initial_state
 from src.sim.episode.objective_wiring import prepare_episode_objective
 from src.sim.episode.physics import PhysicsOverride, apply_physics_override
 from src.sim.episode_runtime import (
     UNSET,
     UnsetType,
     apply_runtime_limits,
+    resolve_requested_execution_cap,
     resolve_runtime_options,
 )
 from src.sim.v12_robot_adapter import V12RobotBundle, build_v12_robot
@@ -708,6 +710,44 @@ class EpisodeTargetPreparation:
         return int(self.origin_step) + int(self.k_hit_total)
 
 
+def _resolve_config_ball_initial_state(
+    config: ResolvedV12Config,
+    explicit_state: tuple[np.ndarray, np.ndarray] | None,
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """合并配置 fixed 输入与 API 显式初态，返回唯一 ``ball_initial_state``。
+
+    ``serve.mode="fixed"`` 时固定 (p0, v0) 从配置提取一次（经
+    :func:`resolve_fixed_serve_initial_state` 单一提取点），随后复用既有固定
+    初态分支；普通与 timed 路径最终都经 :func:`prepare_episode_world`，因此
+    只有这一处消费固定初态。API 显式 ``ball_initial_state`` 与 fixed 配置
+    同时给出时拒绝双重来源（不比较值）；非 fixed 时保持原 API 行为。
+
+    Args:
+        config: 已解析配置（fixed 字段来自其 serve 配置）。
+        explicit_state: 调用方显式传入的来球初态；None 表示未提供。
+
+    Returns:
+        唯一来球初态 ``(p0, v0)``；None 表示继续走既有来球采样分支。
+
+    Raises:
+        ValueError: fixed 配置与显式 ``ball_initial_state`` 同时给出。
+    """
+    fixed_state = resolve_fixed_serve_initial_state(dict(config.serve_config))
+    if fixed_state is not None:
+        if explicit_state is not None:
+            raise ValueError(
+                "serve.mode=fixed 配置已给出来球初态，不能再同时传 "
+                "ball_initial_state：拒绝双重来源（不比较值/优先级）"
+            )
+        logger.debug(
+            "固定来球初态来自配置：p0=%s v0=%s",
+            fixed_state[0].tolist(),
+            fixed_state[1].tolist(),
+        )
+        return fixed_state
+    return explicit_state
+
+
 def prepare_episode_world(
     config: ResolvedV12Config,
     *,
@@ -739,13 +779,20 @@ def prepare_episode_world(
         max_tcp: TCP 上限覆盖（``None`` 清除已保存覆盖）。
         terminal_exempt_steps: 终段豁免步数覆盖（``None`` 清除）。
         dq_max_fraction: 关节增量分数覆盖（``None`` 清除）。
-        ball_initial_state: 显式来球初态（不消费发球 RNG）。
+        ball_initial_state: 显式来球初态（不消费发球 RNG）；配置
+            ``serve.mode="fixed"`` 时不得同时给出（拒绝双重来源）。
         physics_override: P3 物理覆盖。
         robot_builder: 机器人构建函数。
 
     Returns:
         :class:`EpisodeWorld`；执行环境处于首次 reset 后的发球前状态。
     """
+    # S1/A1：fixed 配置是 World 初态唯一来源；与 API 显式初态双源时在构造
+    # 任何环境之前失败，避免“接受后忽略”。
+    ball_initial_state = _resolve_config_ball_initial_state(
+        config, ball_initial_state
+    )
+
     from src.sim.episode.results import _explicit_runtime_options
 
     explicit = _explicit_runtime_options(
@@ -1241,6 +1288,30 @@ def _legacy_unreachable_preparation(world: EpisodeWorld) -> EpisodePreparation:
     return EpisodePreparation(**kwargs)
 
 
+def _resolve_main_steps_budget(world: EpisodeWorld) -> int:
+    """解析本回合主段实际执行预算（S2/A2 配置→准备的唯一换算点）。
+
+    显式 ``execution.max_steps``（已进入 World.runtime）优先，否则沿用旧
+    ``H + 有效随挥步数`` 公式。``no_follow_through=true`` 时有效随挥为 0，
+    与 Runner 实际执行口径一致；本函数不修改规划时域 ``H``。
+
+    Args:
+        world: 准备阶段 World 事实（含已解析/应用的 runtime 覆盖）。
+
+    Returns:
+        主段执行步数上限（正整数）。
+    """
+    requested = resolve_requested_execution_cap(world.runtime)
+    if requested is not None:
+        return int(requested)
+    follow_through = (
+        0
+        if bool(world.mpc_cfg.get("no_follow_through", False))
+        else int(world.follow_through_steps)
+    )
+    return int(world.total_horizon) + follow_through
+
+
 def prepare_ball_state_unavailable(world: EpisodeWorld) -> EpisodePreparation:
     """构造球状态未就绪时的“半可用”准备（R1-02）。
 
@@ -1248,6 +1319,7 @@ def prepare_ball_state_unavailable(world: EpisodeWorld) -> EpisodePreparation:
     ``v0_real``/``x0``/``follow_through_steps`` 全部保留，``hit_info`` 保持
     缺省 ``None``。结果层据此输出 ``ball_state_unavailable`` 零执行事实，
     不把“球状态还没就绪”误判为“球不可达”，也不写零初态/假安全值。
+    ``total_steps`` 取本回合实际主段预算（显式 cap 优先，否则旧 H+F）。
 
     Args:
         world: 准备阶段 World 事实。
@@ -1258,9 +1330,7 @@ def prepare_ball_state_unavailable(world: EpisodeWorld) -> EpisodePreparation:
     kwargs: dict[str, Any] = {
         item.name: getattr(world, item.name) for item in fields(world)
     }
-    kwargs["total_steps"] = int(world.total_horizon) + int(
-        world.follow_through_steps
-    )
+    kwargs["total_steps"] = _resolve_main_steps_budget(world)
     return EpisodePreparation(**kwargs)
 
 
@@ -1275,8 +1345,9 @@ def compose_episode_preparation(
     顺序与旧 ``prepare_episode`` 完全一致：Target 成功后第二次
     ``bundle.reset()``（RM65 补左臂）→ ``update_kinematics`` →
     ``set_ball_state(p0_real, v0_real)`` → 写回 near/far 阈值副本 → 汇总
-    ``total_steps = total_horizon + follow_through_steps``。不可达时走旧早退
-    复现，不执行第二次 reset。
+    ``total_steps = total_horizon + follow_through_steps``；若配置显式给出
+    ``execution.max_steps``，``total_steps`` 改取该执行上限（规划时域
+    ``total_horizon`` 字段不变）。不可达时走旧早退复现，不执行第二次 reset。
 
     Args:
         world: 准备阶段 World 事实。
@@ -1317,9 +1388,8 @@ def compose_episode_preparation(
         }
     )
     kwargs["mpc_cfg"] = mpc_cfg
-    kwargs["total_steps"] = (
-        int(world.total_horizon) + int(world.follow_through_steps)
-    )
+    # S2/A2：显式 execution.max_steps 优先，否则旧 H+有效随挥；H 字段不变。
+    kwargs["total_steps"] = _resolve_main_steps_budget(world)
     return EpisodePreparation(**kwargs)
 
 

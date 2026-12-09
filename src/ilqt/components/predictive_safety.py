@@ -51,6 +51,7 @@ from numpy.typing import NDArray
 from src.ilqt.components.execution_physics import (
     ExecutionPhysicsFacts,
     collision_gate_enabled,
+    discrete_damping_control,
     find_ball_racket_contact,
     gravity_feedforward,
     rebound_velocity,
@@ -69,6 +70,10 @@ logger = logging.getLogger(__name__)
 
 # X 平面墙：机械臂连杆不可越过的身体中线（世界坐标系 X 坐标上限）
 _X_WALL_LIMIT: float = -0.1
+
+# 制动/保持力矩阻尼系数（单位 N·m·s/rad）：历史 ``-20*qdot``（力矩制动）
+# 与 ``-10*qdot``（击打后保持）的连续时间增益；唯一来源，不新增控制参数。
+_BRAKING_DAMPING_RATE: float = 20.0
 
 # X 平面墙检查的刚体名（公共常量 — V12 和 PredictiveSafetyFilter 共用）
 X_WALL_BODY_NAMES: tuple[str, ...] = (
@@ -89,33 +94,63 @@ def braking_control(
     is_position_mode: bool,
     nq: int,
     gravity: NDArray[np.floating] | None = None,
+    env: Any | None = None,
+    scratch: Any | None = None,
+    damping_rate: float = _BRAKING_DAMPING_RATE,
 ) -> NDArray[np.floating]:
-    """原紧急制动控制律：位置模式保持当前 q；力矩模式 ``-20*qdot + g(q)``。
+    """唯一紧急制动控制律：位置模式保持当前 q；力矩模式为阻尼制动。
 
-    该函数是执行安全器与“可行初值生成”共用的唯一控制律来源，避免在
-    规划侧复制增益；返回值未裁剪，调用方负责投影到控制盒。R4-03：力矩
-    模式必须叠加重力前馈 ``g(q)``（同一增益不变），否则纯阻尼律下机械臂
-    下垂会放大 TCP 速度并触发虚假/真实的恢复失败；位置模式由位置伺服
-    自行对抗重力，``gravity`` 被忽略，调用方不得重复补偿。
+    力矩模式的物理律是连续时间阻尼 ``u = -k*qdot + g(q)``（``k`` 为
+    ``damping_rate``：历史力矩阻尼系数 20，单位 N·m·s/rad；``g`` 为关节
+    空间重力广义力，原式只含重力项）。传入真实模型环境 ``env`` 时，用
+    :func:`execution_physics.discrete_damping_control` 保持**同一阻尼系数、
+    同一模型与 dt**，按隐式 Euler 离散原连续律（``(M+dt*K)qdot_next =
+    M qdot - dt*C qdot`` 后施加 ``tau=-K qdot_next+g``）。稳定性保证只针对
+    **该阻尼子问题**：当前状态冻结质量阵、``K=k*I``、无显式耦合项进入、
+    执行器未饱和、按上式隐式求解时，离散特征值 ``m_i/(m_i+dt*k)``
+    （``m_i>0`` 为冻结质量阵特征值）在任意正 dt 下均位于单位圆内、形式
+    稳定；质量阵/耦合进入离散动力学，``dt→0`` 严格回到原律，且施加力矩
+    不显式抵消科氏/离心项。全机器人闭环/执行路径仍含以偏置差形式进入
+    显式预测项、施加力矩不抵消的科氏/离心项，以及关节非线性、控制/力矩
+    饱和与执行器积分器，故该结论**不等于**全系统任意 dt 稳定；已验范围
+    是 B1R2 的冻结模型、单位 N·m·s/rad、``dt=0.005 s``、900 步主段预算与
+    ``tests/test_braking_discrete_stability.py`` 的对应断言，未做任意 dt
+    的全系统实验。低惯量关节不再出现显式离散阻尼的 |λ|>1 失稳、扭矩
+    饱和极限环与漂移；静止时 ``qdot=0`` 退化为重力补偿，与旧行为一致。
+    未绑定真实模型（轻量测试替身/历史调用）时保持显式式
+    ``-k*qdot + gravity``，语义逐位不变。
+
+    该函数是执行安全器、可行初值生成、策略停止制动共用的唯一控制律来源；
+    返回值未裁剪，调用方负责投影到控制盒，并在任何真实执行前走完整安全
+    验证。
 
     Args:
         arm_state: 臂状态 ``[q, qdot]``（至少 ``2*nq`` 维）。
         is_position_mode: 是否位置执行器模式。
         nq: 臂关节数。
-        gravity: 力矩模式下由 :func:`gravity_control_feedforward` 计算的控制空间 ``g_ctrl(q)``；
-            None 等价于零重力前馈（轻量测试替身/未提供模型时）。
+        gravity: 力矩模式显式路径的控制空间 ``g_ctrl(q)``；None 等价零。
+        env: 可选真实执行/预测环境；提供时走隐式 Euler 离散实现（稳定性范围见上文）。
+        scratch: 可选复用的 ``MjData``（隐式离散实现用）。
+        damping_rate: 连续时间阻尼率 ``k``（默认历史增益 20，不新增调参）。
 
     Returns:
-        控制命令向量，长度 ``nq``；力矩模式为 ``-20*qdot + g(q)``。
+        控制命令向量，长度 ``nq``；返回值未裁剪。
     """
     state = np.asarray(arm_state, dtype=np.float64)
     if is_position_mode:
         return np.array(state[:nq], dtype=np.float64)
-    u = -20.0 * np.asarray(state[nq:], dtype=np.float64)
+    model = getattr(env, "model", None) if env is not None else None
+    if model is not None and hasattr(model, "nq"):
+        return discrete_damping_control(
+            env,
+            state,
+            damping_rate=float(damping_rate),
+            scratch=scratch,
+        )
+    u = -float(damping_rate) * np.asarray(state[nq:], dtype=np.float64)
     if gravity is not None:
         u = u + np.asarray(gravity, dtype=np.float64)
     return u
-
 
 def clone_prediction_environment(env: Any) -> Any:
     """克隆一个环境用于隔离预测（独立 live MjData，不触碰输入环境）。
@@ -1250,11 +1285,32 @@ class PredictiveSafetyFilter:
     def _braking_control(
         self, arm_state: NDArray[np.floating]
     ) -> NDArray[np.floating]:
-        """紧急制动控制：位置模式 hold 当前 q；力矩模式 ``-20*qdot + g(q)``。"""
-        if self._gravity_scratch is None and hasattr(
-            getattr(self._env, "model", None), "nq"
+        """紧急制动控制：位置模式 hold；力矩模式走唯一制动律。
+
+        真实模型环境走原连续律的隐式 Euler 离散（稳定性范围见
+        :func:`braking_control`；同阻尼系数、同模型/同 dt；dt→0 回到原律，
+        且不显式抵消科氏项）；轻量替身保留历史显式律
+        ``-20*qdot + g(q)``。两种路径都来自 :func:`braking_control` 这一处
+        控制律定义。
+        """
+        model = getattr(self._env, "model", None)
+        # 仅 V12 装配显式绑定重力前馈（gravity_control）时才启用模型级离散
+        # 一致实现；历史直接构造的 filter（未绑定）保持纯阻尼 -20*qdot 的
+        # 旧语义，不因本修复隐式加入重力补偿。
+        if (
+            self._gravity_control is not None
+            and model is not None
+            and hasattr(model, "nq")
         ):
-            self._gravity_scratch = mujoco.MjData(self._env.model)  # type: ignore[attr-defined]
+            if self._gravity_scratch is None:
+                self._gravity_scratch = mujoco.MjData(model)  # type: ignore[attr-defined]
+            return braking_control(
+                arm_state,
+                is_position_mode=self._is_position_mode,
+                nq=self._nq,
+                env=self._env,
+                scratch=self._gravity_scratch,
+            )
         gravity = self._gravity_for_env(
             self._env, arm_state, self._gravity_scratch
         )
@@ -1268,7 +1324,21 @@ class PredictiveSafetyFilter:
     def _braking_control_for(
         self, ws: _PredictionWorkspace, arm_state: NDArray[np.floating]
     ) -> NDArray[np.floating]:
-        """预测工作区内的制动控制（重力前馈对应被预测状态，R4-03）。"""
+        """预测工作区内的制动控制（真实克隆走隐式 Euler 离散，稳定性范围见
+        :func:`braking_control`；R4-03/B1R2）。"""
+        model = getattr(ws.env, "model", None)
+        if (
+            self._gravity_control is not None
+            and model is not None
+            and hasattr(model, "nq")
+        ):
+            return braking_control(
+                arm_state,
+                is_position_mode=self._is_position_mode,
+                nq=self._nq,
+                env=ws.env,
+                scratch=ws.gravity_scratch,
+            )
         gravity = self._gravity_for_env(
             ws.env, arm_state, ws.gravity_scratch
         )

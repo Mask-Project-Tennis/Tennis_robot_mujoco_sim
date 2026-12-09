@@ -115,6 +115,123 @@ def arm_qpos_qvel_indices(env: Any, nq: int) -> tuple[NDArray[np.int64], NDArray
     return indices, indices
 
 
+@dataclass(frozen=True)
+class _ArmActuatorMapping:
+    """固定线性 joint-motor 的臂执行器映射（重力与制动共用唯一实现）。"""
+
+    joint_ids: NDArray[np.int64]
+    """臂局部索引 → 模型 joint id。"""
+
+    actuator_for_local: NDArray[np.int64]
+    """臂局部索引 → actuator id。"""
+
+    scale: NDArray[np.float64]
+    """臂局部索引 → ``gear * gainprm[0]``（广义力矩 = scale * ctrl）。"""
+
+
+def _resolve_arm_actuator_mapping(env: Any, nq: int) -> _ArmActuatorMapping:
+    """解析并验证“臂关节 → 执行器”的精确映射（不支持即 fail-closed）。
+
+    只接受可精确双向映射的配置：每个臂关节恰有一个 ``joint`` transmission
+    的 motor（``dyntype=none``/``biastype=none``/``gaintype=fixed``）、有限
+    非零 ``gear``/``gainprm``；其余模型显式 ``ValueError``，绝不把关节
+    力矩默认当控制量。
+
+    Args:
+        env: 真实执行/预测环境（须有真实 ``MjModel`` 与臂索引绑定）。
+        nq: 臂关节数。
+
+    Returns:
+        映射结构（局部索引 → joint/actuator/ctrl 缩放）。
+
+    Raises:
+        ValueError: 执行器模型不受支持或映射非双射/不完整。
+    """
+    import mujoco  # type: ignore[import-untyped]
+
+    model = getattr(env, "model", None)
+    if model is None or not hasattr(model, "nq"):
+        raise ValueError("臂执行器映射需要真实 MjModel（测试替身不支持）")
+    nu = int(getattr(model, "nu", 0))
+    if nu < int(nq):
+        raise ValueError(f"臂执行器映射执行器不足：nu={nu}, nq={int(nq)}")
+    qpos_idx, _qvel_idx = arm_qpos_qvel_indices(env, int(nq))
+    joint_ids = np.empty(int(nq), dtype=np.int64)
+    # 由臂 qpos 地址反查 1-DoF joint id（R1D 的球 free joint 在前，不能用
+    # ``range(nq)`` 假设关节 id 与臂局部索引相同）。
+    for local, qpos_addr in enumerate(np.asarray(qpos_idx, dtype=np.int64)):
+        matches = [
+            joint
+            for joint in range(int(model.njnt))
+            if int(model.jnt_qposadr[joint]) == int(qpos_addr)
+            and int(model.jnt_type[joint])
+            in (
+                int(mujoco.mjtJoint.mjJNT_HINGE),
+                int(mujoco.mjtJoint.mjJNT_SLIDE),
+            )
+        ]
+        if len(matches) != 1:
+            raise ValueError(
+                f"臂执行器映射无法确定 qpos {qpos_addr} 对应的臂关节：{matches}"
+            )
+        joint_ids[local] = matches[0]
+    actuator_for_local = np.full(int(nq), -1, dtype=np.int64)
+    scale = np.zeros(int(nq), dtype=np.float64)
+    used = np.zeros(int(nq), dtype=bool)
+    for act in range(nu):
+        trntype = int(model.actuator_trntype[act])
+        if trntype != int(mujoco.mjtTrn.mjTRN_JOINT):
+            if act < int(nq):
+                raise ValueError(
+                    f"臂执行器映射不支持 actuator {act} transmission={trntype}"
+                )
+            continue
+        joint_id = int(model.actuator_trnid[act, 0])
+        if joint_id not in joint_ids:
+            if act < int(nq):
+                raise ValueError(
+                    f"臂执行器映射 actuator {act} 关节 {joint_id} 不在臂关节集合"
+                )
+            continue
+        local = int(np.where(joint_ids == joint_id)[0][0])
+        dyntype = int(model.actuator_dyntype[act])
+        biastype = int(model.actuator_biastype[act])
+        gaintype = int(model.actuator_gaintype[act])
+        if gaintype != int(mujoco.mjtGain.mjGAIN_FIXED):
+            raise ValueError(
+                f"臂执行器映射不支持 actuator {act} gaintype={gaintype}"
+                "（仅支持固定线性 motor）"
+            )
+        if dyntype != int(mujoco.mjtDyn.mjDYN_NONE) or biastype != int(
+            mujoco.mjtBias.mjBIAS_NONE
+        ):
+            raise ValueError(
+                f"臂执行器映射不支持 actuator {act} dyntype={dyntype} "
+                f"biastype={biastype}（仅支持 motor）"
+            )
+        gear = float(model.actuator_gear[act, 0])
+        gain = float(model.actuator_gainprm[act, 0])
+        if not np.isfinite(gear) or not np.isfinite(gain) or gear == 0.0 or gain == 0.0:
+            raise ValueError(
+                f"臂执行器映射 actuator {act} gear/gain 非法：{gear}/{gain}"
+            )
+        if used[local]:
+            raise ValueError(
+                f"臂执行器映射非双射：关节 {joint_id} 被多个执行器驱动"
+            )
+        used[local] = True
+        actuator_for_local[local] = act
+        scale[local] = gear * gain
+    if not used.all():
+        missing = np.flatnonzero(~used).tolist()
+        raise ValueError(f"臂执行器映射缺少臂执行器：局部索引 {missing}")
+    return _ArmActuatorMapping(
+        joint_ids=joint_ids,
+        actuator_for_local=actuator_for_local,
+        scale=scale,
+    )
+
+
 def gravity_feedforward(
     env: Any,
     arm_state: NDArray[np.floating],
@@ -201,94 +318,163 @@ def gravity_control_feedforward(
     if model is None or not hasattr(model, "nq"):
         # 轻量测试替身：无真实执行器可映射，显式拒绝而不是猜 first-nq。
         raise ValueError("重力前馈 ctrl 映射需要真实 MjModel（测试替身不支持）")
-    import mujoco  # type: ignore[import-untyped]
-
-    nu = int(getattr(model, "nu", 0))
-    if nu < nq:
-        raise ValueError(
-            f"重力前馈 ctrl 映射执行器不足：nu={nu}, nq={nq}"
-        )
-    qpos_idx, _qvel_idx = arm_qpos_qvel_indices(env, nq)
-    # 由臂 qpos 地址反查 1-DoF joint id（R1D 的球 free joint 在前，不能用
-    # ``range(nq)`` 假设关节 id 与臂局部索引相同）。
-    joint_ids = np.empty(nq, dtype=np.int64)
-    for local, qpos_addr in enumerate(np.asarray(qpos_idx, dtype=np.int64)):
-        matches = [
-            joint
-            for joint in range(int(model.njnt))
-            if int(model.jnt_qposadr[joint]) == int(qpos_addr)
-            and int(model.jnt_type[joint])
-            in (
-                int(mujoco.mjtJoint.mjJNT_HINGE),
-                int(mujoco.mjtJoint.mjJNT_SLIDE),
-            )
-        ]
-        if len(matches) != 1:
-            raise ValueError(
-                f"重力前馈 ctrl 映射无法确定 qpos {qpos_addr} 对应的臂关节：{matches}"
-            )
-        joint_ids[local] = matches[0]
+    mapping = _resolve_arm_actuator_mapping(env, nq)
     tau = gravity_feedforward(env, arm_state, scratch=scratch)
-    ctrl = np.zeros(nq, dtype=np.float64)
-    used = np.zeros(nq, dtype=bool)
-    actuator_for_local = np.full(nq, -1, dtype=np.int64)
-    for act in range(nu):
-        trntype = int(model.actuator_trntype[act])
-        if trntype != int(mujoco.mjtTrn.mjTRN_JOINT):
-            if act < nq:
-                raise ValueError(
-                    f"重力前馈 ctrl 映射不支持 actuator {act} transmission={trntype}"
-                )
-            continue
-        joint_id = int(model.actuator_trnid[act, 0])
-        if joint_id not in joint_ids:
-            if act < nq:
-                raise ValueError(
-                    f"重力前馈 ctrl 映射 actuator {act} 关节 {joint_id} 不在臂关节集合"
-                )
-            continue
-        local = int(np.where(joint_ids == joint_id)[0][0])
-        dyntype = int(model.actuator_dyntype[act])
-        biastype = int(model.actuator_biastype[act])
-        gaintype = int(model.actuator_gaintype[act])
-        if gaintype != int(mujoco.mjtGain.mjGAIN_FIXED):
-            raise ValueError(
-                f"重力前馈 ctrl 映射不支持 actuator {act} gaintype={gaintype}"
-                "（仅支持固定线性 motor）"
-            )
-        if dyntype != int(mujoco.mjtDyn.mjDYN_NONE) or biastype != int(
-            mujoco.mjtBias.mjBIAS_NONE
-        ):
-            raise ValueError(
-                f"重力前馈 ctrl 映射不支持 actuator {act} dyntype={dyntype} "
-                f"biastype={biastype}（仅支持 motor）"
-            )
-        gear = float(model.actuator_gear[act, 0])
-        gain = float(model.actuator_gainprm[act, 0])
-        if not np.isfinite(gear) or not np.isfinite(gain) or gear == 0.0 or gain == 0.0:
-            raise ValueError(
-                f"重力前馈 ctrl 映射 actuator {act} gear/gain 非法：{gear}/{gain}"
-            )
-        if used[local]:
-            raise ValueError(
-                f"重力前馈 ctrl 映射非双射：关节 {joint_id} 被多个执行器驱动"
-            )
-        used[local] = True
-        actuator_for_local[local] = act
-        ctrl[local] = tau[local] / (gear * gain)
-    if not used.all():
-        missing = np.flatnonzero(~used).tolist()
-        raise ValueError(f"重力前馈 ctrl 映射缺少臂执行器：局部索引 {missing}")
+    ctrl = tau / mapping.scale
     # 饱和会破坏精确补偿语义：不得把部分补偿冒充完整前馈。
     limited = np.asarray(
-        model.actuator_ctrllimited[list(actuator_for_local)], dtype=np.int32
+        model.actuator_ctrllimited[list(mapping.actuator_for_local)],
+        dtype=np.int32,
     ) != 0
-    lo = np.asarray(model.actuator_ctrlrange[list(actuator_for_local), 0], dtype=np.float64)
-    hi = np.asarray(model.actuator_ctrlrange[list(actuator_for_local), 1], dtype=np.float64)
+    lo = np.asarray(
+        model.actuator_ctrlrange[list(mapping.actuator_for_local), 0],
+        dtype=np.float64,
+    )
+    hi = np.asarray(
+        model.actuator_ctrlrange[list(mapping.actuator_for_local), 1],
+        dtype=np.float64,
+    )
     saturated = limited & ((ctrl < lo) | (ctrl > hi))
     if bool(np.any(saturated)):
         raise ValueError("重力前馈 ctrl 映射在 actuator ctrlrange 处饱和，无法精确补偿")
     return ctrl
+
+
+def arm_bias_and_mass(
+    env: Any,
+    arm_state: NDArray[np.floating],
+    *,
+    scratch: Any | None = None,
+) -> tuple[NDArray[np.floating], NDArray[np.floating]]:
+    """在独立 ``MjData`` 快照上返回臂的广义偏置力与关节空间质量阵。
+
+    偏置力 ``qfrc_bias`` 含重力与当前速度下的科氏/离心项（由 ``arm_state``
+    的 ``qdot`` 段定义），质量阵取 ``mj_fullM`` 的臂关节子块；两者都在同一
+    次 ``mj_forward`` 后读取。输入环境不被修改，可复用的 ``scratch`` 由
+    调用方按模型隔离持有。
+
+    Args:
+        env: 真实执行/预测环境（须有 ``model``/``data`` 与臂索引绑定）。
+        arm_state: 臂状态 ``[q, qdot]``，形状 ``(2*nq,)``。
+        scratch: 可选复用的 ``MjData``。
+
+    Returns:
+        ``(bias, M_arm)``：广义偏置力 ``(nq,)`` 与质量阵 ``(nq, nq)``。
+
+    Raises:
+        ValueError: 状态/模型非法。
+        RuntimeError: 真实模型计算失败。
+    """
+    import mujoco  # type: ignore[import-untyped]
+
+    state = np.asarray(arm_state, dtype=np.float64)
+    if state.ndim != 1 or state.size % 2 != 0 or not np.isfinite(state).all():
+        raise ValueError("臂偏置/质量阵需要有限、形状 (2*nq,) 的 arm_state")
+    nq = int(state.size // 2)
+    model = getattr(env, "model", None)
+    data = getattr(env, "data", None)
+    if model is None or not hasattr(model, "nq") or data is None:
+        raise ValueError("臂偏置/质量阵需要真实 MjModel 环境状态")
+    if scratch is None:
+        scratch = mujoco.MjData(model)
+    qpos_idx, qvel_idx = arm_qpos_qvel_indices(env, nq)
+    nv = int(model.nv)
+    try:
+        mujoco.mj_copyData(scratch, model, data)
+        scratch.qpos[np.asarray(qpos_idx, dtype=np.int64)] = state[:nq]
+        scratch.qvel[np.asarray(qvel_idx, dtype=np.int64)] = state[nq:]
+        scratch.qacc[:] = 0.0
+        scratch.qfrc_applied[:] = 0.0
+        mujoco.mj_forward(model, scratch)
+        bias = np.asarray(scratch.qfrc_bias[qvel_idx], dtype=np.float64).copy()
+        M = np.zeros((nv, nv), dtype=np.float64)
+        mujoco.mj_fullM(model, M, scratch.qM)
+        sel = np.asarray(qvel_idx, dtype=np.int64)
+        M_arm = np.asarray(M[np.ix_(sel, sel)], dtype=np.float64).copy()
+    except mujoco.FatalError as exc:  # pragma: no cover - 真实模型损坏路径
+        raise RuntimeError(f"臂偏置/质量阵计算失败：{exc}") from exc
+    return bias, M_arm
+
+
+def discrete_damping_control(
+    env: Any,
+    arm_state: NDArray[np.floating],
+    *,
+    damping_rate: float,
+    scratch: Any | None = None,
+) -> NDArray[np.floating]:
+    """以原连续阻尼律的隐式 Euler 离散实现关节阻尼控制（控制空间）。
+
+    原连续制动/保持律是 ``u = -k*qdot + g(q)``：``k`` 是**广义力矩阻尼
+    系数**（单位 N·m·s/rad，历史增益力矩制动 20、击打后保持 10，不新增
+    参数），``g(q)`` 是关节空间重力广义力（不含科氏/离心项）。直接按
+    ``dt`` 显式施加时，低惯量关节的离散映射 ``I - k*dt*M^{-1}`` 会出现
+    |λ|>1（R1D 腕部 Mjj≈0.0148、k*dt/M≈6.75 或 10.4），扰动后速度交替
+    增长并在扭矩上限饱和，形成极限环与关节漂移（B1R 已确认的 900 预算
+    恢复失败根因）。
+
+    本实现保持**同一阻尼系数 k、同一模型与 dt、同一重力项 g(q)**，把原
+    连续律按隐式 Euler 稳定离散：令 ``K = k*I``、``C(q,qdot)`` 为同一执行
+    模型的科氏/离心广义力（由带速度偏置与纯重力偏置之差给出），目标速度
+
+    ``(M(q) + dt*K) qdot_next = M(q) qdot - dt*C(q,qdot) qdot``
+
+    随后施加力矩 ``tau = -K qdot_next + g(q)``、``ctrl = tau/(gear*gain)``。
+    质量阵与关节耦合进入离散动力学（不同惯量有不同收敛速度），而施加力矩
+    只保留原重力补偿与阻尼项——不显式抵消科氏/离心项；``dt→0`` 时
+    ``qdot_next→qdot``、``tau→-k*qdot+g``，严格回到原连续律。静止
+    ``qdot=0`` 时 ``qdot_next=0``，退化为 ``tau=g(q)``（与重力前馈一致），
+    故静止保持行为不变。
+
+    该函数同时服务执行安全滤波（紧急制动与完整有限恢复续段）、候选准入
+    初值修复、策略停止制动与击打后保持段，保证预测与真实停止同源；返回
+    值未裁剪，调用方负责投影到控制盒，任何真实执行前仍须走调用方完整
+    安全验证。
+
+    Args:
+        env: 真实执行/预测环境（须有 ``model``/``data``/``dt`` 与臂索引绑定）。
+        arm_state: 臂状态 ``[q, qdot]``，形状 ``(2*nq,)``。
+        damping_rate: 连续力矩阻尼系数 ``k``（历史增益 20/10，不另设参数）。
+        scratch: 可选复用的 ``MjData``。
+
+    Returns:
+        执行器顺序的未裁剪制动控制 ``ctrl``，长度 ``nq``。
+
+    Raises:
+        ValueError: 状态/模型/阻尼率非法或执行器不可精确映射。
+        RuntimeError: 真实模型计算失败、隐式方程求解失败或结果非有限。
+    """
+    state = np.asarray(arm_state, dtype=np.float64)
+    if state.ndim != 1 or state.size % 2 != 0 or not np.isfinite(state).all():
+        raise ValueError("离散制动需要有限、形状 (2*nq,) 的 arm_state")
+    nq = int(state.size // 2)
+    dt = float(getattr(env, "dt", 0.0))
+    if not np.isfinite(dt) or dt <= 0.0:
+        raise ValueError(f"离散制动需要正的有限 dt，实际 {dt!r}")
+    rate = float(damping_rate)
+    if not np.isfinite(rate) or rate < 0.0:
+        raise ValueError(f"离散制动阻尼率非法：{damping_rate!r}")
+    mapping = _resolve_arm_actuator_mapping(env, nq)
+    qdot = np.asarray(state[nq:], dtype=np.float64).copy()
+    bias, M_arm = arm_bias_and_mass(env, state, scratch=scratch)
+    gravity = gravity_feedforward(env, state, scratch=scratch)
+    # 隐式 Euler：以当前速度的科氏/离心项（bias 与纯重力之差）作显式预测项。
+    coriolis = np.asarray(bias, dtype=np.float64) - np.asarray(
+        gravity, dtype=np.float64
+    )
+    k_mat = rate * np.eye(nq, dtype=np.float64)
+    try:
+        qdot_next = np.linalg.solve(
+            np.asarray(M_arm, dtype=np.float64) + dt * k_mat,
+            np.asarray(M_arm, dtype=np.float64) @ qdot - dt * coriolis,
+        )
+    except np.linalg.LinAlgError as exc:  # pragma: no cover - 质量阵损坏路径
+        raise RuntimeError(f"离散制动隐式求解失败：{exc}") from exc
+    tau = -k_mat @ qdot_next + gravity
+    ctrl = tau / mapping.scale
+    if not np.isfinite(ctrl).all():  # pragma: no cover - 数值损坏路径
+        raise RuntimeError("离散制动控制计算出现非有限值")
+    return np.asarray(ctrl, dtype=np.float64)
 
 
 class ActuatorGravityPolicy:

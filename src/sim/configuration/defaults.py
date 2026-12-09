@@ -121,7 +121,9 @@ _CLI_DEFAULTS: dict[str, Any] = {
     "refiner_window": None,
     "robot_config": None,
     "runtime_config": None,
-    "sim_task_config": None,
+    # S1/A1：R1D 原生任务文件选择（文件优先注册表；旧 sim-task 兼容入口
+    # 已在 S6 退休，不再有对应 CLI 字段）。
+    "task_config": None,
     "racket_config": None,
     "task_overrides": None,
     "output": None,
@@ -447,6 +449,11 @@ def _build_base_values(
         sources[f"serve.{key}"] = "V12 字面量"
     sources["serve.ball_speed"] = "cli 缺省(None)"
 
+    # S2/A2：显式主段执行上限的父节点必须先存在，_set_value 的点路径覆盖
+    # （execution.max_steps）才能写入；None 表示“未显式提供”，绝不进入
+    # runtime_overrides（旧快照默认键集不变）。
+    execution: dict[str, Any] = {"max_steps": None}
+
     source_table: dict[str, Any] = {
         "seed": None,
         "dt": dt,
@@ -468,6 +475,7 @@ def _build_base_values(
         "kd_override": None,
         "feedforward_override": None,
         "tube_terminal_override": None,
+        "execution": execution,
         "mpc": mpc,
         "cost": cost,
         "solver": {**ilqt_cfg, "backend": "auto"},
