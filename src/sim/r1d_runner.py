@@ -19,8 +19,14 @@
 - 3.9 ``SimComponent``（按解析 geom ID 判定接触）+ ``SimPerception`` +
   ``classify_hit_result(robot_name="R1-A7-D")``
 
-复用 ``EpisodeRunner``（4 个组件 + 6 个可选 hook 槽：pre_plan/post_plan/
-post_exec/on_unsafe/on_done/on_executed），不复制 V12 主循环。
+复用 ``EpisodeRunner``（4 个组件；hook 槽位保留给其他消费方，本入口不注册），
+不复制 V12 主循环。球位置/速度 history 只维护 ``SimComponent`` 一份：本入口
+只在初态播种首帧，输出与回放直接消费组件历史；安全滤波拒绝/停止事实直接读
+普通 Runner 返回的 ``metrics["unsafe"]``（执行侧停止不并入该标志）。
+实际求解后端在 MPC 构造成功后取 ``MPCController.effective_backend``（请求值
+另存 ``backend.requested``）。本入口属 STAGE3：只维持 R1D 右臂既有固定案例
+与回归，不扩展新能力；后续固定条件实验能力在 V12，本入口下线依赖未来单独
+迁移，本批未完成迁移。
 """
 
 from __future__ import annotations
@@ -42,7 +48,6 @@ from src.ilqt.components.sim_perception import SimPerception
 from src.ilqt.episode_runner import EpisodeRunner
 from src.ilqt.mpc_controller import MPCConfig, MPCController
 from src.ilqt.robot_limits import RobotLimits
-from src.ilqt.solver import is_cpp_kernel_compatible
 from src.ilqt.tube_types import TubeConfig
 from src.robot.robot_profile import load_robot_profile
 from src.robot.runtime_parameters import load_runtime_parameters
@@ -104,7 +109,10 @@ def run_r1d_episode(
 
     流程：配置加载与预检（身份/侧别错误在此抛出，早于任何模型构造）→
     环境对 + 限位/碰撞保护 + MPC + 共享管线组装 → ``EpisodeRunner.run`` →
-    汇总指标与接触判定 → 写 ``r1d_episode.json`` / ``r1d_episode.npz``。
+    汇总指标与接触判定 → 写 ``r1d_episode.json`` / ``r1d_episode.npz``
+    （球位置/速度历史直接取共享执行组件的单源记录）。``backend.effective``
+    在 MPC 构造成功后读取实际 solver 后端（请求值保留在
+    ``backend.requested``）。
 
     Args:
         profile_path: 机器人描述 YAML（robot_id 须为 unitree_r1d）。
@@ -153,7 +161,6 @@ def run_r1d_episode(
 
     # ── 3. MPCConfig（红线：shoulder_pos/workspace_radius 显式来自 task）──
     mpc_config, backend_info = _build_mpc_config(task, dt)
-    backend_info["effective"] = _describe_effective_backend(planning)
 
     # ── 4. 限位 + 禁止对碰撞检查 + 预测安全滤波（3.7 推荐配方逐字）──
     limits = RobotLimits.from_runtime_parameters(filled, execution.control_range)
@@ -170,19 +177,12 @@ def run_r1d_episode(
 
     # ── 5. MPC 控制器（planning 副本；绑定环境 auto → Python FD）──
     mpc = MPCController(planning, mpc_config, robot_limits=limits)
+    # 实际后端只由已构造控制器给出（请求值可能为 auto/被回退，不能当实际值）。
+    backend_info["effective"] = mpc.effective_backend
 
     # ── 6. 共享管线组件（3.9 组装模板）──
     init_q = np.asarray(filled.init_q, dtype=np.float64)
     is_position_mode = task.actuator_mode == "position"
-    ball_vel_history: list[np.ndarray] = []
-
-    def _record_ball_vel(ctx: object) -> None:
-        """on_executed hook：逐步记录物理球速度（与已执行步对齐）。
-
-        MC-10：记录类职责放在 execute 完整返回后立即运行的槽位，保证执行侧
-        停止步也有对应球速帧，不再依赖 post_exec 的停止判定后语义。
-        """
-        ball_vel_history.append(execution.get_ball_vel().copy())
 
     sim_component = SimComponent(
         execution, limits, init_q, is_position_mode,
@@ -198,26 +198,19 @@ def run_r1d_episode(
         _bind_safety(sim_component)
     perception = SimPerception(execution)
 
-    # 初始 history（对齐 V12 约定：X_history[0]=x0，ball_pos[0]=发球初态）
+    # 初始 history（对齐 V12 约定：X_history[0]=x0，球位置/速度[0]=发球初态）
     x0 = execution.get_arm_state()
     sim_component.X_history = [x0.copy()]
     sim_component.ball_pos_history = [execution.get_ball_pos().copy()]
-    ball_vel_history.append(execution.get_ball_vel().copy())
+    sim_component.ball_vel_history = [execution.get_ball_vel().copy()]
 
-    # 安全滤波提前停止的可观察标志（on_unsafe hook 置位）
-    unsafe_stopped = {"flag": False}
-
-    def _mark_unsafe(ctx: object) -> None:
-        """on_unsafe hook：记录安全滤波拒绝导致的停止。"""
-        unsafe_stopped["flag"] = True
-
+    # 安全拒绝事实直接取普通 Runner 返回的 metrics["unsafe"]（Runner 在安全
+    # 滤波拒绝/制动失败分支置位），本入口不再另设观察标志或注册 hook。
     runner = EpisodeRunner(
         mpc=mpc,
         perception=perception,
         safety=safety,
         executor=sim_component,
-        on_executed_hooks=[_record_ball_vel],
-        on_unsafe_hooks=[_mark_unsafe],
     )
 
     # ── 7. 运行回合 ──
@@ -239,17 +232,14 @@ def run_r1d_episode(
         task_path=Path(task_path), model_path=Path(profile.model_path),
         sim_component=sim_component, mpc=mpc,
         metrics=metrics, wall_time_s=wall_time_s,
-        unsafe_stopped=unsafe_stopped["flag"],
     )
-    _write_outputs(
-        Path(output_dir), result, sim_component, ball_vel_history, dt
-    )
+    _write_outputs(Path(output_dir), result, sim_component, dt)
     if viewer:
         _replay_r1d_episode(
             execution,
             np.asarray(sim_component.X_history, dtype=np.float64),
             np.asarray(sim_component.ball_pos_history, dtype=np.float64),
-            np.asarray(ball_vel_history, dtype=np.float64),
+            np.asarray(sim_component.ball_vel_history, dtype=np.float64),
             dt,
         )
     logger.info(
@@ -276,7 +266,9 @@ def _build_mpc_config(
         dt: 生效仿真步长（runtime 与模型一致值；mpc_config.dt 须与之相等）。
 
     Returns:
-        (MPCConfig 实例, backend 信息 dict)。
+        (MPCConfig 实例, backend 信息 dict)。``effective`` 由调用方在 MPC
+        构造成功后从 ``MPCController.effective_backend`` 填入，本函数只给
+        ``requested``。
 
     Raises:
         ValueError: mpc_config 含 RM65 专属/未知键、solver backend 非法，
@@ -344,17 +336,9 @@ def _build_mpc_config(
         tube_cfg=tube_cfg,
         **overrides,
     )
-    backend_info = {"requested": backend, "effective": "python-fd"}
+    # effective 由调用方在 MPC 构造成功后从控制器实际 solver 填入。
+    backend_info = {"requested": backend}
     return config, backend_info
-
-
-def _describe_effective_backend(planning: Any) -> str:
-    """描述规划环境的实际生效求解后端（R1D 非 C++ 兼容 → Python FD）。"""
-    try:
-        compatible = is_cpp_kernel_compatible(planning)
-    except Exception:  # pragma: no cover - 防御：描述性字段不阻断回合
-        return "python"
-    return "python-fd" if not compatible else "python-analytical"
 
 
 # ============================================================================
@@ -411,9 +395,13 @@ def _summarize(
     mpc: MPCController,
     metrics: dict,
     wall_time_s: float,
-    unsafe_stopped: bool,
 ) -> dict[str, Any]:
-    """汇总回合指标为可 JSON 序列化 dict（与 JSON 产物同构）。"""
+    """汇总回合指标为可 JSON 序列化 dict（与 JSON 产物同构）。
+
+    失败原因的安全分支直接消费普通 ``EpisodeRunner`` 返回的
+    ``metrics["unsafe"]``；执行侧停止（``stop_reason="execution_stop"``）
+    不并入该标志，也不在本汇总层冒充安全拒绝。
+    """
     active = bool(sim_component.active_contact)
     passive = bool(sim_component.passive_contact)
 
@@ -430,7 +418,7 @@ def _summarize(
 
     # 失败原因（从可观察信号推断；正常走完为 None）
     # 判定顺序即优先级（安全事实优先，任何安全停止不得被其它信号覆盖）：
-    # ① 运行期异常原样上报；② 规划侧安全滤波拒绝/停止；
+    # ① 运行期异常原样上报；② 安全滤波拒绝/停止（metrics["unsafe"]）；
     # ③ 球状态不可得（safe_steps 未走满）；④ 控制器可见规划失败（不得被
     # “曾 active 命中 + mpc_done”掩盖）；⑤ 已真实 active 命中且控制器正常
     # 结束时为正常收尾；⑥ 其余不可达 latch；⑦ 步数上限内正常走完。
@@ -439,8 +427,9 @@ def _summarize(
     mpc_done = bool(metrics.get("mpc_done", False))
     if metrics.get("error") is not None:
         failure_reason = str(metrics["error"])
-    elif unsafe_stopped:
-        # 安全优先：安全滤波停止必须如实上报，不得被 ball_unreachable 等覆盖
+    elif bool(metrics["unsafe"]):
+        # 安全优先：安全滤波拒绝/停止必须如实上报，不得被 ball_unreachable
+        # 等覆盖；事实直接读普通 Runner 返回的 metrics，不再经 hook 标志。
         failure_reason = "safety_filter_stop"
     elif safe_steps < total_steps:
         failure_reason = "ball_state_unavailable"
@@ -548,10 +537,13 @@ def _write_outputs(
     output_dir: Path,
     result: dict[str, Any],
     sim_component: SimComponent,
-    ball_vel_history: list[np.ndarray],
     dt: float,
 ) -> None:
-    """写 JSON + NPZ 产物（simulation-only；固定命名，重复运行覆盖）。"""
+    """写 JSON + NPZ 产物（simulation-only；固定命名，重复运行覆盖）。
+
+    球速度取 ``sim_component.ball_vel_history``（与 ``ball_pos_history``
+    同帧的组件单源历史），本函数不再接收独立的球速流水账。
+    """
     output_dir.mkdir(parents=True, exist_ok=True)
 
     json_path = output_dir / _JSON_NAME
@@ -567,7 +559,9 @@ def _write_outputs(
     ball_pos = np.asarray(
         sim_component.ball_pos_history, dtype=np.float64
     ).reshape(-1, 3)
-    ball_vel = np.asarray(ball_vel_history, dtype=np.float64).reshape(-1, 3)
+    ball_vel = np.asarray(
+        sim_component.ball_vel_history, dtype=np.float64
+    ).reshape(-1, 3)
     t = np.arange(X.shape[0], dtype=np.float64) * dt
 
     np.savez(

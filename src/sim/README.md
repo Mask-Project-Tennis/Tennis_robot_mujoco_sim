@@ -18,7 +18,7 @@
 | `episode_artifacts.py` | 产物/回放兼容 facade |
 | `robot_adapters/` | 双机器人适配深模块：`types`/`rm65`/`r1d`/`factory`，`build_v12_robot` 唯一工厂 |
 | `v12_robot_adapter.py` | 机器人适配兼容 facade（实现已拆到 `robot_adapters/`） |
-| `r1d_runner.py` | 旧 R1D 单臂闭环入口（兼容） |
+| `r1d_runner.py` | 旧 R1D 单臂闭环入口（兼容；STAGE3 仅维持既有固定案例，后续能力在 V12） |
 | `env.py`、`rm65_env.py` | MuJoCo 环境基类与 RM65 双臂环境 |
 | `r1d_*`、`profile_*`、`env_factory.py` | R1D 七维执行/规划环境 |
 | `replay.py`、`hit_detection.py` | 轨迹回放与击打判定 |
@@ -34,6 +34,18 @@
   `hit_type`，`physical_*` 字段用于交叉核对。
 - 字段与回放校验见 [docs/r1d_v12_usage.md §7](../../docs/r1d_v12_usage.md#7-产物与回放)
   与 [artifacts/README.md](artifacts/README.md)。
+
+### R1D 旧入口（STAGE3）的支持范围与事实来源
+
+- 支持范围：`r1d_runner.py` 只维持 R1D 右臂既有固定案例与回归，不扩展新能力；
+  后续固定条件实验能力在 V12 建设。本入口下线依赖未来单独迁移，本批未完成迁移。
+- 球位置/速度历史只维护 `SimComponent` 一份：入口只在初态播种首帧，JSON/NPZ
+  输出与 `--viewer` 回放直接消费组件数组，不再另建逐步球速来源。
+- 安全滤波拒绝/停止事实直接取普通 `EpisodeRunner.run()` 返回的
+  `metrics["unsafe"]`；执行侧停止（`stop_reason="execution_stop"`）与安全拒绝
+  是两类执行事实，不并入该标志、不冒充 `safety_filter_stop`。
+- 实际求解后端取 `MPCController.effective_backend`（写入 `backend.effective`），
+  请求值单独保留在 `backend.requested`；不再从规划环境推断实际后端。
 
 ## 稳定入口
 

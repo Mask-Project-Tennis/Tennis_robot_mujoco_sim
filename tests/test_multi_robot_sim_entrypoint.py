@@ -859,7 +859,8 @@ class TestRunR1dEpisodeOutputs:
 
         来球在 120 步规划视野内可达（首个规划成功、不触发 ball_unreachable），
         随后注入"恒不安全"的滤波替身，确保停止来自安全拒绝分支而非
-        "球不可达"提前结束；可观察标志经 on_unsafe hook 置位。
+        "球不可达"提前结束；零执行步时 NPZ 仍写入初态一帧（U 为 0 行，
+        其余四类各 1 帧，球速首帧即任务配置的环境初速）。
         """
         import numpy as np
 
@@ -894,6 +895,22 @@ class TestRunR1dEpisodeOutputs:
         assert result["episode"]["safe_steps"] == 0
         assert result["episode"]["failure_reason"] == "safety_filter_stop"
         assert result["hit"]["type"] == "miss"
+        # 零执行步仍保留初态一帧：球速首帧必须精确等于该任务配置的初速。
+        with np.load(tmp_path / "out_f" / "r1d_episode.npz") as data:
+            assert data["U"].shape == (0, 7)
+            assert data["X"].shape == (1, 14)
+            assert data["ball_pos"].shape == (1, 3)
+            assert data["ball_vel"].shape == (1, 3)
+            assert data["t"].shape == (1,)
+            assert float(data["t"][0]) == 0.0
+            task_yaml = yaml.safe_load(task.read_text(encoding="utf-8"))
+            expected_v0 = np.asarray(
+                task_yaml["initial_ball_velocity"], dtype=np.float64
+            )
+            assert np.array_equal(data["ball_vel"][0], expected_v0), (
+                "零步 NPZ 球速首帧应精确等于任务配置初速："
+                f"{data['ball_vel'][0]!r} vs {expected_v0!r}"
+            )
 
 
 # ============================================================================

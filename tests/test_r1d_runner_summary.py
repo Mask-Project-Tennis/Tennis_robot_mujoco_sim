@@ -13,7 +13,8 @@
 判定优先级（S5 冻结语义，顺序即优先级）：
 
 1. ``metrics["error"]`` 原样字符串；
-2. ``unsafe_stopped`` → ``"safety_filter_stop"``（安全优先）；
+2. ``metrics["unsafe"]`` → ``"safety_filter_stop"``（安全优先；执行侧停止
+   ``stop_reason="execution_stop"`` 不并入该标志，也不冒充安全拒绝）；
 3. ``safe_steps < total_steps`` → ``"ball_state_unavailable"``；
 4. ``mpc.planning_failed`` → ``"planner_error"``（规划异常终止不得被
    “曾 active 命中 + mpc_done”掩盖）；
@@ -107,7 +108,8 @@ def _call_summarize(
     *,
     active: bool = False,
     hit_step: int = -1,
-    unsafe_stopped: bool = False,
+    unsafe: bool = False,
+    stop_reason: str | None = None,
     ball_unreachable: bool = False,
     planning_failed: bool = False,
     planning_error: str | None = None,
@@ -123,7 +125,8 @@ def _call_summarize(
         tmp_path: 提供四个空输入文件（``_sha256_file`` 只读内容）。
         active: 是否发生真实主动触球。
         hit_step: 命中步（-1 表示未触球）。
-        unsafe_stopped: 安全滤波是否拒绝导致停止（on_unsafe 可观察标志）。
+        unsafe: 安全滤波是否拒绝导致停止（普通 Runner 返回的 metrics["unsafe"]）。
+        stop_reason: Runner 停止原因（用于确认执行侧停止不冒充安全拒绝）。
         ball_unreachable: MPC 层是否 latch ``ball_unreachable``。
         planning_failed: 控制器是否可见规划失败（``outcome=error``）。
         planning_error: 规划失败文本（仅用于确认不被当作正常收尾）。
@@ -163,10 +166,11 @@ def _call_summarize(
             "total_steps": total_steps,
             "safe_steps": safe_steps,
             "mpc_done": mpc_done,
+            "unsafe": unsafe,
+            "stop_reason": stop_reason,
             "first_plan_ms": 1.0,
         },
         wall_time_s=1.0,
-        unsafe_stopped=unsafe_stopped,
     )
 
 
@@ -182,7 +186,7 @@ def test_post_hit_ball_unreachable_is_normal_completion(tmp_path: Path) -> None:
         hit_step=209,
         mpc_done=True,
         ball_unreachable=True,
-        unsafe_stopped=False,
+        unsafe=False,
         total_steps=222,
         safe_steps=222,
     )
@@ -191,7 +195,7 @@ def test_post_hit_ball_unreachable_is_normal_completion(tmp_path: Path) -> None:
 
 
 def test_safety_stop_takes_priority_over_ball_unreachable(tmp_path: Path) -> None:
-    """② 安全停止优先：unsafe_stopped + ball_unreachable → safety_filter_stop。
+    """② 安全停止优先：metrics["unsafe"] + ball_unreachable → safety_filter_stop。
 
     安全事实不得被不可达等其它信号覆盖（否则同一回合的安全性质被隐藏）。
     """
@@ -200,7 +204,7 @@ def test_safety_stop_takes_priority_over_ball_unreachable(tmp_path: Path) -> Non
         active=False,
         mpc_done=False,
         ball_unreachable=True,
-        unsafe_stopped=True,
+        unsafe=True,
         total_steps=12,
         safe_steps=11,
     )
@@ -212,7 +216,7 @@ def test_error_string_preserved_before_safety(tmp_path: Path) -> None:
     payload = _call_summarize(
         tmp_path,
         error="RuntimeError: boom",
-        unsafe_stopped=True,
+        unsafe=True,
         ball_unreachable=True,
     )
     assert payload["episode"]["failure_reason"] == "RuntimeError: boom"
@@ -225,7 +229,7 @@ def test_ball_unreachable_reported_when_not_active(tmp_path: Path) -> None:
         active=False,
         mpc_done=False,
         ball_unreachable=True,
-        unsafe_stopped=False,
+        unsafe=False,
         total_steps=180,
         safe_steps=180,
     )
@@ -240,7 +244,7 @@ def test_ball_state_unavailable_when_safe_steps_incomplete(tmp_path: Path) -> No
         active=False,
         mpc_done=False,
         ball_unreachable=False,
-        unsafe_stopped=False,
+        unsafe=False,
         total_steps=222,
         safe_steps=100,
     )
@@ -257,7 +261,7 @@ def test_planning_failed_not_masked_by_active_completion(tmp_path: Path) -> None
         planning_failed=True,
         planning_error="solver failure: diverged",
         ball_unreachable=False,
-        unsafe_stopped=False,
+        unsafe=False,
         total_steps=101,
         safe_steps=101,
     )
@@ -287,9 +291,33 @@ def test_max_steps_completion_is_none(tmp_path: Path) -> None:
         active=False,
         mpc_done=False,
         ball_unreachable=False,
-        unsafe_stopped=False,
+        unsafe=False,
         total_steps=900,
         safe_steps=900,
         max_steps=900,
     )
     assert payload["episode"]["failure_reason"] is None
+
+
+def test_execution_stop_is_not_reported_as_safety_filter_stop(
+    tmp_path: Path,
+) -> None:
+    """执行侧停止（unsafe=False, stop_reason="execution_stop"）不冒充安全拒绝。
+
+    执行侧停止与安全滤波拒绝是两类执行事实：真实执行停止时违例步计入
+    ``total_steps`` 但不计入 ``safe_steps``（``total_steps = safe_steps + 1``）。
+    旧摘要没有 execution_stop 的专用分类，可能显示为
+    ``ball_state_unavailable``；本用例只确认执行停止不会被误报为
+    ``safety_filter_stop``，不把其最终分类（旧语义或未来修复后的语义）
+    冻结为正确语义。
+    """
+    payload = _call_summarize(
+        tmp_path,
+        active=False,
+        mpc_done=False,
+        unsafe=False,
+        stop_reason="execution_stop",
+        total_steps=12,
+        safe_steps=11,
+    )
+    assert payload["episode"]["failure_reason"] != "safety_filter_stop"
