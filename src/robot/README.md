@@ -123,7 +123,7 @@ assets/rm_65/
 | `configs/r1d_sim_left.yaml`、`r1d_sim_right.yaml` | R1D 仿真任务配置（来球/工作区/MPC/代价） |
 | `configs/r1d_v12.yaml` | R1D×V12 任务覆盖（相对 V12 的稀疏差异）；含 `physics` 球物理与 `metadata.target` 来源标记 |
 | `configs/rackets/rm65_legacy.yaml`、`blade100_v9_reference.yaml` | 球拍档案（旧拍 XML 导出 / Wilson Blade 100 V9 参考） |
-| `configs/scenarios/r1d_stage3_reachable.yaml`、`configs/scenarios/r1d_stage3_left_reachable.yaml` | 阶段 3 右/左臂固定可达案例（各自三路径、seed 42；均 `expected_hit_type: active`，为 current-geometry active 命中硬验收：右侧对应 `tests/test_r1d_closed_loop.py::test_right_fixed_case_safety_and_deterministic`，左侧（2026-11-25 S6 新增）对应同文件的 `test_left_fixed_case_safety_and_deterministic`；Linux x86_64/Python FD provisional，详见 [docs/r1d_v12_usage.md](../../docs/r1d_v12_usage.md) §5.1.1 与 [2026-11-25 合并预检报告](../../docs/experiments/reports/2026-11-25-merge-precheck-final.md) §3.4） |
+| `configs/scenarios/r1d_stage3_reachable.yaml` | 阶段 3 右臂固定可达案例（三路径、seed 42、`expected_hit_type: active`，为 current-geometry active 命中硬验收；对应 `tests/test_r1d_closed_loop.py::test_right_fixed_case_safety_and_deterministic`；Linux x86_64/Python FD provisional，详见 [docs/r1d_v12_usage.md](../../docs/r1d_v12_usage.md) §5.1.1 与 [2026-11-25 合并预检报告](../../docs/experiments/reports/2026-11-25-merge-precheck-final.md) §3.4）。左臂固定案例与 `r1d_stage3_left_reachable.yaml` 已于 2026-12-02 随左臂击球兼容验收退出而删除（恢复基点 72cdbda），左侧基础资产保留但不承担击球结果兼容 |
 | `configs/scenarios/r1d_v12_active.yaml` | R1D×V12 两模式固定案例冻结覆盖与复现命令 |
 | `configs/experiments/`、`configs/real_robot_test.yaml` | 实验 manifest 与真机测试辅助配置 |
 | `configs/mpc.yaml`、`v4_follow_through.yaml`、`v5_active_hit.yaml`、`real_robot.yaml` | MPC 参数、随挥/主动击球策略、真机标定配置 |
@@ -152,8 +152,8 @@ assets/rm_65/
 ## R1D 单侧模型与渲染
 
 - 模型：单侧主动臂（每个案例使用其自身一侧的主动臂）+ 对侧**无关节静态渲染臂**——对侧臂先烘入待机姿态，再删除全部 joint/freejoint 与法兰 site（对侧片段不添加 actuator），场景 `nq/nv/nu=7` 不变。
-- 地面/白线/落地支撑柱按 RM65 配置加入模板；stage3 固定案例两侧均为 current-geometry active 硬验收：右侧 `configs/scenarios/r1d_stage3_reachable.yaml` 与左侧（2026-11-25 S6 新增）`configs/scenarios/r1d_stage3_left_reachable.yaml` 各由 `tests/test_r1d_closed_loop.py` 对应固定案例测试 node 守护；旧“左臂仅用于渲染/短回合验证（允许未命中）”的 stage3 口径已由左侧 active 固定案例取代。
-- V12 共享管线仍为右臂主动、左臂静态渲染；`tests/test_r1d_v12_acceptance.py` 的两模式只覆盖右臂冻结案例，属独立冻结验收，不能把其结论推论到左臂。固定案例口径见 [docs/r1d_v12_usage.md](../../docs/r1d_v12_usage.md) §5.1.1 与 [2026-11-25 合并预检报告](../../docs/experiments/reports/2026-11-25-merge-precheck-final.md) §3.4（Linux x86_64/Python FD，provisional）。
+- 地面/白线/落地支撑柱按 RM65 配置加入模板；stage3 击球兼容硬验收只覆盖右臂：`configs/scenarios/r1d_stage3_reachable.yaml` 由 `tests/test_r1d_closed_loop.py::test_right_fixed_case_safety_and_deterministic` 守护。2026-12-02 用户决策退出左臂击球兼容验收，左臂固定案例测试与 scenario 已删除（恢复基点 72cdbda）；左侧基础资产保留，但不承诺左侧击球结果。
+- V12 共享管线仍为右臂主动、左臂静态渲染；`tests/test_r1d_v12_acceptance.py` 的两模式只覆盖右臂冻结案例，属独立冻结验收。右臂固定案例口径见 [docs/r1d_v12_usage.md](../../docs/r1d_v12_usage.md) §5.1.1 与 [2026-11-25 合并预检报告](../../docs/experiments/reports/2026-11-25-merge-precheck-final.md) §3.4（Linux x86_64/Python FD，provisional）。
 - 模板由 `src.robot.model_building.template` 生成；`r1d_model_left.xml` / `r1d_model_right.xml` 为生成物，勿手改。
 
 ### 配置分层
@@ -163,7 +163,7 @@ assets/rm_65/
 - 仿真任务 `configs/r1d_sim_{left,right}.yaml`（来球/工作区/MPC/代价）。
 - R1D×V12 任务覆盖 `configs/r1d_v12.yaml`（`physics` 球物理单源、`metadata.target` 来源标记；`target.*` 数值 provisional）。
 - R1D×V12 运行参数 `configs/robots/r1d_v12_runtime_right.yaml`（provisional；`joint_dynamics` 为阻尼/armature 估计值单一来源）。
-- 固定可达案例 `configs/scenarios/r1d_stage3_reachable.yaml`（右臂）与 `configs/scenarios/r1d_stage3_left_reachable.yaml`（左臂，2026-11-25 S6 新增）：各自三路径、seed 42、`expected_hit_type: active`，两侧均为 current-geometry active 命中硬验收（各自由 `tests/test_r1d_closed_loop.py` 的固定案例测试 node 守护）；V12 两模式（`tests/test_r1d_v12_acceptance.py`）只覆盖右臂，不构成左臂验收。详见 [docs/r1d_v12_usage.md](../../docs/r1d_v12_usage.md) §5.1.1。
+- 固定可达案例 `configs/scenarios/r1d_stage3_reachable.yaml`（右臂，三路径、seed 42、`expected_hit_type: active`）：current-geometry active 命中硬验收由 `tests/test_r1d_closed_loop.py` 的固定案例测试 node 守护；V12 两模式（`tests/test_r1d_v12_acceptance.py`）只覆盖右臂。左臂击球兼容验收已于 2026-12-02 退出，左臂 scenario/测试删除（恢复基点 72cdbda），左侧基础资产保留但不承担击球结果兼容。详见 [docs/r1d_v12_usage.md](../../docs/r1d_v12_usage.md) §5.1.1。
 
 ## R1D 模型与维度
 

@@ -67,11 +67,10 @@
 #     位置 IK 解（旧三零姿态拍心距击球点 0.692 m，0.442 s 平均需 1.57 m/s
 #     > 硬限 1.2，物理上不可能按时到达；细节见
 #     configs/robots/r1d_sim_runtime_left.yaml 文件头）。
-#   冻结实测（seed 42，Linux x86_64 / Python FD，真实 run_r1d_episode）：
-#   hit_type=active、step 93、拍面接触速度 0.69019 m/s、max TCP 0.95499 m/s、
-#   总步数 101、failure_reason=null、mpc_done=true、safe_steps=101、禁止机身
-#   接触 0 帧；三次同配置逐位一致。冻结数值见 tests/test_r1d_closed_loop.py
-#   的 _FROZEN_LEFT_* 常量。provisional（仿真任务配置，不代表真机击球参数）。
+#   2026-11-25 S6 曾用本配置标定左臂 active 命中固定案例；2026-12-02 用户
+#   决策退出左臂击球兼容验收，对应 scenario、测试与冻结常量已删除（恢复基点
+#   72cdbda）。本文件仅保留通用数学/配置事实，不承诺左臂击球结果兼容。
+#   provisional（仿真任务配置，不代表真机击球参数）。
 # - cost_config：Q_p=50000/Q_v=200（3.11 调参
 # - 3.11 调参记录（左固定案例、seed 42、同 seed/同配置连跑 3 次逐位一致）：
 #   * total_horizon 400→200：上游 replan_core.do_replan 的节流 guard
