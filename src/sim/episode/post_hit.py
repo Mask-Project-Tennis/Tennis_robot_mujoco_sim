@@ -83,13 +83,23 @@ def post_hit_hold_control(
     通过 assembly 依赖注入复用同一函数，避免复制公式或阈值；执行层必须
     先经 ``assembly.safety`` 两参数过滤，再落 ``step_full``。传入真实
     模型 ``env`` 时，阻尼项改由同一阻尼系数 10 的隐式 Euler 稳定离散（见
-    :func:`execution_physics.discrete_damping_control`），静止行为不变。
+    :func:`execution_physics.discrete_damping_control`），并把调用方已计算的
+    控制空间 ``gravity`` 交给该离散实现（同时进入速度解与输出力矩；``None``
+    时使用内部模型重力，即默认 ``f=g(q)``）；未绑定真实模型的替身环境保留原
+    显式公式。真实模型且选定补偿 ``f=g(q)``（``gravity`` 为 ``None`` 的默认
+    路径，或注入的 ``g_ctrl`` 恰等于模型重力对应的控制空间补偿）时，静止
+    ``qdot=0`` 保持原静止性质；任意注入值使 ``f≠g(q)`` 时，该离散律一般给出
+    非零目标速度，不保证静止。
 
     Args:
         arm_state: 当前完整臂状态，形状 ``(NX,)``。
         is_position_mode: 位置模式为 True，力矩模式为 False。
         nq: 位置维数（取状态前 ``nq`` 个分量）。
         control_bounds: 执行控制盒，形状 ``(NU, 2)``；None 表示不裁剪。
+        gravity: 控制空间重力补偿 ``g_ctrl(q)``（真实模型分支消费）；None 表示
+            使用内部模型重力。
+        env: 可选真实执行/预测环境；提供时走隐式 Euler 离散实现。
+        scratch: 可选复用的 ``MjData``（隐式离散实现用）。
 
     Returns:
         原始控制量，形状 ``(NU,)``。
@@ -104,8 +114,11 @@ def post_hit_hold_control(
             # 真实模型：同一阻尼系数 10 的隐式 Euler 稳定离散。q_hold 恒等于当前
             # 关节角（本函数每拍以当前状态重建），故 100*(q_hold-q) 恒零；
             # 阻尼项按连续律的离散衰减实现，避免低惯量腕关节显式阻尼失稳、
-            # 扭矩饱和极限环与漂移。静止 qdot=0 时退化为重力补偿，与原
-            # 行为一致。预测尾段与实际击打后保持段共用此唯一实现。
+            # 扭矩饱和极限环与漂移。仅当选定补偿 f=g(q)（gravity=None 的内部
+            # 模型重力默认路径，或注入的 g_ctrl 恰等于模型重力对应的控制空间
+            # 补偿）时，静止 qdot=0 才退化为重力补偿、与原行为一致；任意注入
+            # 值使 f≠g(q) 时，该离散律一般给出非零目标速度，不保证静止保持。
+            # 预测尾段与实际击打后保持段共用此唯一实现。
             from src.ilqt.components.execution_physics import (
                 discrete_damping_control,
             )
@@ -115,6 +128,7 @@ def post_hit_hold_control(
                 x,
                 damping_rate=_POST_HIT_DAMPING_RATE,
                 scratch=scratch,
+                gravity_control=gravity,
             )
         else:
             u = 100.0 * (q_hold - x[: int(nq)]) - 10.0 * x[int(nq) :]

@@ -181,7 +181,9 @@ class ExecutionSafetyFacts:
         仅当现有初值（JT/热启动等原控制律构造）在执行安全事实上不可行时
         使用：逐 step 用同一 ``strict_braking_check``/X 墙/保护对验证；失败
         的 step 改用唯一 ``braking_control``（位置保持或阻尼制动；V12 装配下为同增益的
-        隐式 Euler 稳定离散实现）并重新验证。
+        隐式 Euler 稳定离散实现）并重新验证。真实模型且注入重力策略时，先按当前
+        隔离状态调用策略取得控制空间重力补偿，再交给该唯一制动律（异常沿调用方
+        既有拒绝/错误路径传播）。
         不改变目标、求解预算、控制盒或任何安全阈值；修复后的序列必须整体
         通过 :meth:`validate_trajectory`，否则返回 ``None``，由调用方回退。
 
@@ -206,37 +208,29 @@ class ExecutionSafetyFacts:
         cur = state.copy()
         X_rows = [cur.copy()]
         U_out = np.array(U0, dtype=np.float64, copy=True)
+        model = getattr(env, "model", None)
+        real_model = model is not None and hasattr(model, "nq")
         for k in range(n_steps):
             u = np.clip(U0[k], lo, hi)
             x_next = np.asarray(env.step_from_state(cur, u), dtype=np.float64)
             reason = self._state_reason(x_next, cur, u, k)
             if reason:
-                model = getattr(env, "model", None)
-                if (
-                    self._gravity_control is not None
-                    and model is not None
-                    and hasattr(model, "nq")
-                ):
-                    # V12 装配绑定重力前馈时，真实执行模型走唯一制动律的
-                    # 隐式 Euler 稳定离散（B1R2）；未绑定的历史调用保持原显式律。
-                    u_brake_raw = braking_control(
-                        cur,
-                        is_position_mode=self._is_position_mode,
-                        nq=self._nq,
-                        env=env,
-                    )
-                else:
-                    gravity = (
-                        None
-                        if self._is_position_mode or self._gravity_control is None
-                        else self._gravity_control(env, cur)
-                    )
-                    u_brake_raw = braking_control(
-                        cur,
-                        is_position_mode=self._is_position_mode,
-                        nq=self._nq,
-                        gravity=gravity,
-                    )
+                # 真实模型下先调用注入的重力策略取得当前隔离状态的控制
+                # 空间补偿，再把该值交给唯一制动律（同时进入隐式速度解与输出
+                # 力矩）；未注入策略的历史调用保持原纯阻尼语义。策略异常沿
+                # 调用方既有拒绝/错误路径传播，不静默回退模型默认重力。
+                gravity = (
+                    None
+                    if self._is_position_mode or self._gravity_control is None
+                    else self._gravity_control(env, cur)
+                )
+                u_brake_raw = braking_control(
+                    cur,
+                    is_position_mode=self._is_position_mode,
+                    nq=self._nq,
+                    gravity=gravity,
+                    env=env if (real_model and gravity is not None) else None,
+                )
                 u_brake = np.clip(u_brake_raw, lo, hi)
                 # 注意：这里的 beta 是“向制动控制插值”的启发式权重，不是
                 # 执行安全器的 apply_control_beta 同律（后者按真实 beta

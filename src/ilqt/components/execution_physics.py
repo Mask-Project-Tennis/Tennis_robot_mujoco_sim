@@ -402,6 +402,7 @@ def discrete_damping_control(
     *,
     damping_rate: float,
     scratch: Any | None = None,
+    gravity_control: NDArray[np.floating] | None = None,
 ) -> NDArray[np.floating]:
     """以原连续阻尼律的隐式 Euler 离散实现关节阻尼控制（控制空间）。
 
@@ -414,17 +415,27 @@ def discrete_damping_control(
     恢复失败根因）。
 
     本实现保持**同一阻尼系数 k、同一模型与 dt、同一重力项 g(q)**，把原
-    连续律按隐式 Euler 稳定离散：令 ``K = k*I``、``C(q,qdot)`` 为同一执行
-    模型的科氏/离心广义力（由带速度偏置与纯重力偏置之差给出），目标速度
+    连续律按隐式 Euler 稳定离散：令 ``K = k*I``、``b`` 为同一执行模型的
+    带速度广义偏置力，目标速度
 
-    ``(M(q) + dt*K) qdot_next = M(q) qdot - dt*C(q,qdot) qdot``
+    ``(M(q) + dt*K) qdot_next = M(q) qdot + dt*(f - b)``
 
-    随后施加力矩 ``tau = -K qdot_next + g(q)``、``ctrl = tau/(gear*gain)``。
-    质量阵与关节耦合进入离散动力学（不同惯量有不同收敛速度），而施加力矩
-    只保留原重力补偿与阻尼项——不显式抵消科氏/离心项；``dt→0`` 时
-    ``qdot_next→qdot``、``tau→-k*qdot+g``，严格回到原连续律。静止
-    ``qdot=0`` 时 ``qdot_next=0``，退化为 ``tau=g(q)``（与重力前馈一致），
-    故静止保持行为不变。
+    随后施加力矩 ``tau = f - K qdot_next``、``ctrl = tau/(gear*gain)``；
+    其中 ``f`` 是关节空间重力补偿力矩（``f = S*g_ctrl``，``g_ctrl`` 才是
+    控制空间补偿；默认 ``f = g(q)``）。质量阵与关节耦合进入离散动力学
+    （不同惯量有不同收敛速度），而施加力矩只保留原重力补偿与阻尼项——
+    不显式抵消科氏/离心项；``b-f`` 是显式预测项的偏置残差，默认
+    ``f = g(q)`` 时即同一执行模型的科氏/离心项。``dt→0`` 时
+    ``qdot_next→qdot``、``tau→-k*qdot+f``；默认 ``f = g(q)`` 时即原连续律
+    ``-k*qdot+g``。静止 ``qdot=0`` 且 ``f = g(q)``（默认路径）时
+    ``qdot_next=0``、``tau=f``（与重力前馈一致），故默认静止保持行为不变；
+    注入补偿不等于模型重力时一般 ``qdot_next≠0``、``tau≠f``，不声称静止保持。
+
+    ``gravity_control`` 是注入式的控制空间重力补偿数组（``g_ctrl``，来自
+    执行策略合同，不是调参项）：提供时 ``f = S*gravity_control``
+    （``S = gear*gain``）并同时进入速度解与施加力矩；``None`` 时保持内部
+    模型纯重力 ``g(q)``，默认路径的运算顺序与数值逐位不变。注入数组的形状
+    /有限性在唯一边界验证，非法即显式 ``ValueError``。
 
     该函数同时服务执行安全滤波（紧急制动与完整有限恢复续段）、候选准入
     初值修复、策略停止制动与击打后保持段，保证预测与真实停止同源；返回
@@ -436,12 +447,15 @@ def discrete_damping_control(
         arm_state: 臂状态 ``[q, qdot]``，形状 ``(2*nq,)``。
         damping_rate: 连续力矩阻尼系数 ``k``（历史增益 20/10，不另设参数）。
         scratch: 可选复用的 ``MjData``。
+        gravity_control: 可选的控制空间重力补偿 ``g_ctrl``（策略返回值），
+            形状 ``(nq,)``、有限；None 表示使用内部模型重力。
 
     Returns:
         执行器顺序的未裁剪制动控制 ``ctrl``，长度 ``nq``。
 
     Raises:
-        ValueError: 状态/模型/阻尼率非法或执行器不可精确映射。
+        ValueError: 状态/模型/阻尼率非法、``gravity_control`` 形状或数值非法，
+            或执行器不可精确映射。
         RuntimeError: 真实模型计算失败、隐式方程求解失败或结果非有限。
     """
     state = np.asarray(arm_state, dtype=np.float64)
@@ -455,22 +469,40 @@ def discrete_damping_control(
     if not np.isfinite(rate) or rate < 0.0:
         raise ValueError(f"离散制动阻尼率非法：{damping_rate!r}")
     mapping = _resolve_arm_actuator_mapping(env, nq)
+    gravity_ctrl: NDArray[np.float64] | None = None
+    if gravity_control is not None:
+        # 注入数组的唯一边界：shape/finite 一次校验，后续只做确定性换算。
+        gravity_ctrl = np.asarray(gravity_control, dtype=np.float64)
+        if gravity_ctrl.shape != (nq,):
+            raise ValueError(
+                f"gravity_control 形状应为 ({nq},)，实际 {gravity_ctrl.shape}"
+            )
+        if not np.isfinite(gravity_ctrl).all():
+            raise ValueError("gravity_control 需要有限的控制空间重力补偿值")
     qdot = np.asarray(state[nq:], dtype=np.float64).copy()
     bias, M_arm = arm_bias_and_mass(env, state, scratch=scratch)
-    gravity = gravity_feedforward(env, state, scratch=scratch)
-    # 隐式 Euler：以当前速度的科氏/离心项（bias 与纯重力之差）作显式预测项。
-    coriolis = np.asarray(bias, dtype=np.float64) - np.asarray(
-        gravity, dtype=np.float64
-    )
+    if gravity_ctrl is None:
+        # 默认路径：内部模型纯重力，保持原有运算顺序与数值。
+        gravity_joint = np.asarray(
+            gravity_feedforward(env, state, scratch=scratch), dtype=np.float64
+        )
+    else:
+        # 注入路径：控制空间 g_ctrl 经同一映射转为关节空间 f=S*g_ctrl。
+        gravity_joint = (
+            np.asarray(mapping.scale, dtype=np.float64) * gravity_ctrl
+        )
+    # 隐式 Euler：以带速度偏置与补偿力矩之差作显式预测项（默认路径即科氏/
+    # 离心项；注入补偿不等于模型重力时是偏置残差 b-f，不改运算顺序）。
+    bias_residual = np.asarray(bias, dtype=np.float64) - gravity_joint
     k_mat = rate * np.eye(nq, dtype=np.float64)
     try:
         qdot_next = np.linalg.solve(
             np.asarray(M_arm, dtype=np.float64) + dt * k_mat,
-            np.asarray(M_arm, dtype=np.float64) @ qdot - dt * coriolis,
+            np.asarray(M_arm, dtype=np.float64) @ qdot - dt * bias_residual,
         )
     except np.linalg.LinAlgError as exc:  # pragma: no cover - 质量阵损坏路径
         raise RuntimeError(f"离散制动隐式求解失败：{exc}") from exc
-    tau = -k_mat @ qdot_next + gravity
+    tau = -k_mat @ qdot_next + gravity_joint
     ctrl = tau / mapping.scale
     if not np.isfinite(ctrl).all():  # pragma: no cover - 数值损坏路径
         raise RuntimeError("离散制动控制计算出现非有限值")

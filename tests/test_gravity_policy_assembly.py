@@ -139,3 +139,29 @@ def test_real_async_worker_gets_independent_semantic_policy() -> None:
         safety_policy(assembly.sim_component._env, state),
         worker_policy(assembly.sim_component._env, state),
     )
+
+
+def test_stop_braking_control_keeps_internal_default_gravity() -> None:
+    """策略停止制动保持内部默认重力来源：不因注入合同改为外部传入。"""
+    from src.ilqt.components.predictive_safety import braking_control
+    from tests.test_execution_x_wall_stop import _production_prep
+
+    prep = _production_prep()
+    assembly = _production_assembly()
+    env = assembly.sim_component._env
+    state = np.asarray(env.get_arm_state(), dtype=np.float64)
+    bounds = np.asarray(env.control_range, dtype=np.float64)
+    expected = np.clip(
+        braking_control(
+            state,
+            is_position_mode=bool(prep.is_position_mode),
+            nq=int(env.NQ),
+            env=env,
+        ),
+        bounds[:, 0],
+        bounds[:, 1],
+    )
+    actual = np.asarray(
+        assembly.sim_component.stop_braking_control(state), dtype=np.float64
+    )
+    np.testing.assert_allclose(actual, expected, rtol=0.0, atol=1e-12)

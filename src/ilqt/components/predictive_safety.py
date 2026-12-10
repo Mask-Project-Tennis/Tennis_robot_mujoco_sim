@@ -128,7 +128,10 @@ def braking_control(
         arm_state: 臂状态 ``[q, qdot]``（至少 ``2*nq`` 维）。
         is_position_mode: 是否位置执行器模式。
         nq: 臂关节数。
-        gravity: 力矩模式显式路径的控制空间 ``g_ctrl(q)``；None 等价零。
+        gravity: 力矩模式的控制空间重力补偿 ``g_ctrl(q)``；真实模型分支把它交给
+            :func:`execution_physics.discrete_damping_control` 的隐式离散（同时进入
+            速度解与输出力矩），None 表示内部模型重力；未绑定真实模型的显式路径
+            中 None 等价零。
         env: 可选真实执行/预测环境；提供时走隐式 Euler 离散实现（稳定性范围见上文）。
         scratch: 可选复用的 ``MjData``（隐式离散实现用）。
         damping_rate: 连续时间阻尼率 ``k``（默认历史增益 20，不新增调参）。
@@ -141,11 +144,14 @@ def braking_control(
         return np.array(state[:nq], dtype=np.float64)
     model = getattr(env, "model", None) if env is not None else None
     if model is not None and hasattr(model, "nq"):
+        # 调用方已取得的控制空间重力补偿（策略注入值）必须随隐式离散
+        # 同时进入速度解与输出力矩，不能退化为内部模型默认重力。
         return discrete_damping_control(
             env,
             state,
             damping_rate=float(damping_rate),
             scratch=scratch,
+            gravity_control=gravity,
         )
     u = -float(damping_rate) * np.asarray(state[nq:], dtype=np.float64)
     if gravity is not None:
@@ -1289,25 +1295,31 @@ class PredictiveSafetyFilter:
 
         真实模型环境走原连续律的隐式 Euler 离散（稳定性范围见
         :func:`braking_control`；同阻尼系数、同模型/同 dt；dt→0 回到原律，
-        且不显式抵消科氏项）；轻量替身保留历史显式律
+        且不显式抵消科氏项）；未绑定真实模型的轻量替身保留历史显式律
         ``-20*qdot + g(q)``。两种路径都来自 :func:`braking_control` 这一处
         控制律定义。
+
+        V12 装配注入 ``gravity_control`` 策略时，真实模型分支必须先
+        调用该策略取得当前 ``(env, state)`` 的控制空间重力补偿，再交给唯一
+        制动律（同时进入隐式速度解与输出力矩）；策略异常沿既有 fail-closed
+        路径传播，不回退模型默认重力。
         """
         model = getattr(self._env, "model", None)
+        real_model = model is not None and hasattr(model, "nq")
         # 仅 V12 装配显式绑定重力前馈（gravity_control）时才启用模型级离散
         # 一致实现；历史直接构造的 filter（未绑定）保持纯阻尼 -20*qdot 的
         # 旧语义，不因本修复隐式加入重力补偿。
-        if (
-            self._gravity_control is not None
-            and model is not None
-            and hasattr(model, "nq")
-        ):
+        if self._gravity_control is not None and real_model:
             if self._gravity_scratch is None:
                 self._gravity_scratch = mujoco.MjData(model)  # type: ignore[attr-defined]
+            gravity = self._gravity_for_env(
+                self._env, arm_state, self._gravity_scratch
+            )
             return braking_control(
                 arm_state,
                 is_position_mode=self._is_position_mode,
                 nq=self._nq,
+                gravity=gravity,
                 env=self._env,
                 scratch=self._gravity_scratch,
             )
@@ -1325,23 +1337,24 @@ class PredictiveSafetyFilter:
         self, ws: _PredictionWorkspace, arm_state: NDArray[np.floating]
     ) -> NDArray[np.floating]:
         """预测工作区内的制动控制（真实克隆走隐式 Euler 离散，稳定性范围见
-        :func:`braking_control`；R4-03/B1R2）。"""
+        :func:`braking_control`；R4-03/B1R2）。
+
+        真实克隆同样先调用注入的 ``gravity_control`` 策略（使用
+        ``ws.env``/当前预测状态与 workspace 独占 scratch），再把控制空间重力
+        补偿交给唯一制动律；不得把策略当布尔开关绕过。
+        """
         model = getattr(ws.env, "model", None)
-        if (
-            self._gravity_control is not None
-            and model is not None
-            and hasattr(model, "nq")
-        ):
+        real_model = model is not None and hasattr(model, "nq")
+        gravity = self._gravity_for_env(ws.env, arm_state, ws.gravity_scratch)
+        if self._gravity_control is not None and real_model:
             return braking_control(
                 arm_state,
                 is_position_mode=self._is_position_mode,
                 nq=self._nq,
+                gravity=gravity,
                 env=ws.env,
                 scratch=ws.gravity_scratch,
             )
-        gravity = self._gravity_for_env(
-            ws.env, arm_state, ws.gravity_scratch
-        )
         return braking_control(
             arm_state,
             is_position_mode=self._is_position_mode,

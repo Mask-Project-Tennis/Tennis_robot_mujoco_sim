@@ -37,10 +37,20 @@ L703-1480）。B2 把它拆成下列阶段模块；旧路径只保留 facade：
   （I2），验证失败继续 fail-closed，不返回未经验证的制动命令。
 - 有限恢复续段的制动项与尾段保持项在真实执行模型下使用**同一阻尼系数的隐式
   Euler 稳定离散**（`execution_physics.discrete_damping_control`：
-  `(M+dt*K) qdot_next = M qdot - dt*C qdot` 后施加 `tau=-K qdot_next+g(q)`；k 仍为
-  历史 20/10，不改模型/dt/阈值）：dt→0 严格回到原连续律 `-k*qdot+g`，质量阵/耦合
-  进入离散动力学，施加力矩不显式抵消科氏/离心项；静止 `qdot=0` 时退化为重力补偿，
-  故静止保持与旧行为一致，同时消除低惯量腕关节显式离散阻尼的数值失稳。
+  `(M+dt*K) qdot_next = M qdot + dt*(f - b)` 后施加 `tau = f - K qdot_next`，其中
+  `f = S*g_ctrl` 是注入策略控制空间补偿换算出的**关节力矩**（`g_ctrl` 才是控制
+  空间数组）、默认 `f = g(q)`；k 仍为历史 20/10，不改模型/dt/阈值）：
+  dt→0 严格回到 `-k*qdot+f`（默认 `f=g(q)` 即原连续律 `-k*qdot+g`），质量阵/
+  耦合进入离散动力学，施加力矩不显式抵消科氏/离心项；`b-f` 是偏置残差，默认
+  `f=g(q)` 时即科氏/离心项。静止 `qdot=0` 且默认 `f=g(q)` 时退化为重力补偿、
+  默认静止保持与旧行为一致（注入补偿不等于模型重力时不声称静止保持），同时
+  消除低惯量腕关节显式离散阻尼的数值失稳。
+- 制动/保持的**注入策略合同**：安全滤波的 live 紧急制动与有限恢复续段、
+  `ExecutionSafetyFacts.repair_initial_sequence` 在真实模型下必须按实际请求的
+  env/state 调用注入的 `gravity_control` 策略，并把控制空间数组交给上述唯一离散律
+  （同时进入速度解与输出力矩）；策略异常沿既有 fail-closed/拒绝路径传播，不回退
+  模型默认重力、不虚构零控制。`post_hit_hold_control`/`_build_recovery_tail_control`
+  已计算的重力值同样被消费；`stop_braking_control` 保持内部默认来源。
 - `run_post_hit` 在生产路径缺 `assembly.safety` 时直接 `ValueError`，不再默认放行
   未滤波尾段控制；其保持控制与实际击打后保持段共用上述唯一实现（真实环境传入
   执行/预测环境，替身环境保留原公式）。

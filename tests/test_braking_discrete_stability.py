@@ -9,10 +9,13 @@
   ``bias - M*k*qdot``，既改写了 k 的单位，又额外抵消了完整偏置
   （含科氏/离心），不是“同一增益的离散实现”。
 - B1R2 改为原连续律的隐式 Euler 离散：``(M + dt*K) qdot_next =
-  M qdot - dt*C(q,qdot)``，其中 ``K=k*I``、``C`` 由同一执行模型的
-  偏置与纯重力之差给出；施加力矩为 ``tau = -K*qdot_next + g(q)``。
-  dt→0 严格回到 ``-k*qdot + g``；质量阵/耦合进入离散动力学；力矩本身
-  不显式补偿科氏项；隐式格式对**冻结质量阵、K=k*I、无显式耦合项、未饱和的
+  M qdot + dt*(f - b)``，其中 ``K=k*I``、``f`` 为关节空间补偿力矩
+  （默认 ``f=g(q)``，注入时 ``f=S*g_ctrl``）、``b`` 为同一执行模型的带速度
+  广义偏置；再施加 ``tau = f - K*qdot_next`` 并按 gear*gain 映射 ctrl。
+  dt→0 严格回到 ``-k*qdot + f``（默认 ``f=g(q)`` 即原连续律）；质量阵/耦合
+  进入离散动力学；力矩本身不显式补偿科氏项；注入补偿不等于模型重力时
+  ``b-f`` 是偏置残差，静止 ``qdot=0`` 一般不再保持（仅 ``f=g(q)`` 时保持）。
+  隐式格式对**冻结质量阵、K=k*I、无显式耦合项、未饱和的
   该阻尼子问题**在任意正 dt 下离散特征值位于单位圆内、形式稳定；全机器人
   闭环仍含显式科氏/离心项、关节非线性、饱和与执行器积分器，不等同全系统
   任意 dt 稳定。
@@ -33,6 +36,8 @@ import mujoco
 import numpy as np
 import pytest
 
+import src.ilqt.components.predictive_safety as predictive_safety_module
+import src.sim.episode.execution_safety as execution_safety_module
 from src.ilqt.components.execution_physics import (
     ActuatorGravityPolicy,
     ExecutionPhysicsFacts,
@@ -47,6 +52,7 @@ from src.ilqt.components.predictive_safety import (
 from src.ilqt.robot_limits import RobotLimits
 from src.robot.robot_profile import load_robot_profile
 from src.robot.runtime_parameters import load_runtime_parameters
+from src.sim.episode.execution_safety import ExecutionSafetyFacts
 from src.sim.episode.post_hit import post_hit_hold_control
 from src.sim.profile_sim_env import ProfileSimEnv
 from src.sim.sim_config import load_sim_task_config
@@ -135,15 +141,16 @@ def arm_ctrl_scale(harness: _R1DHarness) -> np.ndarray:
 
 
 def _mj_terms(
-    harness: _R1DHarness, state: np.ndarray
+    harness: _R1DHarness, state: np.ndarray, *, env: Any | None = None
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """用 MuJoCo 原始数组独立计算 ``(M_arm, bias(q,qdot), g(q))``。
 
     ``bias`` 是带当前速度的 ``qfrc_bias``（含科氏/离心与重力），``g`` 是
-    速度置零后的同一量（纯重力）。不修改输入环境。
+    速度置零后的同一量（纯重力）。``env`` 可传入某个隔离克隆（同一模型、
+    不同 MjData 快照）；不修改输入环境。
     """
-    env = harness.env
-    model, data = env.model, env.data
+    target = harness.env if env is None else env
+    model, data = target.model, target.data
     nq = harness.nq
     scratch = mujoco.MjData(model)
 
@@ -192,6 +199,45 @@ def _reference_ctrl(
     tau = -k_mat @ qd_next + gravity
     scale_arr = np.asarray(scale, dtype=np.float64)
     return tau / scale_arr, qd_next, m_arm, gravity, scale_arr
+
+
+#: 注入策略相对模型重力的固定确定性偏移：使“调用后丢弃返回值”可被数值断言捕获。
+_INJECTED_GRAVITY_OFFSET = np.array(
+    [0.31, -0.47, 0.22, 0.63, -0.18, 0.41, -0.29], dtype=np.float64
+)
+
+
+def _independent_injected_control(
+    harness: _R1DHarness,
+    env: Any,
+    arm_state: np.ndarray,
+    gravity_control: np.ndarray,
+    *,
+    damping_rate: float,
+    scale: np.ndarray,
+    dt: float | None = None,
+) -> np.ndarray:
+    """独立公式核对注入补偿下的隐式离散制动（不调用被测 helper）。
+
+    复用 :func:`_mj_terms` 的 MuJoCo 原始数组（``mj_forward``/``mj_fullM``），
+    显式以 ``f = scale*g_ctrl`` 取代模型重力：``(M+dt*K) qdot_next =
+    M qdot - dt*(bias - f)``，``tau = f - K*qdot_next``，``ctrl = tau/scale``。
+    """
+    nq = harness.nq
+    step_dt = float(env.dt if dt is None else dt)
+    qd = np.asarray(arm_state[nq:], dtype=np.float64)
+    m_arm, bias, _gravity = _mj_terms(
+        harness, np.asarray(arm_state, dtype=np.float64), env=env
+    )
+    scale_arr = np.asarray(scale, dtype=np.float64)
+    f = scale_arr * np.asarray(gravity_control, dtype=np.float64)
+    bias_residual = bias - f
+    k_mat = float(damping_rate) * np.eye(nq)
+    qd_next = np.linalg.solve(
+        m_arm + step_dt * k_mat, m_arm @ qd - step_dt * bias_residual
+    )
+    tau = f - k_mat @ qd_next
+    return tau / scale_arr
 
 
 def _build_safety(harness: _R1DHarness, *, k_hit: int = 210) -> Any:
@@ -446,3 +492,606 @@ def test_real_violation_is_rejected_by_filter(harness: _R1DHarness) -> None:
     _u, is_safe = safety.filter(FIXED_CANDIDATE, x)
     assert is_safe is False
     assert safety.last_stop_reason is not None or safety.verified_braking_count == 0
+
+
+# ---------------------------------------------------------------------------
+# 注入策略合同：控制空间重力数组必须进入隐式离散的两处
+# ---------------------------------------------------------------------------
+# 单自由度真实 MuJoCo 模型（非单位 gear=2、重力、非零速度），全部期望值
+# 由原始数组独立计算，不调用被测 helper 的内部推理。
+_SMALL_MODEL_XML = """
+<mujoco model="damping-small">
+  <option gravity="0 0 -9.81"/>
+  <worldbody>
+    <body name="link" pos="0 0 1">
+      <joint name="j0" type="hinge" axis="0 1 0"/>
+      <geom name="g0" type="capsule" size="0.02" fromto="0 0 0 0 0 -0.25" mass="1.3"/>
+    </body>
+  </worldbody>
+  <actuator>
+    <motor name="m0" joint="j0" gear="2" ctrllimited="false"/>
+  </actuator>
+</mujoco>
+"""
+
+
+class _TinySingleJointEnv:
+    """最小真实 MuJoCo 单自由度环境（非单位 gear，供 S1 独立 oracle 用）。"""
+
+    def __init__(self, *, dt: float = 0.002) -> None:
+        self.model = mujoco.MjModel.from_xml_string(_SMALL_MODEL_XML)
+        self.data = mujoco.MjData(self.model)
+        self.dt = float(dt)
+        self.NQ = 1
+        self.NU = 1
+        self.NX = 2
+        self._qpos_indices = np.array([0], dtype=np.int64)
+        self._qvel_indices = np.array([0], dtype=np.int64)
+
+
+def _tiny_terms(
+    env: _TinySingleJointEnv, state: np.ndarray
+) -> tuple[float, float, float]:
+    """独立 MuJoCo 数组计算 ``(M, bias(q,qdot), g(q))``，不调用被测 helper。"""
+    model, data = env.model, env.data
+    scratch = mujoco.MjData(model)
+
+    def _terms(qd: float) -> tuple[float, float]:
+        mujoco.mj_copyData(scratch, model, data)
+        scratch.qpos[0] = float(state[0])
+        scratch.qvel[:] = 0.0
+        scratch.qvel[0] = float(qd)
+        scratch.qacc[:] = 0.0
+        scratch.qfrc_applied[:] = 0.0
+        mujoco.mj_forward(model, scratch)
+        full_m = np.zeros((int(model.nv), int(model.nv)), dtype=np.float64)
+        mujoco.mj_fullM(model, full_m, scratch.qM)
+        return float(scratch.qfrc_bias[0]), float(full_m[0, 0])
+
+    bias, mass = _terms(float(state[1]))
+    gravity, _ = _terms(0.0)
+    return mass, bias, gravity
+
+
+def _tiny_reference_ctrl(
+    env: _TinySingleJointEnv,
+    state: np.ndarray,
+    *,
+    damping_rate: float,
+    gravity_ctrl: np.ndarray | None = None,
+) -> tuple[np.ndarray, float]:
+    """独立 oracle：``(M+dtK)v_next=Mv+dt(f-b)``、``tau=f-Kv_next``、``ctrl=tau/S``。
+
+    ``f`` 是关节空间补偿力矩：注入时 ``f=S*gravity_ctrl``，未注入时取模型
+    纯重力 ``g(q)``；``S=gear*gain``。
+    """
+    mass, bias, gravity = _tiny_terms(env, state)
+    dt = float(env.dt)
+    gear = float(env.model.actuator_gear[0, 0])
+    gain = float(env.model.actuator_gainprm[0, 0])
+    scale = gear * gain
+    f = gravity if gravity_ctrl is None else scale * float(gravity_ctrl[0])
+    v_next = (mass * float(state[1]) + dt * (f - bias)) / (
+        mass + dt * float(damping_rate)
+    )
+    tau = f - float(damping_rate) * v_next
+    return np.array([tau / scale], dtype=np.float64), v_next
+
+
+def test_gravity_control_enters_velocity_solve_and_torque_output() -> None:
+    """相同真实 env/state、两个不同补偿：f 必须同时进入速度解与输出力矩。"""
+    env = _TinySingleJointEnv()
+    state = np.array([0.7, 0.9], dtype=np.float64)
+    comp_a = np.array([3.5], dtype=np.float64)
+    comp_b = np.array([-2.0], dtype=np.float64)
+
+    out_a = discrete_damping_control(
+        env, state, damping_rate=BRAKING_RATE, gravity_control=comp_a
+    )
+    out_b = discrete_damping_control(
+        env, state, damping_rate=BRAKING_RATE, gravity_control=comp_b
+    )
+    expected_a, v_next_a = _tiny_reference_ctrl(
+        env, state, damping_rate=BRAKING_RATE, gravity_ctrl=comp_a
+    )
+    expected_b, v_next_b = _tiny_reference_ctrl(
+        env, state, damping_rate=BRAKING_RATE, gravity_ctrl=comp_b
+    )
+    np.testing.assert_allclose(out_a, expected_a, rtol=0.0, atol=1e-12)
+    np.testing.assert_allclose(out_b, expected_b, rtol=0.0, atol=1e-12)
+    assert abs(out_a[0] - out_b[0]) > 1.0
+    assert abs(v_next_a - v_next_b) > 1e-2
+
+    default = discrete_damping_control(env, state, damping_rate=BRAKING_RATE)
+    expected_default, _ = _tiny_reference_ctrl(
+        env, state, damping_rate=BRAKING_RATE, gravity_ctrl=None
+    )
+    np.testing.assert_allclose(default, expected_default, rtol=0.0, atol=1e-12)
+    # 注入不同补偿必须改变输出，而不是被内部模型重力静默覆盖。
+    assert abs(out_a[0] - default[0]) > 1.0
+
+
+def test_gravity_control_validated_at_single_boundary() -> None:
+    """注入数组在唯一边界验证 shape/finite，非法输入显式拒绝。"""
+    env = _TinySingleJointEnv()
+    state = np.array([0.3, 0.0], dtype=np.float64)
+    with pytest.raises(ValueError, match="gravity_control"):
+        discrete_damping_control(
+            env, state, damping_rate=BRAKING_RATE,
+            gravity_control=np.array([1.0, 2.0], dtype=np.float64),
+        )
+    with pytest.raises(ValueError, match="gravity_control"):
+        discrete_damping_control(
+            env, state, damping_rate=BRAKING_RATE,
+            gravity_control=np.array([float("nan")], dtype=np.float64),
+        )
+    with pytest.raises(ValueError, match="gravity_control"):
+        discrete_damping_control(
+            env, state, damping_rate=BRAKING_RATE,
+            gravity_control=np.zeros((1, 1), dtype=np.float64),
+        )
+
+
+def test_braking_control_passes_injected_gravity_into_discrete_path(
+    harness: _R1DHarness,
+) -> None:
+    """``braking_control`` 真实模型分支必须把控制空间 gravity 透传给唯一制动律。"""
+    env = harness.env
+    env.reset()
+    nq = harness.nq
+    state = _state_with_speeds(
+        harness, np.array([0.1, -0.2, 0.05, 0.0, 0.3, 0.4, -0.1])
+    )
+    gravity_a = gravity_control_feedforward(env, state) + 0.7
+    gravity_b = gravity_control_feedforward(env, state) - 1.3
+    out_a = braking_control(
+        state, is_position_mode=False, nq=nq, env=env, gravity=gravity_a
+    )
+    out_b = braking_control(
+        state, is_position_mode=False, nq=nq, env=env, gravity=gravity_b
+    )
+    expected_a = discrete_damping_control(
+        env, state, damping_rate=BRAKING_RATE, gravity_control=gravity_a
+    )
+    expected_b = discrete_damping_control(
+        env, state, damping_rate=BRAKING_RATE, gravity_control=gravity_b
+    )
+    np.testing.assert_allclose(out_a, expected_a, rtol=0.0, atol=1e-10)
+    np.testing.assert_allclose(out_b, expected_b, rtol=0.0, atol=1e-10)
+    assert float(np.max(np.abs(out_a - out_b))) > 0.1
+
+
+def test_post_hit_hold_control_passes_injected_gravity_into_discrete_path(
+    harness: _R1DHarness,
+) -> None:
+    """``post_hit_hold_control`` 真实模型分支必须消费传入的 gravity（k=10 不变）。"""
+    env = harness.env
+    env.reset()
+    nq = harness.nq
+    state = _state_with_speeds(
+        harness, np.array([0.2, -0.1, 0.15, 0.0, 0.25, 0.5, -0.2])
+    )
+    gravity_a = gravity_control_feedforward(env, state) + 0.5
+    out = post_hit_hold_control(
+        state, is_position_mode=False, nq=nq, gravity=gravity_a, env=env
+    )
+    expected = discrete_damping_control(
+        env, state, damping_rate=POST_HIT_RATE, gravity_control=gravity_a
+    )
+    np.testing.assert_allclose(out, expected, rtol=0.0, atol=1e-10)
+
+
+def test_static_state_with_injected_model_gravity_matches_default() -> None:
+    """静止且注入值等于模型重力补偿时，注入路径与默认路径一致（退化语义）。"""
+    env = _TinySingleJointEnv()
+    state = np.array([0.4, 0.0], dtype=np.float64)
+    default = discrete_damping_control(env, state, damping_rate=BRAKING_RATE)
+    injected = discrete_damping_control(
+        env, state, damping_rate=BRAKING_RATE, gravity_control=default
+    )
+    np.testing.assert_allclose(injected, default, rtol=0.0, atol=1e-12)
+
+
+def test_static_state_with_injected_zero_compensation_is_not_hold() -> None:
+    """静止但注入 ``f=0`` 时一般 ``qdot_next≠0``、``ctrl≠0``（文档条件语义）。"""
+    env = _TinySingleJointEnv()
+    state = np.array([0.4, 0.0], dtype=np.float64)
+    zeros = np.zeros(1, dtype=np.float64)
+    ctrl = discrete_damping_control(
+        env, state, damping_rate=BRAKING_RATE, gravity_control=zeros
+    )
+    expected_ctrl, v_next = _tiny_reference_ctrl(
+        env, state, damping_rate=BRAKING_RATE, gravity_ctrl=zeros
+    )
+    np.testing.assert_allclose(ctrl, expected_ctrl, rtol=0.0, atol=1e-12)
+    assert abs(v_next) > 1e-3
+    assert abs(float(ctrl[0])) > 1e-3
+
+
+# ---------------------------------------------------------------------------
+# 真实模型下策略调用次数/正确 env-state/异常与拒事实
+# ---------------------------------------------------------------------------
+class _RecordingGravityPolicy:
+    """记录 ``(env, arm_state)`` 与返回值；返回值=模型重力+固定确定性偏移。
+
+    偏移使返回值明显区别于模型默认重力：上层若调用后丢弃该值，
+    数值断言与独立公式核对会暴露，而不是被“策略恰好返回默认值”掩盖。
+    可注入异常用于验证既有 fail-closed/传播路径。
+    """
+
+    def __init__(self, offset: np.ndarray | None = None) -> None:
+        self.inner = ActuatorGravityPolicy()
+        self.offset = (
+            _INJECTED_GRAVITY_OFFSET.copy()
+            if offset is None
+            else np.asarray(offset, dtype=np.float64).copy()
+        )
+        self.calls: list[tuple[Any, np.ndarray]] = []
+        self.returns: list[np.ndarray] = []
+        self.error: Exception | None = None
+
+    def __call__(self, env: Any, arm_state: np.ndarray) -> np.ndarray:
+        if self.error is not None:
+            raise self.error
+        state = np.asarray(arm_state, dtype=np.float64).copy()
+        self.calls.append((env, state))
+        value = np.asarray(self.inner(env, state), dtype=np.float64) + self.offset
+        self.returns.append(value.copy())
+        return value
+
+
+class _BrakingHandoffSpy:
+    """包装模块级 ``braking_control``，记录实际交接的 env/state/gravity/结果。
+
+    只观察不改变数值；用于锁定上层调用一次策略、精确传参并消费返回值。
+    """
+
+    def __init__(self, original: Any) -> None:
+        self._original = original
+        self.calls: list[dict[str, Any]] = []
+
+    def __call__(
+        self,
+        arm_state: np.ndarray,
+        *,
+        is_position_mode: bool,
+        nq: int,
+        gravity: np.ndarray | None = None,
+        env: Any | None = None,
+        scratch: Any | None = None,
+    ) -> np.ndarray:
+        result = self._original(
+            arm_state,
+            is_position_mode=is_position_mode,
+            nq=nq,
+            gravity=gravity,
+            env=env,
+            scratch=scratch,
+        )
+        self.calls.append(
+            {
+                "arm_state": np.asarray(arm_state, dtype=np.float64).copy(),
+                "gravity": (
+                    None
+                    if gravity is None
+                    else np.asarray(gravity, dtype=np.float64).copy()
+                ),
+                "env": env,
+                "result": np.asarray(result, dtype=np.float64).copy(),
+            }
+        )
+        return result
+
+
+def _arm_fingerprint(env: Any) -> dict[str, Any]:
+    """live 执行环境只读指纹（S2 隔离断言）。"""
+    data = env.data
+    return {
+        "qpos": np.array(data.qpos, copy=True),
+        "qvel": np.array(data.qvel, copy=True),
+        "ctrl": np.array(data.ctrl, copy=True),
+        "time": float(data.time),
+        "ncon": int(data.ncon),
+    }
+
+
+def _assert_fingerprint_unchanged(before: dict[str, Any], after: dict[str, Any]) -> None:
+    for key, value in before.items():
+        other = after[key]
+        if isinstance(value, np.ndarray):
+            np.testing.assert_array_equal(value, other, err_msg=key)
+        else:
+            assert value == other, key
+
+
+def _build_safety_with_policy(
+    harness: _R1DHarness, policy: Any, *, k_hit: int = 210
+) -> Any:
+    """按生产同构构造注入给定重力策略的 filter（尾段保持不调用该策略）。"""
+    env = harness.env
+
+    def tail_control(arm_state: np.ndarray, *, env: Any = None) -> np.ndarray:
+        policy_env = harness.env if env is None else env
+        return post_hit_hold_control(
+            arm_state,
+            is_position_mode=False,
+            nq=int(policy_env.NQ),
+            control_bounds=np.asarray(policy_env.control_range, dtype=np.float64),
+            env=policy_env,
+        )
+
+    safety = PredictiveSafetyFilter(
+        env,
+        harness.limits,
+        is_position_mode=False,
+        arm_nq=int(env.NQ),
+        enable_x_wall=False,
+        contact_checker=None,
+        recovery_tail_control=tail_control,
+        require_recovery_window=True,
+        gravity_control=policy,
+    )
+    safety.bind_execution_physics(_FactsView(k_hit=k_hit, step=0))
+    safety.set_recovery_window(
+        RecoveryWindow(
+            physical_step=0, remaining_main_steps=900, remaining_post_hit_steps=20
+        )
+    )
+    return safety
+
+
+def test_filter_consumes_policy_gravity_on_live_emergency_braking(
+    harness: _R1DHarness,
+    arm_ctrl_scale: np.ndarray,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """公有 filter 的 live 紧急制动必须恰一次调用策略并消费其返回值。"""
+    env = harness.env
+    env.reset()
+    nq = harness.nq
+    recorder = _RecordingGravityPolicy()
+    safety = _build_safety_with_policy(harness, recorder)
+    spy = _BrakingHandoffSpy(predictive_safety_module.braking_control)
+    monkeypatch.setattr(predictive_safety_module, "braking_control", spy)
+    x = np.asarray(env.get_arm_state(), dtype=np.float64).copy()
+    x[5] = 0.5315
+    x[nq + 5] = 5.0
+    env.set_arm_state(x)
+    before = _arm_fingerprint(env)
+
+    u_cmd, is_safe = safety.filter(FIXED_CANDIDATE, x)
+    after = _arm_fingerprint(env)
+
+    assert is_safe is False
+    assert safety.last_stop_reason is not None
+    assert safety.emergency_stop_count >= 1
+    _assert_fingerprint_unchanged(before, after)
+
+    live_handoffs = [call for call in spy.calls if call["env"] is safety._env]
+    assert live_handoffs, "live 紧急制动必须经唯一离散律交接"
+    assert len(recorder.calls) == len(live_handoffs), (
+        "每次 live 制动请求必须恰调用注入策略一次，实际 "
+        f"{len(recorder.calls)} 次策略 / {len(live_handoffs)} 次交接"
+    )
+    for index, handoff in enumerate(live_handoffs):
+        policy_env, policy_state = recorder.calls[index]
+        assert policy_env is handoff["env"] is safety._env
+        np.testing.assert_array_equal(policy_state, handoff["arm_state"])
+        np.testing.assert_array_equal(recorder.returns[index], handoff["gravity"])
+        expected = _independent_injected_control(
+            harness,
+            handoff["env"],
+            handoff["arm_state"],
+            handoff["gravity"],
+            damping_rate=BRAKING_RATE,
+            scale=arm_ctrl_scale,
+        )
+        np.testing.assert_allclose(handoff["result"], expected, rtol=0.0, atol=1e-10)
+    np.testing.assert_array_equal(u_cmd, live_handoffs[-1]["result"])
+    ignored_return = _independent_injected_control(
+        harness,
+        env,
+        live_handoffs[-1]["arm_state"],
+        gravity_control_feedforward(env, live_handoffs[-1]["arm_state"]),
+        damping_rate=BRAKING_RATE,
+        scale=arm_ctrl_scale,
+    )
+    assert float(np.max(np.abs(u_cmd - ignored_return))) > 0.1, (
+        "丢弃策略返回值（回退模型重力）应产生明显不同的 live 制动命令"
+    )
+
+
+def test_filter_consumes_policy_gravity_in_workspace_braking(
+    harness: _R1DHarness,
+    arm_ctrl_scale: np.ndarray,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """900 预算有限恢复续段的制动必须恰一次调用策略（正确 workspace env-state）。"""
+    env = harness.env
+    env.reset()
+    recorder = _RecordingGravityPolicy()
+    safety = _build_safety_with_policy(harness, recorder)
+    spy = _BrakingHandoffSpy(predictive_safety_module.braking_control)
+    monkeypatch.setattr(predictive_safety_module, "braking_control", spy)
+    state = np.asarray(env.get_arm_state(), dtype=np.float64).copy()
+    before = _arm_fingerprint(env)
+
+    _u_cmd, is_safe = safety.filter(FIXED_CANDIDATE, state)
+    after = _arm_fingerprint(env)
+
+    assert is_safe is True
+    assert safety.verified_braking_count == 0
+    _assert_fingerprint_unchanged(before, after)
+    workspace_handoffs = [
+        call
+        for call in spy.calls
+        if call["env"] is not None and call["env"] is not safety._env
+    ]
+    assert len(workspace_handoffs) >= 10, (
+        "900 预算有限恢复续段应多次经唯一离散律交接，实际 "
+        f"{len(workspace_handoffs)} 次"
+    )
+    assert len(recorder.calls) == len(workspace_handoffs), (
+        "每次 workspace 制动请求必须恰调用注入策略一次，实际 "
+        f"{len(recorder.calls)} 次策略 / {len(workspace_handoffs)} 次交接"
+    )
+    workspace_env = workspace_handoffs[0]["env"]
+    assert all(call["env"] is workspace_env for call in workspace_handoffs)
+    assert not any(env_used is safety._env for env_used, _ in recorder.calls), (
+        "预测/恢复制动不得绑定 live 环境"
+    )
+    for index, handoff in enumerate(workspace_handoffs):
+        policy_env, policy_state = recorder.calls[index]
+        assert policy_env is handoff["env"] is workspace_env
+        np.testing.assert_array_equal(policy_state, handoff["arm_state"])
+        np.testing.assert_array_equal(recorder.returns[index], handoff["gravity"])
+    samples = (0, len(workspace_handoffs) // 2, len(workspace_handoffs) - 1)
+    for index in samples:
+        handoff = workspace_handoffs[index]
+        expected = _independent_injected_control(
+            harness,
+            handoff["env"],
+            handoff["arm_state"],
+            handoff["gravity"],
+            damping_rate=BRAKING_RATE,
+            scale=arm_ctrl_scale,
+        )
+        np.testing.assert_allclose(handoff["result"], expected, rtol=0.0, atol=1e-10)
+    sample_handoff = workspace_handoffs[len(workspace_handoffs) // 2]
+    ignored_return = _independent_injected_control(
+        harness,
+        workspace_env,
+        sample_handoff["arm_state"],
+        gravity_control_feedforward(workspace_env, sample_handoff["arm_state"]),
+        damping_rate=BRAKING_RATE,
+        scale=arm_ctrl_scale,
+    )
+    assert float(np.max(np.abs(sample_handoff["result"] - ignored_return))) > 0.1, (
+        "丢弃策略返回值（回退模型重力）应产生明显不同的 workspace 制动命令"
+    )
+
+
+def test_filter_policy_exception_fails_closed(harness: _R1DHarness) -> None:
+    """注入策略抛异常必须沿既有 fail-closed 拒绝，绝不静默回退模型默认重力。"""
+    env = harness.env
+    env.reset()
+    recorder = _RecordingGravityPolicy()
+    recorder.error = RuntimeError("gravity policy boom")
+    safety = _build_safety_with_policy(harness, recorder)
+    state = np.asarray(env.get_arm_state(), dtype=np.float64).copy()
+
+    u_cmd, is_safe = safety.filter(FIXED_CANDIDATE, state)
+
+    assert is_safe is False
+    assert safety.last_stop_reason is not None
+    assert "RuntimeError" in safety.last_stop_reason
+    assert safety.emergency_stop_count >= 1
+    np.testing.assert_array_equal(u_cmd, np.zeros(int(env.NU)))
+
+
+def test_repair_initial_sequence_consumes_policy_on_isolated_env(
+    harness: _R1DHarness,
+    arm_ctrl_scale: np.ndarray,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """初值修复的制动必须恰一次调用策略、用隔离克隆/正确状态且实际消费选择值。"""
+    env = harness.env
+    env.reset()
+    nu = int(env.NU)
+    recorder = _RecordingGravityPolicy()
+    facts = ExecutionSafetyFacts(
+        env,
+        harness.limits,
+        is_position_mode=False,
+        enable_x_wall=False,
+        gravity_control=recorder,
+    )
+    spy = _BrakingHandoffSpy(execution_safety_module.braking_control)
+    monkeypatch.setattr(execution_safety_module, "braking_control", spy)
+    state = np.asarray(env.get_arm_state(), dtype=np.float64).copy()
+    state[5] = 0.5315
+    env.set_arm_state(state)
+    before = _arm_fingerprint(env)
+    u_max = np.asarray(env.control_range, dtype=np.float64)[:, 1]
+    U_init = np.tile(u_max, (4, 1)).astype(np.float64)
+
+    repaired = facts.repair_initial_sequence(state, U_init)
+    after = _arm_fingerprint(env)
+
+    assert repaired is not None
+    assert repaired.shape == (4, nu)
+    bounds = np.asarray(env.control_range, dtype=np.float64)
+    assert np.all(repaired >= bounds[:, 0] - 1e-12)
+    assert np.all(repaired <= bounds[:, 1] + 1e-12)
+    _assert_fingerprint_unchanged(before, after)
+
+    kin = facts._kin
+    handoffs = spy.calls
+    assert handoffs, "带越限初态的修复必须经唯一离散律交接"
+    assert len(recorder.calls) == len(handoffs), (
+        "每次初值修复制动请求必须恰调用注入策略一次，实际 "
+        f"{len(recorder.calls)} 次策略 / {len(handoffs)} 次交接"
+    )
+    for index, handoff in enumerate(handoffs):
+        policy_env, policy_state = recorder.calls[index]
+        assert policy_env is handoff["env"] is kin, "初值修复必须在隔离克隆环境上取策略值"
+        np.testing.assert_array_equal(policy_state, handoff["arm_state"])
+        np.testing.assert_array_equal(recorder.returns[index], handoff["gravity"])
+        expected = _independent_injected_control(
+            harness,
+            handoff["env"],
+            handoff["arm_state"],
+            handoff["gravity"],
+            damping_rate=BRAKING_RATE,
+            scale=arm_ctrl_scale,
+        )
+        np.testing.assert_allclose(handoff["result"], expected, rtol=0.0, atol=1e-10)
+    np.testing.assert_allclose(recorder.calls[0][1], state, rtol=0.0, atol=1e-12)
+
+    # 实际消费 selected 值：被替换行必须是“策略制动值（裁剪）与 U_init 的 beta 组合”。
+    lo, hi = bounds[:, 0], bounds[:, 1]
+    clipped_u0 = np.clip(U_init, lo, hi)
+    brake_options = [np.clip(handoff["result"], lo, hi) for handoff in handoffs]
+    different_rows = np.flatnonzero(np.any(repaired != clipped_u0, axis=1))
+    assert different_rows.size >= 1, "带越限初态的修复必须替换至少一行"
+    row = int(different_rows[0])
+    betas = (0.8, 0.6, 0.4, 0.2, 0.0)
+    best_error = np.inf
+    matched = False
+    for u_brake in brake_options:
+        for beta in betas:
+            candidate = np.clip(
+                beta * clipped_u0[row] + (1.0 - beta) * u_brake, lo, hi
+            )
+            error = float(np.max(np.abs(candidate - repaired[row])))
+            best_error = min(best_error, error)
+            if error <= 1e-12:
+                matched = True
+    assert matched, (
+        f"修复行 {row} 未包含注入策略制动值的任何 beta 组合，最小偏差 {best_error!r}"
+    )
+
+
+def test_repair_initial_sequence_policy_exception_propagates(
+    harness: _R1DHarness,
+) -> None:
+    """初值修复的策略异常必须沿既有错误路径传播，不被静默吞掉或回退默认重力。"""
+    env = harness.env
+    env.reset()
+    recorder = _RecordingGravityPolicy()
+    recorder.error = RuntimeError("gravity policy boom")
+    facts = ExecutionSafetyFacts(
+        env,
+        harness.limits,
+        is_position_mode=False,
+        enable_x_wall=False,
+        gravity_control=recorder,
+    )
+    state = np.asarray(env.get_arm_state(), dtype=np.float64).copy()
+    state[5] = 0.5315
+    env.set_arm_state(state)
+    u_max = np.asarray(env.control_range, dtype=np.float64)[:, 1]
+    U_init = np.tile(u_max, (4, 1)).astype(np.float64)
+
+    with pytest.raises(RuntimeError, match="gravity policy boom"):
+        facts.repair_initial_sequence(state, U_init)
