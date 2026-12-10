@@ -29,6 +29,7 @@ import pytest
 from src.ilqt.run_control import CancelToken
 from src.sim.configuration import resolve_v12_config
 from src.sim.episode import execution as execution_module
+from src.sim.episode.evaluation_protocol import EvaluationProtocol
 from src.sim.episode.preparation import prepare_episode
 from src.sim.episode.results import (
     build_early_stop_result,
@@ -409,8 +410,8 @@ def test_early_stop_with_evaluation_protocol_records_skipped_reason(
     """评价协议存在时早退跳过评分，并写入既有口径的 evaluation_skipped_reason。
 
     真实评价协议需要完整跑完才能评分；prepare 边界已到期时协议不被使用，
-    因此这里只需一个“非 None 协议占位”触发评价分支（RM65 合同版本解析不
-    读取协议字段），锁定 metrics 口径与 result.evaluation=None。
+    因此这里只需一个带明确字段的协议替身触发评价分支（早退发生在评分前，
+    不读取 k_hit/接触字段），锁定 metrics 口径与 result.evaluation=None。
     """
     _instrument_prepare_boundary(monkeypatch, clock, expire_deadline=True)
     _forbid_episode_construction(monkeypatch)
@@ -418,7 +419,12 @@ def test_early_stop_with_evaluation_protocol_records_skipped_reason(
     result = execution_module.run_v12_episode_impl(
         config,
         ball_initial_state=_unreachable_ball(),
-        evaluation_protocol=object(),  # type: ignore[arg-type]
+        # S2：预算事实读取明确协议字段 total_steps，占位对象改为真实协议。
+        evaluation_protocol=EvaluationProtocol(
+            total_steps=20,
+            min_post_contact_steps=0,
+            contact_deadline_step=19,
+        ),
         soft_deadline_s=_DEADLINE_S,
     )
 

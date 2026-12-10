@@ -3610,3 +3610,379 @@ def test_timed_explicit_cap_controls_main_cutoff(
     assert captured["main_cutoff_step"] == horizon + follow
     assert default.timing_report["main_cutoff_step"] == horizon + follow
     assert int(default.metrics["total_steps"]) == observation_steps
+
+
+# ===========================================================================
+# S1：回合预算事实与准备交接（World/Prep 同一 budget 对象）
+# ===========================================================================
+
+
+def test_preparation_keeps_budget_identity_and_legacy_fields() -> None:
+    """准备各路径携带同一预算对象：正常/未就绪取 B，legacy 不可达仍为 H。
+
+    真实 R1D World →（正常 target + compose）/ 未就绪 / legacy 不可达三条
+    路径都验证 ``budget`` 是同一对象，并保留各自的既有初态与 ``total_steps``
+    语义：正常/未就绪 = ``budget.main_steps``；legacy 不可达仍为规划期限 H，
+    原零初态/零随挥例外不变。
+    """
+    from dataclasses import replace as _replace
+
+    from src.sim.episode.preparation import (
+        _legacy_unreachable_preparation,
+        compose_episode_preparation,
+        prepare_ball_state_unavailable,
+    )
+
+    cap = 123
+    world = prepare_episode_world(
+        _replace(_make_config(), runtime_overrides={"max_steps": cap})
+    )
+    budget = world.budget
+    horizon = int(world.total_horizon)
+
+    # World 只投影预算记录：H/F 与预算同源，cap 使 B 与 H 可区分。
+    assert budget.total_horizon == horizon
+    assert budget.requested_cap == cap
+    assert budget.main_steps == cap
+    assert budget.main_steps != horizon
+    assert int(world.follow_through_steps) == int(budget.follow_through_steps)
+
+    # 正常路径（真实 target + 旧顺序组合）：budget 同对象，total_steps=B。
+    target = prepare_episode_target(world)
+    assert target.hit_info is not None
+    normal = compose_episode_preparation(world, target)
+    assert normal.budget is budget
+    assert normal.total_horizon == world.total_horizon == budget.total_horizon
+    assert normal.total_steps == budget.main_steps == cap
+    assert int(normal.follow_through_steps) == int(budget.follow_through_steps)
+    np.testing.assert_array_equal(normal.p0_real, world.p0_real)
+    np.testing.assert_array_equal(normal.v0_real, world.v0_real)
+
+    # 未就绪路径：budget 同对象，预算=B，真实初态/随挥事实保留。
+    unavailable = prepare_ball_state_unavailable(world)
+    assert unavailable.budget is budget
+    assert unavailable.total_steps == budget.main_steps == cap
+    assert int(unavailable.follow_through_steps) == int(budget.follow_through_steps)
+    np.testing.assert_array_equal(unavailable.p0_real, world.p0_real)
+    np.testing.assert_array_equal(unavailable.v0_real, world.v0_real)
+    np.testing.assert_array_equal(unavailable.x0, world.x0)
+
+    # legacy 不可达：budget 同对象，total_steps 仍为 H，零初态例外保持。
+    legacy = _legacy_unreachable_preparation(world)
+    assert legacy.budget is budget
+    assert legacy.total_steps == horizon == budget.total_horizon
+    assert legacy.total_steps != budget.main_steps
+    np.testing.assert_array_equal(legacy.p0_real, np.zeros(3))
+    np.testing.assert_array_equal(legacy.v0_real, np.zeros(3))
+    assert legacy.x0.shape == (0,)
+    assert int(legacy.follow_through_steps) == 0
+
+
+# ===========================================================================
+# S2：预算事实（EpisodeBudgetFacts）真正到达普通/早退/timed 消费者
+# ===========================================================================
+
+
+def _budget_facts(
+    *,
+    total_horizon: int,
+    follow_through_steps: int,
+    requested_cap: int | None,
+    main_steps: int,
+    legacy_early_max_steps: int,
+) -> Any:
+    """手写预算事实替身：期望值全部由用例显式给出，不调用被测投影。"""
+    from src.sim.episode_runtime import EpisodeBudgetFacts
+
+    return EpisodeBudgetFacts(
+        total_horizon=int(total_horizon),
+        follow_through_steps=int(follow_through_steps),
+        requested_cap=requested_cap,
+        main_steps=int(main_steps),
+        legacy_early_max_steps=int(legacy_early_max_steps),
+    )
+
+
+def _budget_prep(facts: Any, *, total_steps: int, execution: Any) -> Any:
+    """普通编排准备替身：旧 ``total_steps`` 故意与预算事实不同。
+
+    真实准备阶段（S1）``total_steps == budget.main_steps``；这里故意让二者
+    不一致，用于锁定消费者只读 ``prep.budget`` 投影，而不是旧 ``total_steps``
+    或重新推导的配置公式。
+    """
+    return SimpleNamespace(
+        hit_info=object(),
+        total_steps=int(total_steps),
+        limits=SimpleNamespace(terminal_exempt_steps=0),
+        physics_snapshot=object(),
+        execution=execution,
+        is_position_mode=True,
+        bundle=SimpleNamespace(),
+        budget=facts,
+    )
+
+
+def test_budget_facts_reach_early_and_timed_consumers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """S2：普通、未就绪早退与 timed 编排只消费 budget 事实投影。
+
+    预算事实替身故意与旧字段（``prep.total_steps``/配置公式）不同：普通
+    Runner 实参、恢复窗初值、实际执行步数、结果 ``main_budget``，未就绪
+    零执行早退的 ``main_budget``，以及 timed 的 ``main_cutoff_step`` 都必须
+    来自 ``prep.budget``/``world.budget``。期望值全部手写，不调用被测预算
+    方法计算期望；H（``plan_deadline_step``）与 T（``observation_steps``）
+    互不替代。
+    """
+    from dataclasses import replace as dataclass_replace
+
+    from src.ilqt.episode_runner import EpisodeRunner
+    from src.sim.episode import execution as execution_module
+    from src.sim.episode.evaluation_protocol import EvaluationProtocol
+    from src.sim.episode.execution import run_v12_episode_impl
+    from tests.test_episode_decomposition import (
+        _install_s4_stage_spies,
+        _resolved_config,
+        _s4_assembly,
+        _S4FakeMpc,
+        _S4FakeSim,
+    )
+
+    protocol_total = 12
+    protocol = EvaluationProtocol(
+        total_steps=protocol_total,
+        min_post_contact_steps=0,
+        contact_deadline_step=protocol_total - 1,
+    )
+
+    # ── 1. 普通编排：Runner 实参 / 恢复窗初值 / 实际执行步数 / 结果预算 ──
+    # (事实, 期望主段步数)；覆盖无 cap T<H+F、no_follow_through、cap B=T、cap B>T。
+    ordinary_cases = [
+        # 无 cap、有效 F=4：B=H+F=14，T=12 < B → 普通主段截到 T。
+        (
+            _budget_facts(
+                total_horizon=10,
+                follow_through_steps=4,
+                requested_cap=None,
+                main_steps=14,
+                legacy_early_max_steps=14,
+            ),
+            12,
+        ),
+        # 无 cap、no_follow_through：B=H=10 < T=12 → 主段是 B，不是 T。
+        (
+            _budget_facts(
+                total_horizon=10,
+                follow_through_steps=0,
+                requested_cap=None,
+                main_steps=10,
+                legacy_early_max_steps=14,
+            ),
+            10,
+        ),
+        # 显式 cap 且 B=T=12。
+        (
+            _budget_facts(
+                total_horizon=10,
+                follow_through_steps=4,
+                requested_cap=12,
+                main_steps=12,
+                legacy_early_max_steps=14,
+            ),
+            12,
+        ),
+        # 显式 cap 且 B=15 > T=12 → 主段截到 T。
+        (
+            _budget_facts(
+                total_horizon=10,
+                follow_through_steps=4,
+                requested_cap=15,
+                main_steps=15,
+                legacy_early_max_steps=14,
+            ),
+            12,
+        ),
+    ]
+    for facts, expected_main_steps in ordinary_cases:
+        sim = _S4FakeSim()
+        # 旧字段 total_steps=9 故意与 budget.main_steps 不同。
+        prep = _budget_prep(facts, total_steps=9, execution=sim)
+        mpc = _S4FakeMpc()
+        assembly, _safety, sim = _s4_assembly(mpc, executor=sim)
+        # 装配初值故意给错：编排必须在 Runner 之前覆写成实际主段预算。
+        assembly.recovery_window_state = {"max_steps": 0}
+        captured: dict[str, Any] = {}
+        real_run = assembly.runner.run
+
+        def _spy_run(
+            *args: Any,
+            _captured: dict[str, Any] = captured,
+            _assembly: Any = assembly,
+            _real_run: Any = real_run,
+            **kwargs: Any,
+        ) -> Any:
+            """记录 Runner 实参与本步恢复窗口状态后转交真实 runner。"""
+            _captured["max_steps"] = int(kwargs["max_steps"])
+            _captured["window"] = dict(_assembly.recovery_window_state)
+            return _real_run(*args, **kwargs)
+
+        monkeypatch.setattr(assembly.runner, "run", _spy_run)
+        recorded: dict[str, Any] = {}
+        _install_s4_stage_spies(monkeypatch, prep, assembly, recorded)
+
+        result = run_v12_episode_impl(
+            _resolved_config(), evaluation_protocol=protocol
+        )
+
+        assert result.kind == "built"
+        assert captured["max_steps"] == expected_main_steps
+        # 恢复窗初值：Runner 看到的是编排覆写后的同一个实际预算整数。
+        assert captured["window"] == {"max_steps": expected_main_steps}
+        metrics = recorded["build_result"]["run_metrics"]
+        assert metrics["total_steps"] == expected_main_steps
+        assert recorded["build_result"]["main_budget"] == expected_main_steps
+        # 真实执行计数：主段 = 预算，剩余预算由恢复保持补到 T。
+        assert len(sim.executed) == protocol_total
+        recovery = recorded["capture"]["recovery"]
+        assert recovery.start_step == expected_main_steps
+        assert recovery.steps == protocol_total - expected_main_steps
+
+    # 普通编排替身（准备/装配/结果入口）退出，避免污染后续真实 timed 路径。
+    monkeypatch.undo()
+
+    # ── 2. 感知未就绪零执行早退：legacy=H+rawF；有协议=min(B,T) ──
+    class _UnreadyPerception:
+        """未就绪感知替身：首帧只有位置、估计恒 None。"""
+
+        def reset(self) -> None:
+            """记录一次接纳前重置（本测试不校验次数）。"""
+
+        def observe(self, step: int = 0, *, now: float = 0.0) -> None:
+            """记录首帧观测时刻（本测试不产生估计）。"""
+
+        def get_ball_estimate(
+            self, step: int = 0, *, state_at: float = 0.0
+        ) -> None:
+            """恒返回 None：模拟首帧尚不足形成完整估计。"""
+
+    perception = _UnreadyPerception()
+    unready_facts = _budget_facts(
+        total_horizon=10,
+        follow_through_steps=4,
+        requested_cap=None,
+        main_steps=14,
+        legacy_early_max_steps=14,
+    )
+    unready_prep = SimpleNamespace(
+        budget=unready_facts,
+        # 旧字段与 budget 故意不同：零执行结果必须读 budget 投影。
+        total_steps=9,
+        limits=SimpleNamespace(terminal_exempt_steps=0),
+        runtime={},
+        config=_resolved_config(),
+        physics_snapshot=None,
+        execution=SimpleNamespace(dt=0.005),
+    )
+    monkeypatch.setattr(
+        execution_module,
+        "prepare_episode_world",
+        lambda *args, **kwargs: SimpleNamespace(),
+    )
+    monkeypatch.setattr(
+        execution_module, "build_episode_perception", lambda world: perception
+    )
+    monkeypatch.setattr(
+        execution_module,
+        "prepare_ball_state_unavailable",
+        lambda world: unready_prep,
+    )
+    monkeypatch.setattr(
+        execution_module,
+        "_finalize_unreachable_safety_evidence",
+        lambda prep: None,
+    )
+    early_captured: dict[str, Any] = {}
+
+    def _spy_unready(prep_arg: Any, **kwargs: Any) -> Any:
+        """记录零执行未就绪结果层的预算实参，不构造真实结果。"""
+        early_captured["main_budget"] = kwargs["main_budget"]
+        early_captured["prep"] = prep_arg
+        return SimpleNamespace(kind="unready")
+
+    monkeypatch.setattr(
+        execution_module, "build_ball_state_unavailable_result", _spy_unready
+    )
+    perception_config = dataclass_replace(
+        _resolved_config(), perception_config={"obs_freq_effective": 200.0}
+    )
+
+    # 无评价协议、无 cap：旧结果层口径 H+rawF=14（显式 int，不再传 None）。
+    unready_result = run_v12_episode_impl(perception_config)
+    assert unready_result.kind == "unready"
+    assert early_captured["prep"] is unready_prep
+    assert early_captured["main_budget"] == 14
+
+    # 有评价协议：ordinary 早退取 min(B=14, T=12)=12。
+    unready_result = run_v12_episode_impl(
+        perception_config, evaluation_protocol=protocol
+    )
+    assert unready_result.kind == "unready"
+    assert early_captured["main_budget"] == 12
+
+    # 未就绪零执行替身退出，timed 段使用真实 World/装配/执行链路。
+    monkeypatch.undo()
+
+    # ── 3. timed 编排：main_cutoff_step 来自 world.budget；H/T 互不替代 ──
+    timed_total = 6
+    timed_protocol = _r201_protocol(timed_total)
+    captured_timed: dict[str, Any] = {}
+    real_run_timed = EpisodeRunner.run_timed
+
+    def _spy_run_timed(self: Any, **kwargs: Any) -> Any:
+        """记录真实 timed Runner 收到的预算与观察/规划期限实参。"""
+        captured_timed.clear()
+        captured_timed.update(kwargs)
+        return real_run_timed(self, **kwargs)
+
+    monkeypatch.setattr(EpisodeRunner, "run_timed", _spy_run_timed)
+    base_config = _make_config()
+    horizon = int(base_config.mpc_config["total_horizon"])
+    assert horizon == 200
+    follow_mpc = {
+        **base_config.mpc_config,
+        "follow_through_steps": 4,
+        "no_follow_through": False,
+    }
+    no_follow_mpc = {**follow_mpc, "no_follow_through": True}
+    timed_cases = [
+        # 无 cap、有效 F=4：timed 主段截止仍 H+F=204（不被 T=6 截断）。
+        (dataclass_replace(base_config, mpc_config=follow_mpc), horizon + 4),
+        # 无 cap、no_follow_through：有效 F=0 → 截止 H=200。
+        (dataclass_replace(base_config, mpc_config=no_follow_mpc), horizon),
+        # 显式 cap 且 B=T=6。
+        (dataclass_replace(base_config, runtime_overrides={"max_steps": 6}), 6),
+        # 显式 cap 且 B=9 > T=6 → 截止截到 T=6。
+        (dataclass_replace(base_config, runtime_overrides={"max_steps": 9}), 6),
+    ]
+    for config, expected_main_cutoff in timed_cases:
+        result = run_v12_episode_impl(
+            config,
+            timing=_r201_timing(),
+            evaluation_protocol=timed_protocol,
+            mpc_controller_cls=_AlwaysActiveTimedController,
+        )
+        report = result.timing_report
+        # 实际预算同源：Runner 实参、报告字段、结果记录一致。
+        assert captured_timed["main_cutoff_step"] == expected_main_cutoff
+        assert report["main_cutoff_step"] == expected_main_cutoff
+        assert (
+            report["effective_parameters"]["main_cutoff_step"]
+            == expected_main_cutoff
+        )
+        # H 与 T 不互相替代：规划期限仍是 H，观察窗口仍是 T。
+        assert captured_timed["plan_deadline_step"] == horizon
+        assert captured_timed["observation_steps"] == timed_total
+        assert captured_timed["max_steps"] == timed_total
+        assert int(result.metrics["total_steps"]) == timed_total
+        assert int(report["effective_parameters"]["total_horizon"]) == horizon
+        assert int(report["observation_steps"]) == timed_total

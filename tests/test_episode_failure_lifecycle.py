@@ -47,6 +47,7 @@ from src.sim.episode.results import (
     finalize_execution_status,
     write_attempt_record,
 )
+from src.sim.episode_runtime import EpisodeBudgetFacts
 
 _NU = 6
 
@@ -647,6 +648,14 @@ class _ImplHarness:
             hit_info=object(),
             physics_snapshot=None,
             total_steps=7,
+            # S2：编排只消费预算事实投影；替身保持 total_steps == B 的生产形状。
+            budget=EpisodeBudgetFacts(
+                total_horizon=7,
+                follow_through_steps=0,
+                requested_cap=None,
+                main_steps=7,
+                legacy_early_max_steps=7,
+            ),
             limits=SimpleNamespace(terminal_exempt_steps=2),
             # B2/S7：impl 用显式执行步长构造普通 run 的时间输入。
             execution=SimpleNamespace(

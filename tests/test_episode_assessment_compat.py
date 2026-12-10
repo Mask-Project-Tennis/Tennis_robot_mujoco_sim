@@ -42,6 +42,7 @@ import src.sim.episode.execution as execution_module
 from src.sim.configuration.types import ResolvedV12Config
 from src.sim.episode.assessment.records import RecoveryOutcome
 from src.sim.episode.evaluation_protocol import EvaluationProtocol
+from src.sim.episode_runtime import EpisodeBudgetFacts
 
 _ROOT = Path(__file__).resolve().parents[1]
 _NQ = 7
@@ -577,6 +578,14 @@ def _fake_prep(
     return SimpleNamespace(
         hit_info=hit_info,
         total_steps=total_steps,
+        # S2：编排只消费预算事实投影；替身保持 total_steps == B 的生产形状。
+        budget=EpisodeBudgetFacts(
+            total_horizon=total_steps,
+            follow_through_steps=0,
+            requested_cap=None,
+            main_steps=total_steps,
+            legacy_early_max_steps=total_steps,
+        ),
         limits=SimpleNamespace(terminal_exempt_steps=20),
         execution=execution,
         physics_snapshot={"fake": "physics-snapshot"},

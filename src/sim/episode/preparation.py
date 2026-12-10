@@ -54,9 +54,10 @@ from src.sim.episode.objective_wiring import prepare_episode_objective
 from src.sim.episode.physics import PhysicsOverride, apply_physics_override
 from src.sim.episode_runtime import (
     UNSET,
+    EpisodeBudgetFacts,
     UnsetType,
     apply_runtime_limits,
-    resolve_requested_execution_cap,
+    resolve_episode_budget_facts,
     resolve_runtime_options,
 )
 from src.sim.v12_robot_adapter import V12RobotBundle, build_v12_robot
@@ -444,8 +445,10 @@ class EpisodePreparation:
         serve_cfg: ``serve`` 配置节副本。
         mpc_cfg: ``mpc`` 配置节副本（含派生阈值写回）。
         cost_cfg: ``cost`` 配置节副本。
-        total_horizon: 主评估段步数。
-        total_steps: 主评估段 + 随挥段总步数。
+        budget: 本回合预算事实（H/F/cap/B 的唯一记录，与 World 同对象透传）。
+        total_horizon: 主评估段步数（投影自 ``budget.total_horizon``）。
+        total_steps: 主段执行预算（正常/未就绪 = ``budget.main_steps``；
+            legacy 不可达早退仍为规划期限 H）。
         workspace_radius: 工作空间半径。
         target_center: 目标中心副本。
         target_offset: 目标偏移。
@@ -468,7 +471,7 @@ class EpisodePreparation:
         hit_direction_source: 随挥方向实际来源标签。
         target_speed: 期望来球反方向速度标量。
         v_hit_at_contact: 期望击球速度向量。
-        follow_through_steps: 随挥步数。
+        follow_through_steps: 有效随挥步数（``budget.follow_through_steps``）。
         racket_speed: 球拍速度阈值。
         ablation_mode: 消融模式字符串。
         need_candidates: 是否需要候选窗口/Tube。
@@ -499,6 +502,7 @@ class EpisodePreparation:
     serve_cfg: dict[str, Any]
     mpc_cfg: dict[str, Any]
     cost_cfg: dict[str, Any]
+    budget: EpisodeBudgetFacts
     total_horizon: int
     total_steps: int
     workspace_radius: float
@@ -563,8 +567,9 @@ class EpisodeWorld:
 
     这一记录只承载"无需任何击打目标知识即可成立"的事实：配置解析/模型
     构建/限位、唯一 RNG 与来球采样、初始物理状态 ``p0_real/v0_real/x0``、
-    主控制截止所需的纯配置派生量（``follow_through_steps``）、以及本回合
-    目标工厂/冻结输入。它必须先于 Target 建立，且不得被 Target 计算改写。
+    主控制截止所需的预算记录（``budget``，其 ``follow_through_steps`` 为有效
+    随挥步数）、以及本回合目标工厂/冻结输入。它必须先于 Target 建立，且不得
+    被 Target 计算改写。
 
     Attributes:
         config: 已解析并应用运行时限位覆盖的配置。
@@ -587,8 +592,9 @@ class EpisodeWorld:
         serve_cfg: ``serve`` 配置节副本。
         mpc_cfg: ``mpc`` 配置节副本（Target 阶段派生阈值不回写本记录）。
         cost_cfg: ``cost`` 配置节副本。
-        total_horizon: 主评估段步数。
-        total_steps: 主评估段步数（不含随挥；组合阶段按 Target/配置扩展）。
+        budget: 本回合预算事实（H/F/cap/B 的唯一记录，在此一次构造）。
+        total_horizon: 主评估段步数（投影自 ``budget.total_horizon``）。
+        total_steps: 主评估段步数（旧 World 语义恒为 H，不含随挥）。
         workspace_radius: 工作空间半径。
         target_center: 目标中心副本。
         target_offset: 目标偏移。
@@ -608,7 +614,7 @@ class EpisodeWorld:
         p0_real: 应用球速扰动后的环境实际初态位置。
         v0_real: 应用球速扰动后的环境实际初态速度。
         x0: 初始状态向量（前 NQ 为 ``init_q``）。
-        follow_through_steps: 主段之后的受控随挥步数（纯配置派生）。
+        follow_through_steps: 主段之后的受控随挥步数（``budget.follow_through_steps``）。
     """
 
     config: ResolvedV12Config
@@ -631,6 +637,7 @@ class EpisodeWorld:
     serve_cfg: dict[str, Any]
     mpc_cfg: dict[str, Any]
     cost_cfg: dict[str, Any]
+    budget: EpisodeBudgetFacts
     total_horizon: int
     total_steps: int
     workspace_radius: float
@@ -839,7 +846,13 @@ def prepare_episode_world(
     serve_cfg = dict(config.serve_config)
     mpc_cfg = dict(config.mpc_config)
     cost_cfg = dict(config.cost_config)
-    total_horizon = int(mpc_cfg.get("total_horizon", 200))
+    # S1：runtime 覆盖已应用、mpc 配置副本已建立之后一次构造预算事实；
+    # H/F/cap 的换算只发生在工厂内，本函数之后只投影记录字段。
+    budget = resolve_episode_budget_facts(
+        mpc_config=mpc_cfg,
+        runtime=runtime,
+    )
+    total_horizon = budget.total_horizon
     workspace_radius = float(config.workspace_radius)
     target_center = np.asarray(config.target_center, dtype=np.float64).copy()
     target_offset = float(config.target_offset)
@@ -962,12 +975,7 @@ def prepare_episode_world(
     p0 = np.asarray(p0, dtype=np.float64).copy()
     v0 = np.asarray(v0, dtype=np.float64).copy()
 
-
-    # 跟随段步数是纯配置派生控制事实（到期发球与主控制截止不依赖 Target）。
-    if bool(mpc_cfg.get("no_follow_through", False)):
-        follow_through_steps = 0
-    else:
-        follow_through_steps = int(mpc_cfg.get("follow_through_steps", 0) or 0)
+    # 跟随段步数等预算派生事实已由 ``budget`` 一次算定，本处不再重复计算 F。
 
     # ── 2b. 球速耦合扰动与初始物理状态（World 事实，不消费 RNG）──────────
     if abs(ball_speed_perturb_value) > 0.01:
@@ -1009,6 +1017,7 @@ def prepare_episode_world(
         serve_cfg=serve_cfg,
         mpc_cfg=mpc_cfg,
         cost_cfg=cost_cfg,
+        budget=budget,
         total_horizon=total_horizon,
         total_steps=total_horizon,
         workspace_radius=workspace_radius,
@@ -1033,7 +1042,7 @@ def prepare_episode_world(
         p0_real=np.asarray(p0_real, dtype=np.float64).copy(),
         v0_real=np.asarray(v0_real, dtype=np.float64).copy(),
         x0=np.asarray(x0, dtype=np.float64),
-        follow_through_steps=int(follow_through_steps),
+        follow_through_steps=budget.follow_through_steps,
     )
 
 
@@ -1288,30 +1297,6 @@ def _legacy_unreachable_preparation(world: EpisodeWorld) -> EpisodePreparation:
     return EpisodePreparation(**kwargs)
 
 
-def _resolve_main_steps_budget(world: EpisodeWorld) -> int:
-    """解析本回合主段实际执行预算（S2/A2 配置→准备的唯一换算点）。
-
-    显式 ``execution.max_steps``（已进入 World.runtime）优先，否则沿用旧
-    ``H + 有效随挥步数`` 公式。``no_follow_through=true`` 时有效随挥为 0，
-    与 Runner 实际执行口径一致；本函数不修改规划时域 ``H``。
-
-    Args:
-        world: 准备阶段 World 事实（含已解析/应用的 runtime 覆盖）。
-
-    Returns:
-        主段执行步数上限（正整数）。
-    """
-    requested = resolve_requested_execution_cap(world.runtime)
-    if requested is not None:
-        return int(requested)
-    follow_through = (
-        0
-        if bool(world.mpc_cfg.get("no_follow_through", False))
-        else int(world.follow_through_steps)
-    )
-    return int(world.total_horizon) + follow_through
-
-
 def prepare_ball_state_unavailable(world: EpisodeWorld) -> EpisodePreparation:
     """构造球状态未就绪时的“半可用”准备（R1-02）。
 
@@ -1319,7 +1304,8 @@ def prepare_ball_state_unavailable(world: EpisodeWorld) -> EpisodePreparation:
     ``v0_real``/``x0``/``follow_through_steps`` 全部保留，``hit_info`` 保持
     缺省 ``None``。结果层据此输出 ``ball_state_unavailable`` 零执行事实，
     不把“球状态还没就绪”误判为“球不可达”，也不写零初态/假安全值。
-    ``total_steps`` 取本回合实际主段预算（显式 cap 优先，否则旧 H+F）。
+    ``total_steps`` 取 ``world.budget.main_steps``（显式 cap 优先，否则旧 H+F）。
+    ``budget`` 与 World 是同一对象。
 
     Args:
         world: 准备阶段 World 事实。
@@ -1330,7 +1316,7 @@ def prepare_ball_state_unavailable(world: EpisodeWorld) -> EpisodePreparation:
     kwargs: dict[str, Any] = {
         item.name: getattr(world, item.name) for item in fields(world)
     }
-    kwargs["total_steps"] = _resolve_main_steps_budget(world)
+    kwargs["total_steps"] = world.budget.main_steps
     return EpisodePreparation(**kwargs)
 
 
@@ -1345,9 +1331,9 @@ def compose_episode_preparation(
     顺序与旧 ``prepare_episode`` 完全一致：Target 成功后第二次
     ``bundle.reset()``（RM65 补左臂）→ ``update_kinematics`` →
     ``set_ball_state(p0_real, v0_real)`` → 写回 near/far 阈值副本 → 汇总
-    ``total_steps = total_horizon + follow_through_steps``；若配置显式给出
-    ``execution.max_steps``，``total_steps`` 改取该执行上限（规划时域
-    ``total_horizon`` 字段不变）。不可达时走旧早退复现，不执行第二次 reset。
+    ``total_steps = world.budget.main_steps``（显式 cap 优先，否则 H + 有效
+    随挥；规划时域 ``total_horizon`` 字段不变）。不可达时走旧早退复现，
+    不执行第二次 reset。
 
     Args:
         world: 准备阶段 World 事实。
@@ -1388,8 +1374,8 @@ def compose_episode_preparation(
         }
     )
     kwargs["mpc_cfg"] = mpc_cfg
-    # S2/A2：显式 execution.max_steps 优先，否则旧 H+有效随挥；H 字段不变。
-    kwargs["total_steps"] = _resolve_main_steps_budget(world)
+    # S1：主段预算直接投影 World 的预算记录；H 字段保持不变。
+    kwargs["total_steps"] = world.budget.main_steps
     return EpisodePreparation(**kwargs)
 
 

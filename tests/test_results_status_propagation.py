@@ -26,6 +26,7 @@ import pytest
 
 from src.sim.artifacts.snapshot import write_episode_artifacts
 from src.sim.episode.results import _inject_execution_status, build_result
+from src.sim.episode_runtime import EpisodeBudgetFacts
 from src.sim.v12_config import resolve_v12_config
 
 # RM65 运动链的 6 个右臂关节名（仅用于结果对象的 joint_names 字段）。
@@ -161,6 +162,14 @@ def _make_prep() -> SimpleNamespace:
         robot_id="rm65",
         dt=0.005,
         total_steps=2,
+        # S2：编排只消费预算事实投影；替身保持 total_steps == B 的生产形状。
+        budget=EpisodeBudgetFacts(
+            total_horizon=2,
+            follow_through_steps=0,
+            requested_cap=None,
+            main_steps=2,
+            legacy_early_max_steps=2,
+        ),
         k_hit_total=2,
         p_hit=np.zeros(3, dtype=np.float64),
         v_ball_hit=np.zeros(3, dtype=np.float64),

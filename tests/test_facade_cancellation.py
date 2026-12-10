@@ -48,6 +48,7 @@ from src.sim.episode.assessment import recovery as _recovery_module
 from src.sim.episode.evaluation_protocol import EvaluationProtocol
 from src.sim.episode.execution import run_v12_episode_impl
 from src.sim.episode.results import finalize_execution_status
+from src.sim.episode_runtime import EpisodeBudgetFacts
 from src.sim.v12_episode import run_v12_episode
 
 
@@ -227,6 +228,15 @@ class _ImplFakes:
             hit_info=object(),
             physics_snapshot=None,
             total_steps=6,
+            # S2：编排只消费预算事实投影；替身保持 total_steps == B 的生产形状
+            # （显式 cap=6 使 H=6/F=2 下 main_steps 可被唯一工厂精确产出）。
+            budget=EpisodeBudgetFacts(
+                total_horizon=6,
+                follow_through_steps=2,
+                requested_cap=6,
+                main_steps=6,
+                legacy_early_max_steps=8,
+            ),
             limits=SimpleNamespace(terminal_exempt_steps=0),
             # S7：真实 impl 把 prep.execution.dt 作为 simulation_dt 显式交给普通 run。
             execution=SimpleNamespace(

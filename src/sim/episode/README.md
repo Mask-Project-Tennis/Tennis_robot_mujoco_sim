@@ -157,8 +157,9 @@ B1 撤掉执行组件对 `MPCController` 的对象依赖：`SimComponent.__init_
 - **timed 首响应用工厂**：`EpisodeRunner.run_timed(response=None,
   first_response_factory=...)` 在感知模式下等首个合法完整估计再一次性构造
   `InitialResponse`（`origin_step=n`、`start_runtime_s=L+n·dt`，`n>=H` 不再启动
-  新准备）；发球沿用原 `W`/`D0` 虚拟时钟合同，规划截止 `L+H·dt`、主段截止
-  `L+(H+F)·dt`、观察截止 `L+T·dt` 不因晚就绪改变；`W=None` 且速度只能发球后
+  新准备）；发球沿用原 `W`/`D0` 虚拟时钟合同，规划截止 `L+H·dt`、主段截止按
+  timed 模式预算投影（cap 只作上限）、观察截止 `L+T·dt` 不因晚就绪改变；`W=None`
+  且速度只能发球后
   获得时不自等，返回 `no_usable_initial_plan` 并以
   `initial_estimate_requires_serving` 说明。
 - **感知时域（R1-01）**：显式 timing 的虚拟运行时刻 `r = W + n·dt` 只用于
@@ -237,6 +238,35 @@ B1 撤掉执行组件对 `MPCController` 的对象依赖：`SimComponent.__init_
   `observe`/查询一次并以同一读取结果兼作估计能力判定与首快照；完整读取时刻
   合同见 [src/ilqt/README.md §感知与噪声](../../ilqt/README.md#感知与噪声规划层上游输入)。
 
+## 回合预算事实（S1–S3）
+
+- **事实所有者**：`src/sim/episode_runtime.py` 中的冻结标量记录
+  `EpisodeBudgetFacts` 与唯一构造函数 `resolve_episode_budget_facts`（复用既有
+  cap 解析/校验，不新增阈值）。`prepare_episode_world` 在运行时限位覆盖应用后
+  **一次**构造预算；`EpisodeWorld` / `EpisodePreparation` 的必填 `budget` 字段
+  是**同一对象**交接，不携带可变配置引用，也不提供 `None` 缺省或“缺字段猜配置”
+  的回退。
+- **消费方式**：编排（`execution.py`）只读预算记录的模式投影——普通主段预算、
+  timed 主段截止、普通早退历史报告值——并在结果层调用中传显式整数。
+  `assembly.py` 只在恢复窗初值处读取 `prep.budget.main_steps`，随后仍按评价实际
+  预算更新。结果层（`results.py`）只投影已准备事实或调用方传入的整数。
+- **真实模式差异**：H 是规划期限，不因执行上限改变；B 来自显式 cap，否则由 H 与
+  有效随挥步数构成，cap 只作上限、不是强制执行长度。普通与 timed 对观察窗口 T 的
+  使用不同：普通主段预算在 T 存在时取两者较小值，timed 主段截止只在显式 cap 存在
+  时与 T 取小，无 cap 时 T 只限定观察窗口。N 是真实已执行步数，只能来自执行记录，
+  不能用 B、T 或轨迹数组长度替代。
+- **旧报告值限制**：`legacy_early_max_steps` 是普通早退（不可达 / 球状态未就绪 /
+  准备返回边界早退）结果中 `episode.max_steps` 的**历史展示值**：规划期限与配置
+  原始随挥步数之和，不因 `no_follow_through` 归零，也**不是本次实际执行预算**。
+  本项保留旧 JSON 数值并显式命名；修正该历史口径属于独立行为变更。
+- **直接 builder 合同**：三个早退公开 builder 保留
+  `main_budget: int | None = None` 签名，缺省时只投影
+  `prep.budget.legacy_early_max_steps`（不读配置/协议、不解释 cap）；正常
+  `build_result` 缺省仍投影 `prep.total_steps`（旧直接调用合同）。私有
+  `_unreachable_result` 的 `main_budget` 为必填整数，结果层不再从配置推算预算。
+  生产编排的全部结果调用均显式传整数；`V12EpisodeResult` 的 JSON 键、类型、失败
+  原因与零执行事实不变，也不新增预算对象进产物。
+
 ## T1 评价协议（`assessment/` / `evaluation.py` facade / `physics.py`）
 
 - 评价实现已拆分到 `assessment/`：记录类型（records）、纯评分
@@ -248,9 +278,9 @@ B1 撤掉执行组件对 `MPCController` 的对象依赖：`SimComponent.__init_
   `cancellation` 四个可选参数（facade 旧签名逐字保留、只在其后追加）：前三者全为 `None`
   时保持 legacy 行为；`cancellation` 是协作式取消令牌（`None` 表示不可取消），
   与评价模式正交，且在 runner/击打后/恢复各协作边界优先于软超时。
-- 评价模式主段预算取 `min(prep.total_steps, protocol.total_steps)`：准备阶段按
-  真实击球时域 + 随挥算出的预算不得被协议总步数放大，协议总步数只作上限；
-  同时把安全器 `k_hit_remaining` 设为 `int(protocol.k_hit_remaining)` 并接线
+- 评价模式主段预算由准备预算事实按普通投影得到（评价观察窗口只作上限）：准备
+  阶段按真实击球时域 + 有效随挥确定的预算不得被协议总步数放大，协议总步数只作
+  上限；同时把安全器 `k_hit_remaining` 设为 `int(protocol.k_hit_remaining)` 并接线
   到 `assembly.safety`；若 `k_hit_remaining <= terminal_exempt_steps` 抛
   `ValueError`（评价路径全程禁用终段速度豁免；B5/S12 D-002）。主段
   `runner.run(max_steps=<该预算>)`；安全拒绝后不再推进物理步；只有正常
@@ -328,8 +358,8 @@ B1 撤掉执行组件对 `MPCController` 的对象依赖：`SimComponent.__init_
   （`src/ilqt/strategies/follow_through.py`）。配置
   `follow_through_steps=80` 时索引 80 仍输出随挥控制、索引 81 才结束
   （`is_done(80)==False`、`is_done(81)==True`，共可输出索引 `0..80`）。
-- 晚触发预算截断：主段预算沿用 `prep.total_steps = total_horizon +
-  follow_through_steps`（评价模式再与 `protocol.total_steps` 取小）。直到
+- 晚触发预算截断：主段预算来自准备阶段的预算事实（无 cap 时为规划期限 + 有效
+  随挥，评价模式再与协议观察窗口取小；cap 只作上限）。直到
   horizon 才强制触发随挥时，预算 `horizon+80` 只能容纳索引 `0..79`；
   planned 模式在 `k_hit<=1` 时提前触发（早于 horizon）即可容纳索引 80。E2a
   保持原预算截断语义，不宣称“80 步随挥一定完整”，也不修改结束比较符、预算或
@@ -643,6 +673,7 @@ B5/S12 起 R1D 评价分支的默认评分合同是 `r1d_protocol_scoring_v3`；
 |------------|-----------|------|
 | `bundle` / `execution` / `planning` | `EpisodePreparation` | 组装、运行、指标阶段只持有引用，不重建 |
 | RNG（`np.random.default_rng`） | `EpisodePreparation` | **只创建一次**；准备阶段消费次数/顺序与旧实现一致，后续阶段不得新增采样 |
+| `EpisodeBudgetFacts`（`budget`） | `prepare_episode_world` 构造的 `EpisodeWorld` | 冻结标量记录，World 一次构造；Prep 同对象交接，编排只读模式投影，结果层只投影显式整数或准备事实 |
 | `x0` / `p0_real` / `v0_real` | `EpisodePreparation` | 组装阶段写入 SimComponent histories 时使用副本 |
 | `mpc` / `perception` / `safety` / `sim_component` / `runner` | `EpisodeAssembly` | `runner.run` 由编排层调用，阶段内不重复创建 |
 | `SimComponent` 本步 prepared 目标/相位 | `EpisodeRunner` → `SimComponent.prepare_execution_step` | 每步一次，`execute` 消费后失效；执行端只保存只读引用与标量，不复制数组、不反查控制器 |
@@ -684,6 +715,17 @@ assembly/MPC/runner、不进入首次规划与不可达判定；②不可达早�
   判定的步运行）。
 - **`results.build_early_stop_result` 新增稳定入口**：只接受 `timed_out`/`cancelled`
   两种 cause，由 `execution.py` 在 prepare 返回边界命中取消/超时时调用。
+- **回合预算事实与准备字段**（S1/S2，见 §回合预算事实）：`EpisodeBudgetFacts` /
+  `resolve_episode_budget_facts` 定义在 `src/sim/episode_runtime.py`；
+  `EpisodeWorld` / `EpisodePreparation` 新增必填 `budget` 字段（同一对象交接，
+  无 `None` 缺省、无配置回退）；`_resolve_main_steps_budget`、
+  `_resolve_unassembled_main_budget` 与编排内的内联预算换算已删除，原安全准入
+  职责保留为 `_configure_evaluation_safety`。
+- **结果层预算参数合同**（S3）：三个早退公开 builder（不可达 / 球状态未就绪 /
+  准备边界早退）保留 `main_budget: int | None = None` 签名，缺省只投影
+  `prep.budget.legacy_early_max_steps`；正常 `build_result` 缺省仍投影
+  `prep.total_steps`；私有 `_unreachable_result.main_budget` 必填且不再从配置
+  推算。生产调用全部显式传整数，直调方按自身语义传值或缺省。
 - **主控制段的 history/记录行口径（MC-33）**：生产装配 `assemble_episode` 会先为三类含初始状态的
   history 播种一帧：`X_history[0]`（`prep.x0`）、`ball_pos_history[0]`/`ball_vel_history[0]`
   （环境实际初态 `p0_real`/`v0_real`，见 `hooks._seed_ball_history`），并置
@@ -771,8 +813,9 @@ assembly/MPC/runner、不进入首次规划与不可达判定；②不可达早�
    早退/组装/首次规划之前，用同一绝对 deadline 与取消令牌（取消优先）判定终态；
    命中经 `build_early_stop_result` 返回 `timed_out`/`cancelled`，不构造
    assembly/MPC/runner、不伪造轨迹与停止次数，只保留 prepare 已形成的事实。
-5. 评价模式正常可达路径：`prepare` → `assemble` → `runner.run(max_steps=min(
-   prep.total_steps, 协议总步数))` → `run_recovery_hold` → `evaluate_episode`
+5. 评价模式正常可达路径：`prepare` → `assemble` →
+   `runner.run(max_steps=<普通模式预算投影>)`（评价观察窗口只作上限）→
+   `run_recovery_hold` → `evaluate_episode`
    → `build_result`；`run_post_hit` 不得被评价分支调用；主段/恢复段异常直接
    穿透，不构造结果、不进入评分。
 6. 评价模式下 `prepare` 判定不可达（`prep.hit_info is None`）是合法早退：
@@ -796,6 +839,8 @@ assembly/MPC/runner、不进入首次规划与不可达判定；②不可达早�
 
 ```bash
 python -m pytest tests/test_episode_decomposition.py tests/test_episode_runner.py tests/test_r1d_tuning_evaluation.py -q
+# S1/S3 预算事实纯规则矩阵与结果层直接 builder 投影
+python -m pytest tests/test_episode_budget.py -q
 python -m pytest tests/test_r1d_tuning_schema.py tests/test_r1d_tuning_evaluation.py \
   tests/test_r1d_tuning_evaluation_boundaries.py tests/test_r1d_tuning_worker_numerical.py \
   tests/test_r1d_tuning_scheduler.py tests/test_r1d_tuning_results.py -q

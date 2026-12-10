@@ -1569,7 +1569,9 @@ def assemble_episode(
     from src.ilqt.components.predictive_safety import RecoveryWindow
     from src.sim.episode.post_hit import _POST_HIT_STEPS
 
-    recovery_window_state: dict[str, int] = {"max_steps": int(prep.total_steps)}
+    recovery_window_state: dict[str, int] = {
+        "max_steps": int(prep.budget.main_steps)
+    }
 
     def _update_recovery_window(ctx: object) -> None:
         # 兼容只实现两步 filter 协议的最小安全替身：真实

@@ -83,7 +83,6 @@ from src.sim.episode.types import V12EpisodeResult
 from src.sim.episode_runtime import (
     UNSET,
     UnsetType,
-    resolve_requested_execution_cap,
     resolve_runtime_options,
 )
 from src.sim.v12_robot_adapter import V12RobotBundle, build_v12_robot
@@ -742,16 +741,22 @@ def _prepare_perception_episode(
     ``no_ball``/``ball_state_unavailable`` 零执行口径返回；不伪造
     ``ball_unreachable`` 或安全证据。
 
-    ``evaluation_protocol`` 只作为预算事实流入：未就绪的零执行/早退结果与
-    正常评价回合使用同一个 :func:`_resolve_unassembled_main_budget`，因此
-    评价回合记录 ``min(B, T)`` 实际主段预算，而不是未生效的请求 B。无评价
-    协议、无显式 cap 时仍返回 ``None``，结果层保持旧 ``H+F`` 公式。
+    ``evaluation_protocol`` 只提供观察窗口 T 事实：未就绪的零执行/早退结果
+    消费 ``prep.budget.ordinary_early_max_steps(T)``，与正常评价回合的
+    ``ordinary_main_steps(T)`` 同源，因此评价回合记录 ``min(B, T)`` 实际主段
+    预算，而不是未生效的请求 B。无评价协议、无显式 cap 时按 legacy 早退
+    口径 ``H + 原始随挥`` 显式写回结果层（不再是 ``None`` 缺省）。
 
     Returns:
         ``(prep, perception, initial_ball_estimate, unready_result)``：
         ``unready_result`` 非 None 表示应直接返回的早退结果；此时 ``prep``
         为 legacy 物理快照准备，其余字段保留可读取事实。
     """
+    observation_steps = (
+        int(evaluation_protocol.total_steps)
+        if evaluation_protocol is not None
+        else None
+    )
     world = prepare_episode_world(
         config,
         always_collision=always_collision,
@@ -792,8 +797,10 @@ def _prepare_perception_episode(
                         if early_stop_unready == "timed_out"
                         else "cancelled"
                     ),
-                    main_budget=_resolve_unassembled_main_budget(
-                        unavailable_prep, evaluation_protocol
+                    main_budget=(
+                        unavailable_prep.budget.ordinary_early_max_steps(
+                            observation_steps
+                        )
                     ),
                 ),
             )
@@ -815,8 +822,10 @@ def _prepare_perception_episode(
                     "stop_reason": "no_ball",
                     "unsafe": False,
                 },
-                main_budget=_resolve_unassembled_main_budget(
-                    unavailable_prep, evaluation_protocol
+                main_budget=(
+                    unavailable_prep.budget.ordinary_early_max_steps(
+                        observation_steps
+                    )
                 ),
             ),
         )
@@ -895,32 +904,28 @@ def _prepare_episode_inputs(
     return prep, None, None, None
 
 
-def _resolve_main_budget(
+def _configure_evaluation_safety(
     prep: EpisodePreparation,
     evaluation_protocol: EvaluationProtocol | None,
     assembly: EpisodeAssembly,
-) -> int:
-    """解析本回合主段步数预算（评价模式禁用终段豁免）。
+) -> None:
+    """把评价协议的安全事实写入已装配对象（评价全程禁用终段豁免）。
 
-    评价模式：主段预算沿用准备阶段已算好的
-    ``total_steps = total_horizon + follow_through_steps``，只与协议总步数
-    取较小者。不能把主段扩成协议总步数：禁用随挥时真实 MPC 在规划时域结束
-    后只会走 fallback，扩预算会让它一直 fallback 到总预算耗尽（E0/F01）；
-    剩余预算由 ``run_recovery_hold`` 填到协议总步数。D-002：评价协议必须
-    真实生效——``k_hit_remaining`` 不再被 ``99`` 硬编码下限静默掩盖；评价
-    全程禁止终段豁免，因此它必须严格大于准备阶段的终段豁免步数，否则协议
-    约束与执行语义互相矛盾，直接拒绝。
+    无评价协议时 no-op。有协议时：``k_hit_remaining`` 必须严格大于准备阶段
+    的终段豁免步数，否则协议约束与执行语义互相矛盾，直接拒绝；通过后把
+    协议值写入 ``assembly.safety``。主段预算不在此函数内解析——普通/早退/
+    timed 的主段预算统一由 ``prep.budget``/``world.budget`` 的纯投影决定。
 
     Args:
-        prep: 准备快照（提供主段预算、终段豁免与限位事实）。
-        evaluation_protocol: 评价协议；None 时走普通路径。
+        prep: 准备快照（提供终段豁免步数事实）。
+        evaluation_protocol: 评价协议；None 时保持普通路径行为。
         assembly: 已装配对象（评价模式写入 ``safety.k_hit_remaining``）。
 
-    Returns:
-        主段最大物理步数。
+    Raises:
+        ValueError: 协议 ``k_hit_remaining`` 不大于终段豁免步数。
     """
     if evaluation_protocol is None:
-        return int(prep.total_steps)
+        return
     k_hit = int(evaluation_protocol.k_hit_remaining)
     terminal_exempt = int(prep.limits.terminal_exempt_steps)
     if k_hit <= terminal_exempt:
@@ -930,58 +935,6 @@ def _resolve_main_budget(
             f"({terminal_exempt})，评价全程禁止终段豁免"
         )
     assembly.safety.k_hit_remaining = k_hit
-    return min(int(prep.total_steps), int(evaluation_protocol.total_steps))
-
-
-def _resolve_unassembled_main_budget(
-    prep: EpisodePreparation,
-    evaluation_protocol: EvaluationProtocol | None,
-) -> int | None:
-    """在装配/运行之前解析本回合实际主段预算（早退与零执行结果共用）。
-
-    规则与 :func:`_resolve_main_budget` 相同：显式 ``execution.max_steps``
-    优先，否则沿用旧 ``H + 有效随挥步数``；评价回合再取 ``min(B, T)``。
-    未显式给 cap 且无评价协议时返回 ``None``，让结果层沿用旧 ``H+F``
-    字面量，保证旧产物字节不变。
-
-    Args:
-        prep: 准备快照（优先读取其已解析 runtime；测试替身可缺字段）。
-        evaluation_protocol: 评价协议；None 表示普通路径。
-
-    Returns:
-        实际主段预算；``None`` 表示保留旧结果层公式。
-    """
-    runtime = getattr(prep, "runtime", None)
-    cap = resolve_requested_execution_cap(
-        runtime if isinstance(runtime, Mapping) else None
-    )
-    if cap is None and evaluation_protocol is None:
-        return None
-    if cap is not None:
-        budget = int(cap)
-    else:
-        # 配置存在时按 H+有效F 计算；测试替身只提供 total_steps 时直接沿用。
-        config = getattr(prep, "config", None)
-        mpc_cfg = (
-            dict(getattr(config, "mpc_config", None) or {})
-            if config is not None
-            else {}
-        )
-        if mpc_cfg:
-            follow = (
-                0
-                if bool(mpc_cfg.get("no_follow_through", False))
-                else int(mpc_cfg.get("follow_through_steps", 0) or 0)
-            )
-            budget = int(mpc_cfg.get("total_horizon", 200)) + follow
-        else:
-            budget = int(getattr(prep, "total_steps", 0) or 0)
-    # 早退测试可能用非协议占位对象（不读取任何协议字段）；只有协议确实
-    # 提供 total_steps 时才取 min(B,T)。
-    protocol_total = getattr(evaluation_protocol, "total_steps", None)
-    if protocol_total is not None:
-        budget = min(budget, int(protocol_total))
-    return int(budget)
 
 
 def run_v12_episode_impl(
@@ -1029,9 +982,10 @@ def run_v12_episode_impl(
         dq_max_fraction: 关节位置增量上限分数覆盖。
         ball_initial_state: 显式来球初态 ``(p0, v0)``；提供时跳过发球抽样。
         evaluation_protocol: 调参评价协议；提供时启用评价流程。主段预算取
-            ``min(prep.total_steps, protocol.total_steps)``（准备阶段预算优先，
-            不能把主段扩成协议总步数），正常结束（``mpc_done`` / ``max_steps``）
-            后由恢复保持填到协议总步数。
+            准备阶段预算事实的 ``ordinary_main_steps(T)``（评价回合为
+            ``min(B, T)``，准备阶段预算优先，不能把主段扩成协议总步数），
+            正常结束（``mpc_done`` / ``max_steps``）后由恢复保持填到协议
+            总步数。
         physics_override: P3 执行侧物理覆盖；规划模型保持标称。
         soft_deadline_s: 主段软 deadline（秒）；``None`` 时读 worker 专用环境
             变量 ``R1D_SOFT_DEADLINE_S``。折算为绝对 ``time.monotonic()``
@@ -1142,6 +1096,13 @@ def run_v12_episode_impl(
         raise
     if unready_result is not None:
         return unready_result
+    # S2/A2：普通/早退/不可达路径的预算统一从准备阶段预算事实投影；评价
+    # 协议只提供观察窗口 T，不再参与预算公式本身。
+    observation_steps = (
+        int(evaluation_protocol.total_steps)
+        if evaluation_protocol is not None
+        else None
+    )
     # R3-05：prepare 返回后立即用同一个绝对 deadline 与取消令牌判定终态
     # （取消优先于超时）。命中则在不可达早退、组装与首次规划之前返回锁存
     # 结果：不构造 assembly/MPC/runner/post_hit，不伪造轨迹与停止次数；保留
@@ -1164,9 +1125,7 @@ def run_v12_episode_impl(
             safety_evidence=_finalize_unreachable_safety_evidence(prep),
             evaluation_skipped_reason=evaluation_skipped_reason,
             objective_evidence=_objective_evidence_snapshot(objective_evidence),
-            main_budget=_resolve_unassembled_main_budget(
-                prep, evaluation_protocol
-            ),
+            main_budget=prep.budget.ordinary_early_max_steps(observation_steps),
         )
     if prep.hit_info is None:
         unreachable_eval = (
@@ -1186,9 +1145,7 @@ def run_v12_episode_impl(
             physics_snapshot=prep.physics_snapshot,
             safety_evidence=unreachable_safety,
             objective_evidence=_objective_evidence_snapshot(objective_evidence),
-            main_budget=_resolve_unassembled_main_budget(
-                prep, evaluation_protocol
-            ),
+            main_budget=prep.budget.ordinary_early_max_steps(observation_steps),
         )
 
     # 感知模式复用准备阶段已构造的同一感知组件（同一门控/RNG 相位），
@@ -1206,7 +1163,10 @@ def run_v12_episode_impl(
     )
 
     # ── 9. 运行回合（旧 L984-998）──────────────────────────────────────
-    max_steps = _resolve_main_budget(prep, evaluation_protocol, assembly)
+    # S2/A2：主段预算只由准备阶段的预算事实投影决定（评价回合取 min(B,T)），
+    # 评价协议的安全约束（k_hit/终段豁免）在同一步、Runner 之前原地配置。
+    max_steps = prep.budget.ordinary_main_steps(observation_steps)
+    _configure_evaluation_safety(prep, evaluation_protocol, assembly)
 
     # T5：把本回合真正生效的主段预算写入装配的有限恢复窗口状态；主段 hook
     # 每步据此生成剩余的 main+post_hit 预算（不在组件层复制 270/20 常量）。
@@ -2414,17 +2374,10 @@ def _run_timed_v12_episode(
         robot_builder=robot_builder,
     )
     observation_steps = int(evaluation_protocol.total_steps)
-    # S2/A2：显式执行上限时 timed 主段截止取 min(B,T)，否则保持旧 H+F；
-    # 规划期限 H 与观察窗口 T 不在本行改变（plan_deadline_step 仍传 H）。
-    requested_execution_cap = resolve_requested_execution_cap(world.runtime)
-    if requested_execution_cap is not None:
-        main_cutoff_step = min(
-            int(requested_execution_cap), observation_steps
-        )
-    else:
-        main_cutoff_step = int(
-            world.total_horizon + world.follow_through_steps
-        )
+    # S2/A2：timed 主段截止是预算事实的纯投影：无显式 cap 时保持旧 H+有效F
+    # （不因 T 截断），有 cap 时取 min(B,T)。规划期限 H 与观察窗口 T 不在
+    # 本行改变（plan_deadline_step 仍传 H，observation_steps/max_steps 仍传 T）。
+    main_cutoff_step = world.budget.timed_main_steps(observation_steps)
     early_stop = _resolve_prepare_early_stop(deadline_monotonic, cancellation)
     if early_stop is not None:
         legacy_prep = _legacy_unreachable_preparation(world)

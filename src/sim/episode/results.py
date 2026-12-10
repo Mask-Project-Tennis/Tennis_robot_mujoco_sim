@@ -1064,7 +1064,7 @@ def _unreachable_result(
     objective_inputs: Any = None,
     objective_evidence: Mapping[str, Any] | None = None,
     run_metrics: Mapping[str, Any] | None = None,
-    main_budget: int | None = None,
+    main_budget: int,
 ) -> V12EpisodeResult:
     """构造早退结果（不可达 / prepare 边界到期或取消共用同一 metrics 字面量）。
 
@@ -1091,8 +1091,8 @@ def _unreachable_result(
         objective_evidence: 可选的目标/recorder 证据快照（中性 mapping，T8）；
             非 ``None`` 时冻结为 ``metrics["objective"]`` 随结果携带，缺省
             ``None`` 不写键以保持旧产物字节不变。
-        main_budget: S2/A2 本回合实际主段执行预算（评价回合为 min(B,T)）；
-            ``None``（默认）时沿用旧 ``H+F`` 早退公式，保证旧产物字节不变。
+        main_budget: 本回合实际主段执行预算（评价回合为 min(B,T)），由调用方
+            显式投影后传入（S3 起为必填，结果层不再从配置推算）。
     """
     nq = int(execution.NQ)  # type: ignore[attr-defined]
     nx = int(execution.NX)  # type: ignore[attr-defined]
@@ -1298,13 +1298,8 @@ def _unreachable_result(
 
     if str(bundle.robot_id) != "rm65":
         side = str(bundle.joint_names[0]).split("_", 1)[0]
-        if main_budget is not None:
-            # S2/A2：早退/零执行结果同样记录本回合实际主段预算。
-            actual_max_steps = int(main_budget)
-        else:
-            actual_max_steps = int(
-                config.mpc_config.get("total_horizon", 200)
-            ) + int(config.mpc_config.get("follow_through_steps", 0) or 0)
+        # S3：早退/零执行结果只记录调用方投影的实际主段预算，不再读配置推算。
+        actual_max_steps = int(main_budget)
         artifact = _r1d_artifact_metadata(
             config,
             bundle,
@@ -1408,10 +1403,18 @@ def build_unreachable_result(
         run_metrics: 已进入执行的真实运行指标（R3-02）；非 None 时按白名单
             合并真实总步数/停止原因/规划错误/取消超时等终态事实，并按真实
             终态归一 ``status``/``failure_reason``，不伪造 ``ball_unreachable``。
+        main_budget: 本回合实际主段执行预算；缺省（``None``）时只投影
+            ``prep.budget.legacy_early_max_steps``（历史早退报告值），不读
+            配置/协议、不解释 cap。
 
     Returns:
         :class:`V12EpisodeResult`。
     """
+    actual_main_budget = (
+        main_budget
+        if main_budget is not None
+        else prep.budget.legacy_early_max_steps
+    )
     return _unreachable_result(
         config=prep.config,
         bundle=prep.bundle,
@@ -1431,7 +1434,7 @@ def build_unreachable_result(
         objective_inputs=getattr(prep, "objective_inputs", None),
         objective_evidence=objective_evidence,
         run_metrics=run_metrics,
-        main_budget=main_budget,
+        main_budget=actual_main_budget,
     )
 
 
@@ -1460,10 +1463,17 @@ def build_ball_state_unavailable_result(
             不伪造安全通过。
         run_metrics: 真实零执行事实（``stop_reason="no_ball"`` 等）；按
             白名单合并，不伪造轨迹/规划事实。
+        main_budget: 本回合实际主段执行预算；缺省（``None``）时只投影
+            ``prep.budget.legacy_early_max_steps``（历史早退报告值）。
 
     Returns:
         :class:`V12EpisodeResult`（零步、无轨迹、保留真实初始球/臂状态）。
     """
+    actual_main_budget = (
+        main_budget
+        if main_budget is not None
+        else prep.budget.legacy_early_max_steps
+    )
     return _unreachable_result(
         config=prep.config,
         bundle=prep.bundle,
@@ -1481,7 +1491,7 @@ def build_ball_state_unavailable_result(
         unavailable_failure_reason="ball_state_unavailable",
         objective_inputs=getattr(prep, "objective_inputs", None),
         run_metrics=run_metrics,
-        main_budget=main_budget,
+        main_budget=actual_main_budget,
     )
 
 
@@ -1517,6 +1527,8 @@ def build_early_stop_result(
             顶层的原因（``wall_timeout``/``cancelled``）；``None`` 不写键。
         objective_evidence: 可选的目标/recorder 证据快照（JSON-safe 中性
             mapping）；``None``（默认）不写 ``objective`` 段，保持旧产物兼容。
+        main_budget: 本回合实际主段执行预算；缺省（``None``）时只投影
+            ``prep.budget.legacy_early_max_steps``（历史早退报告值）。
 
     Returns:
         :class:`V12EpisodeResult`。
@@ -1529,6 +1541,11 @@ def build_early_stop_result(
             "build_early_stop_result 只接受 timed_out/cancelled，"
             f"收到 {cause!r}"
         )
+    actual_main_budget = (
+        main_budget
+        if main_budget is not None
+        else prep.budget.legacy_early_max_steps
+    )
     return _unreachable_result(
         config=prep.config,
         bundle=prep.bundle,
@@ -1551,7 +1568,7 @@ def build_early_stop_result(
         # B2/T7：提前返回（timed_out/cancelled）同样携带目标输入快照。
         objective_inputs=getattr(prep, "objective_inputs", None),
         objective_evidence=objective_evidence,
-        main_budget=main_budget,
+        main_budget=actual_main_budget,
     )
 
 
@@ -1608,8 +1625,9 @@ def build_result(
             mapping，T8）；非 ``None`` 时冻结为 ``metrics["objective"]``，
             由产物 writer 透传为可选顶层字段；``None``（默认）不写键，保持
             旧产物字节不变。
-        main_budget: S2/A2 本回合实际主段执行预算（评价回合为 min(B,T)）；
-            ``None``（默认）时沿用 ``prep.total_steps``，保证旧产物字节不变。
+        main_budget: 本回合实际主段执行预算（评价回合为 min(B,T)）；缺省
+            （``None``）时仍投影 ``prep.total_steps``（旧直接调用合同），
+            不改读预算记录的主段字段。
 
     Returns:
         :class:`V12EpisodeResult`。

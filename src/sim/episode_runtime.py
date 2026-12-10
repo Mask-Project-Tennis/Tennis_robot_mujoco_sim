@@ -7,7 +7,10 @@
 * :func:`resolve_runtime_options`：合并显式参数与 ``config.runtime_overrides``，
   得到本次运行「请求」的运行时覆盖（含已保存 limits 文件内容快照）；
 * :func:`apply_runtime_limits`：在 ``build_v12_robot`` 之后把请求真正写进
-  bundle（``robot_limits`` / ``init_q``），并返回记录实际生效值的新配置。
+  bundle（``robot_limits`` / ``init_q``），并返回记录实际生效值的新配置；
+* :class:`EpisodeBudgetFacts` / :func:`resolve_episode_budget_facts`：回合
+  预算事实（规划期限 H / 有效随挥 F / 显式 cap / 主段预算 B）的唯一换算点
+  与只读模式投影，供准备阶段一次构造、编排阶段显式消费。
 
 设计约束：
 
@@ -27,7 +30,7 @@ from __future__ import annotations
 import hashlib
 import logging
 from collections.abc import Mapping
-from dataclasses import fields, replace
+from dataclasses import dataclass, fields, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final
 
@@ -42,8 +45,10 @@ logger = logging.getLogger(__name__)
 
 __all__ = [
     "UNSET",
+    "EpisodeBudgetFacts",
     "UnsetType",
     "apply_runtime_limits",
+    "resolve_episode_budget_facts",
     "resolve_requested_execution_cap",
     "resolve_runtime_options",
 ]
@@ -172,6 +177,126 @@ def resolve_requested_execution_cap(
     if not runtime or "max_steps" not in runtime:
         return None
     return _require_execution_cap(runtime["max_steps"], origin="runtime_overrides")
+
+
+# ---------------------------------------------------------------------------
+# 回合预算事实（S1）：H/F/cap 的唯一换算点与只读模式投影
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class EpisodeBudgetFacts:
+    """一次回合的预算事实（不可变标量记录，S1）。
+
+    记录只承载标量，不持有调用方的配置映射或执行对象；字段在构造时一次算定，
+    之后只经本类的只读投影方法消费。各符号的含义区分（不得合并成同一个数）：
+
+    * ``total_horizon``：规划期限 H，不因执行上限改变；
+    * ``follow_through_steps``：有效随挥步数 F（``no_follow_through=true`` 时为 0）；
+    * ``requested_cap``：显式主段执行上限；未显式提供时为 ``None``；
+    * ``main_steps``：主段执行预算 B（显式 cap 优先，否则 H + 有效 F）；
+    * ``legacy_early_max_steps``：普通早退报告的历史展示值（H + 原始 F）。
+
+    Attributes:
+        total_horizon: 规划期限 H。
+        follow_through_steps: 有效随挥步数 F。
+        requested_cap: 显式主段执行上限；未显式提供时为 ``None``。
+        main_steps: 主段执行预算 B。
+        legacy_early_max_steps: 历史早退报告投影（H + 原始 F）。
+    """
+
+    total_horizon: int
+    follow_through_steps: int
+    requested_cap: int | None
+    main_steps: int
+    legacy_early_max_steps: int
+
+    def ordinary_main_steps(self, observation_steps: int | None) -> int:
+        """普通回合（评价/无协议）的主段执行预算投影。
+
+        Args:
+            observation_steps: 评价观察窗口 T；``None`` 表示无协议窗口。
+
+        Returns:
+            有 T 时取 ``min(B, T)``；无 T 时取主段预算 B。
+        """
+        if observation_steps is None:
+            return self.main_steps
+        return min(self.main_steps, observation_steps)
+
+    def timed_main_steps(self, observation_steps: int) -> int:
+        """timed 回合的主段截止投影（无 cap 时不与 T 取 min）。
+
+        Args:
+            observation_steps: 观察窗口 T。
+
+        Returns:
+            显式 cap 存在时取 ``min(B, T)``；无 cap 时取 B（旧 ``H + 有效F``
+            截止合同，T 只限定观察窗口）。
+        """
+        if self.requested_cap is None:
+            return self.main_steps
+        return min(self.main_steps, observation_steps)
+
+    def ordinary_early_max_steps(self, observation_steps: int | None) -> int:
+        """普通早退（不可达/未就绪/取消）结果报告的历史 ``max_steps`` 投影。
+
+        Args:
+            observation_steps: 评价观察窗口 T；``None`` 表示无协议窗口。
+
+        Returns:
+            cap 与 T 均缺失时返回历史展示值 ``legacy_early_max_steps``；
+            其余复用 :meth:`ordinary_main_steps`（本项不修正旧 JSON 数值）。
+        """
+        if self.requested_cap is None and observation_steps is None:
+            return self.legacy_early_max_steps
+        return self.ordinary_main_steps(observation_steps)
+
+
+def resolve_episode_budget_facts(
+    *,
+    mpc_config: Mapping[str, Any],
+    runtime: Mapping[str, Any],
+) -> EpisodeBudgetFacts:
+    """从已解析配置与已应用覆盖构造回合预算事实（唯一换算点）。
+
+    转换规则全部沿用既有语义，不新增阈值/自动夹紧：H 缺省 200；原始 F
+    缺省或 ``None`` 按 0；``no_follow_through`` 按原 bool 规则把有效 F 置 0；
+    显式 cap 复用 :func:`resolve_requested_execution_cap` 的既有校验。
+
+    Args:
+        mpc_config: 已解析的 ``mpc`` 配置节（``dict(config.mpc_config)``）。
+        runtime: 已应用覆盖后的运行时映射
+            （``dict(config.runtime_overrides)``）。
+
+    Returns:
+        冻结的 :class:`EpisodeBudgetFacts`；只含标量，不持有入参映射引用。
+
+    Raises:
+        ValueError: ``runtime["max_steps"]`` 存在但不是正整数（原入口文字）。
+    """
+    total_horizon = int(mpc_config.get("total_horizon", 200))
+    raw_follow_through_steps = int(
+        mpc_config.get("follow_through_steps", 0) or 0
+    )
+    effective_follow_through_steps = (
+        0
+        if bool(mpc_config.get("no_follow_through", False))
+        else raw_follow_through_steps
+    )
+    requested_cap = resolve_requested_execution_cap(runtime)
+    main_steps = (
+        requested_cap
+        if requested_cap is not None
+        else total_horizon + effective_follow_through_steps
+    )
+    return EpisodeBudgetFacts(
+        total_horizon=total_horizon,
+        follow_through_steps=effective_follow_through_steps,
+        requested_cap=requested_cap,
+        main_steps=main_steps,
+        legacy_early_max_steps=total_horizon + raw_follow_through_steps,
+    )
 
 
 # ---------------------------------------------------------------------------

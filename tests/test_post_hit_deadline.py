@@ -38,6 +38,7 @@ from src.sim.episode.assessment.recovery import (
     run_recovery_hold,
 )
 from src.sim.episode.evaluation_protocol import EvaluationProtocol
+from src.sim.episode_runtime import EpisodeBudgetFacts
 from src.sim.v12_config import ResolvedV12Config
 
 
@@ -819,6 +820,14 @@ class _ImplHarness:
             hit_info=object(),
             physics_snapshot=None,
             total_steps=100,
+            # S2：编排只消费预算事实投影；替身保持 total_steps == B 的生产形状。
+            budget=EpisodeBudgetFacts(
+                total_horizon=100,
+                follow_through_steps=0,
+                requested_cap=None,
+                main_steps=100,
+                legacy_early_max_steps=100,
+            ),
             limits=SimpleNamespace(terminal_exempt_steps=2),
             execution=SimpleNamespace(
                 dt=0.005, get_arm_state=lambda: np.zeros(12),

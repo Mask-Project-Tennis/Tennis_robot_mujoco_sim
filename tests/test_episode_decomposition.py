@@ -49,6 +49,7 @@ from src.sim.episode.assessment import evidence as evidence_module
 from src.sim.episode.assessment import scoring as scoring_module
 from src.sim.episode.evaluation import EvaluationProtocol
 from src.sim.episode.types import V12EpisodeResult as TypesResult
+from src.sim.episode_runtime import EpisodeBudgetFacts
 from src.sim.v12_robot_adapter import build_v12_robot
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -253,7 +254,11 @@ def test_impl_forwards_robot_builder_to_prepare(monkeypatch: pytest.MonkeyPatch)
     def fake_prepare(config: object, **kwargs: object) -> SimpleNamespace:
         captured["config"] = config
         captured.update(kwargs)
-        return SimpleNamespace(hit_info=None, physics_snapshot=None)
+        return SimpleNamespace(
+            hit_info=None,
+            physics_snapshot=None,
+            budget=_handwritten_budget(main_steps=10),
+        )
 
     monkeypatch.setattr(execution, "prepare_episode", fake_prepare)
     monkeypatch.setattr(
@@ -289,6 +294,8 @@ def test_stage_order_and_injected_classes(monkeypatch: pytest.MonkeyPatch) -> No
     fake_prep = SimpleNamespace(
         hit_info=object(),
         total_steps=7,
+        # S2：编排只消费预算事实投影；替身保持 total_steps == B 的生产形状。
+        budget=_handwritten_budget(main_steps=7),
         # B2/S7：impl 用显式执行步长构造普通 run 的时间输入。
         execution=SimpleNamespace(
             dt=0.005,
@@ -353,6 +360,7 @@ def test_unreachable_early_return_skips_assembly(monkeypatch: pytest.MonkeyPatch
         hit_info=None,
         config=_resolved_config(),
         bundle=bundle,
+        budget=_handwritten_budget(main_steps=10),
         execution=SimpleNamespace(NQ=6, NX=12, NU=6),
         backend={"requested": "cpp", "effective": "cpp"},
         p0=np.array([1.0, 2.0, 3.0]),
@@ -451,6 +459,43 @@ def test_stage_modules_do_not_import_facade() -> None:
 # ────────────────────────────────────────────────────────────────────────
 
 
+def _handwritten_budget(
+    *,
+    main_steps: int,
+    total_horizon: int = 10,
+    follow_through_steps: int = 0,
+    requested_cap: int | None = None,
+    legacy_early_max_steps: int | None = None,
+) -> EpisodeBudgetFacts:
+    """手写预算事实替身：期望值由用例显式给出，不经真实配置推导。
+
+    生产准备阶段（S1）保证 ``prep.total_steps == budget.main_steps``；本文件
+    的轻量准备替身保持同一形状，S2 之后编排只消费 ``budget`` 投影。
+
+    Args:
+        main_steps: 主段预算 B。
+        total_horizon: 规划时域 H（仅事实字段，不被预算投影改写）。
+        follow_through_steps: 有效随挥步数 F。
+        requested_cap: 显式执行 cap；None 表示未显式请求。
+        legacy_early_max_steps: legacy 早退口径 ``H + 原始随挥``；None 时与
+            ``main_steps`` 相同（仅无 cap 且无协议时被使用）。
+
+    Returns:
+        手写的 :class:`EpisodeBudgetFacts`。
+    """
+    return EpisodeBudgetFacts(
+        total_horizon=int(total_horizon),
+        follow_through_steps=int(follow_through_steps),
+        requested_cap=requested_cap,
+        main_steps=int(main_steps),
+        legacy_early_max_steps=(
+            int(main_steps)
+            if legacy_early_max_steps is None
+            else int(legacy_early_max_steps)
+        ),
+    )
+
+
 def _make_episode_protocol(total_steps: int) -> EvaluationProtocol:
     """构造最小合法评价协议（只关心总步数；恢复/评价路径由 fake 替代）。"""
     return EvaluationProtocol(
@@ -469,6 +514,8 @@ def _make_orchestration_prep(
     return SimpleNamespace(
         hit_info=hit_info,
         total_steps=total_steps,
+        # S2：编排只消费预算事实投影；替身保持 total_steps == B 的生产形状。
+        budget=_handwritten_budget(main_steps=total_steps),
         limits=SimpleNamespace(terminal_exempt_steps=20),
         # B2/S7：impl 用显式执行步长构造普通 run 的时间输入。
         execution=SimpleNamespace(
@@ -938,6 +985,8 @@ def _s4_prep(*, total_steps: int = 3, execution: object) -> SimpleNamespace:
     return SimpleNamespace(
         hit_info=object(),
         total_steps=total_steps,
+        # S2：编排只消费预算事实投影；替身保持 total_steps == B 的生产形状。
+        budget=_handwritten_budget(main_steps=total_steps),
         limits=SimpleNamespace(terminal_exempt_steps=0),
         physics_snapshot=object(),
         execution=execution,
@@ -1919,22 +1968,29 @@ def _spec2_unready_prep(
     *,
     requested_cap: int | None,
 ) -> SimpleNamespace:
-    """构造未就绪零执行准备替身：runtime/total_steps 携带请求 cap。
+    """构造未就绪零执行准备替身：runtime/total_steps/budget 携带同一预算事实。
 
     真实 ``prepare_ball_state_unavailable`` 会在 ``total_steps``/``runtime``
-    写入已解析主段预算（见 preparation.py），替身保持同一事实形状；本组
-    测试验证的是该事实到结果层 ``episode.max_steps`` 的贯通。
+    写入已解析主段预算，且 ``budget`` 与 World 是同一对象（见 preparation.py），
+    替身按真实 config 经 S1 工厂构造同一预算事实；本组测试验证的是该事实到
+    结果层 ``episode.max_steps`` 的贯通。
     """
+    from src.sim.episode_runtime import resolve_episode_budget_facts
+
     p0 = np.array([0.2, 0.0, 1.0], dtype=np.float64)
     v0 = np.array([0.0, -5.0, 0.0], dtype=np.float64)
     runtime: dict[str, object] = (
         {} if requested_cap is None else {"max_steps": int(requested_cap)}
+    )
+    budget = resolve_episode_budget_facts(
+        mpc_config=config.mpc_config, runtime=runtime
     )
     return SimpleNamespace(
         config=config,
         bundle=bundle,
         execution=bundle.execution,  # type: ignore[attr-defined]
         backend={"requested": "auto", "effective": "python"},
+        budget=budget,
         p0_real=p0,
         v0_real=v0,
         p0=p0,

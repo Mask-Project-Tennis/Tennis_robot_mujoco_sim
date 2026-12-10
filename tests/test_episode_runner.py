@@ -11,6 +11,7 @@ from src.ilqt.episode_runner import EpisodeRunner
 from src.ilqt.mpc_controller import MPCStepResult
 from src.ilqt.step_context import ExecutionTarget, StepContext
 from src.perception.types import BallEstimate
+from src.sim.episode_runtime import EpisodeBudgetFacts
 from tests.helpers.ball_perception import FixedBallPerception
 
 
@@ -1096,6 +1097,14 @@ def _make_ball_state_unavailable_prep() -> tuple[
         ),
         execution=execution,
         robot_id="r1d_right",
+        # S3：结果层早退缺省只投影准备预算事实（RM65 缺省 H=200/原始 F=0）。
+        budget=EpisodeBudgetFacts(
+            total_horizon=200,
+            follow_through_steps=0,
+            requested_cap=None,
+            main_steps=200,
+            legacy_early_max_steps=200,
+        ),
         backend={"requested": "cpp", "effective": "cpp"},
         p0_real=np.array([0.3, 0.0, 1.0]),
         v0_real=np.array([0.0, -5.0, 0.0]),
