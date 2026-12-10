@@ -52,7 +52,7 @@ from src.ilqt.episode_runner import EpisodeRunner
 from src.ilqt.mpc_controller import MPCStepResult
 from src.ilqt.run_control import CancelToken
 from src.ilqt.step_context import ExecutionTarget
-from src.perception.types import BallEstimate
+from tests.helpers.ball_perception import FixedBallPerception
 
 _NU = 7
 #: S7：普通 run 在 n>0 的球读取需要显式物理步长（生产 SimComponent 的 dt）。
@@ -86,41 +86,15 @@ def clock(monkeypatch: pytest.MonkeyPatch) -> _Clock:
     return fake_clock
 
 
-class _Perception:
+class _Perception(FixedBallPerception):
     """固定来球状态的最小感知替身。"""
 
     def __init__(self) -> None:
+        super().__init__(position=[0.30, 0.0, 1.00])
         self.reset_calls = 0
 
     def reset(self) -> None:
         self.reset_calls += 1
-
-    def get_ball_state(self, step: int = 0) -> tuple[np.ndarray, np.ndarray]:
-        return (
-            np.array([0.30, 0.0, 1.00], dtype=np.float64),
-            np.zeros(3, dtype=np.float64),
-        )
-
-    def observe(self, step: int = 0, *, now: float = 0.0) -> None:
-        """接纳本步观测（测试替身：无滤波，只记录步/时刻）。"""
-        del step, now
-
-    def get_ball_estimate(
-        self, step: int = 0, *, state_at: float = 0.0
-    ) -> BallEstimate | None:
-        """返回纯读估计（测试替身：把固定球态映射为 BallEstimate）。"""
-        state = self.get_ball_state(step=step)
-        if state is None:
-            return None
-        position, velocity = state
-        return BallEstimate(
-            sample_id=(0, int(step)),
-            observed_at=float(state_at),
-            state_at=float(state_at),
-            position=np.asarray(position, dtype=np.float64).copy(),
-            velocity=np.asarray(velocity, dtype=np.float64).copy(),
-            source="truth",
-        )
 
 
 class _Safety:

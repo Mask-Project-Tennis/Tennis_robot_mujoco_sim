@@ -33,7 +33,7 @@ from src.ilqt.episode_runner import EpisodeRunner
 from src.ilqt.mpc_controller import MPCStepResult
 from src.ilqt.step_context import ExecutionTarget
 from src.ilqt.tube_types import TubeConfig
-from src.perception.types import BallEstimate
+from tests.helpers.ball_perception import FixedBallPerception
 from tests.test_active_dof_addressing import (
     _NQ,
     _NU,
@@ -336,37 +336,11 @@ class _RunnerMPC:
         return self._done
 
 
-class _RunnerPerception:
-    """始终返回同一来球状态的最小感知替身。"""
+class _RunnerPerception(FixedBallPerception):
+    """始终返回同一来球状态（位置 [0.3, 0, 1]、速度零）的最小感知替身。"""
 
-    def get_ball_state(self, step: int = 0) -> tuple[np.ndarray, np.ndarray]:
-        return np.array([0.3, 0.0, 1.0], dtype=np.float64), np.zeros(
-            3, dtype=np.float64
-        )
-
-    def observe(self, step: int = 0, *, now: float = 0.0) -> None:
-        """接纳本步观测（测试替身：无滤波，只记录步/时刻）。"""
-        del step, now
-
-    def get_ball_estimate(
-        self, step: int = 0, *, state_at: float = 0.0
-    ) -> BallEstimate | None:
-        """返回纯读估计（测试替身：把固定球态映射为 BallEstimate）。"""
-        state = self.get_ball_state(step=step)
-        if state is None:
-            return None
-        position, velocity = state
-        return BallEstimate(
-            sample_id=(0, int(step)),
-            observed_at=float(state_at),
-            state_at=float(state_at),
-            position=np.asarray(position, dtype=np.float64).copy(),
-            velocity=np.asarray(velocity, dtype=np.float64).copy(),
-            source="truth",
-        )
-
-    def reset(self) -> None:
-        return None
+    def __init__(self) -> None:
+        super().__init__(position=[0.30, 0.0, 1.00])
 
 
 class _RunnerSafety:
