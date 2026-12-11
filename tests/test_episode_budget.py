@@ -17,42 +17,33 @@
 
 from __future__ import annotations
 
-import sys
 from dataclasses import FrozenInstanceError, replace
-from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
 import pytest
 
+from src.sim.episode.results import (
+    build_ball_state_unavailable_result,
+    build_early_stop_result,
+    build_result,
+    build_unreachable_result,
+)
 from src.sim.episode_runtime import (
     EpisodeBudgetFacts,
     resolve_episode_budget_facts,
 )
 
-ROOT = Path(__file__).resolve().parents[1]
-TESTS_DIR = Path(__file__).resolve().parent
-for _path in (ROOT, TESTS_DIR):
-    if str(_path) not in sys.path:
-        sys.path.insert(0, str(_path))
-
 # 复用「真实 R1D build_result/build_unreachable_result + fake bundle/execution」
 # 的既有最小夹具，避免第二份结果构造替身与真实配置解析分叉。
-from test_b1r2_m2_results import (  # 需先保证 tests 目录可导入
+from tests.test_b1r2_m2_results import (
     _config,
     _FakeExecution,
     _FakeSimComponent,
     _make_assembly,
     _make_prep,
     _run_metrics,
-)
-
-from src.sim.episode.results import (
-    build_ball_state_unavailable_result,
-    build_early_stop_result,
-    build_result,
-    build_unreachable_result,
 )
 
 # ---------------------------------------------------------------------------

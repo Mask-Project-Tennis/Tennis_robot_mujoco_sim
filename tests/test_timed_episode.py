@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import argparse
 import copy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from types import SimpleNamespace
 from typing import Any, ClassVar
 
@@ -30,26 +30,41 @@ import numpy as np
 import pytest
 
 from src.ilqt.async_replanner import PlanResult
+from src.ilqt.episode_runner import EpisodeRunner
 from src.ilqt.mpc_controller import MPCController
 from src.ilqt.plan_timing import PlanTiming, TimingExperimentSpec
 from src.ilqt.step_context import ExecutionTarget
 from src.ilqt.strategies.follow_through import PlannedFollowThrough
 from src.ilqt.strategy_config import StrategyConfig
 from src.perception.types import BallEstimate
+from src.sim.episode import execution as execution_module
 from src.sim.episode import preparation as preparation_module
 from src.sim.episode.assembly import (
     InitialResponse,
     _construct_mpc,
     prepare_initial_response,
 )
+from src.sim.episode.evaluation_protocol import EvaluationProtocol
+from src.sim.episode.execution import run_v12_episode_impl
 from src.sim.episode.preparation import (
     EpisodeTargetPreparation,
     EpisodeWorld,
+    _legacy_unreachable_preparation,
+    compose_episode_preparation,
+    prepare_ball_state_unavailable,
     prepare_episode,
     prepare_episode_target,
     prepare_episode_world,
 )
+from src.sim.episode_runtime import EpisodeBudgetFacts
 from src.sim.v12_config import resolve_v12_config
+from tests.test_episode_decomposition import (
+    _install_s4_stage_spies,
+    _resolved_config,
+    _s4_assembly,
+    _S4FakeMpc,
+    _S4FakeSim,
+)
 
 _NU = 7
 
@@ -3625,17 +3640,9 @@ def test_preparation_keeps_budget_identity_and_legacy_fields() -> None:
     语义：正常/未就绪 = ``budget.main_steps``；legacy 不可达仍为规划期限 H，
     原零初态/零随挥例外不变。
     """
-    from dataclasses import replace as _replace
-
-    from src.sim.episode.preparation import (
-        _legacy_unreachable_preparation,
-        compose_episode_preparation,
-        prepare_ball_state_unavailable,
-    )
-
     cap = 123
     world = prepare_episode_world(
-        _replace(_make_config(), runtime_overrides={"max_steps": cap})
+        replace(_make_config(), runtime_overrides={"max_steps": cap})
     )
     budget = world.budget
     horizon = int(world.total_horizon)
@@ -3692,8 +3699,6 @@ def _budget_facts(
     legacy_early_max_steps: int,
 ) -> Any:
     """手写预算事实替身：期望值全部由用例显式给出，不调用被测投影。"""
-    from src.sim.episode_runtime import EpisodeBudgetFacts
-
     return EpisodeBudgetFacts(
         total_horizon=int(total_horizon),
         follow_through_steps=int(follow_through_steps),
@@ -3734,20 +3739,6 @@ def test_budget_facts_reach_early_and_timed_consumers(
     方法计算期望；H（``plan_deadline_step``）与 T（``observation_steps``）
     互不替代。
     """
-    from dataclasses import replace as dataclass_replace
-
-    from src.ilqt.episode_runner import EpisodeRunner
-    from src.sim.episode import execution as execution_module
-    from src.sim.episode.evaluation_protocol import EvaluationProtocol
-    from src.sim.episode.execution import run_v12_episode_impl
-    from tests.test_episode_decomposition import (
-        _install_s4_stage_spies,
-        _resolved_config,
-        _s4_assembly,
-        _S4FakeMpc,
-        _S4FakeSim,
-    )
-
     protocol_total = 12
     protocol = EvaluationProtocol(
         total_steps=protocol_total,
@@ -3912,7 +3903,7 @@ def test_budget_facts_reach_early_and_timed_consumers(
     monkeypatch.setattr(
         execution_module, "build_ball_state_unavailable_result", _spy_unready
     )
-    perception_config = dataclass_replace(
+    perception_config = replace(
         _resolved_config(), perception_config={"obs_freq_effective": 200.0}
     )
 
@@ -3956,13 +3947,13 @@ def test_budget_facts_reach_early_and_timed_consumers(
     no_follow_mpc = {**follow_mpc, "no_follow_through": True}
     timed_cases = [
         # 无 cap、有效 F=4：timed 主段截止仍 H+F=204（不被 T=6 截断）。
-        (dataclass_replace(base_config, mpc_config=follow_mpc), horizon + 4),
+        (replace(base_config, mpc_config=follow_mpc), horizon + 4),
         # 无 cap、no_follow_through：有效 F=0 → 截止 H=200。
-        (dataclass_replace(base_config, mpc_config=no_follow_mpc), horizon),
+        (replace(base_config, mpc_config=no_follow_mpc), horizon),
         # 显式 cap 且 B=T=6。
-        (dataclass_replace(base_config, runtime_overrides={"max_steps": 6}), 6),
+        (replace(base_config, runtime_overrides={"max_steps": 6}), 6),
         # 显式 cap 且 B=9 > T=6 → 截止截到 T=6。
-        (dataclass_replace(base_config, runtime_overrides={"max_steps": 9}), 6),
+        (replace(base_config, runtime_overrides={"max_steps": 9}), 6),
     ]
     for config, expected_main_cutoff in timed_cases:
         result = run_v12_episode_impl(

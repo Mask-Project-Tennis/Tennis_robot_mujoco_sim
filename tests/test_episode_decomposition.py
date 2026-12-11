@@ -49,7 +49,10 @@ from src.sim.episode.assessment import evidence as evidence_module
 from src.sim.episode.assessment import scoring as scoring_module
 from src.sim.episode.evaluation import EvaluationProtocol
 from src.sim.episode.types import V12EpisodeResult as TypesResult
-from src.sim.episode_runtime import EpisodeBudgetFacts
+from src.sim.episode_runtime import (
+    EpisodeBudgetFacts,
+    resolve_episode_budget_facts,
+)
 from src.sim.v12_robot_adapter import build_v12_robot
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -1975,8 +1978,6 @@ def _spec2_unready_prep(
     替身按真实 config 经 S1 工厂构造同一预算事实；本组测试验证的是该事实到
     结果层 ``episode.max_steps`` 的贯通。
     """
-    from src.sim.episode_runtime import resolve_episode_budget_facts
-
     p0 = np.array([0.2, 0.0, 1.0], dtype=np.float64)
     v0 = np.array([0.0, -5.0, 0.0], dtype=np.float64)
     runtime: dict[str, object] = (

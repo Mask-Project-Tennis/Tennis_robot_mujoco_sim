@@ -58,6 +58,8 @@ from typing import Any
 import numpy as np
 import pytest
 
+from src.sim.episode_runtime import EpisodeBudgetFacts
+
 # ---------------------------------------------------------------------------
 # H2 harness 加载（复用固定证据输入、子进程协议与严格比较器）
 # ---------------------------------------------------------------------------
@@ -1335,8 +1337,6 @@ class _VersionHarness:
         self.safety = SimpleNamespace(k_hit_remaining=0, emergency_stop_count=None)
         # S6：首飞运行选项退休，prep 不再携带 first_plan_flight_value；
         # S1：普通 run 的球读取时域只消费显式 execution.dt。
-        from src.sim.episode_runtime import EpisodeBudgetFacts
-
         self.prep = SimpleNamespace(
             hit_info=object(),
             physics_snapshot=None,
