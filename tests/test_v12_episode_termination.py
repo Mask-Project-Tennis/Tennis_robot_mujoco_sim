@@ -39,6 +39,7 @@ from src.sim.v12_episode import (
     _seed_ball_history,
     run_v12_episode,
 )
+from tests.test_post_hit_deadline import _FakeTailExecutionHost
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -303,20 +304,26 @@ class _FakeRecorder:
 
 
 def _make_sim_component(
+    execution: _FakeExecution,
     *,
     p0: np.ndarray | None = None,
     v0: np.ndarray | None = None,
-) -> types.SimpleNamespace:
-    """构造与 SimComponent 同构的最小 history 容器（首帧已 seed）。"""
-    return types.SimpleNamespace(
-        X_history=[np.zeros(14, dtype=np.float64)],
-        U_history=[],
-        ball_pos_history=[
+) -> _FakeTailExecutionHost:
+    """构造绑定 ``execution`` 的标准尾段执行器替身（首帧已按真实组件 seed）。
+
+    S3：不再使用四列 history 的简易 Namespace；统一替身提供
+    ``physical_step``/``execute_post_hit_step``/六类 history，淘汰 4 列表
+    手工回退分支后仍保持“首帧预置”语义。
+    """
+    return _FakeTailExecutionHost(
+        execution,
+        initial_arm_state=np.zeros(2 * execution.NQ, dtype=np.float64),
+        initial_ball_pos=(
             np.zeros(3) if p0 is None else np.asarray(p0, dtype=np.float64).copy()
-        ],
-        ball_vel_history=[
+        ),
+        initial_ball_vel=(
             np.zeros(3) if v0 is None else np.asarray(v0, dtype=np.float64).copy()
-        ],
+        ),
     )
 
 
@@ -324,7 +331,7 @@ def _make_sim_component(
 def test_non_normal_stop_reason_skips_post_hit_entirely(stop_reason: str) -> None:
     """R01：unsafe/no_ball 截断，0 步 step_full、0 条 recorder、U 为空。"""
     execution = _FakeExecution()
-    sim = _make_sim_component()
+    sim = _make_sim_component(execution)
     recorder = _FakeRecorder()
 
     steps, skipped = _apply_post_hit_phase(
@@ -354,7 +361,7 @@ def test_non_normal_stop_reason_skips_post_hit_entirely(stop_reason: str) -> Non
 def test_ball_unreachable_skips_post_hit_even_when_done(stop_reason: str) -> None:
     """R01/R08：不可达即使 mpc_done/max_steps 也截断，且失败原因优先不可达。"""
     execution = _FakeExecution()
-    sim = _make_sim_component()
+    sim = _make_sim_component(execution)
     recorder = _FakeRecorder()
 
     steps, skipped = _apply_post_hit_phase(
@@ -388,7 +395,7 @@ def test_ball_unreachable_skips_post_hit_even_when_done(stop_reason: str) -> Non
 def test_unknown_stop_reason_is_treated_as_skipped() -> None:
     """缺失 stop_reason 时保守截断，原因记为 "unknown"。"""
     execution = _FakeExecution()
-    sim = _make_sim_component()
+    sim = _make_sim_component(execution)
     steps, skipped = _apply_post_hit_phase(
         run_metrics={},
         execution=execution,
@@ -410,7 +417,7 @@ def test_unknown_stop_reason_is_treated_as_skipped() -> None:
 def test_normal_stop_reason_runs_twenty_steps(stop_reason: str) -> None:
     """正常终止仍执行 20 步保持控制，且四路 history 等长推进。"""
     execution = _FakeExecution()
-    sim = _make_sim_component()
+    sim = _make_sim_component(execution)
     recorder = _FakeRecorder()
 
     steps, skipped = _apply_post_hit_phase(
@@ -443,7 +450,7 @@ def test_normal_stop_reason_runs_twenty_steps(stop_reason: str) -> None:
 def test_post_hit_hold_keeps_legacy_torque_pd_outputs() -> None:
     """R01 正常路径逐位一致：u_hold 仍为 100*(q_hold-q)-10*qdot。"""
     execution = _FakeExecution()
-    sim = _make_sim_component()
+    sim = _make_sim_component(execution)
 
     _run_post_hit_hold(
         execution=execution,
@@ -464,7 +471,7 @@ def test_post_hit_hold_keeps_legacy_torque_pd_outputs() -> None:
 def test_post_hit_hold_position_mode_holds_joint_angles() -> None:
     """位置模式 u_hold == q_hold（不经过力矩 PD）。"""
     execution = _FakeExecution()
-    sim = _make_sim_component()
+    sim = _make_sim_component(execution)
 
     _run_post_hit_hold(
         execution=execution,
@@ -602,7 +609,7 @@ def test_seed_ball_history_uses_perturbed_initial_state() -> None:
 
     env = _BallStateEnv()
     env.set_ball_state(p0_real, v0_real)
-    sim = _make_sim_component()
+    sim = _make_sim_component(_FakeExecution())
 
     _seed_ball_history(
         sim,  # type: ignore[arg-type]
@@ -622,7 +629,7 @@ def test_seed_ball_history_uses_perturbed_initial_state() -> None:
 
 def test_seed_ball_history_copies_inputs() -> None:
     """首帧为独立拷贝：调用后再改输入数组不污染 history。"""
-    sim = _make_sim_component()
+    sim = _make_sim_component(_FakeExecution())
     pos = np.array([0.1, 0.2, 0.3])
     vel = np.array([0.0, -7.0, 0.0])
     _seed_ball_history(sim, ball_pos=pos, ball_vel=vel)  # type: ignore[arg-type]

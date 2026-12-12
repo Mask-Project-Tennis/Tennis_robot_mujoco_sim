@@ -18,16 +18,25 @@ MuJoCo 模型，不把调用计数当作真实机器人运行证据。
 
 from __future__ import annotations
 
+import logging
+import types
 from collections.abc import Callable
 from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
+import pytest
 
-from src.ilqt.run_control import CancellationToken, CancelToken
+from src.ilqt.run_control import (
+    CancellationToken,
+    CancelToken,
+    cooperative_stop_fact,
+    latch_cooperative_stop,
+)
 from src.sim.episode import post_hit
 from src.sim.episode.assessment.recovery import run_recovery_hold
 from src.sim.episode.evaluation_protocol import EvaluationProtocol
+from tests.test_post_hit_deadline import _FakeTailExecutionHost
 
 
 class _PassThroughPostHitSafety:
@@ -46,7 +55,8 @@ _PASS_THROUGH_SAFETY = _PassThroughPostHitSafety()
 
 
 # ---------------------------------------------------------------------------
-# 替身组件（与 tests/test_post_hit_deadline.py 同形状，本文件不跨测试模块导入）
+# 替身组件（复用 tests/test_post_hit_deadline.py 的 _FakeTailExecutionHost：
+# 本文件通过顶层导入共享同一标准尾段执行器替身，不再维护第二份同形状实现）
 # ---------------------------------------------------------------------------
 
 
@@ -80,16 +90,6 @@ class _FakePostHitExecution:
 
     def get_ee_pos(self) -> np.ndarray:
         return np.zeros(3, dtype=np.float64)
-
-
-class _FakeHistoryHost:
-    """四类 legacy history 宿主（与 tests/test_post_hit_deadline.py 同形状）。"""
-
-    def __init__(self) -> None:
-        self.X_history: list[np.ndarray] = []
-        self.U_history: list[np.ndarray] = []
-        self.ball_pos_history: list[np.ndarray] = []
-        self.ball_vel_history: list[np.ndarray] = []
 
 
 class _PassThroughSafety:
@@ -156,9 +156,9 @@ def _call_post_hit(
     run_metrics: dict[str, Any],
     *,
     cancellation: CancellationToken | None = None,
-) -> tuple[tuple[int, str | None], _FakeHistoryHost]:
+) -> tuple[tuple[int, str | None], _FakeTailExecutionHost]:
     """调用真实 ``_apply_post_hit_phase``（可选传取消令牌）。"""
-    sim_component = _FakeHistoryHost()
+    sim_component = _FakeTailExecutionHost(execution)
     kwargs: dict[str, Any] = {
         "run_metrics": run_metrics,
         "execution": execution,
@@ -265,7 +265,7 @@ def test_post_hit_entry_cancelled_metric_skips_phase() -> None:
 def test_post_hit_entry_cancelled_token_skips_phase_via_run_post_hit() -> None:
     """入口令牌已取消：``run_post_hit`` 透传后仍 0 步并回写取消事实。"""
     execution = _FakePostHitExecution()
-    sim_component = _FakeHistoryHost()
+    sim_component = _FakeTailExecutionHost(execution)
     token = CancelToken()
     token.cancel()
     run_metrics: dict[str, Any] = {"stop_reason": "mpc_done", "unsafe": False}
@@ -435,3 +435,62 @@ def test_recovery_cancellation_priority_over_deadline() -> None:
     assert execution.execute_calls == 0
     assert "timed_out" not in run_metrics
     assert run_metrics["cancelled"] is True
+
+
+# ---------------------------------------------------------------------------
+# 共享协作终态原语（src.ilqt.run_control）
+# ---------------------------------------------------------------------------
+
+
+def test_cooperative_stop_fact_prioritizes_cancel_over_deadline() -> None:
+    """终态事实判定：取消优先于 deadline；两者都未命中时返回 None。"""
+    token = CancelToken()
+    assert (
+        cooperative_stop_fact(10.0, clock=lambda: 5.0, cancellation=token) is None
+    )
+    assert (
+        cooperative_stop_fact(10.0, clock=lambda: 10.0, cancellation=token)
+        == "timed_out"
+    )
+    token.cancel()
+    assert (
+        cooperative_stop_fact(10.0, clock=lambda: 10.0, cancellation=token)
+        == "cancelled"
+    )
+
+
+def test_latch_cooperative_stop_writes_metrics_or_warns_readonly(
+    caplog: Any,
+) -> None:
+    """可变映射写终态事实；只读映射按 phase/fact 告警且不抛异常。"""
+    test_logger = logging.getLogger("src.sim.episode.evaluation")
+    metrics: dict[str, Any] = {}
+    latch_cooperative_stop(
+        metrics, fact="cancelled", phase="recovery", logger=test_logger
+    )
+    assert metrics == {"cancelled": True, "stop_reason": "cancelled"}
+    metrics.clear()
+    latch_cooperative_stop(
+        metrics, fact="timed_out", phase="recovery", logger=test_logger
+    )
+    assert metrics == {"timed_out": True, "stop_reason": "timeout"}
+    with caplog.at_level(logging.WARNING, logger="src.sim.episode.evaluation"):
+        latch_cooperative_stop(
+            types.MappingProxyType({}),
+            fact="cancelled",
+            phase="recovery",
+            logger=test_logger,
+        )
+    assert "recovery" in caplog.text
+    assert "cancelled" in caplog.text
+
+
+def test_latch_cooperative_stop_rejects_invalid_fact() -> None:
+    """非法终态事实显式 ValueError，不静默当作超时/取消写入。"""
+    with pytest.raises(ValueError, match="fact 非法"):
+        latch_cooperative_stop(
+            {},
+            fact="unknown",  # type: ignore[arg-type] - 故意传入非法事实
+            phase="post_hit",
+            logger=logging.getLogger("src.sim.episode.post_hit"),
+        )

@@ -327,6 +327,30 @@ class ContactEvent:
         }
 
 
+@dataclass(frozen=True)
+class PostHitStepResult:
+    """击球后保持阶段单步物理推进与同刻观测快照。
+
+    由 :meth:`SimComponent.execute_post_hit_step` 返回：所有字段都是该
+    物理步完成后的只读副本，调用方无需再查询执行环境即可写入轨迹记录。
+
+    Attributes:
+        arm_state: 本物理步末的完整臂状态 ``[q, qdot]``，形状 ``(2n,)``。
+        ball_pos: 本物理步末球位置，形状 ``(3,)``。
+        ball_vel: 本物理步末球速度，形状 ``(3,)``；球速观测故障时为
+            ``NaN`` 占位，并同时提供 ``observation_error``。
+        tcp_pos: 运动学刷新后的当步最新拍面中心位置，形状 ``(3,)``
+            （与主段"先刷新、再记录"口径一致，不滞后一步）。
+        observation_error: 球速观测故障说明；无故障时为 ``None``。
+    """
+
+    arm_state: np.ndarray
+    ball_pos: np.ndarray
+    ball_vel: np.ndarray
+    tcp_pos: np.ndarray
+    observation_error: str | None = None
+
+
 def classify_surface_kind(geom_name: str) -> str:
     """按拍 geom 名称判定接触面类型。
 
@@ -594,7 +618,7 @@ class SimComponent:
 
         self._step_count: int = 0
         # R1-P05：真实执行物理步索引（含等待首计划的 execute_unplanned、
-        # 主段 execute；尾段由 post_hit 的物理视图推进）。与主循环计划
+        # 主段 execute；尾段由 execute_post_hit_step 推进）。与主循环计划
         # ``_step_count`` 分开：前者是安全窗口/预测事实的唯一步号来源，
         # 后者保留原主段 budget/index 语义。
         self._physical_step: int = 0
@@ -778,8 +802,9 @@ class SimComponent:
     def physical_step(self) -> int:
         """发球后已完成的绝对物理步数（R2-07 的唯一步号来源）。
 
-        包含等待首计划的 ``execute_unplanned`` 步与主段 ``execute`` 步；
-        与主控制逻辑 ``_step_count`` 分离，接触/预测事实一律使用本步号。
+        包含等待首计划的 ``execute_unplanned`` 步、主段 ``execute`` 步与
+        击球后保持段的 ``execute_post_hit_step`` 步；与主控制逻辑
+        ``_step_count`` 分离，接触/预测事实一律使用本步号。
 
         Returns:
             已完成物理步数（非负整数）。
@@ -892,9 +917,11 @@ class SimComponent:
     def check_x_wall_stop(self) -> str | None:
         """POST-step 补查 X 平面墙并锁存执行层停止原因（C-003/C-008）。
 
-        本方法是 X 墙判定的**唯一实现**：``execute`` 的前向物理步进后与
-        打后保持（``post_hit``）的直接步进路径在每次 ``step_full`` 返回后
-        都调用它，保证两条实际步进路径使用同一规则，不复制墙参数/比较式。
+        本方法是 X 墙判定的**唯一实现**：``execute``（含无计划相位）的
+        前向物理步进后由 :meth:`_finish_executed_step`（经
+        :meth:`_execute_common` 调度）调用，击球后保持段则由
+        :meth:`execute_post_hit_step` 在每次 ``step_full`` 返回后调用，
+        保证全部实际步进路径使用同一规则，不复制墙参数/比较式。
         重复调用幂等——已锁存时不再比较、不重复累加任何计数；关闭 X 墙
         （R1D 缺省）或未解析硬约束 body 时直接返回。
 
@@ -1188,6 +1215,102 @@ class SimComponent:
             step_override=int(self._physical_step),
             update_logical_step=False,
             control_source=control_source,
+        )
+
+    def execute_post_hit_step(self, u_cmd: np.ndarray) -> PostHitStepResult:
+        """推进一个击球后保持物理步并原子提交同帧观测与 6 类 history。
+
+        本方法是 ``post_hit`` 保持段物理步进、权威物理步递增、运动学刷新、
+        X 墙锁存与 6 类逐物理步 history 写入的**唯一实现**（替代旧旁路
+        直调 ``env.step_full`` + 外部反射 ``_record_step_histories``）：
+
+        1. ``env.step_full(u)``（若其自身抛异常则原样上抛，不改
+           ``_physical_step``、不写 history）；
+        2. 立即递增权威物理步 ``_physical_step``（物理已推进的事实先固化）；
+        3. 单轨读取本步球速：``step_full`` 返回后统一调用
+           ``env.get_ball_vel()``（与 R6-C 真实执行环境步后观测契约一致，
+           不因 ``step_full`` 第 3 项非 ``None`` 而短路）；普通观测异常在
+           保留已执行帧的前提下以 ``NaN`` 球速 + ``observation_error`` 标记；
+        4. 在记录块前快照 history 长度并保护下，依次执行
+           :meth:`check_x_wall_stop`（内部刷新运动学并锁存 X 墙）、读取刷新
+           后的最新 ``tcp_pos``、调用 :meth:`_record_step_histories` 追加
+           6 类同帧历史；记录块内异常按 ``_execute_common`` 同一合同锁存
+           ``record_error(source="post_hit")``、回滚半帧后重抛。
+
+        本方法**不**修改主段 ``_step_count``（logical_step）、
+        ``total_mpc_steps``、``_completed_execute_count``、
+        ``_execute_attempts``、5 类主段诊断历史或击球/反弹状态。
+
+        Args:
+            u_cmd: 本物理步实际执行（已经安全滤波）的控制指令，形状 (n,)。
+
+        Returns:
+            ``PostHitStepResult``：本步末臂状态/球位姿、刷新后的最新
+            ``tcp_pos`` 与可选观测故障说明。
+
+        Raises:
+            BaseException: ``step_full`` 自身异常原样上抛（物理步未确认
+                完成）；记录/诊断块异常在锁存半帧证据并回滚 history 后
+                原样重抛。
+        """
+        u_arr = np.asarray(u_cmd, dtype=np.float64).copy()
+        # 物理推进：只有 step_full 成功返回才确认本步已执行；自身异常时
+        # 不得递增物理步，也不得伪装 history。第 3 项球速不再作为旁路数据
+        # 直接采用——步后球速必须统一经 get_ball_vel() 读取，否则真实执行
+        # 环境的观测异常降级分支会成为不可达死代码（R6-C 契约）。
+        x_new, ball_pos_new, _ = self._env.step_full(u_arr)
+        physical_step_index = int(self._physical_step)
+        self._physical_step = physical_step_index + 1
+
+        observation_error: str | None = None
+        ball_vel_post: np.ndarray
+        try:
+            ball_vel_post = np.asarray(
+                self._env.get_ball_vel(), dtype=np.float64,
+            ).copy()
+        except (KeyboardInterrupt, SystemExit):
+            # 协作式中断必须穿透，不能当作观测故障吞掉。
+            raise
+        except Exception as exc:  # noqa: BLE001 - 仅普通观测异常降级为 NaN 标记，键盘/退出中断已单独重抛
+            observation_error = (
+                "post-hit observation failed after executed step: "
+                f"{type(exc).__name__}: {exc}"
+            )
+            ball_vel_post = np.full(3, np.nan, dtype=np.float64)
+            logger.error(
+                "击球后保持步观测失败（物理步 %d 已执行，保留该帧并"
+                "以 NaN 标记球速）：%s",
+                physical_step_index,
+                observation_error,
+            )
+
+        history_lengths = self._history_lengths()
+        try:
+            # 先刷新运动学并做 X 墙锁存，再取当步最新 tcp_pos，最后原子
+            # 追加 6 类 history：保证 recorder 的 tcp_pos 不滞后一步。
+            self.check_x_wall_stop()
+            tcp_pos = np.asarray(
+                self._env.get_ee_pos(), dtype=np.float64,
+            ).copy()
+            self._record_step_histories(
+                x_new, u_arr, ball_pos_new, ball_vel_post,
+            )
+        except BaseException as exc:
+            self._latch_record_error(
+                exc,
+                source="post_hit",
+                physical_step_index=physical_step_index,
+                history_lengths=history_lengths,
+            )
+            self._rollback_step_histories(history_lengths)
+            raise
+
+        return PostHitStepResult(
+            arm_state=np.asarray(x_new, dtype=np.float64).copy(),
+            ball_pos=np.asarray(ball_pos_new, dtype=np.float64).copy(),
+            ball_vel=ball_vel_post,
+            tcp_pos=tcp_pos,
+            observation_error=observation_error,
         )
 
     # 约定：本方法保留旧 ``execute`` 的全部物理/接触/记录语义，并把
@@ -1515,7 +1638,7 @@ class SimComponent:
 
         Args:
             exc: 记录/诊断环节抛出的原始异常。
-            source: 失败入口（``planned``/``unplanned``）。
+            source: 失败入口（``planned``/``unplanned``/``post_hit``）。
             physical_step_index: 已推进物理步的绝对索引。
             history_lengths: 步前六类 history 长度快照。
         """
@@ -1538,11 +1661,12 @@ class SimComponent:
         ball_pos_new: np.ndarray,
         ball_vel_new: np.ndarray,
     ) -> None:
-        """追加一个物理步的六类 history（execute/execute_unplanned 共用）。
+        """追加一个物理步的六类 history（主段与尾段执行入口共用）。
 
-        顺序固定为 X / U / ball_pos / ball_vel / tcp_speed / tau，保证
-        ``execute`` 与 ``execute_unplanned``（含 post-hit 保持段）产出的
-        history 严格同帧对齐。仅记录，不参与任何控制或数值计算。
+        顺序固定为 X / U / ball_pos / ball_vel / tcp_speed / tau；``execute``、
+        ``execute_unplanned`` 与 ``execute_post_hit_step`` 均经本方法追加，
+        保证主段与击球后保持段产出的 history 严格同帧对齐。仅记录，不参与
+        任何控制或数值计算。
 
         Args:
             x_new: 本物理步末臂状态 [q, qdot]，形状 (2n,)。

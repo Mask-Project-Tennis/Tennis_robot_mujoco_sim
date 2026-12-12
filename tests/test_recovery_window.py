@@ -19,7 +19,7 @@ from src.ilqt.components.predictive_safety import (
 )
 from src.ilqt.robot_limits import RobotLimits
 from src.sim.episode import post_hit
-from tests.test_post_hit_deadline import _FakeHistoryHost
+from tests.test_post_hit_deadline import _FakeTailExecutionHost
 
 
 class _PassThroughPostHitSafety:
@@ -245,7 +245,9 @@ def test_tail_loop_provides_tail_only_window_and_clears() -> None:
     execution = _Execution()
     steps = post_hit._run_post_hit_hold(
         execution=execution,
-        sim_component=_FakeHistoryHost(),
+        sim_component=_FakeTailExecutionHost(
+            execution, initial_physical_step=15,
+        ),
         is_position_mode=False,
         dt=0.005,
         total_horizon=10,

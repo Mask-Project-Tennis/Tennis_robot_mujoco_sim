@@ -10,7 +10,7 @@ L703-1480）。B2 把它拆成下列阶段模块；旧路径只保留 facade：
 | `preparation.py` | 运行时覆盖解析、`build_v12_robot`、限位应用、机器人/场景事实、发球（RNG 唯一创建/消费）、击打点 + IK 余量过滤、候选窗口/Tube、球速扰动、环境重置与球初态 | `prepare_episode(config, *, 9 个覆盖参数, robot_builder=...)` → `EpisodePreparation` |
 | `assembly.py` | MPCConfig/MPCController、感知/安全/执行组件、`EpisodeRunner`、轨迹记录 hook 组装；RM65/R1D 分支差异；感知模式先构造唯一 `build_episode_perception(world)` 再复用；B1 起执行组件构造不再接收 MPC 参数（MPC 仍由装配层唯一构造，仅供规划与恢复快照） | `assemble_episode(prep, *, mpc_controller_cls, sim_component_cls, dump_trajectory, post_exec_hooks, perception=None)` → `EpisodeAssembly` |
 | `hooks.py` | `TrajectoryRecorder` 构造、`on_executed_hooks`（记录类）与 `post_exec_hooks`（诊断类）分槽、球初态 history 播种 | `build_execution_hooks(prep, *, dump_trajectory, post_exec_hooks)` → `(recorder_or_none, on_executed_hooks, post_exec_hooks)` **3 元组**（仅 `dump_trajectory` 非 None 时构造 recorder）；`_seed_ball_history(...)` |
-| `post_hit.py` | 击打后 20 步保持（stop_reason 门控 + 逐帧 append；每步先经 `assembly.safety.filter`） | `run_post_hit(prep=, assembly=, run_metrics=)`、`post_hit_hold_control(...)`、`_apply_post_hit_phase`、`_run_post_hit_hold` |
+| `post_hit.py` | 击打后 20 步保持（stop_reason 门控 + 协作取消/deadline + 逐帧 recorder）；每步先经 `assembly.safety.filter`，物理步进/权威 physical_step/运动学刷新/X 墙/六类 history 经 `SimComponent.execute_post_hit_step` | `run_post_hit(prep=, assembly=, run_metrics=)`、`post_hit_hold_control(...)`、`_apply_post_hit_phase`、`_execute_post_hit_hold`（`_run_post_hit_hold` 为薄入口） |
 | `execution_safety.py` | 规划候选的执行安全事实（I1/B3）：克隆执行环境只读视图，对完整 `(X, U)` 逐步检查关节/控制盒、制动速度、TCP、X 墙与保护对；由 `assemble_episode` 注入 `MPCController.set_execution_candidate_validator`；同名模块的 `repair_initial_sequence` 用原制动律修复被执行准入拒绝的初值（C） | `ExecutionSafetyFacts(env, robot_limits, ...)`、`validate_trajectory(X, U)`、`repair_initial_sequence(arm_state, U_init)` |
 | `results.py` | 指标汇总、R1D 产物元数据、`V12EpisodeResult` 构造、dump_trajectory；透传 `evaluation` / `physics_snapshot` / `evaluation_evidence`；失败生命周期终态与 attempt 记录 | `build_result(...)`、`build_unreachable_result(prep, ...)`、`build_early_stop_result(prep, *, cause, ...)`（只接受 `timed_out`/`cancelled`，由 prepare 返回边界的协作早退调用）、`finalize_execution_status(...)`、`build_attempt_record(...)`、`write_attempt_record(...)` |
 | `execution.py` | 编排：prepare → assemble → run → post_hit（legacy）/评价分支（恢复→**采集一次证据→同一对象评分**） → result | `run_v12_episode_impl(...)` |
@@ -408,21 +408,27 @@ B1 撤掉执行组件对 `MPCController` 的对象依赖：`SimComponent.__init_
   私有寻址：
   - 相位：Runner 普通主执行段与 post_hit/recovery 之外的 timed 位置经
     `begin_execution_phase(*, timed_serving=False)`（timed `first_plan_flight→
-    execution`）；`post_hit._run_post_hit_hold` 在原门禁之后、保持步循环之前经
-    `begin_post_hit_phase()`；恢复保持段在原门禁之后经 `begin_recovery_phase()`
+    execution`）；`post_hit._execute_post_hit_hold`（`_run_post_hit_hold` 为同语义
+    薄入口）在原门禁之后、保持步循环之前经 `begin_post_hit_phase()`；恢复保持段在原门禁之后经 `begin_recovery_phase()`
     （必要时先经普通 execution 入口）。无公开观察能力的旧替身在调用方安全 no-op，
     需要观察证据的替身显式提供方法，不退回查观察器。
   - 事实：`execution_stop_reason` 保持原优先级（观察器停止原因优先，其次执行层
     锁存）；timed 清理与 on_done 之后经 `get_observation_facts()` 读取已知标量，
     只写既有 `sampling_complete` / `initial_forbidden_contact` 两个 metrics 键，
     不缓存、不采样、不提前 finalize。
-  - 尾段流程保留：post_hit 的 X 墙补查、观测异常记录、记录/回退次序，以及
-    post_hit/recovery 的 deadline、取消、错误优先级与停止步计数均不变；
+  - 尾段流程（S3 收口后）：post_hit 每步经唯一公开入口
+    `SimComponent.execute_post_hit_step(u_cmd) -> PostHitStepResult` 完成物理推进、
+    权威 `physical_step` 递增、运动学刷新、X 墙锁存与六类 history 原子追加；返回值
+    的 `tcp_pos` 是刷新后当步最新值（recorder 不再滞后一步）；步后球速统一经
+    `env.get_ball_vel()` 单轨读取（不采用 `step_full` 第 3 项真值旁路），普通观测
+    异常保留已执行帧并停止新增步。编排层不再构造 `_PostHitPhysicsView`、不访问
+    `safety._physics_view`、不反射 `_record_step_histories`，也没有四列表回退；
+    post_hit/recovery 的 deadline、取消、错误优先级与停止步计数不变；
     `ContactObservation.finalize()` 仍由 `execution.py` 在回合末独立调用，
     不并入任一相位入口。
 - **覆盖范围**：`ProfileSimEnv.step`（`execute`/`execute_unplanned`）、
-  `post_hit._run_post_hit_hold` 的直接 `step_full`（每步先经
-  `assembly.safety.filter`，预测拒绝即停且不补步）、`run_recovery_hold` 内
+  `SimComponent.execute_post_hit_step`（post_hit 保持段唯一物理入口，
+  每步先经 `assembly.safety.filter`，预测拒绝即停且不补步）、`run_recovery_hold` 内
   `execute` 都经过同一步钩子；每物理步每 pair 每阶段最多一条事件，违例步按
   物理步去重计数。
 - **停止传播**（只读可选属性 `executor.execution_stop_reason`）：`EpisodeRunner`
@@ -679,7 +685,7 @@ B5/S12 起 R1D 评价分支的默认评分合同是 `r1d_protocol_scoring_v3`；
 | `SimComponent` 本步 prepared 目标/相位 | `EpisodeRunner` → `SimComponent.prepare_execution_step` | 每步一次，`execute` 消费后失效；执行端只保存只读引用与标量，不复制数组、不反查控制器 |
 | timed 候选控制器 | `InitialResponse` → `EpisodeRunner` | 交付前由 `InitialResponse` 独占（`close()` 幂等清理）；`applied`/`ignored` 经 `take_controller()` 一次性移交后由 runner 恰一次 `stop()`，`error`/`unreachable` 不接管 |
 | `TrajectoryRecorder` | `EpisodeAssembly.recorder` | 由 `hooks.build_execution_hooks` 创建，hook 放 `on_executed_hooks` 槽 |
-| `SimComponent.X_history` / `ball_*_history` | `post_hit` 阶段追加 | `assembly` 只做初始播种；`build_result` 只读并拷贝成数组 |
+| `SimComponent.X_history` / `U_history` / `ball_pos_history` / `ball_vel_history` / `tcp_speed_history` / `tau_history` | `post_hit` 阶段经 `execute_post_hit_step` 追加 | `assembly` 只做初始播种；`build_result` 只读并拷贝成数组 |
 | 指标 dict 与最终结果 | `results.build_result` | 其余阶段不构造 `V12EpisodeResult` |
 
 **释放/退出**：普通准备/装配/运行路径没有需要显式 `close()` 的资源；MuJoCo
@@ -744,7 +750,8 @@ assembly/MPC/runner、不进入首次规划与不可达判定；②不可达早�
 - **全回合的 recorder 帧数（E+P）**：主控制段的 recorder 行由 `on_executed_hooks` 槽经
   `recorder.make_hook()` 写入，只覆盖完整返回的 `execute` 步（含执行侧停止步，
   `E = run_metrics.total_steps`）；post-hit 阶段由 `post_hit.py` 显式调用
-  `recorder.record(...)` 写行，时间戳按该阶段自己的索引生成，**不是** `StepContext`。
+  `recorder.record(...)` 写行，时间戳按该阶段自己的索引生成，**不是** `StepContext`；
+  其 `tcp_pos` 取 `PostHitStepResult.tcp_pos`（刷新运动学后的当步最新值，不滞后一步）。
   若启用 dump，recorder 总帧数 = `E + post_hit_steps`，`results.build_result` 在保存前按该
   expected 值 fail-closed 校验。评价 recovery 步会增长组件 history，但不调用该记录
   hook、不进 recorder；因此**不得从全量 `X`/`U` 长度推断 recorder 帧数**。
@@ -786,8 +793,9 @@ assembly/MPC/runner、不进入首次规划与不可达判定；②不可达早�
 > 行数口径：表中数字为 2026-11-25 工作树用 AST（`end_lineno - lineno + 1`）/`wc -l`
 > 实测；审查记录里的旧值（如 `results.py` 961/1667）不再引用。该表是历史重点
 > 审查对象的维护清单，不声称穷举全部 >150 行函数（如 `scoring.evaluate_evidence`
-> 451 行、`execution._run_after_main_phase` 151 行、`post_hit._run_post_hit_hold`
-> 171 行以源码为准）。
+> 451 行、`execution._run_after_main_phase` 151 行；`post_hit` 尾段在 B1/S3 收口后
+> 以 AST 实测为 `_execute_post_hit_hold` 244 行、薄入口 `_run_post_hit_hold` 51 行，
+> 以源码为准）。
 
 ## 旧路径 facade 契约（`src/sim/v12_episode.py`）
 

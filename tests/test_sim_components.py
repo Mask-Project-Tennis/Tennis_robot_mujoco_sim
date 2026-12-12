@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import copy
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -19,6 +20,7 @@ import pytest
 
 import src.ilqt.components.sim_component as sim_component_module
 from src.ilqt.components.basic_safety import BasicSafetyFilter
+from src.ilqt.components.execution_physics import refresh_kinematic_queries
 from src.ilqt.components.predictive_safety import PredictiveSafetyFilter
 from src.ilqt.components.protocols import (
     PerceptionComponent,
@@ -39,6 +41,7 @@ from src.real.runner_factory import (
     KP,
     build_robot_limits,
 )
+from src.sim.rm65_env import RM65Env
 from tests.test_active_dof_addressing import (
     _ACTIVE_DOF_INDICES,
     _NU,
@@ -750,3 +753,286 @@ def test_unplanned_steps_record_six_histories_and_advance_physical_step() -> Non
     assert facts["control_source"] == "startup_hold"
     assert facts["execution_kind"] == "unplanned"
     assert facts["history_committed"] is True
+
+
+# ── S2：尾段单步唯一执行入口 execute_post_hit_step ─────────────────────
+#
+# post_hit 保持段不再旁路直调 execution.step_full，也不再从外部反射调用
+# _record_step_histories；物理推进、权威物理步递增、运动学刷新、X 墙锁存
+# 与 6 类 history 原子写入统一走 SimComponent.execute_post_hit_step。
+
+_RM65_MODEL_PATH = (
+    Path(__file__).resolve().parents[1] / "src" / "robot" / "rm65_model.xml"
+)
+# 非零初始关节速度：保证一个 0.005 s 物理步的 TCP 位移可观测（非零）。
+_REAL_QDOT0 = np.array(
+    [0.30, -0.20, 0.15, -0.10, 0.08, -0.05], dtype=np.float64,
+)
+
+
+def _build_real_rm65_env() -> RM65Env:
+    """构建真实 RM65 执行环境（力矩模式，dt=0.005，非零初始关节速度）。"""
+    env = RM65Env(_RM65_MODEL_PATH, dt=0.005)
+    env.reset(INIT_Q)
+    env.set_arm_state(
+        np.concatenate(
+            [np.asarray(INIT_Q, dtype=np.float64), _REAL_QDOT0],
+        ),
+    )
+    return env
+
+
+def _real_rm65_component(
+    env: RM65Env,
+    *,
+    x_wall_enabled: bool = False,
+    x_wall_limit: float | None = None,
+    hard_x_body_ids: list[int] | None = None,
+) -> SimComponent:
+    """在真实 RM65Env 上构造被测组件（主动 dof 由真实模型事实推导）。"""
+    return SimComponent(
+        env=env,
+        robot_limits=SimpleNamespace(
+            qdot_max=np.full(env.NU, 10.0, dtype=np.float64),
+        ),
+        init_q=np.asarray(INIT_Q, dtype=np.float64).copy(),
+        is_position_mode=False,
+        hard_x_body_ids=[] if hard_x_body_ids is None else hard_x_body_ids,
+        initial_hitting_tube=None,
+        tube_cfg=TubeConfig(),
+        dt=float(env.dt),
+        x_wall_enabled=x_wall_enabled,
+        x_wall_limit=x_wall_limit,
+    )
+
+
+class _PostHitFakeEnv:
+    """尾段单步接口的窄替身环境（不加载 MuJoCo 模型、不推进真实物理）。
+
+    只提供 ``execute_post_hit_step`` 的物理步进与记录读取面；``step_full``
+    真实推进替身臂状态并像真实环境一样返回非 ``None`` 第 3 项球速真值
+    （生产实现不采用该旁路，步后球速统一经 ``get_ball_vel()`` 单轨读取）。
+    """
+
+    NQ = 6
+    NU = 6
+
+    def __init__(self) -> None:
+        self.dt = 0.005
+        self.control_range = np.tile(
+            np.array([-100.0, 100.0], dtype=np.float64), (self.NU, 1),
+        )
+        self._arm_state = np.zeros(2 * self.NQ, dtype=np.float64)
+        self.ball_pos = np.array([0.30, 0.0, 1.0], dtype=np.float64)
+        self.ball_vel = np.array([0.0, -1.0, 0.0], dtype=np.float64)
+        self.step_count = 0
+        self.data = SimpleNamespace(
+            ncon=0,
+            contact=[],
+            xpos=np.zeros((2, 3), dtype=np.float64),
+            qfrc_actuator=np.linspace(1.0, 2.0, self.NQ),
+            qfrc_applied=np.linspace(-0.5, 0.5, self.NQ),
+        )
+
+    def get_arm_state(self) -> np.ndarray:
+        return self._arm_state.copy()
+
+    def step_full(
+        self, u_cmd: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        self.step_count += 1
+        self._arm_state[: self.NQ] = np.asarray(u_cmd, dtype=np.float64)
+        return (
+            self._arm_state.copy(),
+            self.ball_pos.copy(),
+            self.ball_vel.copy(),
+        )
+
+    def get_ball_pos(self) -> np.ndarray:
+        return self.ball_pos.copy()
+
+    def get_ball_vel(self) -> np.ndarray:
+        return self.ball_vel.copy()
+
+    def get_ee_pos(self) -> np.ndarray:
+        return np.array([0.10, 0.20, 0.30], dtype=np.float64)
+
+    def get_ee_vel(self) -> np.ndarray:
+        return np.zeros(3, dtype=np.float64)
+
+    def get_ee_normal(self) -> np.ndarray:
+        return np.array([0.0, -1.0, 0.0], dtype=np.float64)
+
+    def get_racket_face_speed(self) -> float:
+        return 0.0
+
+    def set_arm_collision(self, enabled: bool) -> None:
+        self.collision = bool(enabled)
+
+
+class _BallVelRuntimeErrorEnv(_PostHitFakeEnv):
+    """``get_ball_vel`` 抛普通异常的替身环境（模拟击球后观测链路故障）。"""
+
+    def get_ball_vel(self) -> np.ndarray:
+        raise RuntimeError("vel boom")
+
+
+def _fake_component(env: _PostHitFakeEnv) -> SimComponent:
+    """窄替身环境上的被测组件（显式注入主动 dof 地址）。"""
+    return SimComponent(
+        env=env,
+        robot_limits=SimpleNamespace(
+            qdot_max=np.full(env.NU, 10.0, dtype=np.float64),
+        ),
+        init_q=np.zeros(env.NQ, dtype=np.float64),
+        is_position_mode=False,
+        hard_x_body_ids=[],
+        initial_hitting_tube=None,
+        tube_cfg=TubeConfig(),
+        dt=env.dt,
+        active_dof_indices=tuple(range(env.NU)),
+    )
+
+
+def test_execute_post_hit_step_advances_physical_step_and_isolates_main_metrics() -> None:
+    """尾段单步只推进权威物理步与 6 类 history，不污染主段指标/诊断/击球态。"""
+    env = _build_real_rm65_env()
+    component = _real_rm65_component(env)
+    refresh_kinematic_queries(env)
+    tcp_before = env.get_ee_pos().copy()
+
+    result = component.execute_post_hit_step(np.zeros(env.NU, dtype=np.float64))
+
+    assert isinstance(result, sim_component_module.PostHitStepResult)
+    assert result.observation_error is None
+    assert component.physical_step == 1
+    assert component.prediction_facts().step == 1
+    # 主段计数全部保持 0：尾段不是 execute/execute_unplanned。
+    assert component.logical_step == 0
+    assert component.total_mpc_steps == 0
+    assert component.completed_execute_count == 0
+    assert component.execute_attempts == 0
+    # 5 类主段诊断历史不得追加。
+    for name in (
+        "distances_history",
+        "normal_align_history",
+        "ball_near_history",
+        "tube_ready_history",
+        "pos_error_history",
+    ):
+        assert len(getattr(component, name)) == 0, f"{name} 不得被尾段写入"
+    assert component.ball_was_hit is False
+    # 6 类逐物理步 history 各追加 1 帧。
+    assert [len(history) for history in _six_histories(component)] == [1] * 6
+
+    # 返回的 tcp_pos 是刷新运动学后的当步最新值，且与步前不同（非滞后一步）。
+    refresh_kinematic_queries(env)
+    np.testing.assert_array_equal(result.tcp_pos, env.get_ee_pos())
+    assert not np.array_equal(result.tcp_pos, tcp_before)
+    assert float(np.linalg.norm(result.tcp_pos - tcp_before)) > 0.0
+
+
+def test_execute_post_hit_step_latches_x_wall_and_keeps_frame() -> None:
+    """尾段单步越 X 墙：锁存停止原因，同时保留已执行的该帧 6 类 history。"""
+    env = _build_real_rm65_env()
+    # world body xpos[0, 0] 恒为 0；阈值 -10.0 保证本步必然判越墙。
+    component = _real_rm65_component(
+        env,
+        x_wall_enabled=True,
+        x_wall_limit=-10.0,
+        hard_x_body_ids=[0],
+    )
+
+    component.execute_post_hit_step(np.zeros(env.NU, dtype=np.float64))
+
+    assert component.execution_stop_reason == "x_wall_violation"
+    assert component.physical_step == 1
+    assert [len(history) for history in _six_histories(component)] == [1] * 6
+
+
+def test_execute_post_hit_step_handles_ball_vel_observation_error_with_nan() -> None:
+    """step_full 已成功但球速观测抛异常：保留该帧、球速记 NaN 并标记观测错误。"""
+    env = _BallVelRuntimeErrorEnv()
+    component = _fake_component(env)
+
+    result = component.execute_post_hit_step(np.zeros(env.NU, dtype=np.float64))
+
+    assert env.step_count == 1
+    assert component.physical_step == 1
+    assert np.isnan(result.ball_vel).all()
+    assert result.observation_error is not None
+    assert result.observation_error == (
+        "post-hit observation failed after executed step: RuntimeError: vel boom"
+    )
+    assert [len(history) for history in _six_histories(component)] == [1] * 6
+    assert np.isnan(component.ball_vel_history[-1]).all()
+
+
+def test_execute_post_hit_step_real_env_reads_ball_vel_through_single_track(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """真实 RM65Env 的球速观测故障也必须被尾段单步捕获（R6-C 单轨契约）。
+
+    ``RM65Env.step_full`` 第 3 项恒返回非 None 球速真值；若实现按“非 None
+    直接采用”短路，则真实环境上 ``get_ball_vel()`` 的观测异常降级分支不可
+    达，尾段会退化为安全滤波拒绝而非“保留已执行帧并标记 observation_error”。
+    本用例在真实环境上注入观测故障，断言单轨读取、物理步推进、帧保留与
+    NaN 标记同时成立；重建完整真实链路由
+    ``tests/test_r6_real_execution_evidence.py`` 的 ``-k observation`` 覆盖。
+    """
+    env = _build_real_rm65_env()
+    component = _real_rm65_component(env)
+    observation_error = (
+        "观测链路注入故障：ball_vel unavailable (boost::bad_any_cast)"
+    )
+
+    def _raising_get_ball_vel(self: RM65Env) -> np.ndarray:
+        """模拟真实执行环境步后球速观测链路故障。"""
+        raise RuntimeError(observation_error)
+
+    monkeypatch.setattr(RM65Env, "get_ball_vel", _raising_get_ball_vel)
+
+    result = component.execute_post_hit_step(np.zeros(env.NU, dtype=np.float64))
+
+    assert component.physical_step == 1
+    assert np.isnan(result.ball_vel).all()
+    assert result.observation_error == (
+        "post-hit observation failed after executed step: "
+        f"RuntimeError: {observation_error}"
+    )
+    # 已执行帧不丢：6 类 history 仍各追加 1 帧，球速以 NaN 显式标记缺失。
+    assert [len(history) for history in _six_histories(component)] == [1] * 6
+    assert np.isnan(component.ball_vel_history[-1]).all()
+
+
+def test_execute_post_hit_step_rolls_back_half_frame_on_record_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """记录中途抛错：物理步已推进不回退，6 类 history 回滚且锁存 post_hit 证据。"""
+    env = _build_real_rm65_env()
+    component = _real_rm65_component(env)
+    assert [len(history) for history in _six_histories(component)] == [0] * 6
+
+    def _partial_then_raise(
+        self: SimComponent, *args: Any, **kwargs: Any,
+    ) -> None:
+        self.X_history.append(np.zeros(2 * int(self._nq), dtype=np.float64))
+        self.U_history.append(np.zeros(int(self._nu), dtype=np.float64))
+        raise RuntimeError("disk/mem")
+
+    monkeypatch.setattr(
+        SimComponent, "_record_step_histories", _partial_then_raise,
+    )
+
+    with pytest.raises(RuntimeError, match="disk/mem"):
+        component.execute_post_hit_step(np.zeros(env.NU, dtype=np.float64))
+
+    assert component.physical_step == 1, "已推进物理步不得因记录故障回退"
+    assert [len(history) for history in _six_histories(component)] == [0] * 6
+    error = component.record_error
+    assert error is not None
+    assert error["source"] == "post_hit"
+    assert error["error_type"] == "RuntimeError"
+    assert error["physical_step_index"] == 0
+    assert error["physical_step_count"] == 1
+    assert error["history_truncated"] is True

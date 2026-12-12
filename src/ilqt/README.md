@@ -29,7 +29,7 @@
 | `mpc_controller.py` | `MPCController` 可组合规划模块（策略注入）+ `MPCConfig` / `MPCStepResult`；已接纳计划经 `MPCStepResult.execution_target` / `execution_target_snapshot()` 发布单步执行目标（S1：只读 view、零数组复制） |
 | `warm_start.py` | B1/T2 热启动来源 `WarmStartSource`：完整已安装控制序列 + 绝对 `request_step`/代际，`remaining(step, generation)` 只按绝对步取未来窗口（控制器唯一权威，杜绝旧 `U_prev` 尾部的相对时间漂移） |
 | `episode_runner.py` | `EpisodeRunner` 通用回合管线（4 组件 + 5 hook 插入点）；每步把执行目标经 `prepare_execution_step` 交给执行端、首 Tube 经 `install_initial_hitting_tube` 交付（S2：执行端不持有控制器） |
-| `run_control.py` | 协作式执行控制原语：绝对 monotonic deadline、取消令牌协议/实现与检查函数（runner、首飞推进、post_hit、recovery 共用；取消优先于超时；不持有执行状态） |
+| `run_control.py` | 协作式执行控制原语：绝对 monotonic deadline、取消令牌协议/实现与检查函数（runner、首飞推进、post_hit、recovery 共用；取消优先于超时；不持有执行状态）；`cooperative_stop_fact(...)` 统一判定（取消优先）与 `latch_cooperative_stop(..., phase=, logger=)` 统一写 `run_metrics` 终态事实 |
 | `step_context.py` / `strategy_config.py` | `StepContext` hook 间上下文容器、`ExecutionTarget`（MPC→Runner→Sim 的单步执行目标只读快照，S1）/ 策略注入容器（None → 默认实现） |
 | `async_replanner.py` | 异步重规划器（后台线程 iLQR、双缓冲控制序列；代际标记与迟到/跨代结果丢弃） |
 | `mpc_helpers.py` | JT 初始控制、后摆 warm-start、`fix_joint5`、R 退火调度 |
@@ -247,6 +247,17 @@ B1 撤掉执行端对 `MPCController` 对象的依赖，把“本步用哪个击
   （如 `x_wall_violation`）。`TimedExecutorComponent` 声明 timed 侧相位/事实能力，
   基本 `ExecutorComponent` 不强制；无观察器的旧执行环境上相位入口安全 no-op、
   事实查询返回空字典。
+- **尾段单步唯一执行入口（B1/S2–S3）**：post_hit 保持段的物理推进、权威
+  `physical_step` 递增、运动学刷新、X 墙锁存与六类 history 原子追加只经
+  `SimComponent.execute_post_hit_step(u_cmd) -> PostHitStepResult`；编排层不再旁路
+  `execution.step_full` / `get_ball_vel` / `get_ee_pos` / `check_x_wall_stop`，也不再
+  反射调用 `_record_step_histories`，没有四列表回退分支。步后球速统一经
+  `env.get_ball_vel()` **单轨**读取（不采用 `step_full` 第 3 项真值旁路），普通观测
+  异常保留已执行帧、球速以 `NaN` 标记并写 `observation_error`；返回的 `tcp_pos` 是
+  刷新后当步最新值（尾段 recorder 不再滞后一步），`observation_error` 非空时停止
+  新增步；`step_full` 自身异常上抛且不增物理步，记录块异常锁存
+  `record_error(source="post_hit")` 并回滚半帧。协作式取消/deadline 判定统一走
+  `run_control`（取消优先于超时），尾段退出时经 `try...finally` 清除 `RecoveryWindow`。
 - **首计划飞行退休（B2/S6）**：`first_plan_flight` 的 Python/CLI 参数、内部
   `first_plan_flight_value`、专属补飞分支、`SimComponent.advance_ball` 与
   `exp23_nofreeze` 当前注册均已退出。旧保存配置中缺省/`None`/严格 `False` 会被

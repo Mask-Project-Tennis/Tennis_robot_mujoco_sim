@@ -8,7 +8,9 @@ E1 拆分（S3）把评价相关实现按关注点拆到 :mod:`src.sim.episode.a
   （``_require_evaluation_protocol`` 唯一定义）；
 - :mod:`src.sim.episode.assessment.evidence`：证据采集与组合入口；
 - 本模块：恢复保持控制生成与恢复保持步进（``_hold_control`` /
-  ``run_recovery_hold``），逐行保持父实现逻辑与日志文本。
+  ``run_recovery_hold``），逐行保持父实现逻辑与日志文本；
+- 协作式取消/超时判定与 ``run_metrics`` 终态锁存复用
+  :mod:`src.ilqt.run_control` 的共享原语，本模块不保留第二份实现。
 
 依赖方向为 ``recovery → records/scoring``（借用门禁），不 import
 evidence/execution/preparation/assembly；除历史 logger 名外不产生副作用。
@@ -34,7 +36,9 @@ import numpy as np
 from src.ilqt.run_control import (
     CancellationToken,
     cancellation_requested,
+    cooperative_stop_fact,
     deadline_reached,
+    latch_cooperative_stop,
 )
 from src.ilqt.step_context import StepContext
 from src.sim.episode.assessment.records import RecoveryOutcome
@@ -177,58 +181,6 @@ RECOVERY_CANCELLED_REASON: str = "cancelled"
 表达；编排层（``execution.run_v12_episode_impl``）据此把
 ``run_metrics["cancelled"]`` 置为 True 并跳过恢复后证据/评分。
 """
-
-_TIMEOUT_STOP_REASON: str = "timeout"
-"""阶段终态回写的规范化停止原因（与 ``results.TIMED_OUT_STOP_REASON`` 一致）。"""
-
-
-def _latch_terminal_fact(
-    run_metrics: Mapping[str, Any], *, cancelled: bool
-) -> None:
-    """把恢复段终态事实（超时/取消）写回运行指标（R2-04/R2-05）。
-
-    ``run_metrics`` 正常为 runner 返回的可变 dict；只读映射替身无法回写时仅
-    记录警告，不得静默丢弃终态事实。写入 ``stop_reason`` 是为了让旧结果层
-    ``_resolve_failure_reason`` 也能得到一致结论（``timeout``/``cancelled``）。
-
-    Args:
-        run_metrics: 主控制段指标映射（可变时写入）。
-        cancelled: True 写 ``cancelled`` 事实，False 写 ``timed_out`` 事实。
-    """
-    if not isinstance(run_metrics, MutableMapping):
-        logger.warning(
-            "run_metrics 不可写，无法记录 recovery 阶段 %s 事实",
-            "cancelled" if cancelled else "timed_out",
-        )
-        return
-    if cancelled:
-        run_metrics["cancelled"] = True
-        run_metrics["stop_reason"] = RECOVERY_CANCELLED_REASON
-    else:
-        run_metrics["timed_out"] = True
-        run_metrics["stop_reason"] = _TIMEOUT_STOP_REASON
-
-
-def _terminal_fact(
-    deadline_monotonic: float | None,
-    clock: Callable[[], float],
-    cancellation: CancellationToken | None,
-) -> str | None:
-    """返回当前协作边界的终态事实；取消优先于超时（R2-04/R2-05）。
-
-    Args:
-        deadline_monotonic: 绝对 monotonic 截止时刻；None 表示不设期限。
-        clock: 单调时钟（默认 ``time.monotonic``，测试可注入）。
-        cancellation: 取消令牌；None 表示不接收取消信号。
-
-    Returns:
-        ``"cancelled"`` / ``"timed_out"`` / ``None``。
-    """
-    if cancellation_requested(cancellation):
-        return "cancelled"
-    if deadline_reached(deadline_monotonic, clock=clock):
-        return "timed_out"
-    return None
 
 
 def _terminal_outcome(
@@ -496,7 +448,9 @@ def run_recovery_hold(
         cancellation
     ):
         logger.warning("恢复保持段入口已取消：返回 0 步")
-        _latch_terminal_fact(run_metrics, cancelled=True)
+        latch_cooperative_stop(
+            run_metrics, fact="cancelled", phase="recovery", logger=_LOGGER
+        )
         return _finish(
             _terminal_outcome(start, start, 0, fact="cancelled"),
             terminal_fact="cancelled",
@@ -504,7 +458,9 @@ def run_recovery_hold(
     # R2-04：入口绝对 deadline 已到期同样零步失败并锁存超时事实。
     if deadline_reached(deadline_monotonic, clock=effective_clock):
         logger.warning("恢复保持段入口命中软 deadline：返回 0 步")
-        _latch_terminal_fact(run_metrics, cancelled=False)
+        latch_cooperative_stop(
+            run_metrics, fact="timed_out", phase="recovery", logger=_LOGGER
+        )
         return _finish(
             _terminal_outcome(start, start, 0, fact="timed_out"),
             terminal_fact="timed_out",
@@ -586,14 +542,18 @@ def run_recovery_hold(
     for _step in range(start, int(protocol.total_steps)):
         # R1-08/R2-04/R2-05：每个物理步（控制生成/安全滤波/执行）前检查绝对
         # deadline 与取消令牌；命中立即返回真实已完成步数，不重置预算、不补步。
-        fact = _terminal_fact(deadline_monotonic, effective_clock, cancellation)
+        fact = cooperative_stop_fact(
+            deadline_monotonic, clock=effective_clock, cancellation=cancellation
+        )
         if fact is not None:
             logger.warning(
                 "恢复保持段在第 %d 步前命中 %s，提前返回",
                 steps,
                 "取消" if fact == "cancelled" else "软 deadline",
             )
-            _latch_terminal_fact(run_metrics, cancelled=(fact == "cancelled"))
+            latch_cooperative_stop(
+                run_metrics, fact=fact, phase="recovery", logger=_LOGGER
+            )
             return _finish(
                 _terminal_outcome(start, end, steps, fact=fact),
                 terminal_fact=fact,
@@ -622,13 +582,17 @@ def run_recovery_hold(
             )
         # R2-04/R2-05：控制生成是慢协作边界，返回后立即补查终态事实；
         # 命中时尚未 filter/execute，因此不新增普通步。
-        fact = _terminal_fact(deadline_monotonic, effective_clock, cancellation)
+        fact = cooperative_stop_fact(
+            deadline_monotonic, clock=effective_clock, cancellation=cancellation
+        )
         if fact is not None:
             logger.warning(
                 "恢复保持段控制生成后命中 %s，停止新增步",
                 "取消" if fact == "cancelled" else "软 deadline",
             )
-            _latch_terminal_fact(run_metrics, cancelled=(fact == "cancelled"))
+            latch_cooperative_stop(
+                run_metrics, fact=fact, phase="recovery", logger=_LOGGER
+            )
             return _finish(
                 _terminal_outcome(start, end, steps, fact=fact),
                 terminal_fact=fact,
@@ -681,15 +645,17 @@ def run_recovery_hold(
             # C2-01：安全滤波拒绝与取消/超时可以在同一边界同现。拒绝步没有
             # 执行（不多算物理步），但协作终态事实必须写入既有 run_metrics
             # 通道，由编排层读取后跳过恢复后评价；安全原因仍是主失败原因。
-            fact = _terminal_fact(deadline_monotonic, effective_clock, cancellation)
+            fact = cooperative_stop_fact(
+                deadline_monotonic, clock=effective_clock, cancellation=cancellation
+            )
             if fact is not None:
                 logger.warning(
                     "恢复保持段安全滤波拒绝与 %s 同现，保留独立终态事实"
                     "（拒绝步未执行）",
                     "取消" if fact == "cancelled" else "软 deadline",
                 )
-                _latch_terminal_fact(
-                    run_metrics, cancelled=(fact == "cancelled")
+                latch_cooperative_stop(
+                    run_metrics, fact=fact, phase="recovery", logger=_LOGGER
                 )
             return _finish(
                 RecoveryOutcome(
@@ -703,13 +669,17 @@ def run_recovery_hold(
             )
         # R2-04/R2-05：安全滤波也是慢协作边界，返回后立即补查终态事实；
         # 命中时不再 execute，该步不计入真实完成步数。
-        fact = _terminal_fact(deadline_monotonic, effective_clock, cancellation)
+        fact = cooperative_stop_fact(
+            deadline_monotonic, clock=effective_clock, cancellation=cancellation
+        )
         if fact is not None:
             logger.warning(
                 "恢复保持段安全滤波后命中 %s，不再执行物理步",
                 "取消" if fact == "cancelled" else "软 deadline",
             )
-            _latch_terminal_fact(run_metrics, cancelled=(fact == "cancelled"))
+            latch_cooperative_stop(
+                run_metrics, fact=fact, phase="recovery", logger=_LOGGER
+            )
             return _finish(
                 _terminal_outcome(start, end, steps, fact=fact),
                 terminal_fact=fact,
@@ -855,7 +825,9 @@ def run_recovery_hold(
             # C2-01：该物理步已完整执行并计数（恰记录一次）；若同一边界同时
             # 发生取消/超时，独立终态事实仍须锁存到既有 run_metrics 通道，
             # 由编排层读取后跳过恢复后评价。安全原因保持主失败原因。
-            fact = _terminal_fact(deadline_monotonic, effective_clock, cancellation)
+            fact = cooperative_stop_fact(
+                deadline_monotonic, clock=effective_clock, cancellation=cancellation
+            )
             if fact is not None:
                 logger.warning(
                     "恢复保持步 %d 安全停止与 %s 同现，保留独立终态事实"
@@ -863,8 +835,8 @@ def run_recovery_hold(
                     steps,
                     "取消" if fact == "cancelled" else "软 deadline",
                 )
-                _latch_terminal_fact(
-                    run_metrics, cancelled=(fact == "cancelled")
+                latch_cooperative_stop(
+                    run_metrics, fact=fact, phase="recovery", logger=_LOGGER
                 )
             logger.warning(
                 "恢复保持步 %d 观测到安全停止原因 %s，停止恢复段",
@@ -883,14 +855,18 @@ def run_recovery_hold(
             )
         # R2-04/R2-05：本次物理步已完整返回并计数，立即在返回边界补查终态
         # 事实——末步返回时恰好到期/取消也必须锁存，不能等下一轮循环头。
-        fact = _terminal_fact(deadline_monotonic, effective_clock, cancellation)
+        fact = cooperative_stop_fact(
+            deadline_monotonic, clock=effective_clock, cancellation=cancellation
+        )
         if fact is not None:
             logger.warning(
                 "恢复保持段完成 %d 步后命中 %s，提前返回",
                 steps,
                 "取消" if fact == "cancelled" else "软 deadline",
             )
-            _latch_terminal_fact(run_metrics, cancelled=(fact == "cancelled"))
+            latch_cooperative_stop(
+                run_metrics, fact=fact, phase="recovery", logger=_LOGGER
+            )
             return _finish(
                 _terminal_outcome(start, end, steps, fact=fact),
                 terminal_fact=fact,

@@ -30,6 +30,7 @@ from typing import Any
 import numpy as np
 import pytest
 
+from src.ilqt.components.sim_component import PostHitStepResult
 from src.sim.episode import execution as execution_module
 from src.sim.episode import post_hit
 from src.sim.episode.assessment.records import RecoveryOutcome
@@ -96,15 +97,125 @@ class _FakePostHitExecution:
     def get_ee_pos(self) -> np.ndarray:
         return np.zeros(3, dtype=np.float64)
 
+    def get_ee_vel(self) -> np.ndarray:
+        return np.zeros(3, dtype=np.float64)
 
-class _FakeHistoryHost:
-    """四类 legacy history 宿主（与旧测试替身同形状）。"""
 
-    def __init__(self) -> None:
+class _FakeTailExecutionHost:
+    """绑定测试 ``execution`` 的标准尾段执行器替身（S3 统一替身）。
+
+    实现 ``SimComponent`` 尾段公开窄接口：``physical_step``、
+    ``begin_post_hit_phase`` / ``begin_recovery_phase``、
+    ``execution_stop_reason``、``execute_post_hit_step`` 以及六类 history。
+    ``execute_post_hit_step`` 与生产实现同语义：把物理推进委托给测试
+    ``execution.step_full``，成功返回后权威物理步 +1；步后球速单轨经
+    ``execution.get_ball_vel()`` 读取（不采用 ``step_full`` 第 3 项旁路），
+    普通异常下保留该帧、以 NaN 球速与 ``observation_error`` 标记；最后
+    读取当步 ``tcp_pos`` 并按固定顺序追加六类 history。可选的 ``observer``
+    只经公开入口转发相位声明与停止原因（与真实组件的可选观察器一致）。
+    """
+
+    def __init__(
+        self,
+        execution: Any,
+        *,
+        initial_physical_step: int = 0,
+        observer: Any = None,
+        initial_arm_state: np.ndarray | None = None,
+        initial_ball_pos: np.ndarray | None = None,
+        initial_ball_vel: np.ndarray | None = None,
+    ) -> None:
+        self._execution = execution
+        self._physical_step = int(initial_physical_step)
+        self._observer = observer
+        self.phases: list[str] = []
         self.X_history: list[np.ndarray] = []
         self.U_history: list[np.ndarray] = []
         self.ball_pos_history: list[np.ndarray] = []
         self.ball_vel_history: list[np.ndarray] = []
+        self.tcp_speed_history: list[float] = []
+        self.tau_history: list[np.ndarray] = []
+        # 可选首帧 seed：与真实 SimComponent 在 assembly 阶段预置的 history
+        # 首行对齐，便于迁移既有“首帧已存在”断言。
+        if initial_arm_state is not None:
+            self.X_history.append(
+                np.asarray(initial_arm_state, dtype=np.float64).copy()
+            )
+        if initial_ball_pos is not None:
+            self.ball_pos_history.append(
+                np.asarray(initial_ball_pos, dtype=np.float64).copy()
+            )
+        if initial_ball_vel is not None:
+            self.ball_vel_history.append(
+                np.asarray(initial_ball_vel, dtype=np.float64).copy()
+            )
+
+    @property
+    def physical_step(self) -> int:
+        """权威物理步（尾段执行入口每次成功推进 +1）。"""
+        return self._physical_step
+
+    @property
+    def execution_stop_reason(self) -> str | None:
+        """公开只读停止事实：转发观察器替身（无观察器时为 None）。"""
+        if self._observer is None:
+            return None
+        return self._observer.stop_reason
+
+    def begin_post_hit_phase(self) -> None:
+        """公开相位入口：声明进入 ``post_hit``。"""
+        self.phases.append("post_hit")
+        if self._observer is not None:
+            self._observer.begin_phase("post_hit")
+
+    def begin_recovery_phase(self) -> bool:
+        """公开相位入口：声明进入 ``recovery`` 并返回是否生效。"""
+        self.phases.append("recovery")
+        if self._observer is not None:
+            self._observer.begin_phase("recovery")
+        return True
+
+    def execute_post_hit_step(self, u_cmd: np.ndarray) -> PostHitStepResult:
+        """推进一个尾段物理步并追加六类同帧 history。"""
+        u_arr = np.asarray(u_cmd, dtype=np.float64).copy()
+        # 与生产实现一致：step_full 的第 3 项不采用，步后球速统一单轨
+        # 经 get_ball_vel() 读取（真实环境观测异常降级分支才可达）。
+        x_new, ball_pos_new, _ = self._execution.step_full(u_arr)
+        x_new = np.asarray(x_new, dtype=np.float64).copy()
+        ball_pos_new = np.asarray(ball_pos_new, dtype=np.float64).copy()
+        self._physical_step += 1
+        observation_error: str | None = None
+        try:
+            ball_vel_new = np.asarray(
+                self._execution.get_ball_vel(), dtype=np.float64,
+            ).copy()
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except Exception as exc:  # noqa: BLE001 - 观测故障按生产合同降级为 NaN
+            observation_error = (
+                "post-hit observation failed after executed step: "
+                f"{type(exc).__name__}: {exc}"
+            )
+            ball_vel_new = np.full(3, np.nan, dtype=np.float64)
+        self.X_history.append(x_new)
+        self.U_history.append(u_arr)
+        self.ball_pos_history.append(ball_pos_new)
+        self.ball_vel_history.append(ball_vel_new)
+        get_ee_vel = getattr(self._execution, "get_ee_vel", None)
+        self.tcp_speed_history.append(
+            0.0 if not callable(get_ee_vel)
+            else float(np.linalg.norm(get_ee_vel()))
+        )
+        nu = int(getattr(self._execution, "NU", u_arr.shape[0]))
+        self.tau_history.append(np.zeros(nu, dtype=np.float64))
+        tcp_pos = np.asarray(self._execution.get_ee_pos(), dtype=np.float64).copy()
+        return PostHitStepResult(
+            arm_state=x_new,
+            ball_pos=ball_pos_new,
+            ball_vel=ball_vel_new,
+            tcp_pos=tcp_pos,
+            observation_error=observation_error,
+        )
 
 
 def _sequence_clock(values: list[float]) -> Any:
@@ -145,54 +256,60 @@ class _ClockAdvancingPostHitExecution(_FakePostHitExecution):
 
 
 def test_run_post_hit_hold_deadline_before_first_step() -> None:
-    """deadline 在首个物理步前已到期：0 步且标记超时，不执行 step_full。"""
+    """deadline 在首个物理步前已到期：0 步且锁存 timed_out，不执行 step_full。"""
     execution = _FakePostHitExecution()
-    flag: list[bool] = []
+    run_metrics: dict[str, Any] = {"stop_reason": "mpc_done", "unsafe": False}
 
-    steps = post_hit._run_post_hit_hold(
+    steps, skipped = post_hit._apply_post_hit_phase(
+        run_metrics=run_metrics,
         execution=execution,
-        sim_component=_FakeHistoryHost(),
+        sim_component=_FakeTailExecutionHost(execution),
         is_position_mode=False,
         dt=0.005,
         total_horizon=10,
         follow_through_steps=5,
         recorder=None,
+        ball_unreachable=False,
         deadline_monotonic=1.0,
         clock=lambda: 2.0,
-        timed_out_flag=flag,
         safety=_PASS_THROUGH_SAFETY,
     )
 
-    assert steps == 0
+    assert (steps, skipped) == (0, None)
     assert execution.step_calls == 0
-    assert flag == [True]
+    # S3：内部 `*_flag` 列表已退休，终态事实只经 run_metrics 真实写入。
+    assert run_metrics["timed_out"] is True
+    assert run_metrics["stop_reason"] == "timeout"
 
 
 def test_run_post_hit_hold_deadline_allows_steps_until_expiry() -> None:
-    """deadline 到期前已完成步保留，到期后不再补步。"""
+    """deadline 到期前已完成步保留，到期后不再补步并锁存 timed_out。"""
     execution = _FakePostHitExecution()
-    flag: list[bool] = []
-    # R2-04/R1-P03：每个物理步有“循环头 + filter 后执行前 + execute 返回后”
-    # 三次边界检查；前三步的 9 次检查均未到期（执行 3 步），下一步循环头到期。
+    # 入口检查 1 次 + 每个物理步“循环头/filter 后/execute 返回后”3 次：
+    # 前 9 次均未到期（完成 3 步），第 3 步返回边界命中到期并锁存。
     clock = _sequence_clock([0.5] * 9 + [2.0])
+    run_metrics: dict[str, Any] = {"stop_reason": "mpc_done", "unsafe": False}
 
-    steps = post_hit._run_post_hit_hold(
+    steps, skipped = post_hit._apply_post_hit_phase(
+        run_metrics=run_metrics,
         execution=execution,
-        sim_component=_FakeHistoryHost(),
+        sim_component=_FakeTailExecutionHost(execution),
         is_position_mode=True,
         dt=0.005,
         total_horizon=10,
         follow_through_steps=5,
         recorder=None,
+        ball_unreachable=False,
         deadline_monotonic=1.0,
         clock=clock,
-        timed_out_flag=flag,
         safety=_PASS_THROUGH_SAFETY,
     )
 
     assert steps == 3
+    assert skipped is None
     assert execution.step_calls == 3
-    assert flag == [True]
+    assert run_metrics["timed_out"] is True
+    assert run_metrics["stop_reason"] == "timeout"
 
 
 def test_post_hit_deadline_expiring_on_last_execute_is_latched() -> None:
@@ -205,7 +322,7 @@ def test_post_hit_deadline_expiring_on_last_execute_is_latched() -> None:
     execution = _ClockAdvancingPostHitExecution(
         clock, expire_after_step=post_hit._POST_HIT_STEPS
     )
-    sim_component = _FakeHistoryHost()
+    sim_component = _FakeTailExecutionHost(execution)
     run_metrics: dict[str, Any] = {"stop_reason": "mpc_done", "unsafe": False}
 
     steps, skipped = post_hit._apply_post_hit_phase(
@@ -240,7 +357,7 @@ def test_apply_post_hit_phase_normal_path_writes_no_terminal_facts() -> None:
     steps, skipped = post_hit._apply_post_hit_phase(
         run_metrics=run_metrics,
         execution=execution,
-        sim_component=_FakeHistoryHost(),
+        sim_component=_FakeTailExecutionHost(execution),
         is_position_mode=True,
         dt=0.005,
         total_horizon=10,
@@ -264,7 +381,7 @@ def test_apply_post_hit_phase_deadline_marks_timed_out() -> None:
     steps, skipped = post_hit._apply_post_hit_phase(
         run_metrics=run_metrics,
         execution=execution,
-        sim_component=_FakeHistoryHost(),
+        sim_component=_FakeTailExecutionHost(execution),
         is_position_mode=False,
         dt=0.005,
         total_horizon=10,
@@ -294,7 +411,7 @@ def test_run_post_hit_forwards_deadline_to_hold() -> None:
         follow_through_steps=5,
     )
     assembly = SimpleNamespace(
-        sim_component=_FakeHistoryHost(),
+        sim_component=_FakeTailExecutionHost(execution),
         recorder=None,
         mpc=SimpleNamespace(ball_unreachable=False),
         safety=_PassThroughSafety(),
@@ -336,7 +453,7 @@ def test_apply_post_hit_phase_rejects_untrusted_termination(
     steps, skipped = post_hit._apply_post_hit_phase(
         run_metrics=dict(metrics, unsafe=False),
         execution=execution,
-        sim_component=_FakeHistoryHost(),
+        sim_component=_FakeTailExecutionHost(execution),
         is_position_mode=False,
         dt=0.005,
         total_horizon=10,
@@ -360,9 +477,15 @@ class _RecoveryExecution:
     def __init__(self) -> None:
         self.execute_calls = 0
         self.execution_stop_reason: str | None = None
+        self.phases: list[str] = []
 
     def get_arm_state(self) -> np.ndarray:
         return np.zeros(14, dtype=np.float64)
+
+    def begin_recovery_phase(self) -> bool:
+        """公开相位入口：声明进入 ``recovery``。"""
+        self.phases.append("recovery")
+        return True
 
     def execute(self, u: np.ndarray) -> None:
         self.execute_calls += 1
@@ -600,28 +723,6 @@ def test_recovery_deadline_expiring_on_last_execute_is_latched() -> None:
     assert run_metrics["stop_reason"] == "timeout"
 
 
-class _PhaseRecordingSimComponent(_FakeHistoryHost):
-    """显式实现公开观察相位入口的 sim_component 替身（S3 收口后只走公开接口）。
-
-    S3 起生产代码不再读取执行环境的 ``contact_observer``，相位声明只经执行
-    组件的公开入口；本替身记录声明，用于区分“门禁跳过无声明”与“进入尾段后
-    首步前到期仍保留声明”两种终态。
-    """
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.phases: list[str] = []
-
-    def begin_post_hit_phase(self) -> None:
-        """公开相位入口：声明进入 ``post_hit`` 相位。"""
-        self.phases.append("post_hit")
-
-    def begin_recovery_phase(self) -> bool:
-        """公开相位入口：声明进入 ``recovery`` 相位。"""
-        self.phases.append("recovery")
-        return True
-
-
 def _run_post_hit_tail(
     *,
     run_metrics: dict[str, Any],
@@ -630,7 +731,7 @@ def _run_post_hit_tail(
 ) -> tuple[list[str], _FakePostHitExecution, tuple[int, str | None]]:
     """运行 post_hit 尾段单场景，返回相位声明、执行替身与阶段结果。"""
     execution = _FakePostHitExecution()
-    sim_component = _PhaseRecordingSimComponent()
+    sim_component = _FakeTailExecutionHost(execution)
     result = post_hit._apply_post_hit_phase(
         run_metrics=run_metrics,
         execution=execution,
@@ -657,7 +758,7 @@ def _run_recovery_tail(
     """运行 recovery 尾段单场景，返回相位声明、执行/安全替身与结果。"""
     execution = _RecoveryExecution()
     safety = _RecoverySafety()
-    sim_component = _PhaseRecordingSimComponent()
+    sim_component = execution
     prep = SimpleNamespace(is_position_mode=True, execution=execution)
     assembly = SimpleNamespace(
         mpc=SimpleNamespace(ball_unreachable=False),
@@ -672,7 +773,7 @@ def _run_recovery_tail(
         deadline_monotonic=deadline_monotonic,
         clock=clock,
     )
-    return sim_component.phases, execution, safety, outcome
+    return execution.phases, execution, safety, outcome
 
 
 @pytest.mark.parametrize("phase", ["post_hit", "recovery"])

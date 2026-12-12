@@ -60,6 +60,7 @@ from src.sim.episode.results import (
     finalize_execution_status,
 )
 from src.sim.episode.types import V12EpisodeResult
+from tests.test_post_hit_deadline import _FakeTailExecutionHost
 
 
 class _PassThroughPostHitSafety:
@@ -669,41 +670,12 @@ class _FakePostHitExecution:
         return np.zeros(3)
 
 
-class _FakeHistoryHost:
-    """SimComponent history 宿主替身（仅四个 append 列表）。
-
-    S3：需要观察证据的用例显式传入观察器替身；宿主只经执行组件公开入口
-    ``begin_post_hit_phase`` / ``execution_stop_reason`` 暴露观察能力，生产
-    代码不再直接读取执行环境的 ``contact_observer``。基本用例不传观察器时
-    两个公开能力分别为安全 no-op 与 ``None``（与真实组件的可选观察器一致）。
-    """
-
-    def __init__(self, observer: _FakePostHitObserver | None = None) -> None:
-        self.X_history: list[np.ndarray] = []
-        self.U_history: list[np.ndarray] = []
-        self.ball_pos_history: list[np.ndarray] = []
-        self.ball_vel_history: list[np.ndarray] = []
-        self._observer = observer
-
-    def begin_post_hit_phase(self) -> None:
-        """公开相位入口：向观察器替身声明 ``post_hit``（无观察器时 no-op）。"""
-        if self._observer is not None:
-            self._observer.begin_phase("post_hit")
-
-    @property
-    def execution_stop_reason(self) -> str | None:
-        """公开只读停止事实：转发观察器替身锁存的停止原因（无观察器为 None）。"""
-        if self._observer is None:
-            return None
-        return self._observer.stop_reason
-
-
 def test_post_hit_hold_truncates_on_observed_stop() -> None:
     """post_hit 每步 append 后检查停止原因：截断并保留已完成步证据。"""
     observer = _FakePostHitObserver(stop_after_steps=3)
     execution = _FakePostHitExecution(observer)
     # S3：需要观察证据的用例显式让宿主实现公开观察入口/事实。
-    sim_component = _FakeHistoryHost(observer)
+    sim_component = _FakeTailExecutionHost(execution, observer=observer)
 
     steps = _run_post_hit_hold(
         execution=execution,
@@ -731,7 +703,7 @@ def test_post_hit_hold_truncates_on_observed_stop() -> None:
 def test_post_hit_hold_without_observer_keeps_legacy_step_count() -> None:
     """无观察器时行为不变：固定跑满 _POST_HIT_STEPS 步。"""
     execution = _FakePostHitExecution(None)
-    sim_component = _FakeHistoryHost()
+    sim_component = _FakeTailExecutionHost(execution)
     steps = _run_post_hit_hold(
         execution=execution,
         sim_component=sim_component,
@@ -751,7 +723,7 @@ def test_apply_post_hit_phase_gating_unchanged() -> None:
     observer = _FakePostHitObserver(stop_after_steps=2)
     execution = _FakePostHitExecution(observer)
     # S3：宿主显式实现公开观察入口/事实（真实 SimComponent 同语义）。
-    sim_component = _FakeHistoryHost(observer)
+    sim_component = _FakeTailExecutionHost(execution, observer=observer)
 
     assert _apply_post_hit_phase(
         run_metrics={"stop_reason": "unsafe"},
