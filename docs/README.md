@@ -16,6 +16,8 @@
 
 近期目标是 R1D 右臂真机击球，RM65 保留必要支持。2026-11-28 调参结果属于冻结历史批次；后续时序 pilot 及缓停调查见下方实验与工程证据。R1D G3/G4/G5 仍待现场执行，离线仿真结果不代表实时或真机能力。
 
+阶段 5 第一期（V12 `mode=="position"` 离线轨迹转换 `08_convert_v12_trajectory.py`、限速重演 `09_trajectory_replay.py`）软件层完成、仅经离线/fake 验证、未实机；第二期（力矩/阻抗模式回放）仍封锁，待规划层刹停可行域收口后开放。入口见[宇树验收工具](../scripts/tools/test_unitree_robot/README.md)与 [R1D 真机包](../src/real/r1d/README.md)。
+
 ## 模块与操作入口
 
 - [源码索引](../src/README.md)：[模型与资产](../src/robot/README.md)、[仿真栈](../src/sim/README.md)、[算法与管线](../src/ilqt/README.md)、[真机边界层](../src/real/README.md)。
@@ -30,7 +32,7 @@
 - 使用指南维护操作方法；实验 `design/` 保留方案，`reports/` 保存带日期证据。
 - [历史架构材料](history/README.md)保留旧 RM65 总览、旧 Pipeline 和组会稿，不再作为当前入门入口。
 - [2026-11-18 情况简报](history/r1d_situation_brief.md)是历史讨论，不代表当前限制或推荐方案。
-- [并行修复计划](r1d_v12_parallel_repair_plan.md)已实施；[调参施工计划](experiments/design/r1d_v12_tuning_construction_plan.md)保留原排期，最新结果从调参指南进入。
+- [并行修复施工单](history/r1d_v12_parallel_repair_plan.md)为历史材料（2026-11 已实施完毕，仅作追溯）；[调参施工计划](experiments/design/r1d_v12_tuning_construction_plan.md)保留原排期，最新结果从调参指南进入。
 - `results/`、`.workflow/` 与 `docs/architecture/` 为本地运行或过程资料，不随仓库分发。正式使用入口不能依赖这些目录才能读懂。
 
 ## 实验与工程证据

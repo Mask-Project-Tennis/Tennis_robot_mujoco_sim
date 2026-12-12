@@ -157,7 +157,7 @@ tube_cost_k = ½ · s_k · Q_p_tube · max(0, ‖P_⊥(p_ee - p_ball,ref)‖ - r
 - `p_ball,ref = p_ball[best_k]` 是窗口内共享的参考球心（`tube_cost.py:146-148` 的
   `_p_ball_ref`，各候选 k 复用同一参考点；见 `:405-425` 的逐项计算），不是逐候选
   k 的 `p_ball,k`。
-- `r_corridor = config.corridor_radius`（`src/ilqt/tube_types.py:48` 默认 0.12 m，
+- `r_corridor = config.corridor_radius`（`src/ilqt/tube_types.py` 的 `TubeConfig.corridor_radius` 默认 0.12 m，
   可按配置调整）；常量 `TubeHittingCostWrapper.RACKET_RADIUS`（`tube_cost.py:59`）保留为标称半径，
   但运行时实际半径读取 `config.corridor_radius`。
 - 走廊内（垂直偏离 ≤ `r_corridor`）**零代价**，对应甜区物理松弛；沿球轨迹线方向的
@@ -381,8 +381,8 @@ tube_cost_k = ½ · s_k · Q_p_tube · max(0, ‖P_⊥(p_ee - p_ball,ref)‖ - r
      （`robot_limits.py:652-668`）；
    - TCP 线速度：传入 `env` 且 `max_tcp_speed` 有限时检查（`robot_limits.py:671-678`）。
    关节加速度（qddot）**不在**该层：它只由 iLQR 前向传递中的
-   `check_step_feasibility` 记录（`robot_limits.py:552-584`；调用点
-   `src/ilqt/utils.py:187` / `:304`）。`qddot_hard_reject` 默认 `False`
+   `check_step_feasibility` 记录（`robot_limits.py:552-584`；调用点在 `src/ilqt/utils.py` 的
+   `forward_pass_with_linesearch` / `forward_pass_single`）。`qddot_hard_reject` 默认 `False`
    （`robot_limits.py:44`），`configs/` 无开启覆盖（`configs/default.yaml:92`
    显式为 false），故当前超限只记 `[QDDOT_AUDIT]` / `[QDDOT_WARN]` 日志，
    **不是已启用的硬限制**（Phase1 语义）。

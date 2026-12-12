@@ -1,6 +1,6 @@
 """D 线回归：统计/提取链路的 catalog 定位、模式分池、E3 来源与 E8 不可估计。
 
-覆盖 ``docs/r1d_v12_parallel_repair_plan.md`` §9 的 D 任务：
+覆盖 ``docs/history/r1d_v12_parallel_repair_plan.md`` §9 的 D 任务：
 
 1. **catalog 消费端（F03）**：``--catalog`` 能定位 output 与 data-root 分离、跨目录
    （含绝对路径在 run_root 之外）的产物；整棵数据目录移动后仍可解析；显式坏 catalog

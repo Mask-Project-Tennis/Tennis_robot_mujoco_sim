@@ -1,21 +1,35 @@
-# RM-65 Tennis Robot — MPC + iLQR + Tube Hitting Simulation and Real-Robot Deployment
+# Tennis Robot — MPC + iLQR + Tube Hitting: Simulation and Real-Robot Platform
 
 **English** | [简体中文](README.zh-CN.md)
 
-A tennis-hitting robot project on the dual-arm RM-65B manipulator. **MPC (model
-predictive control)** forms the outer closed loop, **iLQR (iterative linear
-quadratic regulator)** is the inner trajectory optimizer, a **spatial-corridor
-("Tube") terminal cost** provides spatio-temporal robustness under prediction
-error, and a **multi-layer safety filter** enforces the joint/TCP constraints.
+A tennis-hitting robot platform shared by the **dual-arm RM-65B** manipulator and
+the **Unitree R1-A7-D** single-arm (7-DoF) robot. **MPC (model predictive control)**
+forms the outer closed loop, **iLQR (iterative linear quadratic regulator)** is the
+inner trajectory optimizer, a **spatial-corridor ("Tube") terminal cost** provides
+spatio-temporal robustness under prediction error, and a **multi-layer safety
+filter** enforces the joint/TCP constraints.
+
+Current focus is the **R1D right-arm real-robot hitting path and its safety
+planning**; RM-65B support is retained and the manuscript statistics remain
+RM-65B only. Offline simulation, software-layer verification and real-robot
+acceptance are reported separately — an unverified capability is never described
+as accepted.
 
 Two control modes are supported:
 - **Torque mode (default)**: MPC outputs joint torques, applied directly in MuJoCo
 - **Position mode (`--position-mode`)**: MPC outputs joint angles; MuJoCo PD
   actuators emulate the real controller and iLQR plans the q_desired trajectory
 
-Real-robot deployment uses angle control through the Realman SDK (IP
-communication, `rm_movej_follow`) with a three-layer safety architecture
-(controller firmware + software monitor + emergency stop).
+Real-robot deployment keeps per-machine facts in its own subpackage: the RM-65B
+path uses position control through the Realman SDK (IP communication,
+`rm_movej_follow`) with a three-layer safety architecture (controller firmware +
+software monitor + emergency stop), while the R1D path uses `unitree_sdk2py`
+behind a staged acceptance chain. The R1D chain is software-complete and verified
+offline/fake only: G3 real-robot read-only / G4 pre-motion freeze / G5 real-robot
+acceptance are **not started** (see
+[`docs/unitree_real_acceptance.md`](docs/unitree_real_acceptance.md)), and stage-3
+NPZs marked `simulation_only=true` must pass stage-5 conversion validation before
+they may be sent to hardware.
 
 ---
 
@@ -63,12 +77,12 @@ python scripts/rm65_mpc_v12.py --serve-box --ball-speed 9 --no-plot
 python scripts/tools/rm65_joint_viewer.py
 ```
 
-### Unitree R1-A7-D (Engineering Extension)
+### Unitree R1-A7-D (Current Real-Robot Focus)
 
-The paper and its statistics remain **RM-65B only**. The R1-A7-D entry is an
-engineering extension: a single active 7-DoF arm plus a static opposite arm for
-bilateral rendering, an RM65-style court/pedestal, and right-arm fixed-case
-acceptance. It does not change any paper result.
+The paper and its statistics remain **RM-65B only**. The R1-A7-D path is the
+current real-robot focus: a single active 7-DoF right arm plus a static opposite
+arm for bilateral rendering, an RM65-style court/pedestal, and right-arm
+fixed-case acceptance. It does not change any manuscript result.
 
 ```bash
 # Right-arm fixed reachable case (native V12 config), bilateral viewer
@@ -87,6 +101,14 @@ passive left arm has no joints/actuators, so `nq/nv/nu` stay 7 and the planner
 contract is unchanged. The retired `--sim-task-config` entry is rejected by the
 parser (exit 2), not auto-translated.
 
+The R1D acceptance tooling lives in
+[`scripts/tools/test_unitree_robot/`](scripts/tools/test_unitree_robot/README.md)
+(staged items `01`–`07`, executed in order under the G3/G4 gates). Stage 5 adds
+an offline V12 position-trajectory converter
+(`08_convert_v12_trajectory.py`) and a precheck-first, speed-limited replay
+(`09_trajectory_replay.py`); both are software-complete and verified
+offline/fake only, and their `--dry-run` path connects to no hardware.
+
 ### Real-Robot Deployment
 
 ```bash
@@ -103,16 +125,19 @@ python scripts/tools/test_real_robot/04_send_zero_pose.py        # move to zero 
 ### Tests
 
 ```bash
-# Run the full test suite (2600+ tests; 2586 passed / 7 skipped / 14 known failures: 3 Linux-only loader + 11 historical)
+# Full test suite
 pytest tests/
 
-# Linting
+# Repository governance sensors (static checks; no physics stepping)
+pytest tests/test_repo_governance_sensors.py -q
+
+# Linting — rules are pinned in pyproject.toml (T201 print ban, TID252 absolute imports)
 ruff check src/ tests/ scripts/
 ```
 
 ---
 
-## Reproducing the Paper Results
+## Reproducing the RM-65B Simulation Study
 
 The statistics and figures of the accompanying manuscript are regenerated from
 the tracked per-episode results by three scripts; no simulation re-runs are
@@ -263,12 +288,20 @@ actuators.
 | Module | File | Responsibility |
 |--------|------|----------------|
 | **PlanningEnv** | `src/ilqt/planning_env.py` | Pure MuJoCo computation (FK/Jacobian/forward simulation), no hardware |
-| **RobotInterface** | `src/real/robot_interface.py` | Realman SDK wrapper (angle control + controller safety at connect) |
-| **BallPerceiver** | `src/real/ball_perceiver.py` | Ball perception (sensor -> KF filtering -> pos/vel) |
-| **SafetyMonitor** | `src/real/safety_monitor.py` | Software safety checks (joint/TCP limits -> stop) |
-| **Configuration** | `configs/real_robot.yaml` | 7 sections (connection/control/safety/PD/perception) with comments |
+| **RM-65B real-robot layer** | `src/real/rm65/` | Realman SDK wrapper, executor/runner factory, safety monitor, trajectory record/replay |
+| **R1D real-robot layer** | `src/real/r1d/` | `unitree_sdk2py` transport, state buffer/mapping, command policy, SDK probe, stage-5 bundle + replay |
+| **Perception** | `src/perception/` | explicit-time ball estimation (`BallObservationGate` + `BallEstimator`, `observed_at` / `state_at`) |
+| **Configuration** | `configs/real_robot.yaml`, `configs/robots/r1d_*.yaml` | RM-65B real-robot sections; R1D hardware/replay templates keep unknowns `null` until G4 freeze |
 
-### Three-Layer Safety Architecture
+Legacy top-level modules in `src/real/` (e.g. `robot_interface.py`) remain
+same-object compatibility facades; per-machine responsibilities live in the
+subpackages above (see [`src/real/README.md`](src/real/README.md)).
+
+### Three-Layer Safety Architecture (RM-65B Path)
+
+The three layers below — `rm_set_*` firmware configuration, `SafetyMonitor`, and
+`rm_set_arm_stop` — apply only to the RM-65B real-robot path; they do not cover
+the Unitree R1D path.
 
 ```
 Layer 1: Controller firmware (configured at connect time)
@@ -283,8 +316,8 @@ Layer 3: Emergency stop (last resort)
 
 ### Interface Test Tools
 
-SDK APIs are verified one at a time before being integrated. Located in
-`scripts/tools/test_real_robot/`:
+SDK APIs are verified one at a time before being integrated. The RM-65B tools
+are located in `scripts/tools/test_real_robot/`:
 
 | Script | Risk | Purpose |
 |--------|------|---------|
@@ -298,6 +331,25 @@ SDK APIs are verified one at a time before being integrated. Located in
 | `08_full_motion_test.py` | medium | sinusoidal motion test |
 
 See [`scripts/tools/test_real_robot/README.md`](scripts/tools/test_real_robot/README.md) (Chinese).
+
+The R1D staged acceptance chain is `scripts/tools/test_unitree_robot/`; later
+items require the earlier gate to pass, and there is no "run every hardware item"
+entry point:
+
+| Item | Script | Gate | Purpose |
+|------|--------|------|---------|
+| `01` | `01_sdk_offline.py` | environment | installed-SDK version/source, IDL, CRC; no DDS, no install |
+| `02` | `02_read_only.py` | G3 real-robot read-only | 35-slot state sampling; publish/send must stay empty |
+| `03` | `03_control_hold.py` | G4 pre-motion freeze | control hold with stable feedback |
+| `04` | `04_point_to_point.py` | G4 | bounded point-to-point motion and direction check |
+| `05` | `05_stop_exit.py` | G4 | stop-sequence feedback and exit observability |
+| `06` | `06_single_joint.py` | G4 | one explicitly selected joint (wave or ramp) |
+| `07` | `07_multi_joint.py` | G4 | sequential / simultaneous multi-joint items |
+| `08` | `08_convert_v12_trajectory.py` | stage 5A (offline) | V12 `position` episode -> self-verified replay bundle; zero hardware, zero SDK |
+| `09` | `09_trajectory_replay.py` | stage 5B (offline precheck) | precheck-first, speed-limited replay; `--dry-run` connects to no hardware |
+
+See [`scripts/tools/test_unitree_robot/README.md`](scripts/tools/test_unitree_robot/README.md)
+(Chinese) for the safety rules, gates and verdict semantics.
 
 ---
 
@@ -349,21 +401,22 @@ the spatial corridor.
    if every beta fails -> emergency braking
 ```
 
-### Perception: BallEstimator 6D Kalman Filter
+### Perception: Explicit-Time Estimation (`src/perception/`)
 
-Estimates the ball's true position and velocity under noisy observations:
+Perception is an upstream planning input, not part of the environment. The
+contract is explicit physical time:
 
-```
-State:        x = [px, py, pz, vx, vy, vz]  (6D position + velocity)
-Process:      constant velocity + gravity (F accounts for g=9.81 on Vz)
-Observation:  H = I6 (full-state direct observation)
-Bounce guard: for Z < 0.01 m the position is slammed and the velocity is
-              kept on bounce / zeroed on landing
-```
+- `BallObservationGate` decides at each sampling boundary whether an observation
+  is due (via the `observed_at` physical timestamp) and owns the sampling schedule.
+- `BallEstimator` fuses observations and answers read-only queries through
+  `estimate_at(state_at)`; a query earlier than the last fused observation time is
+  rejected instead of being silently extrapolated.
+- `RM65Env` keeps no built-in estimator — `get_ball_state()` returns ground truth
+  only, so observation noise/gating must stay on the planner's input path.
 
-Three-layer perception architecture: simulation ground truth -> noise injection
-(`add_observation_noise`) -> Kalman filtering (`BallEstimator`) -> planner
-consumption.
+Simulation chain: ground truth -> injected observation noise -> observation gate +
+Kalman filter -> planner consumption. Details: [`src/perception/`](src/perception/)
+and [`src/ilqt/README.md`](src/ilqt/README.md).
 
 ---
 
@@ -397,6 +450,7 @@ consumption.
 ├── README.md                             # this file (English)
 ├── README.zh-CN.md                       # Chinese version
 ├── AGENTS.md                             # detailed project conventions (Chinese)
+├── pyproject.toml                        # ruff rules (T201 print ban, TID252 absolute imports)
 ├── requirements.txt
 ├── setup.py                              # C++ extension build (pybind11)
 │
@@ -412,7 +466,8 @@ consumption.
 │   ├── archive/                          # archived scripts (V6-V10 + tube + old experiments)
 │   ├── tools/
 │   │   ├── rm65_joint_viewer.py          # joint-slider viewer
-│   │   ├── test_real_robot/              # interface test tools (01-08)
+│   │   ├── test_real_robot/              # RM-65B interface test tools (01-08)
+│   │   ├── test_unitree_robot/           # R1D staged acceptance (01-07) + stage-5 (08-09)
 │   │   └── ...
 │   ├── exp/                              # batch experiments + paper_smoke/ subpackage
 │   ├── extract/                          # result extraction + paired_analysis/ subpackage
@@ -439,14 +494,16 @@ consumption.
 │   │   ├── episode_runner.py             # EpisodeRunner (4 components + 5 hooks)
 │   │   ├── strategies/                   # pluggable strategies
 │   │   └── components/                   # composable pipeline components
-│   ├── real/                             # real-robot deployment modules
+│   ├── real/                             # real-robot boundary layer
+│   │   ├── rm65/                         # RM-65B: Realman SDK, executor, safety, record/replay
+│   │   └── r1d/                          # R1D: unitree SDK, policy, stage-5 bundle/replay
 │   ├── dynamics/                         # dynamics linearization
-│   ├── perception/                       # Kalman filter
+│   ├── perception/                       # explicit-time ball estimation (gate + Kalman filter)
 │   ├── tennis/                           # ball trajectory prediction + hit-point computation
 │   ├── cpp/                              # C++ acceleration (pybind11)
 │   └── utils/                            # shared utilities (model loading / noise / math)
 │
-├── tests/                                # unit tests (2600+)
+├── tests/                                # unit/regression tests + static governance sensors
 ├── experiment_data/                      # per-episode results, logs, figure assets (tracked subset)
 ├── docs/                                 # technical documentation (Chinese)
 └── paper/                                # manuscript LaTeX project (local only, not tracked)
@@ -456,21 +513,14 @@ consumption.
 
 ### Maintainability layout (2026-11-21)
 
-The simulation/experiment chain is split into deep subpackages while keeping the old
-module paths as compatibility facades (same objects, no second implementation):
-
-| Concern | Recommended import | Facade kept for compatibility |
-|---|---|---|
-| Model file dependency closure | `src.robot.model_assets` | `src.robot.model_factory` |
-| Model assembly | `src.robot.model_building` | `src.robot.model_factory` |
-| V12 config resolution | `src.sim.configuration` | `src.sim.v12_config` |
-| V12 episode orchestration | `src.sim.episode` | `src.sim.v12_episode` |
-| Episode artifacts / replay | `src.sim.artifacts` | `src.sim.episode_artifacts` |
-| Paper smoke batch | `scripts.exp.paper_smoke` | `scripts.exp.run_r1d_paper_smoke` |
-| Paired statistics | `scripts.extract.paired_analysis` | `scripts.extract.paired_stats` |
-| Paper figures/tables | `scripts.plot.paper` | `scripts.plot.paper_figs` |
-
-Module responsibilities and entry points: [source index](src/README.md) and [script index](scripts/README.md).
+The simulation/experiment chain is split into deep subpackages while the old module
+paths are kept as same-object compatibility facades (no second implementation).
+The full registry (recommended import -> facade kept for compatibility) and the
+dependency-direction rules are single-sourced in [`src/README.md`](src/README.md)
+and [`scripts/README.md`](scripts/README.md); do not duplicate the table here.
+Changing a compatibility path must forward to the same object (`is`-identity),
+which is enforced by `tests/test_repo_governance_sensors.py` for the non-`src.real`
+facade groups and by `tests/test_real_package_contracts.py` for `src.real`.
 
 ---
 

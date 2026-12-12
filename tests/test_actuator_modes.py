@@ -584,7 +584,7 @@ class TestSolverIntegration:
 class TestSafetyPositionMode:
     """切片 12-13：RobotLimits dq_max + strict_braking_check 双模式。"""
 
-    def _make_limits(self, dt: float = 0.005) -> "RobotLimits":
+    def _make_limits(self, dt: float = 0.005) -> "RobotLimits":  # noqa: F821
         """构造测试用 RobotLimits，含 dq_max。"""
         from src.ilqt.robot_limits import RobotLimits
 

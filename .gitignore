@@ -20,7 +20,6 @@ src/cpp/*.pyd
 
 # 输出目录
 results/
-result/
 videos/
 experiment_data/
 figures/

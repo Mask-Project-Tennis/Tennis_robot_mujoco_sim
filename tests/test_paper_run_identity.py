@@ -1,6 +1,6 @@
 """R1D×V12 论文 smoke 的任务身份、日志与 catalog 契约测试（工作线 C）。
 
-覆盖 ``docs/r1d_v12_parallel_repair_plan.md`` §8：
+覆盖 ``docs/history/r1d_v12_parallel_repair_plan.md`` §8：
 
 1. 同一 manifest/data_root 下换 output 续跑：行数不变、config_id 稳定；
 2. 参数内容变化 → 身份变化 → 既有隔离契约拒绝混写；

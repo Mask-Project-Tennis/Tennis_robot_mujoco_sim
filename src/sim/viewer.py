@@ -494,7 +494,7 @@ def plot_results(
     plt.savefig(f"{save_path}_cost.png", dpi=150)
     plt.close()
 
-    print(f"Plots saved to {save_path}_*.png")
+    logger.info("图表已保存至 %s_*.png", save_path)
 
     if show:
         matplotlib.use("TkAgg")

@@ -32,6 +32,7 @@
 - 新代码优先 import 新包；兼容入口必须转发同一对象，禁止第二份实现。
 - `scripts/` 不得被 `src/` 反向 import；`batch_runner.py`/`run_catalog.py` 属主代理独占。
 - 详细说明见各子包 README：[exp/](exp/README.md#深子包与兼容-facade)、[extract/](extract/README.md#深子包与兼容-facade)、[plot/](plot/README.md#深子包与兼容-facade)、[tuning_evidence/](exp/tuning_evidence/README.md)、[tuning_gates/](exp/tuning_gates/README.md)；论文 smoke 链路见 [exp/README.md §论文 smoke 链路](exp/README.md#论文-smoke-链路)。
+- 深子包 README：[paper_smoke/](exp/paper_smoke/README.md)（论文 smoke）、[paired_analysis/](extract/paired_analysis/README.md)（配对统计）、[paper/](plot/paper/README.md)（论文图表）；分别对应上表 `scripts.exp.paper_smoke` / `scripts.extract.paired_analysis` / `scripts.plot.paper`。
 
 ## 常用命令
 

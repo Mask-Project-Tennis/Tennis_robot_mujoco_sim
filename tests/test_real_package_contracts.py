@@ -333,13 +333,13 @@ def _parent_map(tree: ast.AST) -> dict[ast.AST, ast.AST]:
     return parents
 
 
-# Python 3.11 无法解析、但在基点提交（2429a16）即存在的历史脚本：
-# ``scripts/exp/run_robustness_batch_v2.py:216`` 使用 Python 3.12 才合法的
-# f-string（``f"{'时间\空间':>10s}"``）。它不是本次迁移的职责，扫描时退化为
-# 文本匹配；若迁移模块出现同类语法错误，本用例会失败。
-_UNPARSEABLE_SCRIPT_ALLOWLIST: frozenset[str] = frozenset(
-    {"scripts/exp/run_robustness_batch_v2.py"}
-)
+# Python 3.11 无法解析、但属于基点提交历史存量的脚本允许清单。
+# 原唯一项 ``scripts/exp/run_robustness_batch_v2.py`` 在基点提交（2429a16）即存在，
+# 其表头使用 Python 3.12 才合法的 f-string（``f"{'时间\空间':>10s}"``），扫描时
+# 退化为文本匹配；该存量语法债已由 repo-cleanup-and-governance-v1 的 S1 改为
+# 先赋变量再格式化（``corner_label``），全仓现均可解析，故允许清单为空。
+# 若出现新的不可解析 Python 文件，本用例会失败。
+_UNPARSEABLE_SCRIPT_ALLOWLIST: frozenset[str] = frozenset()
 
 
 def test_import_scan_fallback_limited_to_preexisting_files(

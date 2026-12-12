@@ -86,6 +86,7 @@ flowchart TD
 | 重规划 | `src/ilqt/replan_core.py` | `do_replan`：击打点、权重调度、迭代策略、求解、结果封装 |
 | 求解 | `src/ilqt/solver.py` + `src/cpp/solver_cpp.py` | iLQR 后向/前向；C++ 热路径（等价实现，`build_solver` 选择） |
 | 代价 | `src/ilqt/cost.py` + `src/ilqt/cost_terms.py` | `CompositeCost` 聚合 + 终端/运行代价项 |
+| 目标 | `src/ilqt/objectives/` | 纯目标合同与目标工厂：`PlanningObjective` 计值/导数/`prepare`、`DefaultObjectiveFactory`、网球/参考目标装配 |
 | Tube | `src/ilqt/tube_cost.py` | 走廊代价包装 + softmin 终端聚合 |
 | 环境 | `src/ilqt/planning_env.py` | MPC 纯计算环境（FK/Jacobian/step_from_state/solve_ik） |
 | 限位 | `src/ilqt/robot_limits.py` | 四重约束与安全滤波 |
@@ -95,6 +96,7 @@ flowchart TD
 | 编排 | `src/sim/episode/` | 准备/装配/执行/产物（V12 共享管线） |
 | 配置 | `src/sim/configuration/` | 类型/校验/选择/缺省/覆盖/解析 |
 | 产物 | `src/sim/artifacts/` | v2 产物、快照、回放 |
+| 真机 | `src/real/{rm65,r1d}` | 真机边界层机体子包（不含 MuJoCo 仿真）：RM-65B 位置控制/三层安全/轨迹重演；R1-A7-D 驱动/SDK 契约/只读诊断/分级验收（软件层完成、待实机验收） |
 
 ### §0.2 可插拔策略（5 个 Protocol）
 

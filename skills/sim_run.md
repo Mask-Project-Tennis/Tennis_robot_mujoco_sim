@@ -60,10 +60,11 @@ python scripts/rm65_mpc_v12.py --serve-box --ball-speed 7
   [src/real/README.md §重演管线与三层速度防御](../src/real/README.md#重演管线与三层速度防御)）。
   参数语义以脚本 argparse 为准；本段仅为前置提示，不新增授权。字段语义见
   [src/real/README.md §轨迹重演字段语义与真机重演](../src/real/README.md#轨迹重演字段语义与真机重演)。
-  输入是 V12 `--dump-trajectory`（`scripts/rm65_mpc_v12.py:204`；经 `run_v12_episode(dump_trajectory=...)`
-  → `TrajectoryRecorder.save`，见 `src/sim/episode/results.py:920-931`）写出的 ReplayTrajectory NPZ
-  （含 `q_desired`/`q_actual`/`u`/`timestamps` 等，`src/real/trajectory_recorder.py:222` 起），
-  或受支持的旧 pickle 格式（`trajectory_recorder.py:285-306`）；不能直接使用 `v12_episode.npz` 回放产物。
+  输入是 V12 `--dump-trajectory`（`scripts/rm65_mpc_v12.py` 的参数；经 `run_v12_episode(dump_trajectory=...)`
+  → `TrajectoryRecorder.save`，见 `src/sim/episode/results.py` 的 `build_result`）写出的 ReplayTrajectory NPZ
+  （含 `q_desired`/`q_actual`/`u`/`timestamps` 等，`TrajectoryRecorder.save`；实现位于
+  `src/real/rm65/trajectory_recorder.py`），或受支持的旧 pickle 格式
+  （`TrajectoryRecorder.load` 的 pickle 回退）；不能直接使用 `v12_episode.npz` 回放产物。
   R1D 走同一 V12 管线，dump 能力与限制以源码为准（不实际运行硬件）。
 
 论文图表用 `scripts/plot/`（见 [scripts/plot/README.md](../scripts/plot/README.md)）。
@@ -74,9 +75,9 @@ python scripts/rm65_mpc_v12.py --serve-box --ball-speed 7
 
 | 类 | 位置 | 说明 |
 |---|---|---|
-| `MujocoEnv` | `src/sim/env.py:11` | 旧六关节环境（UR5e 关节名；测试显式加载 `src/robot/model.xml`，模型名 `ur5e_tennis_robot`；`NQ=6/NX=12/NU=6`），与独立 `RM65Env` 区分，也不是 R1D 基类 |
-| `RM65Env` | `src/sim/rm65_env.py:20` | 独立 RM65 双臂执行环境（含左臂/估计器配置） |
-| `ProfileSimEnv` / `ProfilePlanningEnv` | `src/sim/profile_sim_env.py:67` / `src/ilqt/profile_planning_env.py` | R1D 执行/规划环境（`BoundRobotEnv` + `BallPredictor`） |
+| `MujocoEnv` | `src/sim/env.py` | 旧六关节环境（UR5e 关节名；测试显式加载 `src/robot/model.xml`，模型名 `ur5e_tennis_robot`；`NQ=6/NX=12/NU=6`），与独立 `RM65Env` 区分，也不是 R1D 基类 |
+| `RM65Env` | `src/sim/rm65_env.py` | 独立 RM65 双臂执行环境（含左臂/估计器配置） |
+| `ProfileSimEnv` / `ProfilePlanningEnv` | `src/sim/profile_sim_env.py` / `src/ilqt/profile_planning_env.py` | R1D 执行/规划环境（`BoundRobotEnv` + `BallPredictor`） |
 
 `MujocoEnv` 实际签名（以源码为准）：
 

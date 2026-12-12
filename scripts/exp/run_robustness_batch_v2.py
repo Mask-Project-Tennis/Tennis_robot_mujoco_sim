@@ -212,8 +212,9 @@ def main():
     print(f"  成功率汇总（球-拍距离 < 15.3cm 为命中）")
     print(f"{'='*70}")
 
-    # 表头
-    header = f"{'时间\\空间':>10s}"
+    # 表头（角落标签先赋变量：避免 f-string 表达式内反斜杠，Python 3.11 不可解析）
+    corner_label = "时间\\空间"
+    header = f"{corner_label:>10s}"
     for sp in space_perturbs_m:
         header += f" | {sp*100:+6.1f}cm"
     header += " | 平均"
@@ -258,7 +259,7 @@ def main():
     print(f"  精确命中率（球-拍距离 < 5cm）")
     print(f"{'='*70}")
 
-    header = f"{'时间\\空间':>10s}"
+    header = f"{corner_label:>10s}"
     for sp in space_perturbs_m:
         header += f" | {sp*100:+6.1f}cm"
     header += " | 平均"
@@ -286,7 +287,7 @@ def main():
     print(f"  平均位置误差 (m)")
     print(f"{'='*70}")
 
-    header = f"{'时间\\空间':>10s}"
+    header = f"{corner_label:>10s}"
     for sp in space_perturbs_m:
         header += f" | {sp*100:+6.1f}cm"
     print(header)

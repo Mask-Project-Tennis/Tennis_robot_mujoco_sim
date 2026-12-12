@@ -11,7 +11,7 @@
 
 from __future__ import annotations
 
-from .records import (
+from src.sim.episode.assessment.records import (
     ContactEvidence,
     EvaluationEvidence,
     FloatArray,

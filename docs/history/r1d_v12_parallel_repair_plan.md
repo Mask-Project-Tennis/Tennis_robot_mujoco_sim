@@ -1,5 +1,7 @@
 # R1D × V12 并行修复 Implementation Plan
 
+> **归档：历史施工单，已于 2026-11 实施完毕。** 本页仅作历史记录与实现追溯，不再作为当前计划、任务派发或任何授权依据；如需追溯实现见本文第 15 节实施记录、Git 历史与[调参指南](../r1d_tuning_guide.md)、[使用文档](../r1d_v12_usage.md)。
+
 > **For agentic workers:** 执行时使用 `subagent-driven-development`（推荐）或 `executing-plans` 技能逐任务推进；复审使用 `requesting-code-review`。本页保留原施工步骤；实施结果见第 15 节，不作为新的任务派发指令。
 
 **Goal:** 关闭复审中的 8 项 P2 和日志追溯问题，形成可以单独合并的基础修复；另行完成标准球场白线展示，为后续多 worker 调参准备可靠的数据与再现基础。
@@ -8,9 +10,9 @@
 
 **Tech Stack:** Python 3.11+、MuJoCo 3.9+、NumPy、pytest、现有 YAML/JSON/CSV/NPZ 产物；Windows 为本次已验证环境，保留 POSIX 路径兼容。
 
-**Spec:** 本文第 2–4 节是独立可读的修复契约；后续实验见 [多 worker 调参设计](experiments/design/r1d_v12_parallel_tuning.md)，现有边界见 [使用文档](r1d_v12_usage.md) 和 [T7 报告](experiments/reports/2026-11-18-r1d-v12-parity.md)。
+**Spec:** 本文第 2–4 节是独立可读的修复契约；后续实验见 [多 worker 调参设计](../experiments/design/r1d_v12_parallel_tuning.md)，现有边界见 [使用文档](../r1d_v12_usage.md) 和 [T7 报告](../experiments/reports/2026-11-18-r1d-v12-parity.md)。
 
-日期：2026-11-20。状态：**已实施并提交（F01–F08、N01、V01 全部闭环）**。2026-11-20 时尚未开始调参；2026-11-28 后续调参已完成，见[调参指南](r1d_tuning_guide.md)。实施记录见第 15 节。
+日期：2026-11-20。状态：**已实施并提交（F01–F08、N01、V01 全部闭环）**。2026-11-20 时尚未开始调参；2026-11-28 后续调参已完成，见[调参指南](../r1d_tuning_guide.md)。实施记录见第 15 节。
 
 ## Global Constraints
 
@@ -297,7 +299,7 @@ flowchart TD
 - [x] 无丢失用户未提交修复、无新混合模式统计、无配置来源静默回退、无新安全停止后补步。
 - [x] 基础修复回归对照精确失败/错误 ID，fresh review 完成；报告评审的真实提交/工作区身份，不能复用旧 HEAD 名称。
 - [x] 球场可以独立完成/延期，不阻塞基础修复；若已交付，具备三视图、几何及物理等价证据。
-- [x] 调参设计仍处于存档状态；只有未来明确启动后，才依 [实验设计第 10 节](experiments/design/r1d_v12_parallel_tuning.md#10-后续实现拆分与契约) 开发 T0–T4、运行 P0，再决定实际 workers 和预算时间。
+- [x] 调参设计仍处于存档状态；只有未来明确启动后，才依 [实验设计第 10 节](../experiments/design/r1d_v12_parallel_tuning.md#10-后续实现拆分与契约) 开发 T0–T4、运行 P0，再决定实际 workers 和预算时间。
 
 ## 15. 实施记录（2026-11-20）
 

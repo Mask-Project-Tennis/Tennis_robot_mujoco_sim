@@ -1,10 +1,12 @@
 # 宇树 R1D 适配介绍
 
-更新：2026-11-28。适用机体为 Unitree R1-A7-D，项目简称 R1D，不代表所有宇树机器人。
+更新：2026-12-12。适用机体为 Unitree R1-A7-D，项目简称 R1D，不代表所有宇树机器人。
 
 ## 1. 当前做到哪一步
 
 R1D 已接入共享 V12 离线仿真管线，并完成一轮 P1–P4 调参。真机驱动与分级验收工具已实现、经过离线/fake 验证；G3 实机只读、G4 运动前冻结、G5 实机验收仍待现场执行。**现在不能把仿真结果当成真机驱动已验收。**
+
+阶段 5 第一期（V12 `mode=="position"` 离线轨迹转换 `08_convert_v12_trajectory.py` 与限速重演 `09_trajectory_replay.py`）软件层完成、仅经离线/fake 验证、未实机；第二期（力矩/阻抗模式回放）仍封锁，待规划层刹停可行域收口后开放。分项、退出码与红线见[宇树验收工具](../scripts/tools/test_unitree_robot/README.md)和 [R1D 真机包](../src/real/r1d/README.md)。
 
 入口：[调参结果](r1d_tuning_guide.md)、[详细使用说明](r1d_v12_usage.md)、[现场验收说明](unitree_real_acceptance.md)。
 

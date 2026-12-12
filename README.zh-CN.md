@@ -1,14 +1,26 @@
-# RM-65 网球机器人 — MPC+iLQR+Tube 击打仿真与真机部署
+# 网球机器人 — MPC + iLQR + Tube 击打仿真与真机平台
 
 [English](README.md) | **简体中文**
 
-RM-65 双臂机器人网球击打项目。使用 **MPC（模型预测控制）** 作为外层闭环框架，**iLQR（迭代线性二次调节器）** 作为内层轨迹优化求解器，**空间走廊式终端代价（代码中称 Tube）** 实现时空鲁棒性，**多层安全滤波**保障关节/TCP 约束。
+面向 **RM-65B 双臂机器人**与 **Unitree R1-A7-D 单臂（7 自由度）机器人**的共享
+网球击打平台。使用 **MPC（模型预测控制）** 作为外层闭环框架，**iLQR（迭代线性
+二次调节器）** 作为内层轨迹优化求解器，**空间走廊式终端代价（代码中称 Tube）**
+实现时空鲁棒性，**多层安全滤波**保障关节/TCP 约束。
+
+当前重点推进 **R1D 右臂真机击球路径及其安全规划**；RM-65B 支持保留，论文统计
+仍只使用 RM-65B。离线仿真、软件层验证与实机验收分别报告——未实机验证的能力
+不得表述为“已验收/已具备”。
 
 支持两种控制模式：
 - **力矩模式（默认）**：MPC 输出关节力矩，MuJoCo 直接驱动
 - **位置模式（`--position-mode`）**：MPC 输出关节角度，MuJoCo PD 执行器模拟真机控制器，iLQR 直接规划 q_desired 轨迹
 
-真机部署使用 Realman SDK 角度控制（IP 通信 `rm_movej_follow`），三层安全架构（控制器固件 + 软件监控 + 紧急停止）。
+真机部署按机体分别维护：RM-65B 路径使用 Realman SDK 位置控制（IP 通信
+`rm_movej_follow`），三层安全架构（控制器固件 + 软件监控 + 紧急停止）；R1D 路径
+使用 `unitree_sdk2py`，处于分级验收链路，当前**软件层完成、仅经离线/fake 验证**：
+G3 实机只读 / G4 运动前冻结 / G5 实机验收均**未启动**（见
+[`docs/unitree_real_acceptance.md`](docs/unitree_real_acceptance.md)），阶段 3 的
+`simulation_only=true` NPZ 未经阶段 5 转换校验不得直送真机。
 
 ---
 
@@ -55,9 +67,9 @@ python scripts/rm65_mpc_v12.py --serve-box --ball-speed 9 --no-plot
 python scripts/tools/rm65_joint_viewer.py
 ```
 
-### Unitree R1-A7-D（工程扩展）
+### Unitree R1-A7-D（当前真机重点）
 
-论文与论文统计仍只使用 **RM-65B**；R1-A7-D 是工程扩展：单侧 7 自由度主动臂
+论文与论文统计仍只使用 **RM-65B**；R1-A7-D 是当前真机重点：单侧 7 自由度主动臂
 + 对侧无关节静态渲染臂、RM65 风格球场/落地支撑、右臂固定案例验收。它不改变
 论文中的任何结果。
 
@@ -77,6 +89,13 @@ python scripts/rm65_mpc_v12.py \
 执行器，因此 `nq/nv/nu` 仍为 7，规划契约不变。旧 `--sim-task-config` 入口已
 退休（解析器按未知参数拒绝，退出码 2，不做自动翻译）。
 
+R1D 验收工具位于
+[`scripts/tools/test_unitree_robot/`](scripts/tools/test_unitree_robot/README.md)
+（分项 `01`–`07`，按 G3/G4 门逐项放行）。阶段 5 新增离线 V12 `position` 轨迹转换
+（`08_convert_v12_trajectory.py`）与先预检后限速重演
+（`09_trajectory_replay.py`）；两者软件层完成、仅经离线/fake 验证，`--dry-run`
+路径不连接任何硬件。
+
 ### 真机部署
 
 ```bash
@@ -93,16 +112,19 @@ python scripts/tools/test_real_robot/04_send_zero_pose.py        # 回零位
 ### 测试
 
 ```bash
-# 运行全部测试（2600+ tests）
+# 运行全部测试
 pytest tests/
 
-# 代码检查
+# 仓库治理传感器（静态检查，不推进物理仿真）
+pytest tests/test_repo_governance_sensors.py -q
+
+# 代码检查——规则固定在 pyproject.toml（T201 禁 print、TID252 绝对导入）
 ruff check src/ tests/ scripts/
 ```
 
 ---
 
-## 复现论文结果
+## 复现 RM-65B 仿真研究
 
 论文的全部统计与图表由三个脚本从已跟踪的逐 episode 结果重建，无需重跑仿真
 （下面的单 episode 运行为可选自检）。
@@ -238,12 +260,18 @@ python scripts/rm65_mpc_v12.py --serve-box --ball-speed 7 --position-mode
 | 模块 | 文件 | 职责 |
 |------|------|------|
 | **PlanningEnv** | `src/ilqt/planning_env.py` | MuJoCo 纯计算（FK/Jacobian/前向仿真），不接触真机 |
-| **RobotInterface** | `src/real/robot_interface.py` | Realman SDK 封装（角度控制 + 连接时配置控制器安全） |
-| **BallPerceiver** | `src/real/ball_perceiver.py` | 球感知（sensor → KF 滤波 → pos/vel） |
-| **SafetyMonitor** | `src/real/safety_monitor.py` | 软件安全检查（关节/TCP 超限 → 急停） |
-| **配置** | `configs/real_robot.yaml` | 7 节配置（连接/控制/安全/PD/感知 + 丰富注释） |
+| **RM-65B 真机层** | `src/real/rm65/` | Realman SDK 封装、执行器/runner 工厂、安全监控、轨迹记录/回放 |
+| **R1D 真机层** | `src/real/r1d/` | `unitree_sdk2py` 传输、状态缓冲/映射、命令策略、SDK 探测、阶段 5 bundle/重演 |
+| **感知** | `src/perception/` | 显式物理时刻球估计（`BallObservationGate` + `BallEstimator`，`observed_at` / `state_at`） |
+| **配置** | `configs/real_robot.yaml`、`configs/robots/r1d_*.yaml` | RM65 真机分节配置；R1D 硬件/重演模板的未知值保持 `null`，G4 冻结前不代填 |
 
-### 三层安全架构
+`src/real/` 顶层的旧模块（如 `robot_interface.py`）保留为同一对象的兼容 facade；
+机体职责以对应子包为准（见 [`src/real/README.md`](src/real/README.md)）。
+
+### 三层安全架构（RM-65B 路径）
+
+下方三层（`rm_set_*` 固件配置 / `SafetyMonitor` / `rm_set_arm_stop`）仅覆盖 RM-65B
+真机路径，不覆盖 Unitree R1D 路径。
 
 ```
 Layer 1: 控制器固件（连接时自动配置）
@@ -258,7 +286,7 @@ Layer 3: 紧急停止（兜底）
 
 ### 真机接口测试工具
 
-逐个验证 SDK API，确保可靠后才集成到项目中。位于 `scripts/tools/test_real_robot/`：
+逐个验证 SDK API，确保可靠后才集成到项目中。RM-65B 工具位于 `scripts/tools/test_real_robot/`：
 
 | 脚本 | 风险 | 说明 |
 |------|------|------|
@@ -272,6 +300,24 @@ Layer 3: 紧急停止（兜底）
 | `08_full_motion_test.py` | 中 | 正弦波运动测试 |
 
 详见 [`scripts/tools/test_real_robot/README.md`](scripts/tools/test_real_robot/README.md)
+
+R1D 分级验收链位于 `scripts/tools/test_unitree_robot/`；后项必须前项通过，不提供
+“一键跑完所有硬件项”入口：
+
+| 分项 | 脚本 | 门 | 职责 |
+|------|------|----|------|
+| `01` | `01_sdk_offline.py` | 环境就绪 | 已安装 SDK 版本/来源、IDL、CRC；不装依赖、不建 DDS |
+| `02` | `02_read_only.py` | G3 实机只读 | 35 槽状态采样；publish/send 必须为空 |
+| `03` | `03_control_hold.py` | G4 运动前冻结 | 取得控制权后保持姿态，反馈稳定 |
+| `04` | `04_point_to_point.py` | G4 | 受限点对点运动、方向/到位判据 |
+| `05` | `05_stop_exit.py` | G4 | 停止序列确认与退出可观测 |
+| `06` | `06_single_joint.py` | G4 | 单个显式选中关节（正弦跟踪或升余弦） |
+| `07` | `07_multi_joint.py` | G4 | 逐关节依次 / 同相位多关节 |
+| `08` | `08_convert_v12_trajectory.py` | 阶段 5A（离线） | V12 `position` 产物 → 自证重演 bundle；零硬件配置、零 SDK |
+| `09` | `09_trajectory_replay.py` | 阶段 5B（离线预检） | 先预检后限速重演；`--dry-run` 零连接 |
+
+安全须知、门禁与结论语义见
+[`scripts/tools/test_unitree_robot/README.md`](scripts/tools/test_unitree_robot/README.md)。
 
 ---
 
@@ -318,18 +364,19 @@ Softmin 终端聚合（候选球状态，锐度 β）:
 4. 逐步安全滤波：β 递降 [0.8, 0.6, 0.4, 0.2, 0.0]；全部失败 → 紧急制动
 ```
 
-### 感知层：BallEstimator 6D 卡尔曼滤波器
+### 感知层：显式物理时刻估计（`src/perception/`）
 
-在噪声观测下估计球的真实位置和速度：
+感知是规划层的上游输入，不属于仿真环境。其合同是**显式物理时刻**：
 
-```
-状态向量: x = [px, py, pz, vx, vy, vz]  （6D 位置+速度）
-过程模型: 匀速 + 重力（F 矩阵考虑 g=9.81 对 Vz 的衰减）
-观测模型: H = I₆（全状态直接观测）
-弹跳保护: Z < 0.01m 时 slam 位置、速度处理反弹/落地
-```
+- `BallObservationGate` 在采样边界按 `observed_at` 物理时刻决定本次观测是否到期，
+  并维护观测采样计划；
+- `BallEstimator` 融合观测，并以 `estimate_at(state_at)` 提供只读查询；早于最后
+  融合观测时刻的查询会被拒绝，而不是静默外推；
+- `RM65Env` 不内置估计器——`get_ball_state()` 只返回真值，观测噪声/门控必须留在
+  规划输入路径上。
 
-三层感知架构：仿真真值 → 噪声注入（`add_observation_noise`）→ 卡尔曼滤波（`BallEstimator`）→ 规划消费。
+仿真链路：真值 → 观测噪声注入 → 观测门控 + 卡尔曼滤波 → 规划消费。细节见
+[`src/perception/`](src/perception/) 与 [`src/ilqt/README.md`](src/ilqt/README.md)。
 
 ---
 
@@ -363,6 +410,7 @@ mujoco_sim/
 ├── README.md                             # 英文版（默认）
 ├── README.zh-CN.md                       # 本文件（中文）
 ├── AGENTS.md                             # 项目开发规范（详细）
+├── pyproject.toml                        # ruff 规则（T201 禁 print、TID252 绝对导入）
 ├── requirements.txt
 ├── setup.py                              # C++ 扩展构建（pybind11）
 │
@@ -378,10 +426,11 @@ mujoco_sim/
 │   ├── archive/                          # 已归档脚本（V6-V10 + tube + 旧实验）
 │   ├── tools/
 │   │   ├── rm65_joint_viewer.py          # 关节调节查看器
-│   │   ├── test_real_robot/              # 真机接口测试工具（01-08）
+│   │   ├── test_real_robot/              # RM-65B 真机接口测试工具（01-08）
+│   │   ├── test_unitree_robot/           # R1D 分级验收（01-07）+ 阶段 5（08-09）
 │   │   │   ├── README.md                 # 安全须知 + 使用说明
-│   │   │   ├── _connect.py               # 公共连接/预检模块
-│   │   │   └── 01~08_*.py                # 逐个 API 测试脚本
+│   │   │   ├── _common.py                # 公共连接/预检模块
+│   │   │   └── 01~09_*.py                # 分项脚本
 │   │   └── ...
 │   ├── exp/                              # 批量实验设施 + paper_smoke/ 子包
 │   ├── extract/                          # 结果提取 + paired_analysis/ 子包
@@ -413,21 +462,23 @@ mujoco_sim/
 │   │   ├── robot_limits.py               # 安全滤波
 │   │   ├── strategies/                   # 可插拔策略（5 个 Protocol）
 │   │   └── components/                   # 可组合组件（3 Protocol + SimComponent + Safety）
-│   ├── real/                             # 真机部署模块（纯真机接口，不含 MuJoCo）
-│   │   ├── config.py                     # RealRobotConfig
-│   │   ├── robot_interface.py            # Realman SDK 封装
+│   ├── real/                             # 真机边界层
+│   │   ├── config.py                     # RealRobotConfig — 兼容 facade（同对象转发至 rm65/ 或 r1d/）
+│   │   ├── robot_interface.py            # Realman SDK 封装 — 兼容 facade（同对象转发至 rm65/ 或 r1d/）
+│   │   ├── safety_monitor.py             # SafetyMonitor — 兼容 facade（同对象转发至 rm65/ 或 r1d/）
+│   │   ├── torque_to_position.py         # 力矩→位置积分器（备用）— 兼容 facade（同对象转发至 rm65/ 或 r1d/）
 │   │   ├── ball_sensor.py                # BallSensor ABC + SimulatedBallSensor
 │   │   ├── ball_perceiver.py             # BallPerceiver（KF 滤波）
-│   │   ├── safety_monitor.py             # SafetyMonitor
 │   │   ├── adaptive_timer.py             # 自适应频率控制
-│   │   └── torque_to_position.py         # 力矩→位置积分器（备用）
+│   │   ├── rm65/                         # RM-65B：Realman SDK、执行器、安全、记录/回放
+│   │   └── r1d/                          # R1D：unitree SDK、策略、阶段 5 bundle/重演
 │   ├── dynamics/                         # 动力学线性化
-│   ├── perception/                       # 卡尔曼滤波器
+│   ├── perception/                       # 显式物理时刻球估计（观测门控 + 卡尔曼滤波）
 │   ├── tennis/                           # 网球轨迹预测 + 击打点计算
 │   ├── cpp/                              # C++ 加速（pybind11）
 │   └── utils/                            # 工具（模型加载/噪声注入/数学）
 │
-├── tests/                                # 单元测试（2600+ tests）
+├── tests/                                # 单元/回归测试 + 静态治理传感器
 ├── experiment_data/                      # 逐 episode 结果/日志/图表资产（跟踪子集）
 ├── docs/                                 # 技术文档
 └── paper/                                # 论文 LaTeX 工程（本地，不入库）
@@ -437,20 +488,12 @@ mujoco_sim/
 
 ### 可维护性子包（2026-11-21）
 
-仿真/实验链路已拆为深子包，旧模块路径保留兼容 facade（同一对象，不复制实现）：
-
-| 关注点 | 推荐入口 | 兼容路径 |
-|---|---|---|
-| 模型文件依赖闭包 | `src.robot.model_assets` | `src.robot.model_factory` |
-| 模型装配 | `src.robot.model_building` | `src.robot.model_factory` |
-| V12 配置解析 | `src.sim.configuration` | `src.sim.v12_config` |
-| V12 回合编排 | `src.sim.episode` | `src.sim.v12_episode` |
-| 产物/快照/回放 | `src.sim.artifacts` | `src.sim.episode_artifacts` |
-| 论文 smoke | `scripts.exp.paper_smoke` | `scripts.exp.run_r1d_paper_smoke` |
-| 配对统计 | `scripts.extract.paired_analysis` | `scripts.extract.paired_stats` |
-| 论文图表 | `scripts.plot.paper` | `scripts.plot.paper_figs` |
-
-模块职责与入口见[源码索引](src/README.md)和[脚本索引](scripts/README.md)。
+仿真/实验链路已拆为深子包，旧模块路径保留为同一对象的兼容 facade（不复制实现）。
+完整注册表（推荐 import → 兼容路径）与依赖方向规则单一维护在
+[`src/README.md`](src/README.md) 与 [`scripts/README.md`](scripts/README.md)，
+此处不再重复表格。改兼容路径必须转发到同一对象（`is` 同一对象）：非 `src.real`
+的 facade 组由 `tests/test_repo_governance_sensors.py` 守护，`src.real` 的
+28 条路径由 `tests/test_real_package_contracts.py` 守护。
 
 ---
 

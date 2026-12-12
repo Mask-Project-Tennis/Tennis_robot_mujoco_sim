@@ -92,6 +92,12 @@
 `01_sdk_offline` → `02_read_only` → `03_control_hold` → `04_point_to_point` →
 `05_stop_exit` → `06_single_joint` → `07_multi_joint`，另有 `summarize_attempts` 汇总。
 
+阶段 5 的 `08_convert_v12_trajectory.py`（V12 `position` 产物离线转换）与
+`09_trajectory_replay.py`（限速重演）是独立于上述分项的离线转换 → 限速重演链路：
+第一期（位置模式）软件层完成、仅经离线/fake 验证、未实机；第二期（力矩/阻抗模式回放）
+仍封锁，待规划层刹停可行域收口后开放。分项、退出码与红线见
+[工具 README](../scripts/tools/test_unitree_robot/README.md)与 [R1D 真机包](../src/real/r1d/README.md)。
+
 公共参数（`02`–`07`）：`--robot-config`、`--hardware-config`、`--template`（均必填，
 `--template` 的 `case` 必须与脚本一致）、`--acquire-timeout-s`（默认 5.0）、
 `--output-root`（默认 `results/unitree_acceptance`）、`--attempt-id`（可选单层目录名）、

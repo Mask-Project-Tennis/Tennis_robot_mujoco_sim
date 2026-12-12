@@ -1,0 +1,56 @@
+# 仓库级静态检查配置（仅承载 Ruff 规则；pytest 配置继续由根目录 pytest.ini 维护）
+#
+# 治理意图：把原写在 AGENTS.md 里的可机器判定规则（禁 print、禁相对导入等）
+# 固化为可执行门禁，避免只靠自然语言重复叮嘱。规则来源：
+# docs/agent_maintainability_governance.md §7、AGENTS.md「编码规范」。
+#
+# 存量债记账（本批不重写代码）：在 942862c1 基线上，E4/E7/F 规则组的 8 条历史
+# 风格规则在仓库共 1221 处（`src/` 5 文件 12 处、`tests/` 376 处、`scripts/` 833 处；
+# 规则分布：E402 562、F841 304、F541 155、F401 128、E702 44、E701 14、E401 9、E731 5），
+# 远超本批「收口工具链、不重构业务代码」的范围。为让门禁立即可执行且不掩盖
+# 新增违规，这里对上述存量规则按**路径精确记账**（见 per-file-ignores），不使用
+# 顶层全局 ignore：`src/` 仅在 5 个已核实文件上做单点豁免，任何新文件新增
+# 未用导入/未用变量/多语句行都会立即被门禁抓出。后续批次按目录逐项消除并
+# 从 per-file-ignores 移除。T201（print）/TID252（相对导入）/E9（语法错误）以及
+# F821（未定义名）/F403（星号导入）保持对全仓生效，仅对已核实的既有单点做
+# 定向抑制（见 per-file-ignores 末尾）。
+
+[tool.ruff]
+# 目标版本与项目运行时一致（conda 环境 mujoco_tennis 的 Python 3.11）
+target-version = "py311"
+
+[tool.ruff.lint]
+# E4/E7/E9/F：基础错误与未定义名；T201：禁止 print；TID252：禁止相对导入
+# 注意：这里不设任何全局 ignore，存量债只在 per-file-ignores 按路径记账。
+select = ["E4", "E7", "E9", "F", "T201", "TID252"]
+
+[tool.ruff.lint.flake8-tidy-imports]
+# 全仓默认禁用相对导入（见 AGENTS.md「编码规范」：导入使用绝对路径）
+ban-relative-imports = "all"
+
+[tool.ruff.lint.per-file-ignores]
+# scripts/ 为操作员 CLI/实验设施：允许 print 作为 stdout 用户界面、包内允许相对
+# 导入；另记账 833 处历史风格债（见文件头）。
+"scripts/**/*.py" = ["T201", "TID252", "E401", "E402", "E701", "E702", "E731", "F401", "F541", "F841"]
+# tests/ 允许 print 作为调试输出（失败诊断/stdout 证据）；另记账 376 处历史风格债。
+# 注意：tests/ 已实测 E401/E701/F541 为 0 违规，故不在这三条上豁免。
+"tests/**/*.py" = ["T201", "E402", "E702", "E731", "F401", "F841"]
+# 构建脚本允许 print
+"setup.py" = ["T201"]
+# joint_test 绘图器面向操作员输出图表保存信息
+"src/joint_test/plotter.py" = ["T201"]
+# 兼容 facade 包：公开星号转发（同对象转发设计，见 AGENTS.md「兼容 facade」）、
+# 操作员 print 与包内相对导入；显式并集（同文件多模式匹配时规则取并集，这里仍
+# 逐条写明以便审计）。
+"scripts/extract/paired_analysis/__init__.py" = ["T201", "TID252", "E401", "E402", "E701", "E702", "E731", "F401", "F541", "F841", "F403"]
+# src/ 存量单点豁免（仅 5 个文件 12 处，均为 B1 结构迁移前的历史写法）：
+#   src/cpp/__init__.py：同包内加载 pybind11 扩展 .iLQR_Core 的可用性探针（F401）；
+#   src/ilqt/cost.py：149–151 行 6 处单行多语句（E702）；
+#   src/sim/episode/assessment/recovery.py：161 行延迟导入（E402）；
+#   src/sim/episode/execution.py：2450 行 lambda 赋值（E731）；
+#   src/tennis/ball.py：853 行未用局部变量（F841）。
+"src/cpp/__init__.py" = ["TID252", "F401"]
+"src/ilqt/cost.py" = ["E702"]
+"src/sim/episode/assessment/recovery.py" = ["E402"]
+"src/sim/episode/execution.py" = ["E731"]
+"src/tennis/ball.py" = ["F841"]

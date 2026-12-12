@@ -20,10 +20,10 @@
 本文件只维护模块级索引；职责边界、依赖不变量、测试入口与最小用例以各模块 README 为准：
 
 - 模型描述/装配/资产/关节布局：[robot/README.md](robot/README.md)；文件级依赖闭包与模型装配：[model_assets/README.md](robot/model_assets/README.md)、[model_building/README.md](robot/model_building/README.md)。
-- 仿真环境/配置解析/回合编排/产物回放：[sim/README.md](sim/README.md)；子包 [configuration/](sim/configuration/README.md)、[episode/](sim/episode/README.md)、[artifacts/](sim/artifacts/README.md)。
+- 仿真环境/配置解析/回合编排/产物回放：[sim/README.md](sim/README.md)；子包 [configuration/](sim/configuration/README.md)、[episode/](sim/episode/README.md)、[artifacts/](sim/artifacts/README.md)、评价/恢复 [episode/assessment/](sim/episode/assessment/README.md)。
 - 算法、MPC/iLQR/Tube、策略/组件、感知与噪声、PlanningEnv：[ilqt/README.md](ilqt/README.md)；机制细节 [docs/rm65_mpc_ilqr_core.md](../docs/rm65_mpc_ilqr_core.md)。
 - 真机边界层安全红线与导航：[real/README.md](real/README.md)；RM-65B 路径 [real/rm65/README.md](real/rm65/README.md)、R1-A7-D 驱动 [real/r1d/README.md](real/r1d/README.md)、诊断数据层 [real/r1d/diagnostics/README.md](real/r1d/diagnostics/README.md)。
-- 六关节跟踪实验（J1 整组预检 / J2a 指标语义 / SIM·FAKE·REAL 执行与运行产物 / 批量入口）：[joint_test/README.md](joint_test/README.md)。
+- 六关节跟踪实验（J1 整组预检 / J2a 指标语义 / SIM·FAKE·REAL 执行与运行产物 / 批量入口）：[joint_test/README.md](joint_test/README.md)；运行产物/RunContext 深子包 [run_artifacts/](joint_test/run_artifacts/README.md)。
 
 ## 依赖方向
 
@@ -101,7 +101,7 @@ from src.real.r1d_factory import build_r1d_arm              # R1D 单臂驱动�
 - `env.py`：`MujocoEnv` 基类（模型加载、状态读写、仿真步进）
 - `rm65_env.py`：`RM65Env` 双臂环境（力矩/位置双模式、前馈补偿、雅可比缓存、球弹跳、碰撞控制、KF 集成）
 - `viewer.py`：MuJoCo 可视化工具
-- `hit_detection.py`：击打检测共享模块（`classify_hit_result` 主动/被动/未命中判定）；接触语义（球—拍 geom 对且 `contact.dist<=0`）与主动阈值 `ACTIVE_HIT_FACE_SPEED_THRESHOLD=0.3` 由 `src/ilqt/components/sim_component.py:29,301-332` 定义
+- `hit_detection.py`：击打检测共享模块（`classify_hit_result` 主动/被动/未命中判定）；接触语义（球—拍 geom 对且 `contact.dist<=0`）与主动阈值 `ACTIVE_HIT_FACE_SPEED_THRESHOLD=0.3` 由 `src/ilqt/components/sim_component.py` 的 `classify_surface_kind` / `classify_contact_hit_type` 定义（阈值常量的单一实现在 `src/ilqt/components/execution_physics.py`）
 - `sim_config.py`：`SimTaskConfig` + `load_sim_task_config(path, profile)` + `validate_simulation_inputs(profile, parameters, task)`（R1D 场景/环境装配输入与既有测试夹具；纯配置层，**不是执行入口**——生产配置走 `configuration/` 的 V12 解析）
 - `tennis_scene.py`（阶段 3）：`TennisSceneBundle` + `build_tennis_scene(profile, parameters, task)`（球 freejoint/球—拍 pair/球拍与机身碰撞掩码/torso 场景装配）
 - `bound_robot_env.py`（阶段 3）：`BoundRobotEnv` 名称绑定单臂环境（`NQ/NX/NU`、`control_range`、`set_arm_state/update_kinematics/get_ee_*`、`step_from_state` 私有 scratch 隔离、力矩裁剪到 `torque_max`）

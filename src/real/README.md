@@ -158,6 +158,7 @@ B1 结构迁移后，旧顶层路径（`src.real.config`、`src.real.robot_inter
 `src.real.diagnostics`）全部是**薄 facade**：
 
 - 只做**同一对象转发**（`is` 相同），禁止第二份实现；
+- `src/real/diagnostics/` 是旧顶层路径 `src.real.diagnostics` 的兼容 facade 包（只按旧路径逐符号转发）；其 [diagnostics/README.md](diagnostics/README.md) 是 facade 包说明，实现与当前契约的单一事实来源见 [r1d/diagnostics/README.md](r1d/diagnostics/README.md)；
 - 新代码优先 import 新包（`src.real.rm65.*` / `src.real.r1d.*`）；
 - 历史 monkeypatch 兼容边（`rm65/runner_factory.py` 内对旧 facade 的两处函数内
   延迟 import）保留，不要搬进新包；
