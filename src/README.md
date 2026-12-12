@@ -189,7 +189,7 @@ from src.real.r1d_factory import build_r1d_arm              # R1D 单臂驱动�
 | 子包/入口 | 内容 | README |
 |---|---|---|
 | `real/rm65/` | RM-65B 位置控制、RealRunner、三层安全、轨迹重演 | [real/rm65/README.md](real/rm65/README.md) |
-| `real/r1d/` | Unitree R1-A7-D 驱动、协议映射、只读诊断、分级验收 | [real/r1d/README.md](real/r1d/README.md) |
+| `real/r1d/` | Unitree R1-A7-D 驱动、协议映射、只读诊断、分级验收、阶段 5 轨迹转换/重演 | [real/r1d/README.md](real/r1d/README.md) |
 | `real/r1d/diagnostics/` | R1D 诊断纯数据层（证据快照/纯评估/写盘） | [real/r1d/diagnostics/README.md](real/r1d/diagnostics/README.md) |
 | `real/` 共享层 | `adaptive_timer`/`ball_sensor`/`ball_perceiver`/`perception_adapter`/`resample_strategy`/`robot_arm_protocol` | [real/README.md](real/README.md) |
 | 旧顶层路径 | 薄兼容 facade（同一对象转发，禁止第二份实现） | [real/README.md §兼容路径](real/README.md#兼容路径) |
@@ -200,6 +200,17 @@ from src.real.r1d_factory import build_r1d_arm              # R1D 单臂驱动�
   `summarize_attempts`）已实现并通过离线/fake 测试，**未接真实 SDK/硬件**；现场使用说明见
   [docs/unitree_real_acceptance.md](../docs/unitree_real_acceptance.md)（**待现场执行**），
   工具约定见 [scripts/tools/test_unitree_robot/README.md](../scripts/tools/test_unitree_robot/README.md)。
+- R1D 阶段 5（5A 离线转换 / 5B 限速重演）：`real/r1d/stage5_bundle.py`
+  （`convert_v12_episode_to_bundle`/`write_r1d_replay_bundle`/`load_r1d_replay_bundle`，
+  受控 V12 `position` 产物 → SHA256 自证 bundle，显式拒绝 `torque` 与未转换产物）、
+  `real/r1d/trajectory_replay.py`（`plan_r1d_replay_trajectory` 连接前重采样/全轨迹预检、
+  `run_r1d_trajectory_replay` 执行与写盘 `r1d_replay_summary.json`）、
+  `real/r1d/diagnostics/replay_config.py`（模板加载 + 纯校验，控制周期唯一来源 hardware
+  `timing.control_period_s`）、`real/r1d/diagnostics/replay_evaluation.py`（纯评估/摘要，
+  零 I/O/零时钟/零驱动）、`configs/robots/r1d_replay_template.yaml`（硬件值与
+  `side`/`joint_names` 全 `null`，**待 G4 冻结**，不是可上机默认配置）；CLI `08`/`09`
+  见 [scripts/tools/test_unitree_robot/README.md](../scripts/tools/test_unitree_robot/README.md)。
+  仅离线/fake 验证，**未实机验证**。
 - 依赖方向：共享层不 import 机体子包；`rm65` 与 `r1d` 互不依赖；`src/` 不得 import
   `scripts/`；导入期不得加载 SDK/MuJoCo、建 DDS 通道或写文件。
 

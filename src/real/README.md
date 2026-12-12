@@ -121,10 +121,25 @@ R1D 分级验收工具链已实现并通过**离线/fake** 测试；**未接真�
 
 ## 轨迹重演字段语义与真机重演
 
-仅 RM65 支持真机轨迹重演（真机只能重演位置指令）。字段语义、`ReplayConfig`/
+RM65 的真机轨迹重演（真机只能重演位置指令）字段语义、`ReplayConfig`/
 `ReplayResult`（9 种 status）、`pre_motion` 预运动与校验顺序详见
 [rm65/README.md §轨迹重演字段语义与真机重演](rm65/README.md#轨迹重演字段语义与真机重演)。
-R1D 阶段 3 轨迹 NPZ **不被**现场工具接收（阶段 5 才做轨迹重演）。
+
+R1D 阶段 5 已实现**位置模式**的离线转换（5A）与限速重演工具（5B）：
+`src/real/r1d/stage5_bundle.py`（V12 `position` 产物 → SHA256 自证 bundle，显式拒绝
+`torque` 模式产物与非 active 命中；只放行 `position`）与
+`src/real/r1d/trajectory_replay.py`（连接前重采样与全轨迹限位/步长预检 →
+初始对齐/升余弦 `pre_motion`/主段/受限停止 → 证据写盘）；入口为
+[`08_convert_v12_trajectory.py`](../../scripts/tools/test_unitree_robot/08_convert_v12_trajectory.py)
+（离线，零硬件配置/零 SDK）与
+[`09_trajectory_replay.py`](../../scripts/tools/test_unitree_robot/09_trajectory_replay.py)
+（`--dry-run` 零连接；真实执行需 G4 冻结 + 操作员确认，退出码 0/1/2）。
+`speed_factor<=1.0` 仅表示时间拉伸重演，**不声称原速复现**。
+
+**状态：仅离线/fake 测试，未实机验证、G3/G4 未启动**，不得宣称实机能力；R1D
+阶段 3 轨迹 NPZ（`simulation_only=true`）**仍不得**绕过阶段 5 转换直送真机。详见
+[r1d/README.md §阶段 5 离线管线与红线](r1d/README.md#阶段-5-离线管线与红线) 与
+[scripts/tools/test_unitree_robot/README.md](../../scripts/tools/test_unitree_robot/README.md)。
 
 ## 重演管线与三层速度防御
 

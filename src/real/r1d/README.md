@@ -36,6 +36,8 @@
 | SDK 离线探测（新） | `r1d/sdk_probe.py::probe_r1d_sdk(output_dir)` | 已实现：只查已安装 SDK/版本/IDL/CRC/接口，不安装依赖、不建 DDS 通道；输出 `r1d_sdk_probe.json`；缺失/错版本=`unverifiable`（不是通过），`machine_acceptance` 恒 `false` |
 | 验收配置加载/纯校验（新） | `r1d/diagnostics/acceptance_config.py` | 已实现：模板 YAML 加载与纯校验（`build_r1d_acceptance_config`）；控制周期仅取硬件 `timing.control_period_s`；模板硬件值全 `null`，不是可上机默认配置 |
 | 分项现场脚本（新） | `scripts/tools/test_unitree_robot/`（`01_sdk_offline` … `07_multi_joint` + `summarize_attempts`） | 已实现（离线/fake）；顺序 01→02→07，运动项需 `--enable-motion`+摘要+操作员确认；见 [脚本 README](../../../scripts/tools/test_unitree_robot/README.md) 与 [docs/unitree_real_acceptance.md](../../../docs/unitree_real_acceptance.md) |
+| 阶段 5A 离线转换（新） | `stage5_bundle.convert_v12_episode_to_bundle` / `write_r1d_replay_bundle` / `load_r1d_replay_bundle` | 受控 V12 `position` 产物 → SHA256 自证重演 bundle（只放行 `position`，显式拒绝 `torque`/legacy/非 active 命中；写盘原子 + 自校验）；CLI `scripts/tools/test_unitree_robot/08_convert_v12_trajectory.py`（退出码 0/2，零硬件配置/零 SDK） |
+| 阶段 5B 限速重演（新） | `trajectory_replay.plan_r1d_replay_trajectory` / `run_r1d_trajectory_replay` | 连接前重采样与全轨迹限位/步长预检（`R1DTrajectoryPrecheckError`）、初始对齐/升余弦 `pre_motion`/受限停止、写盘 `r1d_replay_summary.json`；CLI `09_trajectory_replay.py`（`--dry-run` 零连接；真实执行 0/1/2）；**仅离线/fake，未实机** |
 
 ## 模块职责
 
@@ -51,6 +53,10 @@
 | `r1d_factory.py` | `build_r1d_arm`：注入面与默认值（构造不 connect） |
 | `r1d_diagnostics.py` | 诊断配置、执行器、采集、cleanup/wait/stop、外部 Git/UTC 来源、旧公共导出；保留旧单关节波形契约 |
 | `diagnostics/` | 纯数据层（证据快照 / 纯评估 / 摘要与写盘），见 [diagnostics/README.md](diagnostics/README.md) |
+| `stage5_bundle.py`（新） | 阶段 5A：V12 `position` 产物 → 自证重演 bundle（`r1d_replay_bundle.json`/`.npz`）；`convert_v12_episode_to_bundle`（实际状态 X 或 desired=首状态+U）、`write_r1d_replay_bundle`（原子写 + 完整自校验）、`load_r1d_replay_bundle`（JSON/NPZ 字节 SHA256 精确比对）；未转换/legacy/非 active 命中以带 `reason_code` 异常拒绝 |
+| `trajectory_replay.py`（新） | 阶段 5B：`plan_r1d_replay_trajectory`（按 `speed_factor` 时间拉伸重采样 + 连接前全轨迹限位/步长/初始偏差预检）、`run_r1d_trajectory_replay`（连接前拒绝不建目录不连接；执行初始对齐/pre_motion/主段/受限停止并写证据）；摘要 schema `r1d_trajectory_replay_v1` |
+| `diagnostics/replay_config.py`（新） | 重演模板加载与纯校验；`build_r1d_trajectory_replay_config` 合并模板 + hardware + profile 为只读配置；控制周期唯一来源 hardware `timing.control_period_s`（模板出现控制周期键即拒绝）；不 import 驱动/SDK/MuJoCo |
+| `diagnostics/replay_evaluation.py`（新） | 重演纯评估与 `r1d_trajectory_replay_v1` 摘要组装；零 I/O/零时钟/零驱动，复用 `evaluation.py` 的发布间隔/跟踪误差/停止指标函数（同一公式，不复制） |
 | `acceptance.py`（新） | 分级验收用例库：6 用例、CLOSED 驱动单次生命周期、SDK 事件采集、证据快照→纯判定→写盘；`evaluate_acceptance(..., joint_tracking=...)` 仅对 single/multi append-only |
 | `sdk_probe.py`（新） | SDK 离线能力探测（不建 DDS 通道）：11 个 `checks`（类/方法级接口 + `dependency_cyclonedds_spec` 与协议 manifest pin 比对），结论 `verified`/`unverifiable`/`fail`；DDS 版本不匹配 → `fail`，不可核实 → `unverifiable` |
 | `diagnostics/acceptance_config.py`（新） | 验收模板加载与纯校验（YAML → `R1DAcceptanceConfig`），拒绝未冻结/非法参数 |
@@ -65,6 +71,7 @@
 | `configs/robots/r1d_hardware_left.yaml` / `r1d_hardware_right.yaml` | 硬件数值载体（通信、关节槽位、校准、限位、时序） | 硬件相关值全 `null`，待 G4 冻结 |
 | `configs/robots/r1d_protocol_manifest.yaml` | 协议唯一事实来源（话题/IDL/CRC/控制权生命周期/open_questions） | 已冻结；`open_questions` 待 G4 问询 |
 | `configs/robots/r1d_acceptance_template.yaml`（新） | 验收用例配置模板 | 已实现加载；`case`/`side`/`joint_names` 与硬件数值 `null`，**待 G4 冻结**，不是可上机默认配置 |
+| `configs/robots/r1d_replay_template.yaml`（新） | 阶段 5B 重演模板（`speed_factor`/采样周期/初始偏差/阈值/冻结来源；不拥有控制周期） | 已实现加载；`side`/`joint_names` 与硬件相关值全 `null`，**待 G4 冻结**，不是可上机默认配置 |
 
 `validate_r1d_hardware_config` 的 `purpose` 梯度（以源码为准）：
 
@@ -77,6 +84,29 @@
 未知项保持 `null`，禁止用示例值/仿真值代填；诊断时长取硬件配置
 `timing.diagnostic_duration_s`，控制周期取 `timing.control_period_s`（不另设 CLI 覆盖，
 未冻结时退出码 2）。
+
+## 阶段 5 离线管线与红线
+
+阶段 5 把阶段 3 的**位置模式**仿真轨迹转成可自证的 bundle，并在真机上做**限速**
+重演；它不改变阶段 4 的红线，也不新增任何硬件授权。
+
+- **5A 离线转换**（`stage5_bundle.py` + `08_convert_v12_trajectory.py`）：一键放行
+  `position` 受控产物，显式拒绝 `torque`、未提交/legacy、非 active 命中；bundle 自带
+  provenance（源输入/代码 SHA）并对 JSON/NPZ 做 SHA256 自证，写盘后立即用
+  `load_r1d_replay_bundle` 复验。CLI 零硬件配置依赖、零 SDK 导入、不连接设备、只写
+  bundle 输出目录，退出码只用 `0`/`2`。
+- **5B 限速重演**（`trajectory_replay.py` + `09_trajectory_replay.py`）：先做连接前
+  重采样（`speed_factor<=1.0`，只表示时间拉伸，不声称原速复现）、全轨迹限位/步长与
+  初始偏差预检；`R1DTrajectoryPrecheckError` 等任何连接前拒绝都以退出码 `2` 退出，
+  **零连接、零 attempt 目录**。预检通过后经操作员确认（`--enable-motion` 必需，
+  `--yes` 或 TTY 交互）才连接；执行含初始对齐、升余弦 `pre_motion`、主段与受限停止，
+  每次尝试写独立 attempt 目录（6 个共享原始产物 + `r1d_replay_summary.json`）。
+- `--dry-run` 只打印连接前摘要，**不需要** `--enable-motion`，零连接、零 attempt
+  目录、不构造驱动、不导入真实 SDK。
+- **状态：仅离线/fake 测试，未实机验证，G3/G4/G5 未启动**；阶段 3 NPZ
+  （`simulation_only=true`）不得绕过 5A 转换直送真机。入口说明见
+  [scripts/tools/test_unitree_robot/README.md](../../../scripts/tools/test_unitree_robot/README.md)，
+  纯评估/配置见 [diagnostics/README.md](diagnostics/README.md)。
 
 ## 协议事实（来自 manifest 与 G1 契约报告）
 
@@ -153,6 +183,10 @@ python -m pytest tests/test_r1d_config.py tests/test_r1d_factory.py \
 # 新增（已实现，离线/fake）：验收/探测/工具/包契约
 python -m pytest tests/test_r1d_acceptance.py tests/test_r1d_acceptance_tools.py \
   tests/test_r1d_sdk_probe.py tests/test_real_package_contracts.py
+
+# 阶段 5（离线/fake，不接触硬件）：5A bundle / 5B 重演 / 纯诊断 / 08·09 CLI
+python -m pytest tests/test_r1d_stage5_bundle.py tests/test_r1d_replay_diagnostics.py \
+  tests/test_r1d_trajectory_replay.py tests/test_r1d_stage5_tools.py
 ```
 
 `tests/test_r1d_sdk_serialization.py` 需要已批准 SDK 版本离线环境；缺失时如实记

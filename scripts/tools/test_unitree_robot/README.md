@@ -59,6 +59,42 @@ G4 未冻结时，运动脚本应在参数解析阶段退出（错误码非 0）
 `07`。任一前置失败时后续项不得启动。脚本不内置“一键跑全部硬件项”的入口，门禁由现场
 操作员按上表逐项执行；每项结论从该 attempt 的 `verdict` 与 `checks` 读出。
 
+## 阶段 5：V12 轨迹转换与重演（`08`/`09`）
+
+阶段 5 是独立于上表 `01`→`07` 分级验收的**离线转换 → 限速重演**链路（5A/5B），
+同样受 G3/G4 红线约束：G4 全部确认项冻结前只能 `--dry-run` 离线预检；真实运动需
+现场授权并按 G4 冻结后的 hardware/重演模板执行。
+
+| 分项 | 脚本 | 目的 | 必填参数 | 退出码 |
+|---|---|---|---|---|
+| 5A 转换 | `08_convert_v12_trajectory.py` | 受控 V12 `position` 产物 → 自证重演 bundle（`r1d_replay_bundle.json`/`.npz`）；写盘后立即用 `load_r1d_replay_bundle` 自校验；**零硬件配置依赖、零 SDK 导入、不连接设备**，只写 `--output-dir` | `--episode-dir`、`--output-dir`；可选 `--robot-config`（默认 `configs/robots/r1d_right.yaml`）、`--source {actual,desired}`、`--allow-non-hit` | `0`=成功；`2`=参数/5A 准入/转换/写盘/自校验任何失败（**不使用 1**） |
+| 5B 重演 | `09_trajectory_replay.py` | 加载 bundle → 连接前重采样与全轨迹限位/步长预检 → 操作员确认 → 真实硬件限速重演；`--dry-run` 只打印预检摘要 | `--bundle-dir`、`--hardware-config`、`--replay-config`、`--slot-policies`；可选 `--robot-config`（默认 `r1d_right.yaml`）、`--output-root`（默认 `results/unitree_replay`）、`--acquire-timeout-s`（默认 5.0）等 | `0`=dry-run 预检通过或重演 `pass`；`1`=`fail`/`aborted`；`2`=连接前任何失败（零连接、零 attempt 目录） |
+
+```bash
+# 5A 离线转换（不需要硬件配置；不导入 SDK、不连接设备）
+python scripts/tools/test_unitree_robot/08_convert_v12_trajectory.py \
+  --episode-dir results/v12_episode_right --output-dir results/r1d_replay_bundles/ep_0001
+
+# 5B 离线预检（--dry-run：零连接、零 attempt 目录、不导入真实 SDK；未冻结配置预期退出 2）
+python scripts/tools/test_unitree_robot/09_trajectory_replay.py \
+  --bundle-dir results/r1d_replay_bundles/ep_0001 \
+  --hardware-config configs/robots/r1d_hardware_<side>.yaml \
+  --replay-config configs/robots/r1d_replay_template.yaml \
+  --slot-policies <冻结槽位策略 YAML> --dry-run
+```
+
+- `--dry-run` **不需要** `--enable-motion`，只做连接前预检并打印侧别/关节/帧数/
+  `speed_factor`/峰值隐含速度等摘要；真实执行必须 `--enable-motion` 且经 `--yes`
+  或 TTY 交互确认。`speed_factor<=1.0` 仅表示时间拉伸，**不声称原速复现**。
+- 连接前任何失败（硬件未达 motion 门槛、模板未冻结/非法、bundle 未转换/损坏、slot
+  策略缺失或覆盖不全、轨迹预检拒绝、缺 `--enable-motion`、拒绝确认）一律退出码 `2`，
+  且不创建 attempt 目录、不连接硬件。
+- 阶段 3 NPZ（`simulation_only=true`）不得绕过 5A 转换直送真机（AGENTS.md 阶段 4
+  红线）；V12 产物契约见 [src/sim/artifacts/README.md](../../../src/sim/artifacts/README.md)，
+  阶段 5 模块与红线见 [src/real/r1d/README.md](../../../src/real/r1d/README.md)。
+- **状态：已实现，仅通过离线/fake 测试；未接真实 SDK/硬件，未实机验证，G3/G4/G5
+  未启动，待现场执行。** 未实机验证前不得表述为“已验收/已具备”。
+
 ## 运行方式与共享参数
 
 ```bash
@@ -168,6 +204,8 @@ python scripts/tools/test_unitree_robot/summarize_attempts.py \
 
 - `01`–`07`：`0`=pass（`01` 为 `verified`）、`1`=fail/aborted（`01` 为
   `unverifiable`）、`2`=参数/配置/模板/操作员确认/目录已存在等用法错误（在连接前退出）。
+- `08`/`09`（阶段 5）：见上文“阶段 5”小节；`08` 只用 `0`/`2`，`09` 为 `0`（dry-run
+  预检通过或重演 pass）/`1`（fail 或 aborted）/`2`（连接前任何失败）。
 - `summarize_attempts`：`0`=全部 attempt 均为 `real` 且 `pass`、次数满足
   `--expected-attempts`（**未提供计划次数时不得 qualified**，输出
   `expected_attempts_provided=false` 并计 problem）、无 problems；`1`=失败/中止/无效/次数不足/`fake` 或

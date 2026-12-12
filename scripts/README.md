@@ -15,7 +15,7 @@
 | `exp/` | ~21 + 子包 | 活跃实验基础设施（exp9-15 + R1D 论文 smoke `paper_smoke/` + T7 调参 `r1d_tuning_*`：证据/门禁/调度） | `python scripts/exp/xxx.py --args` |
 | `extract/` | 10 + 子包 | 结果提取：日志/产物 → CSV/JSON（含 `paired_analysis/`） | `python scripts/extract/xxx.py` |
 | `plot/` | 15 + 子包 | 论文图表生成 + R1D per-case smoke 图（含 `paper/`） | `python scripts/plot/xxx.py` |
-| `tools/` | 23 + 分项目录 | 独立工具（查看器·扫描·诊断·可视化·轨迹残影渲染·R1D 模型构建与预览·R1D 只读/低速诊断·R1D 传输发布基准）+ `test_unitree_robot/` R1D 分级验收分项目录（已实现，离线/fake 验证） | `python scripts/tools/xxx.py`；分项见 [tools/test_unitree_robot/README.md](tools/test_unitree_robot/README.md) |
+| `tools/` | 23 + 分项目录 | 独立工具（查看器·扫描·诊断·可视化·轨迹残影渲染·R1D 模型构建与预览·R1D 只读/低速诊断·R1D 传输发布基准）+ `test_unitree_robot/` R1D 分级验收分项目录（已实现，离线/fake 验证；含阶段 5 V12 轨迹转换/重演 `08`/`09`） | `python scripts/tools/xxx.py`；分项见 [tools/test_unitree_robot/README.md](tools/test_unitree_robot/README.md) |
 | `test/` | 1 | 快速验证脚本（check_substep_sensitivity.py） | `python scripts/test/check_substep_sensitivity.py` |
 | `archive/` | 59 | 已归档（V6-V10 + tube + 旧实验 + 旧 sim 脚本） | 详见 `archive/README.md` |
 
@@ -60,6 +60,16 @@ python scripts/rm65_mpc_v12.py --robot-config configs/robots/r1d_right.yaml \
 # 需要显式原生任务文件（五顶层 schema，如固定来球三字段）时追加：
 #   --task-config configs/r1d_v12_fixed_right.yaml
 # R1D×V12 固定案例 / 论文 smoke：见上方 R1D×V12 小节与 docs/r1d_v12_usage.md §0
+# R1D 阶段 5A 离线转换：受控 V12 position 产物 → 自证重演 bundle（零硬件配置/零 SDK，不连接设备）
+python scripts/tools/test_unitree_robot/08_convert_v12_trajectory.py \
+  --episode-dir results/r1d_episode_right --output-dir results/r1d_replay_bundles/ep_0001
+# R1D 阶段 5B 离线预检：--dry-run 零连接/零 attempt 目录/不导入真实 SDK
+# （未冻结的 hardware/重演模板会在连接前退出 2，属预期；真实运动需 G4 冻结 + 现场授权）
+python scripts/tools/test_unitree_robot/09_trajectory_replay.py \
+  --bundle-dir results/r1d_replay_bundles/ep_0001 \
+  --hardware-config configs/robots/r1d_hardware_<side>.yaml \
+  --replay-config configs/robots/r1d_replay_template.yaml \
+  --slot-policies <冻结槽位策略 YAML> --dry-run
 # 多机器人关节查看器（默认 RM65；R1D 加 --robot-config configs/robots/r1d_right.yaml --racket-config configs/rackets/blade100_v9_reference.yaml）
 python scripts/tools/rm65_joint_viewer.py
 # 代码检查
@@ -278,6 +288,15 @@ aborted（`01` 的 `unverifiable` 为 1）/`2`=用法错误。现场执行说明
 工具细节见 [tools/test_unitree_robot/README.md](tools/test_unitree_robot/README.md)。
 **未接真实 SDK/硬件，G3/G4/G5 未启动**；旧只读/低速诊断入口 `test_unitree_r1d.py` 继续
 保留，产物 `r1d_diagnostic_v1` 语义不变。
+
+阶段 5（5A/5B，独立于 `01`→`07` 分级验收门禁，同受 G3/G4 约束）：`08_convert_v12_trajectory.py`
+把受控 V12 `position` 产物转换为自证重演 bundle（退出码 `0`/`2`，零硬件配置依赖、
+零 SDK 导入、不连接设备，只写 bundle 输出目录）；`09_trajectory_replay.py` 加载 bundle
+做连接前全轨迹限位/步长预检，经操作员确认后在真实硬件上限速重演（`0`=pass 或
+`--dry-run` 预检通过、`1`=fail/aborted、`2`=连接前任何失败；`--dry-run` 零连接、
+零 attempt 目录、不导入真实 SDK）。**仅离线/fake 测试，未实机验证，待现场执行**；
+阶段 3 NPZ 不得绕过 5A 转换直送真机；契约见 [src/real/r1d/README.md](../src/real/r1d/README.md)
+与 [src/sim/artifacts/README.md](../src/sim/artifacts/README.md)。
 
 其余 17 个既有工具（查看器·扫描·诊断·可视化·轨迹残影渲染）完整清单见 `scripts/tools/` 目录。
 

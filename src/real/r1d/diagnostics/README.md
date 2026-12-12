@@ -17,8 +17,10 @@ cleanup/wait/stop、外部 Git/UTC 来源、旧公共导出）；旧路径
 records ← evaluation       （evaluation 只依赖 records，无 I/O）
 records ← writing          （writing 只依赖 records）
 evaluation ← reevaluation  （reevaluation 只复用 evaluation 的纯判定函数，另读 CSV/NPZ）
+records, evaluation ← replay_evaluation   （重演纯评估/摘要；零 I/O/零时钟/零驱动）
+r1d_config/robot_profile ← replay_config  （重演模板加载 + 纯校验，不 import 驱动/SDK/MuJoCo）
 evaluation 与 writing 互不导入、互不依赖（并行消费 records 的纯数据）
-records/evaluation/writing ──×──> r1d_diagnostics   （禁止反向 import）
+records/evaluation/writing/reevaluation/replay_evaluation/replay_config ──×──> r1d_diagnostics
 r1d_diagnostics ──> 本子包（组合调用 + 同对象兼容重导出）
 ```
 
@@ -30,6 +32,28 @@ r1d_diagnostics ──> 本子包（组合调用 + 同对象兼容重导出）
   以及旧私有名均从本子包同对象重导出。
 
 ## 模块职责
+
+### `replay_config.py` — 重演模板加载与纯校验（配置边界）
+
+- 公开入口：`load_r1d_replay_template(path) -> R1DReplayTemplateConfig`（YAML 加载；
+  未知键拒绝，`null` 表示“本次未冻结”）、`build_r1d_trajectory_replay_config(template,
+  *, hardware, profile, template_path, hardware_path) -> R1DTrajectoryReplayConfig`
+  （构造前先过 `validate_r1d_hardware_config(purpose="motion")`，再校验 side/joint_names
+  与 profile 一致、replay/thresholds/provenance 全部冻结）。
+- 控制周期**只**从 hardware 的 `timing.control_period_s` 派生；模板出现控制周期键即
+  拒绝（重演模板不拥有控制周期）。失败统一 `ValueError`（消息含字段名）。
+- 不 import 驱动/SDK/DDS/MuJoCo/网络/时钟；`load_r1d_replay_template` 只由调用方触发
+  读 YAML，import 期不读文件、不写盘。字段与失败语义以 S2 契约为准，S3 只消费同名字段。
+
+### `replay_evaluation.py` — 重演纯评估与摘要组装
+
+- 公开入口：`evaluate_trajectory_replay(records, config, *, initial_alignment,
+  pre_motion_window, replay_window) -> R1DReplayEvaluation` 与 `build_replay_summary(...)
+  -> dict`（schema `r1d_trajectory_replay_v1`，文件名 `r1d_replay_summary.json`）。
+- **零 I/O、零时钟、零驱动/SDK**：不读文件、不写盘、不 import yaml/pathlib/驱动/SDK/
+  MuJoCo，也不修改输入记录/配置；`replay_config` 仅在 `TYPE_CHECKING` 下延迟导入。
+- 避免第二套公式：发布间隔/逐关节跟踪误差/相位配对/实际响应比/停止指标全部复用
+  `evaluation.py` 的同一实现（thin wrapper），失败降级与产物路径由 S3 负责。
 
 ### `reevaluation.py` — 纯证据重评估（I/O 边界）
 
@@ -148,6 +172,8 @@ r1d_diagnostics ──> 本子包（组合调用 + 同对象兼容重导出）
   [`scripts/tools/test_unitree_r1d.py`](../../../../scripts/tools/test_unitree_r1d.py)
   （read_only 缺省）。分级验收入口 `run_r1d_acceptance` 属 S4–S6 交付，是否复用
   本子包证据契约待定稿时核对（TODO(S6)）。
+- 阶段 5 重演配置/纯评估（`replay_config.py`/`replay_evaluation.py`）由
+  `src/real/r1d/trajectory_replay.py` 消费，已实现并通过离线/fake 测试；**未实机验证**。
 - R1-A7-D 红线不变：G3 实机只读 / G4 运动前冻结 / G5 实机验收均**未启动/未验收**，
   未实机验证前不得宣称实机能力；本子包改动不新增任何硬件授权。
 - 测试（不接触硬件）：
@@ -156,6 +182,9 @@ r1d_diagnostics ──> 本子包（组合调用 + 同对象兼容重导出）
 python -m pytest tests/test_r1d_diagnostic_records.py \
   tests/test_r1d_diagnostic_evaluation.py tests/test_r1d_diagnostic_writing.py \
   tests/test_r1d_diagnostic_logging_compat.py -q
+
+# 阶段 5 重演纯层（模板加载/纯校验/纯评估，离线，不接触硬件）
+python -m pytest tests/test_r1d_replay_diagnostics.py -q
 ```
 
 ## 兼容路径说明

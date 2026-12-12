@@ -1,0 +1,48 @@
+# R1D 轨迹位置重演模板（R1-A7-D 阶段 5B，S2 切片）。
+#
+# 纪律（与 r1d_acceptance_template.yaml 一致）：
+# - 本文件**不是可上机默认配置**，也未冻结：所有硬件/现场相关值一律显式 null，
+#   表示“本次尝试未冻结该值”，加载阶段允许；在 G4 冻结前不得用于连接硬件或运动；
+# - 控制周期唯一来源是 configs/robots/r1d_hardware_*.yaml 的
+#   timing.control_period_s；本模板**不得**出现 control_period_s 等控制周期键，
+#   加载器会显式拒绝（重演模板不拥有控制周期）；
+# - 未知键一律拒绝（拼写错误不得静默变成“未冻结”）；
+# - speed_factor 取值域 (0.0, 1.0]：=1.0 表示未慢放，<1.0 表示按时间拉伸重演，
+#   >1.0 拒绝（不得快于录制）；
+# - 重演不声称原速真机复现：摘要 replay_semantics.original_speed_hit_reproduction
+#   恒为 false（见设计规格 §4.4.1）。
+#
+# 字段名/类型/失败语义在 reports/S2-contract.md（S2 契约）冻结，S3 只消费同名字段。
+schema_version: 1
+
+# 机体侧：left / right（构造时须与 hardware.side、robot profile 一致）。
+side: null
+
+# 模型关节名（7 项，构造时须与 profile.active_joint_names 顺序完全一致）。
+joint_names: null
+
+# 重演执行参数（全部未冻结；冻结时均为必填正有限数，speed_factor 另有取值域）。
+replay:
+  speed_factor: null              # 时间拉伸倍率，(0.0, 1.0]
+  sample_period_s: null           # 轨迹采样/发送周期（秒）
+  max_initial_deviation_rad: null # 连接后首次反馈相对轨迹首帧的最大允许偏差（rad）
+  pre_motion_duration_s: null     # 对齐后到主段开始前的预运动时长（秒）
+  stop_hold_duration_s: null      # 停止后保持读状态的时长（秒）
+
+# 判定阈值（全部未冻结；冻结时均为必填正有限数）。
+thresholds:
+  position_reached_rad: null      # 末帧到位容差（rad）
+  tracking_error_limit_rad: null  # 主段逐关节跟踪 RMS 上限（rad）
+  stop_confirm_dq_rad_s: null     # 停止确认速度阈值（rad/s）
+  stop_latency_limit_s: null      # 停止确认反馈延迟上限（秒）
+  publish_deadline_s: null        # 发布间隔期限（秒）
+
+# 冻结来源（全部未冻结；冻结时均为必填非空字符串）。
+provenance:
+  frozen_at: null   # 配置冻结时刻（ISO 8601 文本）
+  frozen_by: null   # 冻结操作人/角色
+
+notes:
+  - 本模板不是可上机默认配置：所有硬件/现场相关值为 null（未冻结），G4 现场冻结前不得用于连接硬件或运动。
+  - 控制周期唯一来源是 configs/robots/r1d_hardware_*.yaml 的 hardware.timing.control_period_s；本模板出现控制周期键会被加载器拒绝。
+  - 重演不声称原速真机复现；speed_factor < 1.0 仅表示时间拉伸重演，摘要 replay_semantics.original_speed_hit_reproduction 恒为 false。
